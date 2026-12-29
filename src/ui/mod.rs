@@ -1,5 +1,6 @@
 pub mod icons;
 pub mod layout;
+pub mod popups;
 pub mod renderer;
 
 pub use layout::{

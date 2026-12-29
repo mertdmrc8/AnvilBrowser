@@ -22,7 +22,6 @@ const SLEEP_OPACITY: f32 = 0.50;
 const ROUNDED_CORNER_KAPPA: f32 = 0.552_284_8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Reused by Task 10 (src/ui/popups.rs).
 pub(crate) enum TextAlign {
     Left,
     Center,
@@ -437,7 +436,7 @@ impl ChromeRenderer {
         &self.bgra_buf
     }
 
-    #[allow(clippy::too_many_arguments, dead_code)] // Reused by Task 10 (src/ui/popups.rs).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_text_line(
         &mut self,
         pixmap: &mut tiny_skia::PixmapMut<'_>,
@@ -452,6 +451,21 @@ impl ChromeRenderer {
     ) {
         self.text
             .draw_line(pixmap, text, rect, font_size_px, color, monospace, bold, align, clip);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_icon(
+        &mut self,
+        pm: &mut tiny_skia::PixmapMut<'_>,
+        id: IconId,
+        size_px: u32,
+        tint: Color,
+        dst_x: i32,
+        dst_y: i32,
+        clip: Rect,
+        opacity: f32,
+    ) {
+        draw_icon(pm, &mut self.icons, id, size_px, tint, dst_x, dst_y, clip, opacity);
     }
 }
 
@@ -1496,7 +1510,7 @@ fn build_rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Optio
     pb.finish()
 }
 
-fn fill_rect(pm: &mut tiny_skia::PixmapMut<'_>, rect: Rect, color: Color) {
+pub(crate) fn fill_rect(pm: &mut tiny_skia::PixmapMut<'_>, rect: Rect, color: Color) {
     if rect.is_empty() || color.a == 0 {
         return;
     }
@@ -1802,12 +1816,12 @@ fn to_premul_rgba(c: Color) -> [u8; 4] {
 }
 
 #[inline]
-fn to_skia_color(c: Color) -> tiny_skia::Color {
+pub(crate) fn to_skia_color(c: Color) -> tiny_skia::Color {
     tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a)
 }
 
 #[inline]
-fn copy_rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
+pub(crate) fn copy_rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
     for (s, d) in src
         .as_chunks::<4>()
         .0
@@ -1822,7 +1836,7 @@ fn copy_rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
 }
 
 #[inline]
-fn intersect_rect(a: Rect, b: Rect) -> Rect {
+pub(crate) fn intersect_rect(a: Rect, b: Rect) -> Rect {
     let x1 = a.x.max(b.x);
     let y1 = a.y.max(b.y);
     let x2 = a.right().min(b.right());

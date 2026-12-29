@@ -219,11 +219,12 @@ mod win_window {
         DWMWCP_ROUND,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW,
-        InvalidateRect, MonitorFromWindow, ScreenToClient, SetBkColor, SetTextColor, StretchDIBits,
-        UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, FF_SWISS, FW_NORMAL, HDC, HGDIOBJ,
-        MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
+        BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint,
+        GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient, SetBkColor,
+        SetTextColor, StretchDIBits, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+        FF_SWISS, FW_NORMAL, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -264,11 +265,14 @@ mod win_window {
     use crate::session::{
         BrowserSession, TabId, TabLifecycleState, DEFAULT_NEW_TAB_URL,
     };
-    use crate::storage::BrowserDb;
-    use crate::theme::{all_themes, theme_by_id, Color, ThemeId, ThemeTokens};
+    use crate::storage::{AutocompleteKind, BrowserDb};
+    use crate::theme::{theme_by_id, Color, ThemeId, ThemeTokens};
     use crate::ui::layout::{
         compute_layout, hit_test, scale_px, split_ratio_from_x, ChromeLayout, HitTarget, Rect,
         TAB_ROW_HEIGHT_LOGICAL,
+    };
+    use crate::ui::popups::{
+        AutocompleteEntry, HoverPreviewData, PopoverData, PopupAction, PopupHost, PopupKind,
     };
     use crate::ui::renderer::{ChromeRenderState, ChromeRenderer};
     use crate::url_input::{extract_domain, resolve_omnibox};
@@ -282,11 +286,15 @@ mod win_window {
     const URL_EDIT_SUBCLASS_ID: usize = 1;
     const URL_EDIT_CTRL_ID: usize = 1001;
     const TIMER_ID_MAINTENANCE: usize = 1;
+    const TIMER_ID_HOVER_PREVIEW: usize = 2;
     const MAINTENANCE_INTERVAL_MS: u32 = 2000;
+    const HOVER_PREVIEW_DELAY_MS: u32 = 80;
 
     const WM_APP_WEBVIEW_WAKE: u32 = WM_APP + 1;
     const WM_APP_URL_SUBMIT: u32 = WM_APP + 2;
     const WM_APP_URL_CANCEL: u32 = WM_APP + 3;
+    const WM_APP_POPUP_ACTION: u32 = WM_APP + 4;
+    const WM_APP_ADBLOCK_REFRESH_DONE: u32 = WM_APP + 5;
 
     const EM_SETSEL: u32 = 0x00B1;
     const EN_CHANGE: u32 = 0x0300;
@@ -459,6 +467,48 @@ mod win_window {
             style: Option<isize>,
             placement: Option<WINDOWPLACEMENT>,
         },
+        ShowHoverPreview {
+            screen_rect: Rect,
+            data: HoverPreviewData,
+            theme_id: ThemeId,
+            dpi_scale: f32,
+        },
+        ArmHoverTimer,
+        CancelHoverTimerAndHide,
+        TogglePopover {
+            kind: PopupKind,
+            screen_rect: Rect,
+            data: PopoverData,
+            theme_id: ThemeId,
+            dpi_scale: f32,
+        },
+        ShowPopover {
+            kind: PopupKind,
+            screen_rect: Rect,
+            data: PopoverData,
+            theme_id: ThemeId,
+            dpi_scale: f32,
+        },
+        RefreshPopover {
+            only_kind: Option<PopupKind>,
+            data: PopoverData,
+            theme_id: ThemeId,
+            dpi_scale: f32,
+        },
+        HidePopover,
+        ShowFindBar {
+            screen_rect: Rect,
+            theme_id: ThemeId,
+            dpi_scale: f32,
+        },
+        ApplyThemeToFindBar {
+            theme_id: ThemeId,
+            dpi_scale: f32,
+        },
+        HideFindBar {
+            focus_webview: Option<TabId>,
+        },
+        HideAllPopups,
         DestroyMainWindow,
     }
 
@@ -473,10 +523,21 @@ mod win_window {
         session: BrowserSession,
         db: Option<BrowserDb>,
         sleep: SleepCoordinator,
+        adblock_shared: Arc<RwLock<AdblockService>>,
+        adblock_refreshing: bool,
+        adblock_refresh_status: Option<String>,
+        adblock_refresh_tx: mpsc::Sender<Result<usize, String>>,
+        adblock_refresh_rx: Receiver<Result<usize, String>>,
         paused_domains_shared: Arc<RwLock<BTreeSet<String>>>,
         adblock_enabled_shared: Arc<AtomicBool>,
         webview: WebViewManager,
         event_rx: Receiver<WebViewEvent>,
+        popup_action_rx: Receiver<PopupAction>,
+        popup_open_flag: Rc<Cell<bool>>,
+        hover_visible_flag: Rc<Cell<bool>>,
+        find_visible_flag: Rc<Cell<bool>>,
+        pending_hover: Option<(TabId, Rect)>,
+        last_popover_kind: Option<PopupKind>,
         renderer: ChromeRenderer,
         layout: ChromeLayout,
         client_w: i32,
@@ -504,6 +565,7 @@ mod win_window {
         main_hwnd: HWND,
         url_edit: HWND,
         edit_style: Rc<EditStyle>,
+        popup_host: PopupHost,
         fullscreen_flag: Cell<bool>,
         suppress_en_change: Cell<bool>,
         dpi_scale: Cell<f32>,
@@ -517,6 +579,10 @@ mod win_window {
             url_edit: HWND,
             window_alive: Arc<AtomicBool>,
             edit_style: Rc<EditStyle>,
+            popup_action_rx: Receiver<PopupAction>,
+            popup_open_flag: Rc<Cell<bool>>,
+            hover_visible_flag: Rc<Cell<bool>>,
+            find_visible_flag: Rc<Cell<bool>>,
             paths: AppPaths,
             is_private: bool,
             dpi_scale: f32,
@@ -540,6 +606,7 @@ mod win_window {
             let paused_domains_shared =
                 Arc::new(RwLock::new(settings.adblock_paused_domains.clone()));
             let adblock_enabled_shared = Arc::new(AtomicBool::new(settings.adblock_enabled));
+            let (adblock_refresh_tx, adblock_refresh_rx) = mpsc::channel();
 
             let (event_tx, event_rx) = mpsc::channel();
             let raw_hwnd = hwnd.0 as isize;
@@ -560,7 +627,7 @@ mod win_window {
             let webview = WebViewManager::new(
                 paths.clone(),
                 is_private,
-                adblock,
+                Arc::clone(&adblock),
                 Arc::clone(&paused_domains_shared),
                 Arc::clone(&adblock_enabled_shared),
                 event_tx,
@@ -593,10 +660,21 @@ mod win_window {
                 session,
                 db,
                 sleep: SleepCoordinator::new(),
+                adblock_shared: adblock,
+                adblock_refreshing: false,
+                adblock_refresh_status: None,
+                adblock_refresh_tx,
+                adblock_refresh_rx,
                 paused_domains_shared,
                 adblock_enabled_shared,
                 webview,
                 event_rx,
+                popup_action_rx,
+                popup_open_flag,
+                hover_visible_flag,
+                find_visible_flag,
+                pending_hover: None,
+                last_popover_kind: None,
                 renderer: ChromeRenderer::new(),
                 layout,
                 client_w,
@@ -632,7 +710,11 @@ mod win_window {
         }
 
         fn should_consume_escape(&self) -> bool {
-            should_consume_escape(self.url_edit_active, self.user_fullscreen, false)
+            should_consume_escape(
+                self.url_edit_active,
+                self.user_fullscreen,
+                self.popup_open_flag.get() || self.find_visible_flag.get(),
+            )
         }
 
         fn preview_path_for(&self, tab_id: TabId) -> Option<PathBuf> {
@@ -967,6 +1049,10 @@ mod win_window {
                 return;
             }
             self.url_edit_active = false;
+            if matches!(self.last_popover_kind, Some(PopupKind::Autocomplete)) {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
             self.sync_url_display();
             let focus_target = focus_webview.then(|| self.session.focused_tab_id());
             self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
@@ -1237,7 +1323,7 @@ mod win_window {
             let Some(tab) = self.session.tab(tab_id) else {
                 return;
             };
-            if tab.url == DEFAULT_NEW_TAB_URL {
+            if extract_domain(&tab.url).is_none() {
                 return;
             }
             if let Some(ref db) = self.db {
@@ -1357,6 +1443,11 @@ mod win_window {
                 BrowserAction::Escape => {
                     if self.url_edit_active {
                         self.cancel_url_edit(true);
+                    } else if self.find_visible_flag.get() {
+                        self.close_find_bar();
+                    } else if self.popup_open_flag.get() {
+                        self.last_popover_kind = None;
+                        self.deferred_ops.push(DeferredWinOp::HidePopover);
                     } else if self.user_fullscreen {
                         let html = self.html_fullscreen;
                         self.set_fullscreen_state(false, html);
@@ -1367,19 +1458,566 @@ mod win_window {
             }
         }
 
-        fn cycle_theme(&mut self) {
-            let themes = all_themes();
-            let cur_idx = themes
+        // ------------------------------------------------------------------
+        // Task 10 (`PopupHost`) wiring & action dispatch
+        // ------------------------------------------------------------------
+
+        fn build_popover_data(&self, target_tab: Option<TabId>, autocomplete: Vec<AutocompleteEntry>) -> PopoverData {
+            let focused_id = self.session.focused_tab_id();
+            let focused_tab = self.session.tab(focused_id);
+            let current_url = focused_tab.map(|t| t.url.clone()).unwrap_or_default();
+            let current_domain = extract_domain(&current_url).unwrap_or_default();
+            let current_tab_blocked = focused_tab.map(|t| t.blocked_count).unwrap_or(0);
+            let adblock_paused_on_site =
+                AdblockService::is_page_paused(&current_url, &self.settings.adblock_paused_domains);
+
+            let mut total_blocked = 0u32;
+            let mut active_tab_count = 0usize;
+            let mut live_bg_tab_count = 0usize;
+            let mut sleeping_tab_count = 0usize;
+            for ws in self.session.workspaces() {
+                for tab in &ws.tabs {
+                    total_blocked = total_blocked.saturating_add(tab.blocked_count);
+                    match tab.lifecycle {
+                        TabLifecycleState::Active => active_tab_count += 1,
+                        TabLifecycleState::BackgroundLive => live_bg_tab_count += 1,
+                        TabLifecycleState::Sleeping => sleeping_tab_count += 1,
+                    }
+                }
+            }
+
+            let is_bookmarked = !self.is_private
+                && !current_url.is_empty()
+                && self
+                    .db
+                    .as_ref()
+                    .and_then(|db| db.is_bookmarked(&current_url).ok())
+                    .unwrap_or(false);
+
+            let visible_ids = self.session.visible_tab_ids();
+            let (target_pinned, target_can_sleep, target_is_visible, target_can_split) =
+                match target_tab.and_then(|tid| self.session.tab(tid)) {
+                    Some(tab) => {
+                        let is_vis = visible_ids.contains(&tab.id);
+                        let can_sleep = tab.lifecycle == TabLifecycleState::BackgroundLive
+                            && !tab.active_download
+                            && !is_vis;
+                        let in_active_ws = self
+                            .session
+                            .active_workspace()
+                            .tabs
+                            .iter()
+                            .any(|t| t.id == tab.id);
+                        let can_split = in_active_ws
+                            && (self.session.active_workspace().split.is_some()
+                                || tab.id != self.session.active_workspace().active_tab);
+                        (tab.pinned, can_sleep, is_vis, can_split)
+                    }
+                    None => (false, false, false, false),
+                };
+
+            let workspaces = self
+                .session
+                .workspaces()
                 .iter()
-                .position(|t| t.id == self.settings.theme)
-                .unwrap_or(0);
-            let next_id = themes[(cur_idx + 1) % themes.len()].id;
-            self.set_theme(next_id);
+                .map(|w| (w.id, w.name.clone(), w.badge.clone()))
+                .collect();
+
+            let (bookmarks, history, downloads) = if self.is_private {
+                (Vec::new(), Vec::new(), Vec::new())
+            } else if let Some(ref db) = self.db {
+                (
+                    db.list_bookmarks().unwrap_or_default(),
+                    db.search_history("", 16).unwrap_or_default(),
+                    db.list_downloads(16).unwrap_or_default(),
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
+
+            PopoverData {
+                is_private: self.is_private,
+                current_url,
+                current_domain,
+                current_tab_blocked,
+                total_blocked,
+                adblock_enabled: self.settings.adblock_enabled,
+                adblock_paused_on_site,
+                adblock_refresh_status: self.adblock_refresh_status.clone(),
+                adblock_refreshing: self.adblock_refreshing,
+                is_bookmarked,
+                ram_mb: self.ram_mb,
+                active_tab_count,
+                live_bg_tab_count,
+                sleeping_tab_count,
+                settings: self.settings.clone(),
+                target_tab_id: target_tab,
+                target_tab_pinned: target_pinned,
+                target_tab_can_sleep: target_can_sleep,
+                target_tab_is_visible: target_is_visible,
+                target_tab_can_split: target_can_split,
+                active_workspace_id: self.session.active_workspace_id(),
+                workspaces,
+                bookmarks,
+                history,
+                downloads,
+                autocomplete_items: autocomplete,
+            }
         }
 
-        // ------------------------------------------------------------------
-        // Task 10 (`PopupHost`) hook points — clean baseline implementations
-        // ------------------------------------------------------------------
+        fn build_hover_preview_data(&self, tab_id: TabId) -> Option<HoverPreviewData> {
+            let tab = self.session.tab(tab_id)?;
+            let domain = extract_domain(&tab.url).unwrap_or_default();
+            let is_sleeping = tab.lifecycle == TabLifecycleState::Sleeping;
+            let is_protected = tab.pinned
+                || (!domain.is_empty()
+                    && crate::lifecycle::SleepCoordinator::domain_matches_allowlist(
+                        &domain,
+                        &self.settings.never_sleep_domains,
+                    ));
+            let status_label = if is_sleeping {
+                "Uykuda · 0 MB".to_string()
+            } else if tab.playing_audio {
+                "Ses Açık".to_string()
+            } else if is_protected {
+                "Korumalı".to_string()
+            } else {
+                "Aktif".to_string()
+            };
+            let preview_path = if self.is_private {
+                None
+            } else {
+                tab.preview_path
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .or_else(|| self.preview_path_for(tab_id))
+                    .filter(|p| p.is_file())
+            };
+            Some(HoverPreviewData {
+                tab_id,
+                title: tab.title.clone(),
+                domain,
+                status_label,
+                is_sleeping,
+                preview_path,
+            })
+        }
+
+        fn show_pending_hover_preview(&mut self) {
+            if self.is_fullscreen() || self.popup_open_flag.get() {
+                self.pending_hover = None;
+                self.deferred_ops
+                    .push(DeferredWinOp::CancelHoverTimerAndHide);
+                return;
+            }
+            let Some((tab_id, client_rect)) = self.pending_hover else {
+                self.deferred_ops
+                    .push(DeferredWinOp::CancelHoverTimerAndHide);
+                return;
+            };
+            let Some(data) = self.build_hover_preview_data(tab_id) else {
+                self.deferred_ops
+                    .push(DeferredWinOp::CancelHoverTimerAndHide);
+                return;
+            };
+            let screen_rect = client_rect_to_screen(self.hwnd, client_rect);
+            self.deferred_ops.push(DeferredWinOp::ShowHoverPreview {
+                screen_rect,
+                data,
+                theme_id: self.settings.theme,
+                dpi_scale: self.dpi_scale,
+            });
+        }
+
+        fn close_find_bar(&mut self) {
+            let focused = self.session.focused_tab_id();
+            self.webview.find_in_page(focused, "", true);
+            self.deferred_ops.push(DeferredWinOp::HideFindBar {
+                focus_webview: Some(focused),
+            });
+        }
+
+        fn start_adblock_refresh_background(&mut self) {
+            if self.adblock_refreshing {
+                return;
+            }
+            self.adblock_refreshing = true;
+            self.adblock_refresh_status = Some("Filtre listeleri indiriliyor...".to_string());
+            let data = self.build_popover_data(None, Vec::new());
+            self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                only_kind: Some(PopupKind::SettingsDrawer),
+                data,
+                theme_id: self.settings.theme,
+                dpi_scale: self.dpi_scale,
+            });
+
+            let filters_dir = self.paths.filters_dir();
+            let adblock_arc = Arc::clone(&self.adblock_shared);
+            let tx = self.adblock_refresh_tx.clone();
+            let alive = Arc::clone(&self.window_alive);
+            let raw_hwnd = self.hwnd.0 as isize;
+            std::thread::spawn(move || {
+                // Build and persist refreshed engine completely off-lock so WebResourceRequested
+                // readers never block during network I/O.
+                let mut fresh = AdblockService::from_bundled_or_cache(&filters_dir);
+                let result = fresh.refresh_online_lists(&filters_dir);
+                if result.is_ok() {
+                    if let Ok(mut guard) = adblock_arc.write() {
+                        *guard = fresh;
+                    }
+                }
+                let _ = tx.send(result);
+                if alive.load(Ordering::Acquire) {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(raw_hwnd as *mut _)),
+                            WM_APP_ADBLOCK_REFRESH_DONE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        }
+
+        fn drain_adblock_refresh(&mut self) {
+            let mut updated = false;
+            while let Ok(res) = self.adblock_refresh_rx.try_recv() {
+                self.adblock_refreshing = false;
+                self.adblock_refresh_status = Some(match res {
+                    Ok(count) => format!("Güncellendi ({count} kural)"),
+                    Err(err) => {
+                        let short: String = err.chars().take(48).collect();
+                        format!("Hata: {short}")
+                    }
+                });
+                updated = true;
+            }
+            if updated {
+                let data = self.build_popover_data(None, Vec::new());
+                self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                    only_kind: Some(PopupKind::SettingsDrawer),
+                    data,
+                    theme_id: self.settings.theme,
+                    dpi_scale: self.dpi_scale,
+                });
+            }
+        }
+
+        fn drain_popup_actions(&mut self) {
+            let mut actions = Vec::new();
+            while let Ok(action) = self.popup_action_rx.try_recv() {
+                actions.push(action);
+            }
+            for action in actions {
+                self.handle_popup_action(action);
+            }
+        }
+
+        fn handle_popup_action(&mut self, action: PopupAction) {
+            match action {
+                PopupAction::SelectTheme(theme_id) => {
+                    self.set_theme(theme_id);
+                    let data = self.build_popover_data(None, Vec::new());
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: None,
+                        data,
+                        theme_id,
+                        dpi_scale: self.dpi_scale,
+                    });
+                    self.deferred_ops.push(DeferredWinOp::ApplyThemeToFindBar {
+                        theme_id,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+                PopupAction::ToggleAdblockSite(domain) => {
+                    if self.settings.adblock_paused_domains.contains(&domain) {
+                        self.settings.adblock_paused_domains.remove(&domain);
+                    } else {
+                        self.settings.adblock_paused_domains.insert(domain);
+                    }
+                    if let Ok(mut guard) = self.paused_domains_shared.write() {
+                        *guard = self.settings.adblock_paused_domains.clone();
+                    }
+                    self.save_settings_if_normal();
+                    let focused = self.session.focused_tab_id();
+                    self.webview.reload(focused);
+                    self.invalidate();
+                    let data = self.build_popover_data(None, Vec::new());
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(PopupKind::ShieldMenu),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+                PopupAction::ToggleAdblockGlobal => {
+                    self.settings.adblock_enabled = !self.settings.adblock_enabled;
+                    self.adblock_enabled_shared
+                        .store(self.settings.adblock_enabled, Ordering::Release);
+                    self.save_settings_if_normal();
+                    let focused = self.session.focused_tab_id();
+                    self.webview.reload(focused);
+                    self.invalidate();
+                    let data = self.build_popover_data(None, Vec::new());
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(PopupKind::ShieldMenu),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+                PopupAction::RefreshAdblockLists => self.start_adblock_refresh_background(),
+                PopupAction::SleepAllInactive => {
+                    let due = self
+                        .sleep
+                        .sleep_all_inactive_now(&self.session, &self.settings);
+                    for tab_id in due {
+                        let preview = self.preview_path_for(tab_id);
+                        self.webview.prepare_and_sleep_tab(tab_id, preview);
+                    }
+                    self.refresh_ram_mb();
+                    self.invalidate();
+                    let data = self.build_popover_data(None, Vec::new());
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(PopupKind::RamMenu),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+                PopupAction::TogglePinTab(tab_id) => {
+                    self.session.toggle_pin(tab_id);
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                    self.invalidate();
+                }
+                PopupAction::SleepTabNow(tab_id) => {
+                    if self.sleep.sleep_tab_now(&self.session, tab_id) {
+                        let preview = self.preview_path_for(tab_id);
+                        self.webview.prepare_and_sleep_tab(tab_id, preview);
+                        self.refresh_ram_mb();
+                    }
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                    self.invalidate();
+                }
+                PopupAction::OpenTabInSplit(tab_id) => {
+                    let now_ms = now_epoch_ms();
+                    let old_visible = self.session.visible_tab_ids();
+                    self.capture_visible_previews(&old_visible);
+                    if self.session.open_tab_in_split(tab_id, now_ms) {
+                        let new_visible = self.session.visible_tab_ids();
+                        for prev_id in old_visible {
+                            if !new_visible.contains(&prev_id) {
+                                self.webview.set_tab_visible(prev_id, false, true);
+                            }
+                        }
+                        self.sync_layout_and_views();
+                        self.ensure_visible_tabs_mounted();
+                        self.sync_url_display();
+                    }
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                    self.invalidate();
+                }
+                PopupAction::MoveTabWorkspace(tab_id, ws_id) => {
+                    let now_ms = now_epoch_ms();
+                    let was_visible = self.session.visible_tab_ids().contains(&tab_id);
+                    if self.session.move_tab_to_workspace(tab_id, ws_id, now_ms) {
+                        if was_visible {
+                            self.webview.set_tab_visible(tab_id, false, true);
+                        }
+                        self.sync_layout_and_views();
+                        self.ensure_visible_tabs_mounted();
+                        self.sync_url_display();
+                    }
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                    self.invalidate();
+                }
+                PopupAction::DuplicateTab(tab_id) => {
+                    if let Some(url) = self.session.tab(tab_id).map(|t| t.url.clone()) {
+                        self.open_new_tab(url);
+                    }
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                }
+                PopupAction::CloseTab(tab_id) => {
+                    self.close_tab_by_id(tab_id);
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                }
+                PopupAction::Navigate(url) => {
+                    if self.url_edit_active {
+                        self.url_edit_active = false;
+                        self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
+                            focus_webview: Some(self.session.focused_tab_id()),
+                        });
+                    }
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                    let target_url = resolve_omnibox(&url, self.settings.search_engine);
+                    let tab_id = self.session.focused_tab_id();
+                    self.pending_nav_dir.remove(&tab_id);
+                    let title = self
+                        .session
+                        .tab(tab_id)
+                        .map(|t| t.title.clone())
+                        .unwrap_or_default();
+                    self.session.record_navigation(tab_id, &target_url, title);
+                    if !self.wake_tab_if_sleeping(tab_id) {
+                        self.webview.navigate(tab_id, &target_url);
+                    }
+                    self.sync_url_display();
+                    self.invalidate();
+                }
+                PopupAction::SwitchToTab(tab_id) => {
+                    if self.url_edit_active {
+                        self.url_edit_active = false;
+                        self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
+                            focus_webview: Some(tab_id),
+                        });
+                    }
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                    let owner_ws = self
+                        .session
+                        .workspaces()
+                        .iter()
+                        .find(|w| w.tabs.iter().any(|t| t.id == tab_id))
+                        .map(|w| w.id);
+                    if let Some(ws_id) = owner_ws {
+                        if ws_id != self.session.active_workspace_id() {
+                            self.switch_workspace_by_id(ws_id);
+                        }
+                    }
+                    self.activate_tab_by_id(tab_id);
+                }
+                PopupAction::OpenLibrary(lib_tab) => {
+                    let kind = PopupKind::LibraryDrawer(lib_tab);
+                    let anchor = if !self.layout.menu_btn.is_empty() {
+                        self.layout.menu_btn
+                    } else {
+                        Rect::new(self.client_w - 40, 32, 32, 28)
+                    };
+                    let screen_rect = client_rect_to_screen(self.hwnd, anchor);
+                    let data = self.build_popover_data(None, Vec::new());
+                    self.last_popover_kind = Some(kind.clone());
+                    self.deferred_ops.push(DeferredWinOp::ShowPopover {
+                        kind,
+                        screen_rect,
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+                PopupAction::OpenSettings => {
+                    let anchor = if !self.layout.settings_btn.is_empty() {
+                        self.layout.settings_btn
+                    } else {
+                        self.layout.menu_btn
+                    };
+                    let screen_rect = client_rect_to_screen(self.hwnd, anchor);
+                    let data = self.build_popover_data(None, Vec::new());
+                    self.last_popover_kind = Some(PopupKind::SettingsDrawer);
+                    self.deferred_ops.push(DeferredWinOp::ShowPopover {
+                        kind: PopupKind::SettingsDrawer,
+                        screen_rect,
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+                PopupAction::OpenPrivateWindow => {
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                    self.spawn_private_window();
+                }
+                PopupAction::OpenDevTools => {
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                    let focused = self.session.focused_tab_id();
+                    self.webview.open_devtools(focused);
+                }
+                PopupAction::ToggleBookmark => {
+                    self.toggle_bookmark();
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                }
+                PopupAction::RemoveBookmark(url) => {
+                    if !self.is_private {
+                        if let Some(ref db) = self.db {
+                            let _ = db.remove_bookmark(&url);
+                        }
+                    }
+                    let data = self.build_popover_data(None, Vec::new());
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: None,
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+                PopupAction::FindQuery { query, forward } => {
+                    let focused = self.session.focused_tab_id();
+                    self.webview.find_in_page(focused, &query, forward);
+                }
+                PopupAction::CloseFindBar => self.close_find_bar(),
+                PopupAction::SetAutoSleepMinutes(mins) => {
+                    self.settings.auto_sleep_minutes = mins;
+                    self.save_settings_if_normal();
+                    let data = self.build_popover_data(None, Vec::new());
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(PopupKind::SettingsDrawer),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+                PopupAction::SetSearchEngine(engine) => {
+                    self.settings.search_engine = engine;
+                    self.save_settings_if_normal();
+                    let data = self.build_popover_data(None, Vec::new());
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(PopupKind::SettingsDrawer),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+                PopupAction::AddNeverSleepDomain(domain) => {
+                    if !self.is_private && !domain.is_empty() {
+                        self.settings.never_sleep_domains.insert(domain);
+                        self.save_settings_if_normal();
+                    }
+                    let data = self.build_popover_data(None, Vec::new());
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(PopupKind::SettingsDrawer),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+                PopupAction::RemoveNeverSleepDomain(domain) => {
+                    if !self.is_private {
+                        self.settings.never_sleep_domains.remove(&domain);
+                        self.save_settings_if_normal();
+                    }
+                    let data = self.build_popover_data(None, Vec::new());
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(PopupKind::SettingsDrawer),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+                PopupAction::Dismiss => {
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                }
+            }
+        }
 
         pub(crate) fn set_theme(&mut self, theme_id: ThemeId) {
             self.settings.theme = theme_id;
@@ -1390,69 +2028,208 @@ mod win_window {
             self.invalidate();
         }
 
-        #[allow(dead_code)]
-        pub(crate) fn on_tab_hover_changed(&mut self, _tab_id: Option<TabId>, _tab_rect: Option<Rect>) {
-            // Task 10 attaches hover preview popup window here.
-        }
-
-        pub(crate) fn on_shield_clicked(&mut self, _anchor: Rect) {
-            let tab_id = self.session.focused_tab_id();
-            let Some(domain) = self.session.tab(tab_id).and_then(|t| extract_domain(&t.url)) else {
+        pub(crate) fn on_tab_hover_changed(&mut self, tab_id: Option<TabId>, tab_rect: Option<Rect>) {
+            if self.is_fullscreen() || self.popup_open_flag.get() {
+                self.pending_hover = None;
+                self.deferred_ops
+                    .push(DeferredWinOp::CancelHoverTimerAndHide);
                 return;
-            };
-            if self.settings.adblock_paused_domains.contains(&domain) {
-                self.settings.adblock_paused_domains.remove(&domain);
-            } else {
-                self.settings.adblock_paused_domains.insert(domain);
             }
-            if let Ok(mut guard) = self.paused_domains_shared.write() {
-                *guard = self.settings.adblock_paused_domains.clone();
+            match (tab_id, tab_rect) {
+                (Some(tid), Some(rect)) => {
+                    self.pending_hover = Some((tid, rect));
+                    if self.hover_visible_flag.get() {
+                        self.show_pending_hover_preview();
+                    } else {
+                        self.deferred_ops.push(DeferredWinOp::ArmHoverTimer);
+                    }
+                }
+                _ => {
+                    self.pending_hover = None;
+                    self.deferred_ops
+                        .push(DeferredWinOp::CancelHoverTimerAndHide);
+                }
             }
-            self.adblock_enabled_shared
-                .store(self.settings.adblock_enabled, Ordering::Release);
-            self.save_settings_if_normal();
-            self.webview.reload(tab_id);
-            self.invalidate();
         }
 
-        pub(crate) fn on_ram_pill_clicked(&mut self, _anchor: Rect) {
-            let due = self
-                .sleep
-                .sleep_all_inactive_now(&self.session, &self.settings);
-            for tab_id in due {
-                let preview = self.preview_path_for(tab_id);
-                self.webview.prepare_and_sleep_tab(tab_id, preview);
-            }
+        pub(crate) fn on_shield_clicked(&mut self, anchor: Rect) {
+            let data = self.build_popover_data(None, Vec::new());
+            let screen_rect = client_rect_to_screen(self.hwnd, anchor);
+            self.last_popover_kind = Some(PopupKind::ShieldMenu);
+            self.deferred_ops.push(DeferredWinOp::TogglePopover {
+                kind: PopupKind::ShieldMenu,
+                screen_rect,
+                data,
+                theme_id: self.settings.theme,
+                dpi_scale: self.dpi_scale,
+            });
+        }
+
+        pub(crate) fn on_ram_pill_clicked(&mut self, anchor: Rect) {
             self.refresh_ram_mb();
-            self.invalidate();
+            let data = self.build_popover_data(None, Vec::new());
+            let screen_rect = client_rect_to_screen(self.hwnd, anchor);
+            self.last_popover_kind = Some(PopupKind::RamMenu);
+            self.deferred_ops.push(DeferredWinOp::TogglePopover {
+                kind: PopupKind::RamMenu,
+                screen_rect,
+                data,
+                theme_id: self.settings.theme,
+                dpi_scale: self.dpi_scale,
+            });
         }
 
-        pub(crate) fn on_menu_clicked(&mut self, _anchor: Rect) {
-            self.cycle_theme();
+        pub(crate) fn on_menu_clicked(&mut self, anchor: Rect) {
+            let data = self.build_popover_data(None, Vec::new());
+            let screen_rect = client_rect_to_screen(self.hwnd, anchor);
+            self.last_popover_kind = Some(PopupKind::MainMenu);
+            self.deferred_ops.push(DeferredWinOp::TogglePopover {
+                kind: PopupKind::MainMenu,
+                screen_rect,
+                data,
+                theme_id: self.settings.theme,
+                dpi_scale: self.dpi_scale,
+            });
         }
 
-        pub(crate) fn on_settings_clicked(&mut self, _anchor: Rect) {
-            self.cycle_theme();
+        pub(crate) fn on_settings_clicked(&mut self, anchor: Rect) {
+            let data = self.build_popover_data(None, Vec::new());
+            let screen_rect = client_rect_to_screen(self.hwnd, anchor);
+            self.last_popover_kind = Some(PopupKind::SettingsDrawer);
+            self.deferred_ops.push(DeferredWinOp::TogglePopover {
+                kind: PopupKind::SettingsDrawer,
+                screen_rect,
+                data,
+                theme_id: self.settings.theme,
+                dpi_scale: self.dpi_scale,
+            });
         }
 
-        #[allow(dead_code)]
-        pub(crate) fn on_tab_context_menu(&mut self, _tab_id: TabId, _screen_x: i32, _screen_y: i32) {
-            // Task 10 attaches tab context menu popup here.
+        pub(crate) fn on_tab_context_menu(&mut self, tab_id: TabId, client_x: i32, client_y: i32) {
+            self.pending_hover = None;
+            self.deferred_ops
+                .push(DeferredWinOp::CancelHoverTimerAndHide);
+            let anchor = client_rect_to_screen(self.hwnd, Rect::new(client_x, client_y, 1, 1));
+            let data = self.build_popover_data(Some(tab_id), Vec::new());
+            let kind = PopupKind::TabContextMenu(tab_id);
+            self.last_popover_kind = Some(kind.clone());
+            self.deferred_ops.push(DeferredWinOp::ShowPopover {
+                kind,
+                screen_rect: anchor,
+                data,
+                theme_id: self.settings.theme,
+                dpi_scale: self.dpi_scale,
+            });
         }
 
-        #[allow(dead_code)]
         pub(crate) fn on_find_bar_requested(&mut self) {
-            // Task 10 attaches transient FindBar popup here.
+            let target_vp = match self.session.active_workspace().split {
+                Some(split) if split.focused == crate::session::SplitPane::Right => {
+                    self.layout.secondary_webview.unwrap_or(self.layout.primary_webview)
+                }
+                _ => self.layout.primary_webview,
+            };
+            if target_vp.is_empty() {
+                return;
+            }
+            let screen_rect = client_rect_to_screen(self.hwnd, target_vp);
+            self.deferred_ops.push(DeferredWinOp::ShowFindBar {
+                screen_rect,
+                theme_id: self.settings.theme,
+                dpi_scale: self.dpi_scale,
+            });
         }
 
-        #[allow(dead_code)]
-        pub(crate) fn on_url_text_changed(&mut self, _text: &str) {
-            // Task 10 attaches URL autocomplete dropdown here.
+        pub(crate) fn on_url_text_changed(&mut self, text: &str) {
+            if !self.url_edit_active {
+                return;
+            }
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                if matches!(self.last_popover_kind, Some(PopupKind::Autocomplete)) {
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                }
+                return;
+            }
+            let q = fold_simple_tr(trimmed);
+            let mut items: Vec<AutocompleteEntry> = Vec::new();
+            let mut seen_urls = std::collections::HashSet::new();
+
+            // 1. Open tabs across workspaces (up to 3).
+            'tabs: for ws in self.session.workspaces() {
+                for tab in &ws.tabs {
+                    if items.len() >= 3 {
+                        break 'tabs;
+                    }
+                    if tab.url == DEFAULT_NEW_TAB_URL {
+                        continue;
+                    }
+                    if (fold_simple_tr(&tab.title).contains(&q)
+                        || fold_simple_tr(&tab.url).contains(&q))
+                        && seen_urls.insert(tab.url.clone())
+                    {
+                        items.push(AutocompleteEntry {
+                            kind_label: "Sekme".to_string(),
+                            title: tab.title.clone(),
+                            url: tab.url.clone(),
+                            tab_id: Some(tab.id),
+                        });
+                    }
+                }
+            }
+
+            // 2. Bookmarks & History from SQLite (skipped in private mode).
+            if !self.is_private {
+                if let Some(ref db) = self.db {
+                    if let Ok(rows) = db.autocomplete(trimmed, 6) {
+                        for row in rows {
+                            if items.len() >= 6 {
+                                break;
+                            }
+                            if seen_urls.insert(row.url.clone()) {
+                                let label = match row.kind {
+                                    AutocompleteKind::Bookmark => "Yer İmi",
+                                    AutocompleteKind::History => "Geçmiş",
+                                };
+                                items.push(AutocompleteEntry {
+                                    kind_label: label.to_string(),
+                                    title: row.title,
+                                    url: row.url,
+                                    tab_id: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            if items.is_empty() {
+                if matches!(self.last_popover_kind, Some(PopupKind::Autocomplete)) {
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                }
+                return;
+            }
+
+            let screen_rect = client_rect_to_screen(self.hwnd, self.layout.url_box);
+            let data = self.build_popover_data(None, items);
+            self.last_popover_kind = Some(PopupKind::Autocomplete);
+            self.deferred_ops.push(DeferredWinOp::ShowPopover {
+                kind: PopupKind::Autocomplete,
+                screen_rect,
+                data,
+                theme_id: self.settings.theme,
+                dpi_scale: self.dpi_scale,
+            });
         }
 
-        #[allow(dead_code)]
         pub(crate) fn dismiss_popups(&mut self) {
-            // Task 10 hides all transient popups here.
+            self.pending_hover = None;
+            self.hovered_preview_tab = None;
+            self.last_popover_kind = None;
+            self.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
+            self.deferred_ops.push(DeferredWinOp::HideAllPopups);
         }
 
         // ------------------------------------------------------------------
@@ -1521,7 +2298,7 @@ mod win_window {
                             if let (Some(ref db), Some(tab)) =
                                 (&self.db, self.session.tab(tab_id))
                             {
-                                if tab.url != DEFAULT_NEW_TAB_URL {
+                                if extract_domain(&tab.url).is_some() {
                                     let _ = db.add_history(&tab.url, &tab.title, now_ms as i64);
                                 }
                             }
@@ -1801,6 +2578,9 @@ mod win_window {
 
         fn on_left_button_down(&mut self, x: i32, y: i32) {
             let target = hit_test(&self.layout, x, y);
+            self.pending_hover = None;
+            self.hovered_preview_tab = None;
+            self.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
             if self.url_edit_active && target != HitTarget::UrlBox {
                 self.cancel_url_edit(matches!(target, HitTarget::DragArea | HitTarget::None));
             }
@@ -1905,6 +2685,9 @@ mod win_window {
                 .clamp(0, self.layout.max_tab_scroll);
             if next != self.tab_scroll_offset {
                 self.tab_scroll_offset = next;
+                self.pending_hover = None;
+                self.hovered_preview_tab = None;
+                self.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
                 self.sync_layout_and_views();
                 self.invalidate();
             }
@@ -1918,6 +2701,7 @@ mod win_window {
             self.window_alive.store(false, Ordering::Release);
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_ID_MAINTENANCE);
+                let _ = KillTimer(Some(self.hwnd), TIMER_ID_HOVER_PREVIEW);
             }
             self.webview.close_all();
         }
@@ -2046,11 +2830,35 @@ mod win_window {
         };
 
         let window_alive = Arc::new(AtomicBool::new(true));
+        let (popup_action_tx, popup_action_rx) = mpsc::channel();
+        let raw_hwnd = hwnd.0 as isize;
+        let alive_popup = Arc::clone(&window_alive);
+        let wake_popup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if alive_popup.load(Ordering::Acquire) {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(raw_hwnd as *mut _)),
+                        WM_APP_POPUP_ACTION,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
+        let popup_host = PopupHost::new(raw_hwnd, popup_action_tx, wake_popup)?;
+        let popup_open_flag = popup_host.popover_open_flag();
+        let hover_visible_flag = popup_host.hover_visible_flag();
+        let find_visible_flag = popup_host.find_visible_flag();
+
         let mut app = BrowserApp::new(
             hwnd,
             url_edit,
             window_alive,
             Rc::clone(&edit_style),
+            popup_action_rx,
+            popup_open_flag,
+            hover_visible_flag,
+            find_visible_flag,
             paths,
             is_private,
             dpi_scale,
@@ -2064,6 +2872,7 @@ mod win_window {
             main_hwnd: hwnd,
             url_edit,
             edit_style,
+            popup_host,
             fullscreen_flag: Cell::new(false),
             suppress_en_change: Cell::new(false),
             dpi_scale: Cell::new(dpi_scale),
@@ -2126,17 +2935,16 @@ mod win_window {
         }
 
         let deferred = with_ctx(main_hwnd, |ctx| {
-            let ops = if let Ok(mut app) = ctx.app.try_borrow_mut() {
+            if let Ok(mut app) = ctx.app.try_borrow_mut() {
                 app.handle_action(action);
                 ctx.fullscreen_flag.set(app.is_fullscreen());
                 app.take_deferred_ops()
             } else {
                 Vec::new()
-            };
-            (ctx.main_hwnd, ctx.url_edit, ops)
+            }
         });
-        if let Some((hwnd, url_edit, ops)) = deferred {
-            exec_deferred_ops(hwnd, url_edit, ops);
+        if let Some(ops) = deferred {
+            run_deferred_ops(main_hwnd, ops);
         }
         true
     }
@@ -2149,7 +2957,21 @@ mod win_window {
         Some(f(unsafe { &*ptr }))
     }
 
-    fn exec_deferred_ops(hwnd: HWND, url_edit: HWND, ops: Vec<DeferredWinOp>) {
+    fn run_deferred_ops(hwnd: HWND, ops: Vec<DeferredWinOp>) {
+        if ops.is_empty() {
+            return;
+        }
+        let _ = with_ctx(hwnd, |ctx| {
+            exec_deferred_ops(ctx.main_hwnd, ctx.url_edit, &ctx.popup_host, ops);
+        });
+    }
+
+    fn exec_deferred_ops(
+        hwnd: HWND,
+        url_edit: HWND,
+        popup_host: &PopupHost,
+        ops: Vec<DeferredWinOp>,
+    ) {
         for op in ops {
             match op {
                 DeferredWinOp::ShowAndFocusUrlEdit(rect, initial_text) => {
@@ -2225,6 +3047,110 @@ mod win_window {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
                 },
+                DeferredWinOp::ShowHoverPreview {
+                    screen_rect,
+                    data,
+                    theme_id,
+                    dpi_scale,
+                } => {
+                    popup_host.show_hover_preview(
+                        screen_rect,
+                        data,
+                        theme_by_id(theme_id),
+                        dpi_scale,
+                    );
+                }
+                DeferredWinOp::ArmHoverTimer => unsafe {
+                    SetTimer(Some(hwnd), TIMER_ID_HOVER_PREVIEW, HOVER_PREVIEW_DELAY_MS, None);
+                },
+                DeferredWinOp::CancelHoverTimerAndHide => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_ID_HOVER_PREVIEW);
+                    }
+                    popup_host.hide_hover_preview();
+                }
+                DeferredWinOp::TogglePopover {
+                    kind,
+                    screen_rect,
+                    data,
+                    theme_id,
+                    dpi_scale,
+                } => {
+                    if popup_host.current_popover_kind().as_ref() == Some(&kind) {
+                        popup_host.hide_popover();
+                    } else if !popup_host.recently_deactivated_kind(&kind) {
+                        popup_host.hide_hover_preview();
+                        popup_host.show_popover(
+                            kind,
+                            screen_rect,
+                            data,
+                            theme_by_id(theme_id),
+                            dpi_scale,
+                        );
+                    }
+                }
+                DeferredWinOp::ShowPopover {
+                    kind,
+                    screen_rect,
+                    data,
+                    theme_id,
+                    dpi_scale,
+                } => {
+                    popup_host.hide_hover_preview();
+                    popup_host.show_popover(
+                        kind,
+                        screen_rect,
+                        data,
+                        theme_by_id(theme_id),
+                        dpi_scale,
+                    );
+                }
+                DeferredWinOp::RefreshPopover {
+                    only_kind,
+                    data,
+                    theme_id,
+                    dpi_scale,
+                } => {
+                    popup_host.refresh_popover_if_open(
+                        only_kind.as_ref(),
+                        data,
+                        theme_by_id(theme_id),
+                        dpi_scale,
+                    );
+                }
+                DeferredWinOp::HidePopover => {
+                    popup_host.hide_popover();
+                }
+                DeferredWinOp::ShowFindBar {
+                    screen_rect,
+                    theme_id,
+                    dpi_scale,
+                } => {
+                    popup_host.hide_hover_preview();
+                    popup_host.show_find_bar(screen_rect, theme_by_id(theme_id), dpi_scale);
+                }
+                DeferredWinOp::ApplyThemeToFindBar {
+                    theme_id,
+                    dpi_scale,
+                } => {
+                    popup_host.apply_theme_to_find_bar(theme_by_id(theme_id), dpi_scale);
+                }
+                DeferredWinOp::HideFindBar { focus_webview } => {
+                    popup_host.hide_find_bar();
+                    if let Some(tab_id) = focus_webview {
+                        let _ = with_ctx(hwnd, |ctx| {
+                            if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                                app.webview.focus_tab(tab_id);
+                            }
+                        });
+                    }
+                }
+                DeferredWinOp::HideAllPopups => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_ID_HOVER_PREVIEW);
+                    }
+                    popup_host.hide_all();
+                }
                 DeferredWinOp::DestroyMainWindow => unsafe {
                     let _ = DestroyWindow(hwnd);
                 },
@@ -2370,50 +3296,55 @@ mod win_window {
             WM_SIZE => {
                 let w = (lparam.0 & 0xFFFF) as u16 as i32;
                 let h = ((lparam.0 >> 16) & 0xFFFF) as u16 as i32;
-                if let Some((main_hwnd, url_edit, ops)) = with_ctx(hwnd, |ctx| {
-                    let ops = if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.client_w = w;
                         app.client_h = h;
+                        app.dismiss_popups();
                         app.sync_layout_and_views();
                         app.invalidate();
                         ctx.fullscreen_flag.set(app.is_fullscreen());
                         app.take_deferred_ops()
                     } else {
                         Vec::new()
-                    };
-                    (ctx.main_hwnd, ctx.url_edit, ops)
+                    }
                 }) {
-                    exec_deferred_ops(main_hwnd, url_edit, ops);
+                    run_deferred_ops(hwnd, ops);
                 }
                 LRESULT(0)
             }
             WM_MOVE => {
-                let _ = with_ctx(hwnd, |ctx| {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.dismiss_popups();
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
                     }
-                });
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
                 LRESULT(0)
             }
             WM_DPICHANGED => {
                 let new_dpi = (wparam.0 & 0xFFFF) as f32;
                 let new_scale = (new_dpi / 96.0).clamp(1.0, 4.0);
                 let suggested = *(lparam.0 as *const RECT);
-                if let Some((main_hwnd, url_edit, ops)) = with_ctx(hwnd, |ctx| {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
                     ctx.dpi_scale.set(new_scale);
-                    let ops = if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.dpi_scale = new_scale;
                         app.edit_style
                             .apply(app.url_edit, app.theme(), new_scale);
+                        app.dismiss_popups();
                         app.sync_layout_and_views();
                         app.invalidate();
                         app.take_deferred_ops()
                     } else {
                         Vec::new()
-                    };
-                    (ctx.main_hwnd, ctx.url_edit, ops)
+                    }
                 }) {
-                    exec_deferred_ops(main_hwnd, url_edit, ops);
+                    run_deferred_ops(hwnd, ops);
                 }
                 let _ = SetWindowPos(
                     hwnd,
@@ -2455,69 +3386,97 @@ mod win_window {
                         if !suppressed {
                             let text = with_ctx(hwnd, |ctx| read_window_text(ctx.url_edit));
                             if let Some(text) = text {
-                                let _ = with_ctx(hwnd, |ctx| {
+                                if let Some(ops) = with_ctx(hwnd, |ctx| {
                                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
                                         app.on_url_text_changed(&text);
+                                        app.take_deferred_ops()
+                                    } else {
+                                        Vec::new()
                                     }
-                                });
+                                }) {
+                                    run_deferred_ops(hwnd, ops);
+                                }
                             }
                         }
                     } else if notify_code == EN_KILLFOCUS {
-                        if let Some((main_hwnd, url_edit, ops)) = with_ctx(hwnd, |ctx| {
-                            let ops = if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        if let Some(ops) = with_ctx(hwnd, |ctx| {
+                            if let Ok(mut app) = ctx.app.try_borrow_mut() {
                                 app.cancel_url_edit(false);
                                 app.take_deferred_ops()
                             } else {
                                 Vec::new()
-                            };
-                            (ctx.main_hwnd, ctx.url_edit, ops)
+                            }
                         }) {
-                            exec_deferred_ops(main_hwnd, url_edit, ops);
+                            run_deferred_ops(hwnd, ops);
                         }
                     }
                 }
                 LRESULT(0)
             }
             WM_APP_URL_SUBMIT => {
-                if let Some((main_hwnd, url_edit, ops)) = with_ctx(hwnd, |ctx| {
-                    let ops = if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.submit_url_edit();
                         app.take_deferred_ops()
                     } else {
                         Vec::new()
-                    };
-                    (ctx.main_hwnd, ctx.url_edit, ops)
+                    }
                 }) {
-                    exec_deferred_ops(main_hwnd, url_edit, ops);
+                    run_deferred_ops(hwnd, ops);
                 }
                 LRESULT(0)
             }
             WM_APP_URL_CANCEL => {
-                if let Some((main_hwnd, url_edit, ops)) = with_ctx(hwnd, |ctx| {
-                    let ops = if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.cancel_url_edit(true);
                         app.take_deferred_ops()
                     } else {
                         Vec::new()
-                    };
-                    (ctx.main_hwnd, ctx.url_edit, ops)
+                    }
                 }) {
-                    exec_deferred_ops(main_hwnd, url_edit, ops);
+                    run_deferred_ops(hwnd, ops);
                 }
                 LRESULT(0)
             }
             WM_APP_WEBVIEW_WAKE => {
-                if let Some((main_hwnd, url_edit, ops)) = with_ctx(hwnd, |ctx| {
-                    let ops = if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.drain_webview_events();
                         ctx.fullscreen_flag.set(app.is_fullscreen());
                         app.take_deferred_ops()
                     } else {
                         Vec::new()
-                    };
-                    (ctx.main_hwnd, ctx.url_edit, ops)
+                    }
                 }) {
-                    exec_deferred_ops(main_hwnd, url_edit, ops);
+                    run_deferred_ops(hwnd, ops);
+                }
+                LRESULT(0)
+            }
+            WM_APP_POPUP_ACTION => {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        app.drain_popup_actions();
+                        ctx.fullscreen_flag.set(app.is_fullscreen());
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
+                    }
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
+                LRESULT(0)
+            }
+            WM_APP_ADBLOCK_REFRESH_DONE => {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        app.drain_adblock_refresh();
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
+                    }
+                }) {
+                    run_deferred_ops(hwnd, ops);
                 }
                 LRESULT(0)
             }
@@ -2528,41 +3487,62 @@ mod win_window {
                             app.on_maintenance_timer();
                         }
                     });
+                } else if wparam.0 == TIMER_ID_HOVER_PREVIEW {
+                    let _ = KillTimer(Some(hwnd), TIMER_ID_HOVER_PREVIEW);
+                    if let Some(ops) = with_ctx(hwnd, |ctx| {
+                        if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                            app.show_pending_hover_preview();
+                            app.take_deferred_ops()
+                        } else {
+                            Vec::new()
+                        }
+                    }) {
+                        run_deferred_ops(hwnd, ops);
+                    }
                 }
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let _ = with_ctx(hwnd, |ctx| {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.on_mouse_move(x, y);
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
                     }
-                });
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                let _ = with_ctx(hwnd, |ctx| {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.on_mouse_leave();
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
                     }
-                });
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                if let Some((main_hwnd, url_edit, ops)) = with_ctx(hwnd, |ctx| {
-                    let ops = if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.on_left_button_down(x, y);
                         ctx.fullscreen_flag.set(app.is_fullscreen());
                         app.take_deferred_ops()
                     } else {
                         Vec::new()
-                    };
-                    (ctx.main_hwnd, ctx.url_edit, ops)
+                    }
                 }) {
-                    exec_deferred_ops(main_hwnd, url_edit, ops);
+                    run_deferred_ops(hwnd, ops);
                 }
                 LRESULT(0)
             }
@@ -2587,37 +3567,46 @@ mod win_window {
             WM_RBUTTONUP => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let _ = with_ctx(hwnd, |ctx| {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.on_right_button_up(x, y);
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
                     }
-                });
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
                 let sx = (lparam.0 & 0xFFFF) as i16 as i32;
                 let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let _ = with_ctx(hwnd, |ctx| {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.on_mouse_wheel(sx, sy, delta);
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
                     }
-                });
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
                 LRESULT(0)
             }
             WM_CLOSE => {
-                if let Some((main_hwnd, url_edit, ops)) = with_ctx(hwnd, |ctx| {
-                    let ops = if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.save_state_if_normal();
                         app.shutdown_resources();
                         app.deferred_ops.push(DeferredWinOp::DestroyMainWindow);
                         app.take_deferred_ops()
                     } else {
                         vec![DeferredWinOp::DestroyMainWindow]
-                    };
-                    (ctx.main_hwnd, ctx.url_edit, ops)
+                    }
                 }) {
-                    exec_deferred_ops(main_hwnd, url_edit, ops);
+                    run_deferred_ops(hwnd, ops);
                 } else {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -2628,6 +3617,7 @@ mod win_window {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.shutdown_resources();
                     }
+                    ctx.popup_host.destroy();
                     ctx.edit_style.destroy(ctx.url_edit);
                 });
                 PostQuitMessage(0);
@@ -2761,6 +3751,28 @@ mod win_window {
                 bottom: 800,
             }
         }
+    }
+
+    fn client_rect_to_screen(hwnd: HWND, r: Rect) -> Rect {
+        let mut pt = POINT { x: r.x, y: r.y };
+        let _ = unsafe { ClientToScreen(hwnd, &mut pt) };
+        Rect::new(pt.x, pt.y, r.w, r.h)
+    }
+
+    fn fold_simple_tr(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match ch {
+                'İ' => out.push('i'),
+                'I' => out.push('ı'),
+                other => {
+                    for lc in other.to_lowercase() {
+                        out.push(lc);
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn now_epoch_ms() -> u64 {
