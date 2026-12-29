@@ -7,12 +7,22 @@ use crate::config::HOME_PAGE_URL;
 use crate::storage::DEFAULT_BOOKMARK_GROUP;
 use crate::theme::{Color, ThemeTokens};
 
-const MAX_BRIDGE_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_BRIDGE_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_FIELD_CHARS: usize = 2048;
+const MAX_REORDER_URLS: usize = 5000;
+const MAX_FAVICON_DATA_URI_BUDGET_BYTES: usize = 700 * 1024;
+const MAX_FAVICON_DIM: u32 = 32;
 
 const MONOGRAM_COLORS: [&str; 6] = [
     "#2563EB", "#0D9488", "#7C3AED", "#D97706", "#DC2626", "#059669",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeTopSite {
+    pub title: String,
+    pub url: String,
+    pub favicon_data_uri: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HomeBookmarkCard {
@@ -32,7 +42,16 @@ pub enum HomeBridgeMessage {
     Navigate {
         url: String,
     },
+    OpenNewTab {
+        url: String,
+    },
     AddBookmark {
+        url: String,
+        title: String,
+        group_name: String,
+    },
+    EditBookmark {
+        old_url: String,
         url: String,
         title: String,
         group_name: String,
@@ -44,7 +63,74 @@ pub enum HomeBridgeMessage {
         url: String,
         group_name: String,
     },
+    ReorderBookmarks {
+        ordered_urls: Vec<String>,
+    },
     OpenSettings,
+}
+
+pub fn downscale_favicon_to_data_uri(png_bytes: &[u8]) -> Option<String> {
+    if png_bytes.is_empty() || png_bytes.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(512);
+    limits.max_image_height = Some(512);
+    limits.max_alloc = Some(4 * 1024 * 1024);
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(png_bytes));
+    reader.set_format(image::ImageFormat::Png);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    if img.width() == 0 || img.height() == 0 {
+        return None;
+    }
+
+    let final_img = if img.width() > MAX_FAVICON_DIM || img.height() > MAX_FAVICON_DIM {
+        img.resize(
+            MAX_FAVICON_DIM,
+            MAX_FAVICON_DIM,
+            image::imageops::FilterType::CatmullRom,
+        )
+    } else {
+        img
+    };
+
+    let mut encoded = Vec::new();
+    final_img
+        .write_to(&mut std::io::Cursor::new(&mut encoded), image::ImageFormat::Png)
+        .ok()?;
+    if encoded.is_empty() || encoded.len() > 32 * 1024 {
+        return None;
+    }
+    Some(format!("data:image/png;base64,{}", encode_base64(&encoded)))
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+    }
+    if rem.len() == 1 {
+        let n = (rem[0] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem.len() == 2 {
+        let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push('=');
+    }
+    out
 }
 
 pub fn parse_home_message(raw_json: &str) -> Option<HomeBridgeMessage> {
@@ -60,6 +146,10 @@ pub fn parse_home_message(raw_json: &str) -> Option<HomeBridgeMessage> {
         HomeBridgeMessage::Navigate { url } => {
             let url = validate_navigation_url(&url)?;
             Some(HomeBridgeMessage::Navigate { url })
+        }
+        HomeBridgeMessage::OpenNewTab { url } => {
+            let url = validate_navigation_url(&url)?;
+            Some(HomeBridgeMessage::OpenNewTab { url })
         }
         HomeBridgeMessage::AddBookmark {
             url,
@@ -80,6 +170,28 @@ pub fn parse_home_message(raw_json: &str) -> Option<HomeBridgeMessage> {
                 group_name,
             })
         }
+        HomeBridgeMessage::EditBookmark {
+            old_url,
+            url,
+            title,
+            group_name,
+        } => {
+            let old_url = validate_http_url(&old_url)?;
+            let url = validate_http_url(&url)?;
+            let title = clean_text(&title).unwrap_or_else(|| {
+                url::Url::parse(&url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| url.clone())
+            });
+            let group_name = clean_group(&group_name);
+            Some(HomeBridgeMessage::EditBookmark {
+                old_url,
+                url,
+                title,
+                group_name,
+            })
+        }
         HomeBridgeMessage::RemoveBookmark { url } => {
             let url = validate_http_url(&url)?;
             Some(HomeBridgeMessage::RemoveBookmark { url })
@@ -88,6 +200,25 @@ pub fn parse_home_message(raw_json: &str) -> Option<HomeBridgeMessage> {
             let url = validate_http_url(&url)?;
             let group_name = clean_group(&group_name);
             Some(HomeBridgeMessage::MoveBookmarkGroup { url, group_name })
+        }
+        HomeBridgeMessage::ReorderBookmarks { ordered_urls } => {
+            if ordered_urls.len() > MAX_REORDER_URLS {
+                return None;
+            }
+            let mut seen = HashSet::new();
+            let mut clean = Vec::with_capacity(ordered_urls.len());
+            for u in ordered_urls {
+                let valid = validate_http_url(&u)?;
+                if seen.insert(valid.clone()) {
+                    clean.push(valid);
+                }
+            }
+            if clean.is_empty() {
+                return None;
+            }
+            Some(HomeBridgeMessage::ReorderBookmarks {
+                ordered_urls: clean,
+            })
         }
         HomeBridgeMessage::OpenSettings => Some(HomeBridgeMessage::OpenSettings),
     }
@@ -100,11 +231,30 @@ pub fn render_home_html(
     groups: &[String],
     is_private: bool,
 ) -> String {
+    render_home_html_with_top_sites(
+        theme,
+        search_engine_name,
+        bookmarks,
+        groups,
+        &[],
+        is_private,
+    )
+}
+
+pub fn render_home_html_with_top_sites(
+    theme: &ThemeTokens,
+    search_engine_name: &str,
+    bookmarks: &[HomeBookmarkCard],
+    groups: &[String],
+    top_sites: &[HomeTopSite],
+    is_private: bool,
+) -> String {
     let base_backdrop = if theme.is_dark {
         Color::hex(0x000000)
     } else {
         Color::hex(0xFFFFFF)
     };
+    let color_scheme = if theme.is_dark { "dark" } else { "light" };
     let bg_base = theme.bg.opaque_over(base_backdrop).to_hex_rgb();
     let bg_css = color_to_css(theme.bg);
     let surface_css = color_to_css(theme.surface);
@@ -160,8 +310,12 @@ pub fn render_home_html(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none';">
 <title>AnvilBrowser — Anasayfa</title>
 <style>
-:root{{--bg:{bg_css};--bg-base:{bg_base};--surface:{surface_css};--fg:{fg_css};--muted:{muted_fg_css};--border:{border_css};--input-bg:{input_bg_css};--hover:{hover_css};--accent:{accent_css};--accent-fg:{accent_fg_css};--accent-soft:{accent_soft_css};--accent-border:{accent_border_css};--spec-top:{spec_top_css};--glow-a:{glow_a_css};--glow-b:{glow_b_css};--sheen:{sheen_top};--shadow:{card_shadow};--shadow-hover:{card_shadow_hover};--backdrop-op:{backdrop_opacity};--url-r:{url_radius}px;--ctrl-r:{ctrl_radius}px;}}
+:root{{color-scheme:{color_scheme};--bg:{bg_css};--bg-base:{bg_base};--surface:{surface_css};--fg:{fg_css};--muted:{muted_fg_css};--border:{border_css};--input-bg:{input_bg_css};--hover:{hover_css};--accent:{accent_css};--accent-fg:{accent_fg_css};--accent-soft:{accent_soft_css};--accent-border:{accent_border_css};--spec-top:{spec_top_css};--glow-a:{glow_a_css};--glow-b:{glow_b_css};--sheen:{sheen_top};--shadow:{card_shadow};--shadow-hover:{card_shadow_hover};--backdrop-op:{backdrop_opacity};--url-r:{url_radius}px;--ctrl-r:{ctrl_radius}px;}}
 *{{box-sizing:border-box;margin:0;padding:0;}}
+::-webkit-scrollbar{{width:8px;height:8px;}}
+::-webkit-scrollbar-track{{background:transparent;}}
+::-webkit-scrollbar-thumb{{background:var(--border);border-radius:999px;border:2px solid transparent;background-clip:content-box;}}
+::-webkit-scrollbar-thumb:hover{{background:var(--accent-border);border:2px solid transparent;background-clip:content-box;}}
 html{{height:100%;background:var(--bg-base);}}
 body{{min-height:100vh;width:100%;background:transparent;position:relative;color:var(--fg);font-family:"Segoe UI Variable","Segoe UI",system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden;}}
 .backdrop{{position:fixed;inset:0;pointer-events:none;z-index:0;background:radial-gradient(960px 460px at 50% -140px,var(--glow-a),transparent 72%),radial-gradient(760px 420px at 88% 10%,var(--glow-b),transparent 74%),radial-gradient(640px 360px at 10% 88%,var(--glow-b),transparent 76%);opacity:var(--backdrop-op);}}
@@ -192,6 +346,11 @@ button,input,select{{font:inherit;color:inherit;}}
 .search-input:focus{{border-color:var(--accent);box-shadow:inset 0 1px 0 var(--spec-top),0 0 0 3px var(--accent-soft),var(--shadow-hover);}}
 .engine-chip{{position:absolute;right:12px;padding:4px 10px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--muted);font-size:11.5px;font-weight:500;pointer-events:none;max-width:104px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;z-index:2;}}
 .private-hint{{font-size:12px;color:var(--muted);}}
+.top-sites{{display:flex;flex-direction:column;gap:12px;}}
+.top-sites-grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:10px;}}
+.top-tile{{display:flex;flex-direction:column;align-items:center;gap:7px;padding:12px 8px;border-radius:14px;border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--surface);box-shadow:inset 0 1px 0 var(--spec-top),var(--shadow);text-decoration:none;color:inherit;transition:border-color .16s ease,background .16s ease,transform .16s ease;}}
+.top-tile:hover,.top-tile:focus-visible{{transform:translateY(-2px);border-color:var(--accent-border);background:linear-gradient(180deg,var(--sheen),transparent 62%),var(--hover);outline:none;}}
+.top-tile-title{{font-size:11.5px;font-weight:500;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--fg);}}
 .section-head{{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px;}}
 .section-title{{font-size:15px;font-weight:600;color:var(--fg);letter-spacing:-0.015em;}}
 .pills{{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1;justify-content:center;}}
@@ -207,25 +366,34 @@ button,input,select{{font:inherit;color:inherit;}}
 .form-actions{{display:flex;gap:6px;}}
 .groups{{display:flex;flex-direction:column;gap:22px;}}
 .group-section[hidden]{{display:none;}}
-.group-hdr{{display:flex;align-items:center;gap:8px;margin-bottom:11px;font-size:13px;font-weight:600;color:var(--fg);}}
+.group-section.collapsed .grid{{display:none;}}
+.group-section.collapsed .group-chev{{transform:rotate(-90deg);}}
+.group-hdr{{display:flex;align-items:center;gap:8px;margin-bottom:11px;font-size:13px;font-weight:600;color:var(--fg);cursor:pointer;user-select:none;width:fit-content;padding:2px 6px 2px 2px;border-radius:8px;}}
+.group-hdr:hover{{background:var(--hover);}}
+.group-chev{{width:14px;height:14px;color:var(--muted);transition:transform .16s ease;flex:none;}}
 .group-count{{font-size:11px;color:var(--muted);padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--surface);}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;}}
-.card{{position:relative;border-radius:14px;border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 54%),var(--surface);backdrop-filter:blur(20px) saturate(155%);-webkit-backdrop-filter:blur(20px) saturate(155%);box-shadow:inset 0 1px 0 var(--spec-top),var(--shadow);transition:border-color .18s ease,background .18s ease,transform .18s ease,box-shadow .18s ease;}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px;}}
+.card{{position:relative;border-radius:14px;border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 54%),var(--surface);box-shadow:inset 0 1px 0 var(--spec-top),var(--shadow);transition:border-color .18s ease,background .18s ease,transform .18s ease,box-shadow .18s ease;}}
+.card.dragging{{opacity:.55;transform:scale(.98);}}
+.card.drag-over{{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft),var(--shadow);}}
 .card:hover,.card:focus-within{{transform:translateY(-2px);border-color:var(--accent-border);background:linear-gradient(180deg,var(--sheen),transparent 62%),var(--hover);box-shadow:inset 0 1px 0 var(--spec-top),var(--shadow-hover);}}
 .card:active{{transform:scale(.99);}}
-.card-link{{display:flex;align-items:center;gap:12px;padding:13px 14px;text-decoration:none;color:inherit;min-width:0;border-radius:14px;}}
+.card-link{{display:flex;align-items:center;gap:12px;padding:13px 14px;text-decoration:none;color:inherit;min-width:0;border-radius:14px;transition:padding-right .14s ease;}}
+.card:hover .card-link,.card:focus-within .card-link{{padding-right:134px;}}
 .ico-box{{width:38px;height:38px;border-radius:10px;display:grid;place-items:center;flex:none;overflow:hidden;border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent),var(--input-bg);box-shadow:inset 0 1px 0 var(--spec-top);}}
 .ico-box img{{width:20px;height:20px;object-fit:contain;display:block;}}
 .mono{{width:100%;height:100%;display:grid;place-items:center;color:#fff;font-size:14px;font-weight:700;}}
 .meta{{min-width:0;flex:1;}}
 .title{{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:-0.01em;}}
 .domain{{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;}}
-.card-actions{{position:absolute;top:8px;right:8px;display:flex;gap:4px;opacity:0;pointer-events:none;transition:opacity .14s ease;}}
+.card-actions{{position:absolute;top:50%;right:8px;transform:translateY(-50%);display:flex;gap:4px;opacity:0;pointer-events:none;transition:opacity .14s ease;}}
 .card:hover .card-actions,.card:focus-within .card-actions{{opacity:1;pointer-events:auto;}}
-.act-btn{{padding:3px 8px;font-size:10.5px;font-weight:500;border-radius:7px;border:1px solid var(--border);background:var(--input-bg);box-shadow:inset 0 1px 0 var(--spec-top);color:var(--fg);cursor:pointer;transition:border-color .14s ease,background .14s ease;}}
+.act-btn{{padding:3px 7px;font-size:10.5px;font-weight:500;border-radius:7px;border:1px solid var(--border);background:var(--input-bg);box-shadow:inset 0 1px 0 var(--spec-top);color:var(--fg);cursor:pointer;transition:border-color .14s ease,background .14s ease;}}
 .act-btn:hover{{border-color:var(--accent-border);background:var(--accent-soft);}}
-.move-box{{padding:8px 10px 10px;border-top:1px solid var(--border);display:flex;gap:6px;flex-wrap:wrap;align-items:center;}}
-.move-box select,.move-box input{{flex:1;min-width:95px;padding:4px 7px;border-radius:7px;border:1px solid var(--border);background:var(--input-bg);font-size:11.5px;}}
+.move-box,.edit-box{{padding:8px 10px 10px;border-top:1px solid var(--border);display:flex;gap:6px;flex-wrap:wrap;align-items:center;}}
+.edit-box{{flex-direction:column;align-items:stretch;}}
+.edit-box input,.edit-box select,.move-box select,.move-box input{{flex:1;min-width:95px;padding:5px 8px;border-radius:7px;border:1px solid var(--border);background:var(--input-bg);font-size:11.5px;outline:none;}}
+.edit-row{{display:flex;gap:6px;justify-content:flex-end;}}
 .empty{{border:1px solid var(--border);border-radius:16px;padding:44px 28px;text-align:center;background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--surface);backdrop-filter:blur(20px) saturate(155%);-webkit-backdrop-filter:blur(20px) saturate(155%);box-shadow:inset 0 1px 0 var(--spec-top),var(--shadow);display:flex;flex-direction:column;align-items:center;gap:14px;}}
 .empty-ico{{width:48px;height:48px;border-radius:14px;display:grid;place-items:center;border:1px solid var(--border);background:var(--accent-soft);color:var(--accent);box-shadow:inset 0 1px 0 var(--spec-top);}}
 .empty p{{font-size:13.5px;color:var(--muted);max-width:380px;line-height:1.5;}}
@@ -352,7 +520,58 @@ button,input,select{{font:inherit;color:inherit;}}
 "#,
     );
 
-    let safe_cards: Vec<&HomeBookmarkCard> = bookmarks
+    let mut favicon_budget_left: usize = MAX_FAVICON_DATA_URI_BUDGET_BYTES;
+  let safe_top_sites: Vec<&HomeTopSite> = top_sites
+      .iter()
+      .filter(|site| validate_http_url(&site.url).is_some())
+      .take(12)
+      .collect();
+  if !safe_top_sites.is_empty() {
+      html.push_str("  <section class=\"top-sites\" id=\"topSitesWrap\" aria-label=\"Hızlı Erişim\">\n    <h2 class=\"section-title\">Hızlı Erişim</h2>\n    <div class=\"top-sites-grid\">\n");
+      for site in safe_top_sites {
+          let esc_url = escape_html(site.url.trim());
+          let domain = url::Url::parse(site.url.trim())
+              .ok()
+              .and_then(|u| u.host_str().map(str::to_string))
+              .unwrap_or_else(|| site.url.trim().to_string());
+          let title = if site.title.trim().is_empty() {
+              domain.as_str()
+          } else {
+              site.title.trim()
+          };
+          let esc_title = escape_html(title);
+          let _ = write!(
+              html,
+              r#"      <a class="top-tile" href="{esc_url}" data-nav="{esc_url}" title="{esc_title}">
+        <div class="ico-box">"#
+          );
+          if let Some(uri) = take_budgeted_favicon(
+              site.favicon_data_uri.as_deref(),
+              &mut favicon_budget_left,
+          ) {
+              let esc_uri = escape_html(uri);
+              let _ = write!(html, r#"<img src="{esc_uri}" alt="">"#);
+          } else {
+              let letter = monogram_char(title, &domain);
+              let color = monogram_color(&domain);
+              let _ = write!(
+                  html,
+                  r#"<span class="mono" style="background:{color}">{}</span>"#,
+                  escape_html(&letter)
+              );
+          }
+          let _ = write!(
+              html,
+              r#"</div>
+        <span class="top-tile-title">{esc_title}</span>
+      </a>
+"#
+          );
+      }
+      html.push_str("    </div>\n  </section>\n");
+  }
+
+  let safe_cards: Vec<&HomeBookmarkCard> = bookmarks
         .iter()
         .filter(|card| validate_http_url(&card.url).is_some())
         .collect();
@@ -384,7 +603,7 @@ button,input,select{{font:inherit;color:inherit;}}
             let _ = write!(
                 html,
                 r#"      <div class="group-section" data-group="{esc_group}">
-        <div class="group-hdr"><span>{esc_group}</span><span class="group-count">{count}</span></div>
+        <div class="group-hdr" role="button" tabindex="0" aria-expanded="true"><svg class="group-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg><span>{esc_group}</span><span class="group-count">{count}</span></div>
         <div class="grid">
 "#,
                 count = group_cards.len(),
@@ -398,16 +617,15 @@ button,input,select{{font:inherit;color:inherit;}}
 
                 let _ = write!(
                     html,
-                    r#"          <div class="card" data-url="{esc_url}" data-group="{esc_card_group}">
+                    r#"          <div class="card" draggable="true" data-url="{esc_url}" data-title="{esc_title}" data-group="{esc_card_group}">
             <a class="card-link" href="{esc_url}" data-nav="{esc_url}">
               <div class="ico-box">"#
                 );
 
-                if let Some(uri) = card
-                    .favicon_data_uri
-                    .as_deref()
-                    .and_then(sanitize_favicon_data_uri)
-                {
+                if let Some(uri) = take_budgeted_favicon(
+                    card.favicon_data_uri.as_deref(),
+                    &mut favicon_budget_left,
+                ) {
                     let esc_uri = escape_html(uri);
                     let _ = write!(html, r#"<img src="{esc_uri}" alt="">"#);
                 } else {
@@ -429,6 +647,7 @@ button,input,select{{font:inherit;color:inherit;}}
               </div>
             </a>
             <div class="card-actions">
+              <button type="button" class="act-btn" data-act="edit" title="Düzenle">Düzenle</button>
               <button type="button" class="act-btn" data-act="move" title="Grup Değiştir">Taşı</button>
               <button type="button" class="act-btn" data-act="remove" title="Sil">Sil</button>
             </div>
@@ -463,6 +682,19 @@ button,input,select{{font:inherit;color:inherit;}}
   if(sb)sb.addEventListener("click",()=>post({{type:"open_settings"}}));
   const af=document.getElementById("addForm"),gs=document.getElementById("bmGroup"),ng=document.getElementById("bmNewGroup");
   const openAdd=()=>{{if(!af)return;af.hidden=false;const u=document.getElementById("bmUrl");if(u)u.focus();}};
+  const closeOverlays=()=>{{
+    if(af)af.hidden=true;
+    document.querySelectorAll(".move-box,.edit-box").forEach((el)=>el.remove());
+  }};
+  document.addEventListener("keydown",(e)=>{{
+    const tag=(e.target&&e.target.tagName)||"";
+    const typing=tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT";
+    if(e.key==="/"&&!typing&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&si){{
+      e.preventDefault();si.focus();si.select();
+    }}else if(e.key==="Escape"){{
+      closeOverlays();
+    }}
+  }});
   const tab=document.getElementById("toggleAddBtn"),eab=document.getElementById("emptyAddBtn"),cab=document.getElementById("cancelAddBtn");
   if(tab)tab.addEventListener("click",()=>{{if(af)af.hidden?openAdd():(af.hidden=true);}});
   if(eab)eab.addEventListener("click",openAdd);
@@ -485,37 +717,148 @@ button,input,select{{font:inherit;color:inherit;}}
       sec.hidden=target!=="*"&&sec.getAttribute("data-group")!==target;
     }});
   }}));
-  document.querySelectorAll(".card-link").forEach((a)=>a.addEventListener("click",(e)=>{{
-    e.preventDefault();
-    const u=a.getAttribute("data-nav");
-    if(u)post({{type:"navigate",url:u}});
-  }}));
-  document.querySelectorAll(".card .act-btn").forEach((btn)=>btn.addEventListener("click",(e)=>{{
-    e.stopPropagation();
-    const card=btn.closest(".card"),url=card&&card.getAttribute("data-url");
-    if(!card||!url)return;
-    const act=btn.getAttribute("data-act");
-    if(act==="remove"){{post({{type:"remove_bookmark",url}});return;}}
-    if(act==="move"){{
-      const ex=card.querySelector(".move-box");
-      if(ex){{ex.remove();return;}}
-      const box=document.createElement("div");box.className="move-box";
-      const sel=document.createElement("select");
-      const cur=card.getAttribute("data-group")||"Genel";
-      GROUPS.forEach((g)=>{{const o=document.createElement("option");o.value=g;o.textContent=g;if(g===cur)o.selected=true;sel.appendChild(o);}});
-      const no=document.createElement("option");no.value="__new__";no.textContent="+ Yeni grup...";sel.appendChild(no);
-      const inp=document.createElement("input");inp.type="text";inp.placeholder="Grup adı";inp.hidden=true;
-      sel.addEventListener("change",()=>{{inp.hidden=sel.value!=="__new__";if(!inp.hidden)inp.focus();}});
-      const ok=document.createElement("button");ok.type="button";ok.className="btn btn-sm btn-accent";ok.textContent="Taşı";
-      ok.addEventListener("click",()=>{{
-        const gn=(sel.value==="__new__"?inp.value:sel.value).trim()||"Genel";
-        post({{type:"move_bookmark_group",url,group_name:gn}});
-        box.remove();
-      }});
-      box.appendChild(sel);box.appendChild(inp);box.appendChild(ok);
-      card.appendChild(box);
-    }}
-  }}));
+  const openLink=(u,newTab)=>{{if(!u)return;post({{type:newTab?"open_new_tab":"navigate",url:u}});}};
+  const topWrap=document.getElementById("topSitesWrap");
+  if(topWrap){{
+    topWrap.addEventListener("click",(e)=>{{
+      const a=e.target.closest(".top-tile");
+      if(!a)return;
+      e.preventDefault();
+      openLink(a.getAttribute("data-nav"),e.ctrlKey||e.metaKey);
+    }});
+    topWrap.addEventListener("auxclick",(e)=>{{
+      if(e.button!==1)return;
+      const a=e.target.closest(".top-tile");
+      if(!a)return;
+      e.preventDefault();
+      openLink(a.getAttribute("data-nav"),true);
+    }});
+  }}
+  const gw=document.getElementById("groupsWrap");
+  let dragCard=null;
+  if(gw){{
+    gw.addEventListener("click",(e)=>{{
+      const hdr=e.target.closest(".group-hdr");
+      if(hdr){{
+        const sec=hdr.closest(".group-section");
+        if(sec){{
+          const collapsed=sec.classList.toggle("collapsed");
+          hdr.setAttribute("aria-expanded",collapsed?"false":"true");
+        }}
+        return;
+      }}
+      const btn=e.target.closest(".act-btn");
+      if(btn){{
+        e.stopPropagation();
+        const card=btn.closest(".card"),url=card&&card.getAttribute("data-url");
+        if(!card||!url)return;
+        const act=btn.getAttribute("data-act");
+        if(act==="remove"){{post({{type:"remove_bookmark",url}});return;}}
+        if(act==="move"){{
+          const ex=card.querySelector(".move-box");
+          closeOverlays();
+          if(ex)return;
+          const box=document.createElement("div");box.className="move-box";
+          const sel=document.createElement("select");
+          const cur=card.getAttribute("data-group")||"Genel";
+          GROUPS.forEach((g)=>{{const o=document.createElement("option");o.value=g;o.textContent=g;if(g===cur)o.selected=true;sel.appendChild(o);}});
+          const no=document.createElement("option");no.value="__new__";no.textContent="+ Yeni grup...";sel.appendChild(no);
+          const inp=document.createElement("input");inp.type="text";inp.placeholder="Grup adı";inp.hidden=true;
+          sel.addEventListener("change",()=>{{inp.hidden=sel.value!=="__new__";if(!inp.hidden)inp.focus();}});
+          const ok=document.createElement("button");ok.type="button";ok.className="btn btn-sm btn-accent";ok.textContent="Taşı";
+          ok.addEventListener("click",()=>{{
+            const gn=(sel.value==="__new__"?inp.value:sel.value).trim()||"Genel";
+            post({{type:"move_bookmark_group",url,group_name:gn}});
+            box.remove();
+          }});
+          box.appendChild(sel);box.appendChild(inp);box.appendChild(ok);
+          card.appendChild(box);
+          return;
+        }}
+        if(act==="edit"){{
+          const ex=card.querySelector(".edit-box");
+          closeOverlays();
+          if(ex)return;
+          const box=document.createElement("div");box.className="edit-box";
+          const uInp=document.createElement("input");uInp.type="text";uInp.value=url;uInp.placeholder="URL";
+          const tInp=document.createElement("input");tInp.type="text";tInp.value=card.getAttribute("data-title")||"";tInp.placeholder="Başlık";
+          const sel=document.createElement("select");
+          const cur=card.getAttribute("data-group")||"Genel";
+          GROUPS.forEach((g)=>{{const o=document.createElement("option");o.value=g;o.textContent=g;if(g===cur)o.selected=true;sel.appendChild(o);}});
+          const row=document.createElement("div");row.className="edit-row";
+          const cancel=document.createElement("button");cancel.type="button";cancel.className="btn btn-sm";cancel.textContent="Vazgeç";
+          cancel.addEventListener("click",()=>box.remove());
+          const save=document.createElement("button");save.type="button";save.className="btn btn-sm btn-accent";save.textContent="Kaydet";
+          save.addEventListener("click",()=>{{
+            const nu=(uInp.value||"").trim();
+            if(!nu)return;
+            post({{type:"edit_bookmark",old_url:url,url:nu,title:(tInp.value||"").trim(),group_name:sel.value||"Genel"}});
+            box.remove();
+          }});
+          row.appendChild(cancel);row.appendChild(save);
+          box.appendChild(uInp);box.appendChild(tInp);box.appendChild(sel);box.appendChild(row);
+          card.appendChild(box);
+          tInp.focus();
+          return;
+        }}
+        return;
+      }}
+      const a=e.target.closest(".card-link");
+      if(a){{
+        e.preventDefault();
+        openLink(a.getAttribute("data-nav"),e.ctrlKey||e.metaKey);
+      }}
+    }});
+    gw.addEventListener("auxclick",(e)=>{{
+      if(e.button!==1)return;
+      const a=e.target.closest(".card-link");
+      if(!a)return;
+      e.preventDefault();
+      openLink(a.getAttribute("data-nav"),true);
+    }});
+    gw.addEventListener("dragstart",(e)=>{{
+      const c=e.target.closest(".card");
+      if(!c)return;
+      dragCard=c;c.classList.add("dragging");
+      if(e.dataTransfer){{e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("text/plain",c.getAttribute("data-url")||"");}}
+    }});
+    gw.addEventListener("dragover",(e)=>{{
+      const target=e.target.closest(".card");
+      if(!dragCard||!target||target===dragCard)return;
+      if(target.parentElement!==dragCard.parentElement)return;
+      e.preventDefault();
+      if(e.dataTransfer)e.dataTransfer.dropEffect="move";
+      target.classList.add("drag-over");
+    }});
+    gw.addEventListener("dragleave",(e)=>{{
+      const target=e.target.closest(".card");
+      if(target)target.classList.remove("drag-over");
+    }});
+    gw.addEventListener("drop",(e)=>{{
+      const target=e.target.closest(".card");
+      if(!dragCard||!target||target===dragCard)return;
+      if(target.parentElement!==dragCard.parentElement)return;
+      e.preventDefault();
+      target.classList.remove("drag-over");
+      const grid=target.parentElement;
+      const rect=target.getBoundingClientRect();
+      if(e.clientX<rect.left+rect.width/2)grid.insertBefore(dragCard,target);
+      else grid.insertBefore(dragCard,target.nextSibling);
+      const urls=Array.from(gw.querySelectorAll(".card")).map((el)=>el.getAttribute("data-url")).filter(Boolean);
+      if(urls.length>0)post({{type:"reorder_bookmarks",ordered_urls:urls}});
+    }});
+    gw.addEventListener("dragend",()=>{{
+      if(dragCard)dragCard.classList.remove("dragging");
+      dragCard=null;
+      gw.querySelectorAll(".drag-over").forEach((el)=>el.classList.remove("drag-over"));
+    }});
+    gw.addEventListener("keydown",(e)=>{{
+      const hdr=e.target.closest(".group-hdr");
+      if(hdr&&(e.key==="Enter"||e.key===" ")){{
+        e.preventDefault();hdr.click();
+      }}
+    }});
+  }}
 }})();
 </script>
 </body>
@@ -524,6 +867,16 @@ button,input,select{{font:inherit;color:inherit;}}
     );
 
     html
+}
+
+fn take_budgeted_favicon<'a>(uri: Option<&'a str>, budget_left: &mut usize) -> Option<&'a str> {
+    let valid = uri.and_then(sanitize_favicon_data_uri)?;
+    let cost = valid.len();
+    if cost > *budget_left {
+        return None;
+    }
+    *budget_left -= cost;
+    Some(valid)
 }
 
 fn color_to_css(color: Color) -> String {
@@ -889,5 +1242,105 @@ mod tests {
         assert!(html.contains("&lt;script&gt;alert(&#39;title&#39;)&lt;/script&gt;"));
         assert!(html.contains("\\u003C/script\\u003E"));
         assert!(html.contains("Brave&quot;&lt;script&gt; ile ara veya URL yaz..."));
+    }
+
+    #[test]
+    fn home_v2_top_sites_new_messages_and_favicon_downscale_work() {
+        // Parse new v2 bridge messages.
+        assert_eq!(
+            parse_home_message(
+                r#"{"type":"edit_bookmark","old_url":"https://old.example/","url":"https://new.example/","title":"New","group_name":"İş"}"#
+            ),
+            Some(HomeBridgeMessage::EditBookmark {
+                old_url: "https://old.example/".to_string(),
+                url: "https://new.example/".to_string(),
+                title: "New".to_string(),
+                group_name: "İş".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_home_message(
+                r#"{"type":"edit_bookmark","old_url":"javascript:1","url":"https://new.example/","title":"Bad","group_name":"Genel"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_home_message(
+                r#"{"type":"reorder_bookmarks","ordered_urls":["https://a.com/","https://b.com/","https://a.com/"]}"#
+            ),
+            Some(HomeBridgeMessage::ReorderBookmarks {
+                ordered_urls: vec!["https://a.com/".to_string(), "https://b.com/".to_string()],
+            })
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"reorder_bookmarks","ordered_urls":[]}"#),
+            None
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"open_new_tab","url":"https://example.org/"}"#),
+            Some(HomeBridgeMessage::OpenNewTab {
+                url: "https://example.org/".to_string(),
+            })
+        );
+
+        // Downscale 128x128 PNG down to <= 32x32 data URI.
+        let mut img = image::RgbaImage::new(128, 128);
+        for px in img.pixels_mut() {
+            *px = image::Rgba([0x22, 0xC5, 0x5E, 0xFF]);
+        }
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let data_uri = downscale_favicon_to_data_uri(&png_bytes).expect("data uri");
+        assert!(data_uri.starts_with("data:image/png;base64,"));
+        assert!(data_uri.len() < 4096);
+        assert!(downscale_favicon_to_data_uri(b"bad").is_none());
+
+        // Speed Dial row, dark color-scheme, scrollbars, DnD, edit, collapsible groups, no per-card blur.
+        let top_sites = vec![HomeTopSite {
+            title: "Rust".to_string(),
+            url: "https://www.rust-lang.org/".to_string(),
+            favicon_data_uri: Some(data_uri),
+        }];
+        let html = render_home_html_with_top_sites(
+            theme_by_id(ThemeId::LiquidGlass),
+            "Google",
+            &sample_cards(),
+            &["Genel".to_string()],
+            &top_sites,
+            false,
+        );
+        assert!(html.contains("color-scheme:dark;"));
+        assert!(html.contains("::-webkit-scrollbar"));
+        assert!(html.contains("Hızlı Erişim"));
+        assert!(html.contains("data-act=\"edit\""));
+        assert!(html.contains("draggable=\"true\""));
+        assert!(html.contains("reorder_bookmarks"));
+        assert!(html.contains("open_new_tab"));
+        assert!(html.contains("padding-right:134px;"));
+        assert!(html.contains("group-chev"));
+        let card_css = html.split(".card{").nth(1).unwrap_or("");
+        assert!(!card_css.split('}').next().unwrap_or("").contains("backdrop-filter"));
+
+        // Budget enforcement: > 700 KB total favicon data URIs falls back to monogram cleanly.
+        let huge_uri = format!("data:image/png;base64,{}", "A".repeat(400_000));
+        let cards_heavy = vec![
+            HomeBookmarkCard {
+                url: "https://one.example/".to_string(),
+                title: "One".to_string(),
+                domain: "one.example".to_string(),
+                group_name: "Genel".to_string(),
+                favicon_data_uri: Some(huge_uri.clone()),
+            },
+            HomeBookmarkCard {
+                url: "https://two.example/".to_string(),
+                title: "Two".to_string(),
+                domain: "two.example".to_string(),
+                group_name: "Genel".to_string(),
+                favicon_data_uri: Some(huge_uri),
+            },
+        ];
+        let budgeted = render_home_html(theme_by_id(ThemeId::OledCarbon), "Google", &cards_heavy, &[], false);
+        assert_eq!(budgeted.matches("<img src=\"data:image/png;base64,").count(), 1);
     }
 }

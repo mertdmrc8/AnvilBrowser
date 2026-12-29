@@ -109,6 +109,7 @@ impl BrowserDb {
                 url TEXT NOT NULL UNIQUE,
                 title TEXT NOT NULL,
                 group_name TEXT NOT NULL DEFAULT 'Genel',
+                sort_order INTEGER NOT NULL DEFAULT 0,
                 created_ms INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_bookmarks_created
@@ -141,6 +142,7 @@ impl BrowserDb {
                 ON saved_passwords(host);",
         )?;
         ensure_bookmarks_group_column(&conn)?;
+        ensure_bookmarks_sort_order_column(&conn)?;
         Ok(Self { conn })
     }
 
@@ -191,6 +193,50 @@ impl BrowserDb {
         Ok(())
     }
 
+    pub fn top_visited_sites(&self, limit: usize) -> Result<Vec<HistoryEntry>, rusqlite::Error> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url, title, visit_count, last_visited_ms
+             FROM history
+             ORDER BY visit_count DESC, last_visited_ms DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![clamp_limit(limit)], |row| {
+            Ok(HistoryEntry {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                title: row.get(2)?,
+                visit_count: row.get(3)?,
+                last_visited_ms: row.get(4)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn delete_history_entry(&self, url: &str) -> Result<bool, rusqlite::Error> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM history WHERE url = ?1", params![url])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn prune_history(&self, max_rows: usize) -> Result<usize, rusqlite::Error> {
+        if max_rows == 0 {
+            return self.conn.execute("DELETE FROM history", []);
+        }
+        self.conn.execute(
+            "DELETE FROM history
+             WHERE id NOT IN (
+                 SELECT id FROM history
+                 ORDER BY last_visited_ms DESC, id DESC
+                 LIMIT ?1
+             )",
+            params![clamp_limit(max_rows)],
+        )
+    }
+
     pub fn add_bookmark(&self, url: &str, title: &str, now_ms: i64) -> Result<(), rusqlite::Error> {
         self.add_bookmark_in_group(url, title, DEFAULT_BOOKMARK_GROUP, now_ms)
     }
@@ -228,6 +274,107 @@ impl BrowserDb {
         Ok(updated > 0)
     }
 
+    pub fn update_bookmark(
+        &self,
+        old_url: &str,
+        new_url: &str,
+        title: &str,
+        group_name: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let group = normalize_bookmark_group(group_name);
+        let updated = self.conn.execute(
+            "UPDATE bookmarks SET url = ?1, title = ?2, group_name = ?3 WHERE url = ?4",
+            params![new_url.trim(), title.trim(), group, old_url],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn reorder_bookmarks_in_group(
+        &self,
+        ordered_urls: &[String],
+    ) -> Result<(), rusqlite::Error> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (idx, url) in ordered_urls.iter().enumerate() {
+            tx.execute(
+                "UPDATE bookmarks SET sort_order = ?1 WHERE url = ?2",
+                params![idx as i64, url],
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub fn rename_bookmark_group(
+        &self,
+        old_group: &str,
+        new_group: &str,
+    ) -> Result<usize, rusqlite::Error> {
+        let old_norm = normalize_bookmark_group(old_group);
+        let new_norm = normalize_bookmark_group(new_group);
+        if old_norm == new_norm {
+            return Ok(0);
+        }
+        self.conn.execute(
+            "UPDATE bookmarks SET group_name = ?1 WHERE group_name = ?2",
+            params![new_norm, old_norm],
+        )
+    }
+
+    pub fn delete_bookmark_group(&self, group: &str) -> Result<usize, rusqlite::Error> {
+        let norm = normalize_bookmark_group(group);
+        if norm == DEFAULT_BOOKMARK_GROUP {
+            return Ok(0);
+        }
+        self.conn.execute(
+            "UPDATE bookmarks SET group_name = ?1 WHERE group_name = ?2",
+            params![DEFAULT_BOOKMARK_GROUP, norm],
+        )
+    }
+
+    pub fn import_bookmarks(
+        &self,
+        items: &[crate::chrome_import::ImportedBookmark],
+        now_ms: i64,
+    ) -> Result<(usize, usize), rusqlite::Error> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut inserted = 0usize;
+        let mut updated = 0usize;
+
+        for item in items {
+            let trimmed_url = item.url.trim();
+            if parse_http_url(trimmed_url).is_none() {
+                continue;
+            }
+            let existed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bookmarks WHERE url = ?1)",
+                params![trimmed_url],
+                |row| row.get(0),
+            )?;
+            let group = normalize_bookmark_group(&item.group_name);
+            let title = if item.title.trim().is_empty() {
+                trimmed_url
+            } else {
+                item.title.trim()
+            };
+            tx.execute(
+                "INSERT INTO bookmarks (url, title, group_name, created_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(url) DO UPDATE SET
+                    title = excluded.title,
+                    group_name = excluded.group_name,
+                    created_ms = excluded.created_ms",
+                params![trimmed_url, title, group, now_ms],
+            )?;
+            if existed {
+                updated += 1;
+            } else {
+                inserted += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok((inserted, updated))
+    }
+
     pub fn list_bookmark_groups(&self) -> Result<Vec<String>, rusqlite::Error> {
         let mut stmt = self
             .conn
@@ -260,7 +407,7 @@ impl BrowserDb {
         let mut stmt = self.conn.prepare(
             "SELECT id, url, title, group_name, created_ms
              FROM bookmarks
-             ORDER BY created_ms DESC, id DESC",
+             ORDER BY sort_order ASC, created_ms DESC, id DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(Bookmark {
@@ -304,6 +451,38 @@ impl BrowserDb {
             params![status, id],
         )?;
         Ok(())
+    }
+
+    pub fn update_download_details(
+        &self,
+        id: i64,
+        filename: &str,
+        dest_path: &str,
+        status: &str,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE downloads SET filename = ?1, dest_path = ?2, status = ?3 WHERE id = ?4",
+            params![filename, dest_path, status, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_download(&self, id: i64) -> Result<bool, rusqlite::Error> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn clear_downloads(&self) -> Result<usize, rusqlite::Error> {
+        self.conn.execute("DELETE FROM downloads", [])
+    }
+
+    pub fn mark_stale_downloads_interrupted(&self) -> Result<usize, rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE downloads SET status = 'interrupted' WHERE status IN ('in_progress', 'downloading')",
+            [],
+        )
     }
 
     pub fn list_downloads(&self, limit: usize) -> Result<Vec<DownloadEntry>, rusqlite::Error> {
@@ -434,7 +613,11 @@ impl BrowserDb {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
                  ON CONFLICT(host, username) DO UPDATE SET
                     site_name = excluded.site_name,
-                    url = excluded.url,
+                    url = CASE
+                        WHEN saved_passwords.url LIKE 'https://%' AND excluded.url LIKE 'http://%'
+                        THEN saved_passwords.url
+                        ELSE excluded.url
+                    END,
                     password_blob = excluded.password_blob,
                     note = excluded.note,
                     updated_at = excluded.updated_at",
@@ -508,6 +691,184 @@ impl BrowserDb {
     pub fn clear_passwords(&self) -> Result<usize, rusqlite::Error> {
         self.conn.execute("DELETE FROM saved_passwords", [])
     }
+
+    pub fn upsert_single_password(
+        &self,
+        site_name: &str,
+        url: &str,
+        username: &str,
+        password_plain: &str,
+        note: &str,
+        now_ms: i64,
+    ) -> Result<i64, String> {
+        let trimmed_url = url.trim();
+        let Some(host) = passwords::normalize_credential_host(trimmed_url) else {
+            return Err("Geçersiz site adresi (yalnızca http/https desteklenir).".to_string());
+        };
+        if password_plain.is_empty() {
+            return Err("Parola alanı boş bırakılamaz.".to_string());
+        }
+        let normalized_url = if trimmed_url.contains("://") {
+            trimmed_url.to_string()
+        } else {
+            format!("https://{trimmed_url}")
+        };
+        let resolved_name = if site_name.trim().is_empty() {
+            host.as_str()
+        } else {
+            site_name.trim()
+        };
+        let blob = passwords::encrypt_password(password_plain)?;
+        self.conn
+            .execute(
+                "INSERT INTO saved_passwords (site_name, url, host, username, password_blob, note, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                 ON CONFLICT(host, username) DO UPDATE SET
+                    site_name = excluded.site_name,
+                    url = CASE
+                        WHEN saved_passwords.url LIKE 'https://%' AND excluded.url LIKE 'http://%'
+                        THEN saved_passwords.url
+                        ELSE excluded.url
+                    END,
+                    password_blob = excluded.password_blob,
+                    note = excluded.note,
+                    updated_at = excluded.updated_at",
+                params![resolved_name, normalized_url, host, username, blob, note, now_ms],
+            )
+            .map_err(|err| format!("Parola kaydedilemedi: {err}"))?;
+        self.conn
+            .query_row(
+                "SELECT id FROM saved_passwords WHERE host = ?1 AND username = ?2",
+                params![host, username],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("Kaydedilen parola kimliği okunamadı: {err}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_password_by_id(
+        &self,
+        id: i64,
+        site_name: &str,
+        url: &str,
+        username: &str,
+        password_plain: Option<&str>,
+        note: &str,
+        now_ms: i64,
+    ) -> Result<bool, String> {
+        let trimmed_url = url.trim();
+        let Some(host) = passwords::normalize_credential_host(trimmed_url) else {
+            return Err("Geçersiz site adresi (yalnızca http/https desteklenir).".to_string());
+        };
+        let normalized_url = if trimmed_url.contains("://") {
+            trimmed_url.to_string()
+        } else {
+            format!("https://{trimmed_url}")
+        };
+        let resolved_name = if site_name.trim().is_empty() {
+            host.as_str()
+        } else {
+            site_name.trim()
+        };
+        let updated = match password_plain {
+            Some(plain) => {
+                if plain.is_empty() {
+                    return Err("Parola alanı boş bırakılamaz.".to_string());
+                }
+                let blob = passwords::encrypt_password(plain)?;
+                self.conn.execute(
+                    "UPDATE saved_passwords
+                     SET site_name = ?1, url = ?2, host = ?3, username = ?4, password_blob = ?5, note = ?6, updated_at = ?7
+                     WHERE id = ?8",
+                    params![resolved_name, normalized_url, host, username, blob, note, now_ms, id],
+                )
+            }
+            None => self.conn.execute(
+                "UPDATE saved_passwords
+                 SET site_name = ?1, url = ?2, host = ?3, username = ?4, note = ?5, updated_at = ?6
+                 WHERE id = ?7",
+                params![resolved_name, normalized_url, host, username, note, now_ms, id],
+            ),
+        }
+        .map_err(|err| format!("Parola güncellenemedi: {err}"))?;
+        Ok(updated > 0)
+    }
+
+    pub fn get_password_by_id(&self, id: i64) -> Result<Option<SavedPasswordRecord>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, site_name, url, host, username, password_blob, note, updated_at
+             FROM saved_passwords
+             WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id], map_saved_password_row)?;
+        match rows.next() {
+            Some(Ok(rec)) => Ok(Some(rec)),
+            Some(Err(err)) => Err(err),
+            None => Ok(None),
+        }
+    }
+
+    pub fn search_passwords(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SavedPasswordRecord>, rusqlite::Error> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let needle = query.trim();
+        let mut stmt = self.conn.prepare(
+            "SELECT id, site_name, url, host, username, password_blob, note, updated_at
+             FROM saved_passwords
+             WHERE anvil_contains(site_name, ?1)
+                OR anvil_contains(host, ?1)
+                OR anvil_contains(username, ?1)
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![needle, clamp_limit(limit)], map_saved_password_row)?;
+        rows.collect()
+    }
+
+    pub fn export_passwords_csv(&self) -> Result<String, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT site_name, url, username, password_blob, note
+                 FROM saved_passwords
+                 ORDER BY site_name ASC, username ASC, id ASC",
+            )
+            .map_err(|err| format!("Parolalar dışa aktarılamadı: {err}"))?;
+        let raw_rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|err| format!("Parola satırları okunamadı: {err}"))?;
+
+        let mut plain_rows: Vec<(String, String, String, String, String)> = Vec::new();
+        for item in raw_rows {
+            let (site_name, url, username, blob, note) =
+                item.map_err(|err| format!("Parola kaydı okunamadı: {err}"))?;
+            let plain_pw = match passwords::decrypt_password(&blob) {
+                Ok(pw) => pw,
+                Err(err) => {
+                    zeroize_plain_rows(&mut plain_rows);
+                    return Err(err);
+                }
+            };
+            plain_rows.push((site_name, url, username, plain_pw, note));
+        }
+
+        let csv = passwords::export_credentials_csv(&plain_rows);
+        zeroize_plain_rows(&mut plain_rows);
+        Ok(csv)
+    }
 }
 
 fn parse_http_url(raw: &str) -> Option<url::Url> {
@@ -523,17 +884,14 @@ fn parse_http_url(raw: &str) -> Option<url::Url> {
     matches!(parsed.scheme(), "http" | "https").then_some(parsed)
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim_end_matches('.').to_ascii_lowercase();
-    if trimmed == "localhost" {
-        return true;
+fn zeroize_plain_rows(rows: &mut Vec<(String, String, String, String, String)>) {
+    for (_, _, _, pw, _) in rows.iter_mut() {
+        unsafe {
+            passwords::zeroize_bytes(pw.as_bytes_mut());
+        }
+        pw.clear();
     }
-    let bare = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&trimmed);
-    bare.parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    rows.clear();
 }
 
 fn credential_matches_page_url(stored_url: &str, page_url: &str) -> bool {
@@ -546,8 +904,8 @@ fn credential_matches_page_url(stored_url: &str, page_url: &str) -> bool {
     }
     // Enforce port isolation for loopback development hosts when ports differ.
     if let (Some(sh), Some(ph)) = (stored.host_str(), page.host_str()) {
-        if is_loopback_host(sh)
-            && is_loopback_host(ph)
+        if passwords::is_loopback_host(sh)
+            && passwords::is_loopback_host(ph)
             && stored.port_or_known_default() != page.port_or_known_default()
         {
             return false;
@@ -577,6 +935,20 @@ fn ensure_bookmarks_group_column(conn: &Connection) -> Result<(), rusqlite::Erro
     if !columns.iter().any(|col| col == "group_name") {
         conn.execute(
             "ALTER TABLE bookmarks ADD COLUMN group_name TEXT NOT NULL DEFAULT 'Genel'",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn ensure_bookmarks_sort_order_column(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare("PRAGMA table_info(bookmarks)")?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|col| col == "sort_order") {
+        conn.execute(
+            "ALTER TABLE bookmarks ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
@@ -1088,5 +1460,196 @@ mod tests {
             .find_passwords_for_url("http://[::1]:9000/settings")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn wave2_loopback_ports_do_not_collide_and_https_url_never_downgrades_on_import() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        let batch1 = vec![
+            ImportedCredential {
+                site_name: "Dev 3000".to_string(),
+                url: "http://localhost:3000/login".to_string(),
+                host: String::new(),
+                username: "admin".to_string(),
+                password: "pw-3000".to_string(),
+                note: String::new(),
+            },
+            ImportedCredential {
+                site_name: "Dev 8080".to_string(),
+                url: "http://localhost:8080/login".to_string(),
+                host: String::new(),
+                username: "admin".to_string(),
+                password: "pw-8080".to_string(),
+                note: String::new(),
+            },
+            ImportedCredential {
+                site_name: "Bank".to_string(),
+                url: "https://bank.example/login".to_string(),
+                host: String::new(),
+                username: "ali".to_string(),
+                password: "old-pw".to_string(),
+                note: String::new(),
+            },
+        ];
+        assert_eq!(db.import_credentials(&batch1, 1000).unwrap(), (3, 0));
+        assert_eq!(db.count_passwords().unwrap(), 3);
+
+        // Same username on localhost:3000 and localhost:8080 keep distinct passwords.
+        let p3000 = db.find_passwords_for_url("http://localhost:3000/").unwrap();
+        let p8080 = db.find_passwords_for_url("http://localhost:8080/").unwrap();
+        assert_eq!(p3000.len(), 1);
+        assert_eq!(p8080.len(), 1);
+        assert_eq!(passwords::decrypt_password(&p3000[0].password_blob).unwrap(), "pw-3000");
+        assert_eq!(passwords::decrypt_password(&p8080[0].password_blob).unwrap(), "pw-8080");
+
+        // Re-import with http:// URL must NOT downgrade existing https:// URL.
+        let downgrade = vec![ImportedCredential {
+            site_name: "Bank".to_string(),
+            url: "http://bank.example/login".to_string(),
+            host: String::new(),
+            username: "ali".to_string(),
+            password: "new-pw".to_string(),
+            note: "updated".to_string(),
+        }];
+        assert_eq!(db.import_credentials(&downgrade, 2000).unwrap(), (0, 1));
+        let bank = db.find_passwords_for_url("https://bank.example/").unwrap();
+        assert_eq!(bank.len(), 1);
+        assert_eq!(bank[0].url, "https://bank.example/login");
+        assert_eq!(passwords::decrypt_password(&bank[0].password_blob).unwrap(), "new-pw");
+        assert!(db.find_passwords_for_url("http://bank.example/").unwrap().is_empty());
+    }
+
+    #[test]
+    fn wave2_password_add_edit_search_and_csv_export() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        let id = db
+            .upsert_single_password(
+                "İş Bankası",
+                "https://www.isbank.com.tr/login",
+                "kullanici",
+                "gizli123",
+                "kişisel",
+                1000,
+            )
+            .unwrap();
+        assert_eq!(db.get_password_by_id(id).unwrap().unwrap().host, "isbank.com.tr");
+
+        // Update without replacing password preserves existing encrypted blob.
+        assert!(db
+            .update_password_by_id(
+                id,
+                "İş Bankası Kurumsal",
+                "https://www.isbank.com.tr/corp",
+                "kullanici",
+                None,
+                "not2",
+                2000
+            )
+            .unwrap());
+        let rec = db.get_password_by_id(id).unwrap().unwrap();
+        assert_eq!(rec.site_name, "İş Bankası Kurumsal");
+        assert_eq!(rec.note, "not2");
+        assert_eq!(passwords::decrypt_password(&rec.password_blob).unwrap(), "gizli123");
+
+        // Turkish-aware search across site_name, host, username.
+        assert_eq!(db.search_passwords("iş bankası", 10).unwrap().len(), 1);
+        assert_eq!(db.search_passwords("ISBANK", 10).unwrap().len(), 1);
+        assert_eq!(db.search_passwords("kullanici", 10).unwrap().len(), 1);
+        assert!(db.search_passwords("olmayan", 10).unwrap().is_empty());
+
+        // Export CSV round-trips decrypted plaintext cleanly.
+        let csv = db.export_passwords_csv().unwrap();
+        let parsed = passwords::parse_google_chrome_csv(&csv).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].password, "gizli123");
+    }
+
+    #[test]
+    fn wave2_bookmarks_edit_reorder_group_ops_import_history_and_downloads() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        db.add_bookmark_in_group("https://a.example/", "A", "Eski", 100)
+            .unwrap();
+        db.add_bookmark_in_group("https://b.example/", "B", "Eski", 200)
+            .unwrap();
+        db.add_bookmark_in_group("https://c.example/", "C", "Eski", 300)
+            .unwrap();
+
+        assert!(db
+            .update_bookmark("https://a.example/", "https://a2.example/", "A2", "Yeni")
+            .unwrap());
+        assert_eq!(db.rename_bookmark_group("Eski", "Yeni").unwrap(), 2);
+
+        db.reorder_bookmarks_in_group(&[
+            "https://c.example/".to_string(),
+            "https://a2.example/".to_string(),
+            "https://b.example/".to_string(),
+        ])
+        .unwrap();
+        let urls: Vec<String> = db.list_bookmarks().unwrap().into_iter().map(|b| b.url).collect();
+        assert_eq!(
+            urls,
+            vec!["https://c.example/", "https://a2.example/", "https://b.example/"]
+        );
+
+        assert_eq!(db.delete_bookmark_group("Yeni").unwrap(), 3);
+        assert_eq!(db.delete_bookmark_group("Genel").unwrap(), 0);
+        assert!(db
+            .list_bookmarks()
+            .unwrap()
+            .iter()
+            .all(|b| b.group_name == "Genel"));
+
+        let imported = vec![
+            crate::chrome_import::ImportedBookmark {
+                url: "https://c.example/".to_string(),
+                title: "C Updated".to_string(),
+                group_name: "Kod".to_string(),
+            },
+            crate::chrome_import::ImportedBookmark {
+                url: "https://d.example/".to_string(),
+                title: "D New".to_string(),
+                group_name: "Kod".to_string(),
+            },
+            crate::chrome_import::ImportedBookmark {
+                url: "javascript:alert(1)".to_string(),
+                title: "Bad".to_string(),
+                group_name: "Kod".to_string(),
+            },
+        ];
+        assert_eq!(db.import_bookmarks(&imported, 500).unwrap(), (1, 1));
+
+        // top_visited_sites orders by visit_count DESC, last_visited_ms DESC.
+        db.add_history("https://low.example/", "Low", 900).unwrap();
+        db.add_history("https://high.example/", "High", 100).unwrap();
+        db.add_history("https://high.example/", "High", 200).unwrap();
+        db.add_history("https://mid.example/", "Mid", 300).unwrap();
+        db.add_history("https://mid.example/", "Mid", 400).unwrap();
+        let top = db.top_visited_sites(2).unwrap();
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].url, "https://mid.example/");
+        assert_eq!(top[1].url, "https://high.example/");
+
+        assert!(db.delete_history_entry("https://low.example/").unwrap());
+        assert!(!db.delete_history_entry("https://low.example/").unwrap());
+        assert_eq!(db.prune_history(1).unwrap(), 1);
+        assert_eq!(db.search_history("", 10).unwrap().len(), 1);
+
+        // Downloads details, stale interruption, delete, clear.
+        let d1 = db
+            .record_download("https://e/1.zip", "1.zip", "C:\\1.zip", "in_progress", 100)
+            .unwrap();
+        let d2 = db
+            .record_download("https://e/2.zip", "2.zip", "C:\\2.zip", "completed", 200)
+            .unwrap();
+        assert_eq!(db.mark_stale_downloads_interrupted().unwrap(), 1);
+        db.update_download_details(d1, "1-final.zip", "C:\\1-final.zip", "completed")
+            .unwrap();
+        let dlist = db.list_downloads(10).unwrap();
+        let r1 = dlist.iter().find(|d| d.id == d1).unwrap();
+        assert_eq!(r1.filename, "1-final.zip");
+        assert_eq!(r1.status, "completed");
+        assert!(db.delete_download(d2).unwrap());
+        assert_eq!(db.clear_downloads().unwrap(), 1);
+        assert!(db.list_downloads(10).unwrap().is_empty());
     }
 }

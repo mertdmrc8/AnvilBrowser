@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,6 +9,29 @@ use serde::{Deserialize, Serialize};
 use crate::theme::ThemeId;
 
 pub const HOME_PAGE_URL: &str = "anvil://home";
+pub const SETTINGS_PAGE_URL: &str = "anvil://settings";
+pub const PASSWORDS_PAGE_URL: &str = "anvil://passwords";
+pub const HISTORY_PAGE_URL: &str = "anvil://history";
+pub const DOWNLOADS_PAGE_URL: &str = "anvil://downloads";
+pub const CRASH_PAGE_URL: &str = "anvil://crash";
+
+pub fn canonical_internal_url(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    [
+        HOME_PAGE_URL,
+        SETTINGS_PAGE_URL,
+        PASSWORDS_PAGE_URL,
+        HISTORY_PAGE_URL,
+        DOWNLOADS_PAGE_URL,
+        CRASH_PAGE_URL,
+    ]
+    .into_iter()
+    .find(|&route| trimmed.eq_ignore_ascii_case(route))
+}
+
+pub fn is_internal_url(url: &str) -> bool {
+    canonical_internal_url(url).is_some()
+}
 
 fn default_homepage_url() -> String {
     HOME_PAGE_URL.to_string()
@@ -186,6 +209,28 @@ pub struct Settings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub download_dir: Option<String>,
+    #[serde(default)]
+    pub custom_search_url: Option<String>,
+    #[serde(default)]
+    pub custom_adblock_rules: Vec<String>,
+    #[serde(default)]
+    pub last_adblock_update_secs: u64,
+    #[serde(default)]
+    pub last_update_check_secs: u64,
+    #[serde(default)]
+    pub game_flow_mode: bool,
+    #[serde(default)]
+    pub site_permissions: BTreeMap<String, BTreeMap<String, bool>>,
+    #[serde(default)]
+    pub window_x: Option<i32>,
+    #[serde(default)]
+    pub window_y: Option<i32>,
+    #[serde(default)]
+    pub window_w: Option<i32>,
+    #[serde(default)]
+    pub window_h: Option<i32>,
+    #[serde(default)]
+    pub window_maximized: bool,
 }
 
 impl Default for Settings {
@@ -215,6 +260,17 @@ impl Default for Settings {
             clear_history_on_exit: false,
             auto_check_updates: true,
             download_dir: None,
+            custom_search_url: None,
+            custom_adblock_rules: Vec::new(),
+            last_adblock_update_secs: 0,
+            last_update_check_secs: 0,
+            game_flow_mode: false,
+            site_permissions: BTreeMap::new(),
+            window_x: None,
+            window_y: None,
+            window_w: None,
+            window_h: None,
+            window_maximized: false,
         }
     }
 }
@@ -226,8 +282,8 @@ impl Settings {
 
     pub fn resolved_homepage_url(&self) -> String {
         let trimmed = self.homepage_url.trim();
-        if trimmed.eq_ignore_ascii_case(HOME_PAGE_URL) {
-            return HOME_PAGE_URL.to_string();
+        if let Some(internal) = canonical_internal_url(trimmed) {
+            return internal.to_string();
         }
         if trimmed.eq_ignore_ascii_case("about:blank") {
             return "about:blank".to_string();
@@ -253,13 +309,22 @@ impl Settings {
     }
 
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| {
-                let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-                serde_json::from_str(stripped).ok()
-            })
-            .unwrap_or_default()
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        match serde_json::from_str(stripped) {
+            Ok(settings) => settings,
+            Err(_) => {
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("settings.json");
+                let backup_path = path.with_file_name(format!("{file_name}.bak"));
+                let _ = std::fs::copy(path, backup_path);
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -509,6 +574,52 @@ mod tests {
         assert!(!s.clear_history_on_exit);
         assert!(s.auto_check_updates);
         assert_eq!(s.download_dir, None);
+        assert_eq!(s.custom_search_url, None);
+        assert!(s.custom_adblock_rules.is_empty());
+        assert_eq!(s.last_adblock_update_secs, 0);
+        assert_eq!(s.last_update_check_secs, 0);
+        assert!(!s.game_flow_mode);
+        assert!(s.site_permissions.is_empty());
+        assert_eq!(s.window_x, None);
+        assert_eq!(s.window_y, None);
+        assert_eq!(s.window_w, None);
+        assert_eq!(s.window_h, None);
+        assert!(!s.window_maximized);
+    }
+
+    #[test]
+    fn settings_internal_urls_and_wave2_fields_roundtrip() {
+        let mut s = Settings::default();
+        for route in [
+            HOME_PAGE_URL,
+            SETTINGS_PAGE_URL,
+            PASSWORDS_PAGE_URL,
+            HISTORY_PAGE_URL,
+            DOWNLOADS_PAGE_URL,
+            CRASH_PAGE_URL,
+        ] {
+            assert!(is_internal_url(route));
+            s.homepage_url = format!("  {}  ", route.to_ascii_uppercase());
+            assert_eq!(s.resolved_homepage_url(), route);
+        }
+        s.custom_search_url = Some("https://kagi.com/search?q={query}".to_string());
+        s.custom_adblock_rules = vec!["||ads.example^".to_string()];
+        s.last_adblock_update_secs = 123_456;
+        s.last_update_check_secs = 654_321;
+        s.game_flow_mode = true;
+        s.site_permissions
+            .entry("meet.google.com".to_string())
+            .or_default()
+            .insert("microphone".to_string(), true);
+        s.window_x = Some(100);
+        s.window_y = Some(50);
+        s.window_w = Some(1280);
+        s.window_h = Some(800);
+        s.window_maximized = true;
+
+        let encoded = serde_json::to_string(&s).unwrap();
+        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, s);
     }
 
     #[test]
@@ -655,6 +766,10 @@ mod tests {
         let corrupt = dir.join("corrupt.json");
         std::fs::write(&corrupt, "{not valid json").unwrap();
         assert_eq!(Settings::load(&corrupt), Settings::default());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("corrupt.json.bak")).unwrap(),
+            "{not valid json"
+        );
 
         let partial = dir.join("partial.json");
         std::fs::write(&partial, r#"{"auto_sleep_minutes": 30}"#).unwrap();

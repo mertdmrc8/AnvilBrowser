@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{atomic_write_bytes, HOME_PAGE_URL};
+use crate::config::{atomic_write_bytes, canonical_internal_url, HOME_PAGE_URL};
 
 pub type TabId = u64;
 pub type WorkspaceId = u64;
@@ -12,7 +12,7 @@ pub const DEFAULT_NEW_TAB_URL: &str = HOME_PAGE_URL;
 pub const DEFAULT_NEW_TAB_TITLE: &str = "Yeni Sekme";
 
 const MAX_NAV_HISTORY: usize = 100;
-const MAX_CLOSED_TABS: usize = 25;
+const MAX_CLOSED_TABS: usize = 15;
 const MIN_SPLIT_RATIO: f32 = 0.30;
 const MAX_SPLIT_RATIO: f32 = 0.70;
 const DEFAULT_SPLIT_RATIO: f32 = 0.50;
@@ -39,6 +39,12 @@ pub enum SplitPane {
 pub struct NavHistory {
     pub entries: Vec<String>,
     pub index: usize,
+}
+
+impl Default for NavHistory {
+    fn default() -> Self {
+        Self::new(DEFAULT_NEW_TAB_URL)
+    }
 }
 
 impl NavHistory {
@@ -143,6 +149,16 @@ pub struct TabState {
     pub preview_path: Option<String>,
     #[serde(default)]
     pub favicon_path: Option<String>,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(skip)]
+    pub is_loading: bool,
+    #[serde(skip)]
+    pub tls_valid: Option<bool>,
+    #[serde(skip)]
+    pub crashed: bool,
+    #[serde(skip)]
+    pub form_dirty: bool,
     pub lifecycle: TabLifecycleState,
     pub last_active_epoch_ms: u64,
 }
@@ -186,12 +202,22 @@ pub struct Workspace {
     pub split: Option<SplitState>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn default_zoom_one() -> f64 {
+    DEFAULT_ZOOM_FACTOR
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClosedTabRecord {
     pub workspace_id: WorkspaceId,
     pub url: String,
     pub title: String,
     pub pinned: bool,
+    #[serde(default)]
+    pub history: NavHistory,
+    #[serde(default)]
+    pub scroll_y: f64,
+    #[serde(default = "default_zoom_one")]
+    pub zoom_factor: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,7 +234,7 @@ pub struct BrowserSession {
     active_workspace: WorkspaceId,
     next_tab_id: TabId,
     next_workspace_id: WorkspaceId,
-    #[serde(skip)]
+    #[serde(default)]
     closed_tabs: Vec<ClosedTabRecord>,
 }
 
@@ -320,6 +346,9 @@ impl BrowserSession {
                 url: removed.url,
                 title: removed.title,
                 pinned: removed.pinned,
+                history: removed.history,
+                scroll_y: removed.scroll_y,
+                zoom_factor: removed.zoom_factor,
             });
         }
 
@@ -344,6 +373,10 @@ impl BrowserSession {
         })
     }
 
+    pub fn can_reopen_closed_tab(&self) -> bool {
+        !self.closed_tabs.is_empty()
+    }
+
     pub fn reopen_closed_tab(&mut self, now_ms: u64) -> Option<TabId> {
         let record = self.closed_tabs.pop()?;
         let target_ws_idx = self
@@ -360,7 +393,7 @@ impl BrowserSession {
         }
 
         let tab_id = self.alloc_tab_id();
-        let tab = build_tab(
+        let mut tab = build_tab(
             tab_id,
             record.url,
             Some(record.title),
@@ -368,11 +401,72 @@ impl BrowserSession {
             TabLifecycleState::Active,
             now_ms,
         );
+        let mut history = record.history;
+        history.sanitize(&tab.url);
+        tab.history = history;
+        tab.scroll_y = if record.scroll_y.is_finite() && record.scroll_y >= 0.0 {
+            record.scroll_y
+        } else {
+            0.0
+        };
+        tab.zoom_factor = sanitize_zoom_factor(record.zoom_factor);
 
         let ws = &mut self.workspaces[target_ws_idx];
         place_opened_tab_in_workspace(ws, tab, true, now_ms);
         activate_visible_tabs(ws, now_ms);
         Some(tab_id)
+    }
+
+    /// Deep-copies `tab_id` (`history`, `scroll_y`, `zoom_factor`) and inserts the clone
+    /// immediately after the source tab.
+    pub fn duplicate_tab(&mut self, tab_id: TabId, now_ms: u64) -> Option<TabId> {
+        let (ws_idx, tab_idx) = self.find_tab_location(tab_id)?;
+        let source = self.workspaces[ws_idx].tabs[tab_idx].clone();
+        let is_active_ws = self.workspaces[ws_idx].id == self.active_workspace;
+        let new_id = self.alloc_tab_id();
+        let mut clone_tab = build_tab(
+            new_id,
+            source.url,
+            Some(source.title),
+            false,
+            if is_active_ws {
+                TabLifecycleState::Active
+            } else {
+                TabLifecycleState::Sleeping
+            },
+            now_ms,
+        );
+        clone_tab.history = source.history;
+        clone_tab.scroll_y = source.scroll_y;
+        clone_tab.zoom_factor = source.zoom_factor;
+
+        let ws = &mut self.workspaces[ws_idx];
+        ws.tabs.insert(tab_idx + 1, clone_tab);
+        if is_active_ws {
+            if let Some(mut split) = ws.split {
+                let replaced = match split.focused {
+                    SplitPane::Left => {
+                        let prev = split.left;
+                        split.left = new_id;
+                        prev
+                    }
+                    SplitPane::Right => {
+                        let prev = split.right;
+                        split.right = new_id;
+                        prev
+                    }
+                };
+                ws.split = Some(split);
+                ws.active_tab = new_id;
+                demote_if_active(ws, replaced, now_ms);
+            } else {
+                let prev = ws.active_tab;
+                ws.active_tab = new_id;
+                demote_if_active(ws, prev, now_ms);
+            }
+            promote_tab_active(ws, new_id, now_ms);
+        }
+        Some(new_id)
     }
 
     pub fn activate_tab(&mut self, tab_id: TabId, now_ms: u64) -> bool {
@@ -419,12 +513,15 @@ impl BrowserSession {
         true
     }
 
-    /// Toggles `pinned` on `tab_id`; returns `false` if `tab_id` does not exist.
+    /// Toggles `pinned` on `tab_id` and stably groups pinned tabs at the front of the workspace.
+    /// Returns `false` if `tab_id` does not exist.
     pub fn toggle_pin(&mut self, tab_id: TabId) -> bool {
-        let Some(tab) = self.tab_mut(tab_id) else {
+        let Some((ws_idx, tab_idx)) = self.find_tab_location(tab_id) else {
             return false;
         };
-        tab.pinned = !tab.pinned;
+        let ws = &mut self.workspaces[ws_idx];
+        ws.tabs[tab_idx].pinned = !ws.tabs[tab_idx].pinned;
+        ws.tabs.sort_by_key(|t| !t.pinned);
         true
     }
 
@@ -557,6 +654,35 @@ impl BrowserSession {
         split.focused = pane;
         ws.split = Some(split);
         ws.active_tab = split.tab_for_pane(pane);
+    }
+
+    pub fn swap_split_panes(&mut self) -> bool {
+        let ws = self.active_workspace_mut();
+        let Some(mut split) = ws.split else {
+            return false;
+        };
+        std::mem::swap(&mut split.left, &mut split.right);
+        split.focused = match split.focused {
+            SplitPane::Left => SplitPane::Right,
+            SplitPane::Right => SplitPane::Left,
+        };
+        ws.split = Some(split);
+        true
+    }
+
+    pub fn close_split_pane(&mut self, pane: SplitPane, now_ms: u64) -> bool {
+        let ws = self.active_workspace_mut();
+        let Some(split) = ws.split.take() else {
+            return false;
+        };
+        let (closed_id, keep_id) = match pane {
+            SplitPane::Left => (split.left, split.right),
+            SplitPane::Right => (split.right, split.left),
+        };
+        ws.active_tab = keep_id;
+        demote_if_active(ws, closed_id, now_ms);
+        promote_tab_active(ws, keep_id, now_ms);
+        true
     }
 
     /// Switches active workspace and returns IDs of previously live tabs in the old workspace
@@ -798,13 +924,26 @@ impl BrowserSession {
                 split
             });
         }
+        for rec in &mut self.closed_tabs {
+            sanitize_closed_tab_record(rec);
+        }
+        if self.closed_tabs.len() > MAX_CLOSED_TABS {
+            let excess = self.closed_tabs.len() - MAX_CLOSED_TABS;
+            self.closed_tabs.drain(0..excess);
+        }
     }
 
     fn sanitize_cold_start(&mut self, now_ms: u64) {
-        self.closed_tabs.clear();
         if self.workspaces.is_empty() {
             *self = Self::new_default(now_ms);
             return;
+        }
+        for rec in &mut self.closed_tabs {
+            sanitize_closed_tab_record(rec);
+        }
+        if self.closed_tabs.len() > MAX_CLOSED_TABS {
+            let excess = self.closed_tabs.len() - MAX_CLOSED_TABS;
+            self.closed_tabs.drain(0..excess);
         }
 
         let mut reserved_ws_ids: HashSet<WorkspaceId> = self
@@ -860,6 +999,10 @@ impl BrowserSession {
                 sanitize_tab_metrics(tab);
                 tab.playing_audio = false;
                 tab.active_download = false;
+                tab.is_loading = false;
+                tab.tls_valid = None;
+                tab.crashed = false;
+                tab.form_dirty = false;
                 tab.lifecycle = TabLifecycleState::Sleeping;
             }
 
@@ -931,6 +1074,16 @@ fn next_unused_id(candidate: &mut u64, used: &mut HashSet<u64>) -> u64 {
     used.insert(id);
     *candidate = id.checked_add(1).unwrap_or(1);
     id
+}
+
+fn sanitize_closed_tab_record(rec: &mut ClosedTabRecord) {
+    rec.url = normalize_url(std::mem::take(&mut rec.url));
+    rec.title = resolve_title(&rec.url, &rec.title);
+    rec.history.sanitize(&rec.url);
+    rec.zoom_factor = sanitize_zoom_factor(rec.zoom_factor);
+    if !rec.scroll_y.is_finite() || rec.scroll_y < 0.0 {
+        rec.scroll_y = 0.0;
+    }
 }
 
 fn sanitize_tab_metrics(tab: &mut TabState) {
@@ -1102,6 +1255,11 @@ fn build_tab(
         zoom_factor: 1.0,
         preview_path: None,
         favicon_path: None,
+        muted: false,
+        is_loading: false,
+        tls_valid: None,
+        crashed: false,
+        form_dirty: false,
         lifecycle,
         last_active_epoch_ms: now_ms,
     }
@@ -1113,16 +1271,34 @@ fn normalize_url(raw: String) -> String {
 
 fn sanitize_browser_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_NEW_TAB_URL) {
+    if trimmed.is_empty() {
         return DEFAULT_NEW_TAB_URL.to_string();
+    }
+    if let Some(internal) = canonical_internal_url(trimmed) {
+        return internal.to_string();
     }
     if trimmed.eq_ignore_ascii_case("about:blank") {
         return "about:blank".to_string();
+    }
+    if trimmed
+        .get(.."view-source:".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("view-source:"))
+    {
+        let inner = trimmed["view-source:".len()..].trim();
+        if let Ok(parsed) = url::Url::parse(inner) {
+            if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+                return format!("view-source:{parsed}");
+            }
+        }
+        return DEFAULT_NEW_TAB_URL.to_string();
     }
     if let Ok(parsed) = url::Url::parse(trimmed) {
         match parsed.scheme() {
             "http" | "https" if parsed.host_str().is_some() => {
                 return trimmed.to_string();
+            }
+            "file" => {
+                return parsed.into();
             }
             _ => {}
         }
@@ -1382,8 +1558,8 @@ mod tests {
         assert!(session.tab(reopened).unwrap().pinned);
         assert!(session.reopen_closed_tab(1_500).is_none());
 
-        // Bounded closed_tabs stack (max 25).
-        for i in 0..30 {
+        // Bounded closed_tabs stack (max 15).
+        for i in 0..20 {
             let tid = session.open_tab(format!("https://closed-{i}.example"), 1_550 + i);
             session.close_tab(tid, 1_550 + i);
         }
@@ -1391,7 +1567,7 @@ mod tests {
         while session.reopen_closed_tab(1_600).is_some() {
             reopened_count += 1;
         }
-        assert_eq!(reopened_count, 25);
+        assert_eq!(reopened_count, 15);
 
         // Reorder tabs & reject out-of-bounds.
         let t3 = session.open_tab("https://three.example", 1_600);
@@ -1803,7 +1979,9 @@ mod tests {
             .history
             .entries
             .iter()
-            .all(|e| e == "https://safe.example" || e == DEFAULT_NEW_TAB_URL));
+            .all(|e| e == "https://safe.example"
+                || e == "file:///C:/Windows/System32/cmd.exe"
+                || e == DEFAULT_NEW_TAB_URL));
 
         // Verify zoom clamping bounds 0.25..=5.0 on cold start.
         let zoom_path = dir.join("zoom.json");
@@ -1852,5 +2030,112 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_closed_tabs_persist_duplicate_pin_sort_and_internal_urls() {
+        let dir = temp_dir("wave2_session");
+        let path = dir.join("session.json");
+
+        // All internal routes, file://, and view-source: survive sanitization.
+        for route in [
+            "anvil://home",
+            "anvil://settings",
+            "anvil://passwords",
+            "anvil://history",
+            "anvil://downloads",
+            "anvil://crash",
+        ] {
+            assert_eq!(sanitize_browser_url(&route.to_ascii_uppercase()), route);
+        }
+        assert_eq!(
+            sanitize_browser_url("file:///C:/Users/Test/index.html"),
+            "file:///C:/Users/Test/index.html"
+        );
+        assert_eq!(
+            sanitize_browser_url("view-source:https://example.com/a"),
+            "view-source:https://example.com/a"
+        );
+        assert_eq!(
+            sanitize_browser_url("view-source:javascript:alert(1)"),
+            DEFAULT_NEW_TAB_URL
+        );
+
+        let mut session = BrowserSession::new_default(1_000);
+        let t1 = session.active_workspace().active_tab;
+        session.record_navigation(t1, "https://one.example", "One");
+        let t2 = session.open_tab("https://two.example", 1_100);
+        session.record_navigation(t2, "https://two.example/page2", "Two P2");
+        {
+            let tab = session.tab_mut(t2).unwrap();
+            tab.scroll_y = 420.5;
+            tab.zoom_factor = 1.25;
+            tab.muted = true;
+            tab.is_loading = true;
+            tab.crashed = true;
+            tab.form_dirty = true;
+            tab.tls_valid = Some(true);
+        }
+
+        // Duplicate inserts immediately after source with deep-copied history/scroll/zoom.
+        let dup = session.duplicate_tab(t2, 1_200).expect("duplicate should work");
+        let ws_tabs: Vec<TabId> = session.active_workspace().tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ws_tabs, vec![t1, t2, dup]);
+        assert_eq!(session.tab(dup).unwrap().history, session.tab(t2).unwrap().history);
+        assert_eq!(session.tab(dup).unwrap().scroll_y, 420.5);
+        assert_eq!(session.tab(dup).unwrap().zoom_factor, 1.25);
+
+        // Pinning moves pinned tabs stably to the front.
+        assert!(session.toggle_pin(dup));
+        let ws_tabs_after_pin: Vec<TabId> =
+            session.active_workspace().tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ws_tabs_after_pin, vec![dup, t1, t2]);
+        assert!(session.toggle_pin(t2));
+        let ws_tabs_two_pins: Vec<TabId> =
+            session.active_workspace().tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ws_tabs_two_pins, vec![dup, t2, t1]);
+
+        // Close t2 and persist; cold start retains closed_tabs (with history/scroll/zoom) and muted.
+        session.close_tab(t2, 1_300);
+        session.save(&path).unwrap();
+
+        let mut restored = BrowserSession::load_cold_start(&path, 5_000).unwrap();
+        let reopened = restored
+            .reopen_closed_tab(5_100)
+            .expect("closed_tabs must survive cold start");
+        let reopened_tab = restored.tab(reopened).unwrap();
+        assert_eq!(reopened_tab.url, "https://two.example/page2");
+        assert_eq!(reopened_tab.history.entries.len(), 2);
+        assert_eq!(reopened_tab.scroll_y, 420.5);
+        assert_eq!(reopened_tab.zoom_factor, 1.25);
+        assert!(!reopened_tab.is_loading);
+        assert!(!reopened_tab.crashed);
+        assert!(!reopened_tab.form_dirty);
+        assert_eq!(reopened_tab.tls_valid, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave4a_split_swap_close_and_can_reopen_closed_tab() {
+        let mut s = BrowserSession::new_default(100);
+        assert!(!s.can_reopen_closed_tab());
+        let t1 = s.focused_tab_id();
+        let t2 = s.open_tab("https://two.example/", 110);
+        assert!(s.open_tab_in_split(t1, 120));
+        let sp0 = s.active_workspace().split.expect("split active");
+        assert_eq!((sp0.left, sp0.right), (t2, t1));
+
+        assert!(s.swap_split_panes());
+        let sp1 = s.active_workspace().split.expect("split swapped");
+        assert_eq!((sp1.left, sp1.right), (t1, t2));
+
+        assert!(s.close_split_pane(SplitPane::Left, 130));
+        assert!(s.active_workspace().split.is_none());
+        assert_eq!(s.focused_tab_id(), t2);
+
+        s.close_tab(t2, 140);
+        assert!(s.can_reopen_closed_tab());
+        assert!(s.reopen_closed_tab(150).is_some());
     }
 }

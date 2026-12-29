@@ -26,9 +26,23 @@ pub struct SavedPasswordRecord {
     pub updated_at: i64,
 }
 
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim_end_matches('.').to_ascii_lowercase();
+    if trimmed == "localhost" {
+        return true;
+    }
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&trimmed);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Normalizes a credential or page URL to its lowercase exact host (stripping a single leading
-/// `www.` only when the remainder still contains a `.`). Returns `None` for invalid or
-/// non-HTTP(S) URLs.
+/// `www.` only when the remainder still contains a `.`). For loopback hosts (`localhost`,
+/// `127.0.0.0/8`, `::1`, `[::1]`), preserves non-default `:port` so dev servers never collide.
+/// Returns `None` for invalid or non-HTTP(S) URLs.
 pub fn normalize_credential_host(raw_url: &str) -> Option<String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
@@ -78,8 +92,48 @@ pub fn normalize_credential_host(raw_url: &str) -> Option<String> {
 
     if normalized.is_empty() {
         None
+    } else if is_loopback_host(normalized) {
+        if let Some(port) = parsed.port() {
+            Some(format!("{normalized}:{port}"))
+        } else {
+            Some(normalized.to_string())
+        }
     } else {
         Some(normalized.to_string())
+    }
+}
+
+/// Exports credential tuples `(name, url, username, password, note)` as RFC 4180 CSV with
+/// standard Chrome header `name,url,username,password,note`.
+pub fn export_credentials_csv(rows: &[(String, String, String, String, String)]) -> String {
+    let mut out = String::from("name,url,username,password,note\r\n");
+    for (name, url, username, password, note) in rows {
+        push_csv_field(&mut out, name);
+        out.push(',');
+        push_csv_field(&mut out, url);
+        out.push(',');
+        push_csv_field(&mut out, username);
+        out.push(',');
+        push_csv_field(&mut out, password);
+        out.push(',');
+        push_csv_field(&mut out, note);
+        out.push_str("\r\n");
+    }
+    out
+}
+
+fn push_csv_field(out: &mut String, field: &str) {
+    if field.contains([',', '"', '\r', '\n']) {
+        out.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+    } else {
+        out.push_str(field);
     }
 }
 
@@ -270,7 +324,7 @@ fn parse_csv_records(input: &str) -> Vec<Vec<String>> {
     records
 }
 
-fn zeroize_bytes(buf: &mut [u8]) {
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     for byte in buf.iter_mut() {
         unsafe {
             std::ptr::write_volatile(byte, 0);
@@ -491,7 +545,7 @@ pub fn build_autofill_js(username: &str, password: &str) -> String {
         .replace("</", "<\\/");
 
     format!(
-        r#"(function(){{try{{var u={user_json};var p={pass_json};var setter=(Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')||{{}}).set;function vis(el){{if(!el||el.disabled||el.readOnly)return false;var st=window.getComputedStyle(el);if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity)===0)return false;var r=el.getBoundingClientRect();return r.width>0&&r.height>0;}}var trSearchRe=/(?:^|[^a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc])ara(?:ma)?(?:[^a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc]|$)/i;function isSearch(el){{if(!el)return true;var t=(el.type||'').toLowerCase();if(t==='search')return true;if((el.getAttribute('role')||'').toLowerCase()==='combobox')return true;if((el.name||'').toLowerCase()==='q')return true;var ph=(el.placeholder||'').toLowerCase();var al=(el.getAttribute('aria-label')||'').toLowerCase();return ph.indexOf('search')!==-1||al.indexOf('search')!==-1||trSearchRe.test(ph)||trSearchRe.test(al);}}function collectInputs(root){{var out=[];if(!root||!root.querySelectorAll)return out;var nodes=root.querySelectorAll('*');for(var i=0;i<nodes.length;i++){{var el=nodes[i];if(el.tagName==='INPUT')out.push(el);if(el.shadowRoot){{var sub=collectInputs(el.shadowRoot);for(var j=0;j<sub.length;j++)out.push(sub[j]);}}}}return out;}}function setVal(el,val){{if(!el)return;if(setter){{setter.call(el,val);}}else{{el.value=val;}}el.dispatchEvent(new Event('input',{{bubbles:true,composed:true}}));el.dispatchEvent(new Event('change',{{bubbles:true,composed:true}}));el.dispatchEvent(new Event('blur',{{bubbles:true,composed:true}}));}}var userSel='input[type="email"],input[type="text"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="user" i],input[name*="email" i],input[name*="login" i]';var allInputs=collectInputs(document);var pwList=allInputs.filter(function(el){{return el.matches('input[type="password"]')&&vis(el);}});var activeForm=document.activeElement&&document.activeElement.form?document.activeElement.form:null;var pw=null;if(activeForm){{pw=pwList.find(function(el){{return el.form===activeForm;}})||null;}}if(!pw&&pwList.length>0){{pw=pwList[0];}}if(pw){{var scope=pw.form||document;var cands=collectInputs(scope).filter(function(el){{return el.matches(userSel)&&vis(el)&&!isSearch(el);}});var userEl=null;for(var i=cands.length-1;i>=0;i--){{var c=cands[i];if(c===pw)continue;if(c.compareDocumentPosition(pw)&Node.DOCUMENT_POSITION_FOLLOWING){{userEl=c;break;}}}}if(!userEl&&pw.form){{userEl=cands.find(function(c){{return c!==pw;}})||null;}}if(userEl&&u.length>0){{setVal(userEl,u);}}if(p.length>0){{setVal(pw,p);pw.focus();}}return;}}if(u.length>0){{var step1=allInputs.filter(function(el){{return el.matches('input[type="email"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="email" i],input[name*="user" i],input[name*="login" i],input[type="text"]')&&vis(el)&&!isSearch(el);}});if(step1.length>0){{setVal(step1[0],u);step1[0].focus();}}}}}}catch(_){{}}}})();"#
+        r#"(function(){{try{{var u={user_json};var p={pass_json};var setter=(Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')||{{}}).set;function vis(el){{if(!el||el.disabled||el.readOnly)return false;var st=window.getComputedStyle(el);if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity)===0)return false;var r=el.getBoundingClientRect();return r.width>0&&r.height>0;}}var trSearchRe=/(?:^|[^a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc])ara(?:ma)?(?:[^a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc]|$)/i;function isSearch(el){{if(!el)return true;var t=(el.type||'').toLowerCase();if(t==='search')return true;if((el.getAttribute('role')||'').toLowerCase()==='combobox')return true;if((el.name||'').toLowerCase()==='q')return true;var ph=(el.placeholder||'').toLowerCase();var al=(el.getAttribute('aria-label')||'').toLowerCase();return ph.indexOf('search')!==-1||al.indexOf('search')!==-1||trSearchRe.test(ph)||trSearchRe.test(al);}}function collectInputs(root,depth){{var out=[];depth=depth||0;if(depth>6||!root||!root.querySelectorAll)return out;var nodes=root.querySelectorAll('*');for(var i=0;i<nodes.length;i++){{var el=nodes[i];if(el.tagName==='INPUT')out.push(el);if(el.shadowRoot){{var sub=collectInputs(el.shadowRoot,depth+1);for(var j=0;j<sub.length;j++)out.push(sub[j]);}}if(el.tagName==='IFRAME'){{try{{if(el.contentDocument){{var fsub=collectInputs(el.contentDocument,depth+1);for(var k=0;k<fsub.length;k++)out.push(fsub[k]);}}}}catch(_){{}}}}}}return out;}}function setVal(el,val){{if(!el)return;el.dispatchEvent(new KeyboardEvent('keydown',{{bubbles:true,composed:true}}));if(setter){{setter.call(el,val);}}else{{el.value=val;}}el.dispatchEvent(new Event('input',{{bubbles:true,composed:true}}));el.dispatchEvent(new KeyboardEvent('keyup',{{bubbles:true,composed:true}}));el.dispatchEvent(new Event('change',{{bubbles:true,composed:true}}));el.dispatchEvent(new Event('blur',{{bubbles:true,composed:true}}));}}var userSel='input[type="email"],input[type="text"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="user" i],input[name*="email" i],input[name*="login" i]';var allInputs=collectInputs(document,0);var pwList=allInputs.filter(function(el){{return el.matches('input[type="password"]')&&vis(el);}});var activeForm=document.activeElement&&document.activeElement.form?document.activeElement.form:null;var pw=null;if(activeForm){{pw=pwList.find(function(el){{return el.form===activeForm;}})||null;}}if(!pw&&pwList.length>0){{pw=pwList[0];}}if(pw){{var scope=pw.form||pw.ownerDocument||document;var cands=collectInputs(scope,0).filter(function(el){{return el.matches(userSel)&&vis(el)&&!isSearch(el);}});var userEl=null;for(var i=cands.length-1;i>=0;i--){{var c=cands[i];if(c===pw)continue;if(c.compareDocumentPosition(pw)&Node.DOCUMENT_POSITION_FOLLOWING){{userEl=c;break;}}}}if(!userEl&&pw.form){{userEl=cands.find(function(c){{return c!==pw;}})||null;}}if(userEl&&u.length>0){{setVal(userEl,u);}}if(p.length>0){{setVal(pw,p);pw.focus();}}return;}}if(u.length>0){{var step1=allInputs.filter(function(el){{return el.matches('input[type="email"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="email" i],input[name*="user" i],input[name*="login" i],input[type="text"]')&&vis(el)&&!isSearch(el);}});if(step1.length>0){{setVal(step1[0],u);step1[0].focus();}}}}}}catch(_){{}}}})();"#
     )
 }
 
@@ -504,6 +558,7 @@ mod win_dialogs {
 
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
     const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
     const OFN_EXPLORER: u32 = 0x0008_0000;
 
@@ -555,6 +610,7 @@ mod win_dialogs {
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetOpenFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
+        fn GetSaveFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -625,6 +681,107 @@ mod win_dialogs {
         Some(PathBuf::from(OsString::from_wide(&file_buf[..len])))
     }
 
+    pub fn pick_bookmarks(owner_hwnd: isize) -> Option<PathBuf> {
+        let filter: Vec<u16> =
+            "Yer İmi Dosyaları (*.html;*.htm;*.json;Bookmarks)\0*.html;*.htm;*.json;Bookmarks\0HTML Dosyaları (*.html;*.htm)\0*.html;*.htm\0Tüm Dosyalar (*.*)\0*.*\0\0"
+                .encode_utf16()
+                .collect();
+        let mut file_buf = vec![0u16; 4096];
+        let mut ofn = OPENFILENAMEW {
+            l_struct_size: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwnd_owner: owner_hwnd,
+            h_instance: 0,
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_custom_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: std::ptr::null(),
+            flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: std::ptr::null(),
+            l_cust_data: 0,
+            lpfn_hook: 0,
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok == 0 {
+            return None;
+        }
+        let len = file_buf
+            .iter()
+            .position(|&u| u == 0)
+            .unwrap_or(file_buf.len());
+        if len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(&file_buf[..len])))
+    }
+
+    pub fn save_file(
+        owner_hwnd: isize,
+        filter: &str,
+        default_ext: &str,
+        default_name: &str,
+    ) -> Option<PathBuf> {
+        let filter_w = super::encode_win32_filter(filter);
+        let mut ext_w: Vec<u16> = default_ext.trim_start_matches('.').encode_utf16().collect();
+        ext_w.push(0);
+        let mut file_buf = vec![0u16; 4096];
+        let name_w: Vec<u16> = default_name.encode_utf16().collect();
+        let copy_len = name_w.len().min(file_buf.len().saturating_sub(1));
+        file_buf[..copy_len].copy_from_slice(&name_w[..copy_len]);
+        let mut ofn = OPENFILENAMEW {
+            l_struct_size: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwnd_owner: owner_hwnd,
+            h_instance: 0,
+            lpstr_filter: filter_w.as_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_custom_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: std::ptr::null(),
+            flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: if default_ext.trim().is_empty() {
+                std::ptr::null()
+            } else {
+                ext_w.as_ptr()
+            },
+            l_cust_data: 0,
+            lpfn_hook: 0,
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+        if ok == 0 {
+            return None;
+        }
+        let len = file_buf
+            .iter()
+            .position(|&u| u == 0)
+            .unwrap_or(file_buf.len());
+        if len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(&file_buf[..len])))
+    }
+
     pub fn pick_folder(owner_hwnd: isize, title: &str) -> Option<PathBuf> {
         let mut display_buf = vec![0u16; 260];
         let mut title_w: Vec<u16> = title.encode_utf16().collect();
@@ -660,9 +817,45 @@ mod win_dialogs {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn encode_win32_filter(filter: &str) -> Vec<u16> {
+    let mut wide: Vec<u16> = if filter.contains('\0') {
+        filter.encode_utf16().collect()
+    } else {
+        let mut s = String::with_capacity(filter.len() + 2);
+        for ch in filter.chars() {
+            if ch == '|' {
+                s.push('\0');
+            } else {
+                s.push(ch);
+            }
+        }
+        s.encode_utf16().collect()
+    };
+    while wide.len() < 2 || wide[wide.len() - 1] != 0 || wide[wide.len() - 2] != 0 {
+        wide.push(0);
+    }
+    wide
+}
+
 #[cfg(windows)]
 pub fn pick_csv_file_dialog(owner_hwnd: isize) -> Option<PathBuf> {
     win_dialogs::pick_csv(owner_hwnd)
+}
+
+#[cfg(windows)]
+pub fn pick_bookmarks_file_dialog(owner_hwnd: isize) -> Option<PathBuf> {
+    win_dialogs::pick_bookmarks(owner_hwnd)
+}
+
+#[cfg(windows)]
+pub fn save_file_dialog(
+    owner_hwnd: isize,
+    filter: &str,
+    default_ext: &str,
+    default_name: &str,
+) -> Option<PathBuf> {
+    win_dialogs::save_file(owner_hwnd, filter, default_ext, default_name)
 }
 
 #[cfg(windows)]
@@ -694,7 +887,23 @@ mod tests {
         );
         assert_eq!(
             normalize_credential_host("localhost:3000/app"),
+            Some("localhost:3000".to_string())
+        );
+        assert_eq!(
+            normalize_credential_host("http://localhost:8080/app"),
+            Some("localhost:8080".to_string())
+        );
+        assert_eq!(
+            normalize_credential_host("http://localhost:80/app"),
             Some("localhost".to_string())
+        );
+        assert_eq!(
+            normalize_credential_host("http://127.0.0.1:5173/login"),
+            Some("127.0.0.1:5173".to_string())
+        );
+        assert_eq!(
+            normalize_credential_host("http://[::1]:8080/login"),
+            Some("[::1]:8080".to_string())
         );
         assert_eq!(
             normalize_credential_host("https://www.localhost/"),
@@ -829,6 +1038,10 @@ mod tests {
         assert!(js.contains("try{"));
         assert!(js.contains("catch(_){}"));
         assert!(js.contains("shadowRoot"));
+        assert!(js.contains("contentDocument"));
+        assert!(js.contains("IFRAME"));
+        assert!(js.contains("KeyboardEvent('keydown'"));
+        assert!(js.contains("KeyboardEvent('keyup'"));
         assert!(js.contains("collectInputs"));
         assert!(js.contains("isSearch"));
         assert!(js.contains("t==='search'"));
@@ -839,5 +1052,42 @@ mod tests {
         assert!(js.contains("composed:true"));
         assert!(js.contains("input[type=\"password\"]"));
         assert!(js.contains("input[type=\"email\"]"));
+    }
+
+    #[test]
+    fn export_credentials_csv_roundtrips_with_quotes_and_newlines() {
+        let rows = vec![
+            (
+                "Acme, \"Inc.\"".to_string(),
+                "https://acme.example/login".to_string(),
+                "ali@acme.example".to_string(),
+                "p@ss,word\nline2".to_string(),
+                "note".to_string(),
+            ),
+            (
+                "Local".to_string(),
+                "http://localhost:3000/".to_string(),
+                "dev".to_string(),
+                "s3cr3t".to_string(),
+                String::new(),
+            ),
+        ];
+        let csv = export_credentials_csv(&rows);
+        assert!(csv.starts_with("name,url,username,password,note\r\n"));
+        let reparsed = parse_google_chrome_csv(&csv).expect("exported CSV should reparse");
+        assert_eq!(reparsed.len(), 2);
+        assert_eq!(reparsed[0].site_name, rows[0].0);
+        assert_eq!(reparsed[0].password, rows[0].3);
+        assert_eq!(reparsed[1].host, "localhost:3000");
+    }
+
+    #[test]
+    fn encode_win32_filter_converts_pipes_and_double_null_terminates() {
+        let f = encode_win32_filter("HTML (*.html)|*.html|All (*.*)|*.*");
+        assert!(f.ends_with(&[0, 0]));
+        let nul_count = f.iter().filter(|&&u| u == 0).count();
+        assert_eq!(nul_count, 5);
+        let pre = encode_win32_filter("CSV (*.csv)\0*.csv\0\0");
+        assert!(pre.ends_with(&[0, 0]));
     }
 }

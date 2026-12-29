@@ -21,6 +21,10 @@ pub enum IconId {
     Menu,
     Globe,
     Audio,
+    Mute,
+    Download,
+    Stop,
+    Bolt,
     Pin,
     Sleep,
     WinMin,
@@ -32,7 +36,7 @@ pub enum IconId {
 }
 
 impl IconId {
-    pub const ALL: [IconId; 23] = [
+    pub const ALL: [IconId; 27] = [
         IconId::Sidebar,
         IconId::Back,
         IconId::Forward,
@@ -48,6 +52,10 @@ impl IconId {
         IconId::Menu,
         IconId::Globe,
         IconId::Audio,
+        IconId::Mute,
+        IconId::Download,
+        IconId::Stop,
+        IconId::Bolt,
         IconId::Pin,
         IconId::Sleep,
         IconId::WinMin,
@@ -75,6 +83,10 @@ impl IconId {
             IconId::Menu => include_str!("../../assets/icons/menu.svg"),
             IconId::Globe => include_str!("../../assets/icons/globe.svg"),
             IconId::Audio => include_str!("../../assets/icons/audio.svg"),
+            IconId::Mute => include_str!("../../assets/icons/mute.svg"),
+            IconId::Download => include_str!("../../assets/icons/download.svg"),
+            IconId::Stop => include_str!("../../assets/icons/stop.svg"),
+            IconId::Bolt => include_str!("../../assets/icons/bolt.svg"),
             IconId::Pin => include_str!("../../assets/icons/pin.svg"),
             IconId::Sleep => include_str!("../../assets/icons/sleep.svg"),
             IconId::WinMin => include_str!("../../assets/icons/win_min.svg"),
@@ -176,7 +188,7 @@ mod tests {
 
     #[test]
     fn svg_assets_have_no_emojis_and_use_1_8_stroke() {
-        assert_eq!(IconId::ALL.len(), 23);
+        assert_eq!(IconId::ALL.len(), 27);
         for id in IconId::ALL {
             let src = id.svg_source();
             assert!(

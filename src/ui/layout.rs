@@ -17,6 +17,9 @@ const URL_MAX_WIDTH_LOGICAL: i32 = 560;
 pub(crate) const TAB_ROW_HEIGHT_LOGICAL: i32 = 34;
 const TAB_ROW_GAP_LOGICAL: i32 = 4;
 pub(crate) const NEW_TAB_HEIGHT_LOGICAL: i32 = 32;
+pub(crate) const SPLIT_HEADER_HEIGHT_LOGICAL: i32 = 26;
+const SPLIT_HEADER_BTN_SIZE_LOGICAL: i32 = 20;
+const MUTE_BTN_SIZE_LOGICAL: i32 = 18;
 const MIN_SPLIT_RATIO: f32 = 0.30;
 const MAX_SPLIT_RATIO: f32 = 0.70;
 const DEFAULT_SPLIT_RATIO: f32 = 0.50;
@@ -66,13 +69,17 @@ impl Rect {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutOptions {
     pub tab_bar_position: TabBarPosition,
     pub show_home_button: bool,
     pub show_ram_pill: bool,
     pub show_workspaces: bool,
     pub show_passwords_btn: bool,
+    pub show_zoom_pill: bool,
+    pub show_downloads_btn: bool,
+    pub show_game_mode_btn: bool,
+    pub audio_tab_ids: Vec<TabId>,
     pub sidebar_width_override_logical: Option<i32>,
 }
 
@@ -84,6 +91,10 @@ impl Default for LayoutOptions {
             show_ram_pill: true,
             show_workspaces: true,
             show_passwords_btn: false,
+            show_zoom_pill: false,
+            show_downloads_btn: false,
+            show_game_mode_btn: false,
+            audio_tab_ids: Vec::new(),
             sidebar_width_override_logical: None,
         }
     }
@@ -102,7 +113,10 @@ pub struct ChromeLayout {
     pub home_btn: Rect,
     pub url_box: Rect,
     pub shield_btn: Rect,
+    pub zoom_btn: Rect,
     pub passwords_btn: Rect,
+    pub downloads_btn: Rect,
+    pub game_mode_btn: Rect,
     pub split_btn: Rect,
     pub ram_btn: Rect,
     pub menu_btn: Rect,
@@ -111,6 +125,7 @@ pub struct ChromeLayout {
     pub win_close_btn: Rect,
     pub tab_list_clip: Rect,
     pub tab_rects: Vec<(TabId, Rect, Rect)>,
+    pub tab_mute_rects: Vec<(TabId, Rect)>,
     pub new_tab_btn: Rect,
     pub workspace_rects: Vec<(WorkspaceId, Rect)>,
     pub settings_btn: Rect,
@@ -118,6 +133,11 @@ pub struct ChromeLayout {
     pub primary_webview: Rect,
     pub secondary_webview: Option<Rect>,
     pub split_divider: Option<Rect>,
+    pub split_left_header: Rect,
+    pub split_left_close: Rect,
+    pub split_swap_btn: Rect,
+    pub split_right_header: Rect,
+    pub split_right_close: Rect,
     pub max_tab_scroll: i32,
     pub is_top_tabs: bool,
 }
@@ -133,7 +153,10 @@ pub enum HitTarget {
     Home,
     UrlBox,
     Shield,
+    ZoomPill,
     Passwords,
+    Downloads,
+    GameMode,
     SplitToggle,
     RamPill,
     Menu,
@@ -141,11 +164,15 @@ pub enum HitTarget {
     WinMax,
     WinClose,
     Tab(TabId),
+    TabMute(TabId),
     TabClose(TabId),
     NewTab,
     Workspace(WorkspaceId),
     Settings,
     SplitDivider,
+    SplitCloseLeft,
+    SplitCloseRight,
+    SplitSwap,
 }
 
 /// Scales a logical pixel measurement by `dpi_scale` (clamped to `1.0..=4.0`, non-finite -> `1.0`).
@@ -208,8 +235,7 @@ pub fn compute_layout_with_options(
 
     if fullscreen || w == 0 || h == 0 {
         let canvas_outer = window;
-        let (primary_webview, split_divider, secondary_webview) =
-            compute_split_panes(canvas_outer, dpi_scale, split_ratio);
+        let split = compute_split_panes_with_headers(canvas_outer, dpi_scale, split_ratio, false);
         return ChromeLayout {
             window,
             top_tab_strip: Rect::ZERO,
@@ -222,7 +248,10 @@ pub fn compute_layout_with_options(
             home_btn: Rect::ZERO,
             url_box: Rect::ZERO,
             shield_btn: Rect::ZERO,
+            zoom_btn: Rect::ZERO,
             passwords_btn: Rect::ZERO,
+            downloads_btn: Rect::ZERO,
+            game_mode_btn: Rect::ZERO,
             split_btn: Rect::ZERO,
             ram_btn: Rect::ZERO,
             menu_btn: Rect::ZERO,
@@ -231,13 +260,19 @@ pub fn compute_layout_with_options(
             win_close_btn: Rect::ZERO,
             tab_list_clip: Rect::ZERO,
             tab_rects: Vec::new(),
+            tab_mute_rects: Vec::new(),
             new_tab_btn: Rect::ZERO,
             workspace_rects: Vec::new(),
             settings_btn: Rect::ZERO,
             canvas_outer,
-            primary_webview,
-            secondary_webview,
-            split_divider,
+            primary_webview: split.primary_webview,
+            secondary_webview: split.secondary_webview,
+            split_divider: split.split_divider,
+            split_left_header: Rect::ZERO,
+            split_left_close: Rect::ZERO,
+            split_swap_btn: Rect::ZERO,
+            split_right_header: Rect::ZERO,
+            split_right_close: Rect::ZERO,
             max_tab_scroll: 0,
             is_top_tabs: false,
         };
@@ -251,12 +286,13 @@ pub fn compute_layout_with_options(
             dpi_scale,
             tab_ids,
             tab_scroll_offset,
+            &options.audio_tab_ids,
         );
 
         let rem_h = h.saturating_sub(top_tab_strip.bottom());
         let toolbar_h = scale_px(TOP_TOOLBAR_HEIGHT_LOGICAL, dpi_scale).min(rem_h);
         let top_bar = Rect::new(0, top_tab_strip.bottom(), w, toolbar_h);
-        let toolbar_items = layout_top_mode_toolbar(top_bar, dpi_scale, workspace_ids, options);
+        let toolbar_items = layout_top_mode_toolbar(top_bar, dpi_scale, workspace_ids, &options);
 
         let canvas_outer = Rect::new(
             0,
@@ -273,8 +309,7 @@ pub fn compute_layout_with_options(
             canvas_outer.w - 2 * pad_x,
             canvas_outer.h - 2 * pad_y,
         );
-        let (primary_webview, split_divider, secondary_webview) =
-            compute_split_panes(inner_canvas, dpi_scale, split_ratio);
+        let split = compute_split_panes_with_headers(inner_canvas, dpi_scale, split_ratio, true);
 
         return ChromeLayout {
             window,
@@ -288,7 +323,10 @@ pub fn compute_layout_with_options(
             home_btn: toolbar_items.home_btn,
             url_box: toolbar_items.url_box,
             shield_btn: toolbar_items.shield_btn,
+            zoom_btn: toolbar_items.zoom_btn,
             passwords_btn: toolbar_items.passwords_btn,
+            downloads_btn: toolbar_items.downloads_btn,
+            game_mode_btn: toolbar_items.game_mode_btn,
             split_btn: toolbar_items.split_btn,
             ram_btn: toolbar_items.ram_btn,
             menu_btn: toolbar_items.menu_btn,
@@ -297,13 +335,19 @@ pub fn compute_layout_with_options(
             win_close_btn: strip_items.win_close_btn,
             tab_list_clip: strip_items.tab_list_clip,
             tab_rects: strip_items.tab_rects,
+            tab_mute_rects: strip_items.tab_mute_rects,
             new_tab_btn: strip_items.new_tab_btn,
             workspace_rects: toolbar_items.workspace_rects,
             settings_btn: toolbar_items.settings_btn,
             canvas_outer,
-            primary_webview,
-            secondary_webview,
-            split_divider,
+            primary_webview: split.primary_webview,
+            secondary_webview: split.secondary_webview,
+            split_divider: split.split_divider,
+            split_left_header: split.split_left_header,
+            split_left_close: split.split_left_close,
+            split_swap_btn: split.split_swap_btn,
+            split_right_header: split.split_right_header,
+            split_right_close: split.split_right_close,
             max_tab_scroll: strip_items.max_tab_scroll,
             is_top_tabs: true,
         };
@@ -311,7 +355,7 @@ pub fn compute_layout_with_options(
 
     let top_bar_h = scale_px(TOP_BAR_HEIGHT_LOGICAL, dpi_scale).min(h);
     let top_bar = Rect::new(0, 0, w, top_bar_h);
-    let top_items = layout_top_bar(top_bar, dpi_scale, options);
+    let top_items = layout_top_bar(top_bar, dpi_scale, &options);
 
     let target_rail_logical = if let Some(override_w) = options.sidebar_width_override_logical {
         override_w.clamp(RAIL_COLLAPSED_WIDTH_LOGICAL, 220)
@@ -333,6 +377,7 @@ pub fn compute_layout_with_options(
         tab_scroll_offset,
         workspace_ids,
         options.show_workspaces,
+        &options.audio_tab_ids,
     );
 
     let canvas_outer = Rect::new(
@@ -350,8 +395,7 @@ pub fn compute_layout_with_options(
         canvas_outer.w - 2 * pad_x,
         canvas_outer.h - 2 * pad_y,
     );
-    let (primary_webview, split_divider, secondary_webview) =
-        compute_split_panes(inner_canvas, dpi_scale, split_ratio);
+    let split = compute_split_panes_with_headers(inner_canvas, dpi_scale, split_ratio, true);
 
     ChromeLayout {
         window,
@@ -365,7 +409,10 @@ pub fn compute_layout_with_options(
         home_btn: top_items.home_btn,
         url_box: top_items.url_box,
         shield_btn: top_items.shield_btn,
+        zoom_btn: top_items.zoom_btn,
         passwords_btn: top_items.passwords_btn,
+        downloads_btn: top_items.downloads_btn,
+        game_mode_btn: top_items.game_mode_btn,
         split_btn: top_items.split_btn,
         ram_btn: top_items.ram_btn,
         menu_btn: top_items.menu_btn,
@@ -374,13 +421,19 @@ pub fn compute_layout_with_options(
         win_close_btn: top_items.win_close_btn,
         tab_list_clip: rail_items.tab_list_clip,
         tab_rects: rail_items.tab_rects,
+        tab_mute_rects: rail_items.tab_mute_rects,
         new_tab_btn: rail_items.new_tab_btn,
         workspace_rects: rail_items.workspace_rects,
         settings_btn: rail_items.settings_btn,
         canvas_outer,
-        primary_webview,
-        secondary_webview,
-        split_divider,
+        primary_webview: split.primary_webview,
+        secondary_webview: split.secondary_webview,
+        split_divider: split.split_divider,
+        split_left_header: split.split_left_header,
+        split_left_close: split.split_left_close,
+        split_swap_btn: split.split_swap_btn,
+        split_right_header: split.split_right_header,
+        split_right_close: split.split_right_close,
         max_tab_scroll: rail_items.max_tab_scroll,
         is_top_tabs: false,
     }
@@ -410,6 +463,13 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
                 if close_rect.contains(x, y) {
                     return HitTarget::TabClose(tab_id);
                 }
+                if let Some(&(_, mute_rect)) =
+                    layout.tab_mute_rects.iter().find(|&&(id, _)| id == tab_id)
+                {
+                    if mute_rect.contains(x, y) {
+                        return HitTarget::TabMute(tab_id);
+                    }
+                }
                 if tab_rect.contains(x, y) {
                     return HitTarget::Tab(tab_id);
                 }
@@ -426,7 +486,10 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
             (layout.home_btn, HitTarget::Home),
             (layout.url_box, HitTarget::UrlBox),
             (layout.shield_btn, HitTarget::Shield),
+            (layout.zoom_btn, HitTarget::ZoomPill),
             (layout.passwords_btn, HitTarget::Passwords),
+            (layout.downloads_btn, HitTarget::Downloads),
+            (layout.game_mode_btn, HitTarget::GameMode),
             (layout.split_btn, HitTarget::SplitToggle),
             (layout.ram_btn, HitTarget::RamPill),
             (layout.settings_btn, HitTarget::Settings),
@@ -445,6 +508,15 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
         if layout.top_bar.contains(x, y) {
             return HitTarget::DragArea;
         }
+        if layout.split_left_close.contains(x, y) {
+            return HitTarget::SplitCloseLeft;
+        }
+        if layout.split_swap_btn.contains(x, y) {
+            return HitTarget::SplitSwap;
+        }
+        if layout.split_right_close.contains(x, y) {
+            return HitTarget::SplitCloseRight;
+        }
         if let Some(divider) = layout.split_divider {
             if divider.contains(x, y) {
                 return HitTarget::SplitDivider;
@@ -461,7 +533,10 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
         (layout.home_btn, HitTarget::Home),
         (layout.url_box, HitTarget::UrlBox),
         (layout.shield_btn, HitTarget::Shield),
+        (layout.zoom_btn, HitTarget::ZoomPill),
         (layout.passwords_btn, HitTarget::Passwords),
+        (layout.downloads_btn, HitTarget::Downloads),
+        (layout.game_mode_btn, HitTarget::GameMode),
         (layout.split_btn, HitTarget::SplitToggle),
         (layout.ram_btn, HitTarget::RamPill),
         (layout.menu_btn, HitTarget::Menu),
@@ -483,13 +558,20 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
             if close_rect.contains(x, y) {
                 return HitTarget::TabClose(tab_id);
             }
+            if let Some(&(_, mute_rect)) =
+                layout.tab_mute_rects.iter().find(|&&(id, _)| id == tab_id)
+            {
+                if mute_rect.contains(x, y) {
+                    return HitTarget::TabMute(tab_id);
+                }
+            }
             if tab_rect.contains(x, y) {
                 return HitTarget::Tab(tab_id);
             }
         }
-        if layout.new_tab_btn.contains(x, y) {
-            return HitTarget::NewTab;
-        }
+    }
+    if layout.new_tab_btn.contains(x, y) {
+        return HitTarget::NewTab;
     }
 
     for &(ws_id, ws_rect) in &layout.workspace_rects {
@@ -501,6 +583,15 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
         return HitTarget::Settings;
     }
 
+    if layout.split_left_close.contains(x, y) {
+        return HitTarget::SplitCloseLeft;
+    }
+    if layout.split_swap_btn.contains(x, y) {
+        return HitTarget::SplitSwap;
+    }
+    if layout.split_right_close.contains(x, y) {
+        return HitTarget::SplitCloseRight;
+    }
     if let Some(divider) = layout.split_divider {
         if divider.contains(x, y) {
             return HitTarget::SplitDivider;
@@ -538,7 +629,10 @@ struct TopBarItems {
     home_btn: Rect,
     url_box: Rect,
     shield_btn: Rect,
+    zoom_btn: Rect,
     passwords_btn: Rect,
+    downloads_btn: Rect,
+    game_mode_btn: Rect,
     split_btn: Rect,
     ram_btn: Rect,
     menu_btn: Rect,
@@ -555,7 +649,10 @@ enum TopSlotKind {
     Reload,
     Home,
     Shield,
+    ZoomPill,
     Passwords,
+    Downloads,
+    GameMode,
     Split,
     Ram,
     Menu,
@@ -573,7 +670,7 @@ struct TopSlot {
     active: bool,
 }
 
-fn layout_top_bar(top_bar: Rect, dpi_scale: f32, options: LayoutOptions) -> TopBarItems {
+fn layout_top_bar(top_bar: Rect, dpi_scale: f32, options: &LayoutOptions) -> TopBarItems {
     let mut out = TopBarItems {
         sidebar_toggle_btn: Rect::ZERO,
         back_btn: Rect::ZERO,
@@ -582,7 +679,10 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32, options: LayoutOptions) -> TopB
         home_btn: Rect::ZERO,
         url_box: Rect::ZERO,
         shield_btn: Rect::ZERO,
+        zoom_btn: Rect::ZERO,
         passwords_btn: Rect::ZERO,
+        downloads_btn: Rect::ZERO,
+        game_mode_btn: Rect::ZERO,
         split_btn: Rect::ZERO,
         ram_btn: Rect::ZERO,
         menu_btn: Rect::ZERO,
@@ -597,6 +697,7 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32, options: LayoutOptions) -> TopB
     let w = top_bar.w;
     let sq = scale_px(28, dpi_scale);
     let shield_w = scale_px(58, dpi_scale);
+    let zoom_w = scale_px(44, dpi_scale);
     let ram_w = scale_px(58, dpi_scale);
     let win_w = scale_px(34, dpi_scale);
 
@@ -691,12 +792,36 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32, options: LayoutOptions) -> TopB
             active: true,
         },
         TopSlot {
+            kind: TopSlotKind::GameMode,
+            is_left: false,
+            width: sq,
+            priority: 15,
+            full_height: false,
+            active: options.show_game_mode_btn,
+        },
+        TopSlot {
+            kind: TopSlotKind::Downloads,
+            is_left: false,
+            width: sq,
+            priority: 14,
+            full_height: false,
+            active: options.show_downloads_btn,
+        },
+        TopSlot {
             kind: TopSlotKind::Passwords,
             is_left: false,
             width: sq,
             priority: 12,
             full_height: false,
             active: options.show_passwords_btn,
+        },
+        TopSlot {
+            kind: TopSlotKind::ZoomPill,
+            is_left: false,
+            width: zoom_w,
+            priority: 13,
+            full_height: false,
+            active: options.show_zoom_pill,
         },
         TopSlot {
             kind: TopSlotKind::Shield,
@@ -797,7 +922,10 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32, options: LayoutOptions) -> TopB
             TopSlotKind::Reload => out.reload_btn = rect,
             TopSlotKind::Home => out.home_btn = rect,
             TopSlotKind::Shield => out.shield_btn = rect,
+            TopSlotKind::ZoomPill => out.zoom_btn = rect,
             TopSlotKind::Passwords => out.passwords_btn = rect,
+            TopSlotKind::Downloads => out.downloads_btn = rect,
+            TopSlotKind::GameMode => out.game_mode_btn = rect,
             TopSlotKind::Split => out.split_btn = rect,
             TopSlotKind::Ram => out.ram_btn = rect,
             TopSlotKind::Menu => out.menu_btn = rect,
@@ -861,6 +989,7 @@ struct TopTabStripItems {
     win_close_btn: Rect,
     tab_list_clip: Rect,
     tab_rects: Vec<(TabId, Rect, Rect)>,
+    tab_mute_rects: Vec<(TabId, Rect)>,
     new_tab_btn: Rect,
     max_tab_scroll: i32,
 }
@@ -870,6 +999,7 @@ fn layout_top_tab_strip(
     dpi_scale: f32,
     tab_ids: &[TabId],
     tab_scroll_offset: i32,
+    audio_tab_ids: &[TabId],
 ) -> TopTabStripItems {
     let mut out = TopTabStripItems {
         win_min_btn: Rect::ZERO,
@@ -877,6 +1007,7 @@ fn layout_top_tab_strip(
         win_close_btn: Rect::ZERO,
         tab_list_clip: Rect::ZERO,
         tab_rects: Vec::with_capacity(tab_ids.len()),
+        tab_mute_rects: Vec::new(),
         new_tab_btn: Rect::ZERO,
         max_tab_scroll: 0,
     };
@@ -974,6 +1105,8 @@ fn layout_top_tab_strip(
 
     let close_sz = scale_px(16, dpi_scale);
     let close_pad = scale_px(6, dpi_scale);
+    let mute_sz = scale_px(MUTE_BTN_SIZE_LOGICAL, dpi_scale).max(12);
+    let mute_gap = scale_px(2, dpi_scale);
     let stride = (tab_w as i64) + (gap as i64);
 
     for (idx, &tab_id) in tab_ids.iter().enumerate() {
@@ -987,6 +1120,21 @@ fn layout_top_tab_strip(
             } else {
                 Rect::ZERO
             };
+        if !tab_rect.is_empty() && audio_tab_ids.contains(&tab_id) && tab_h >= mute_sz {
+            let raw_mute_right = if !close_rect.is_empty() {
+                raw_x + (tab_w - close_pad - close_sz - mute_gap) as i64
+            } else {
+                raw_x + (tab_w - close_pad) as i64
+            };
+            let raw_mute_x = raw_mute_right - mute_sz as i64;
+            if raw_mute_x >= raw_x + scale_px(24, dpi_scale) as i64 {
+                let mute_y = tab_y + (tab_h - mute_sz) / 2;
+                let mute_rect = clip_horizontal(tab_rect, raw_mute_x, mute_y, mute_sz, mute_sz);
+                if !mute_rect.is_empty() {
+                    out.tab_mute_rects.push((tab_id, mute_rect));
+                }
+            }
+        }
         out.tab_rects.push((tab_id, tab_rect, close_rect));
     }
 
@@ -1011,7 +1159,10 @@ struct TopModeToolbarItems {
     home_btn: Rect,
     url_box: Rect,
     shield_btn: Rect,
+    zoom_btn: Rect,
     passwords_btn: Rect,
+    downloads_btn: Rect,
+    game_mode_btn: Rect,
     split_btn: Rect,
     ram_btn: Rect,
     settings_btn: Rect,
@@ -1029,7 +1180,10 @@ enum ToolbarSlotKind {
     Settings,
     Ram,
     Split,
+    GameMode,
+    Downloads,
     Passwords,
+    ZoomPill,
     Shield,
     Workspace(usize),
 }
@@ -1046,7 +1200,7 @@ fn layout_top_mode_toolbar(
     top_bar: Rect,
     dpi_scale: f32,
     workspace_ids: &[WorkspaceId],
-    options: LayoutOptions,
+    options: &LayoutOptions,
 ) -> TopModeToolbarItems {
     let mut out = TopModeToolbarItems {
         back_btn: Rect::ZERO,
@@ -1055,7 +1209,10 @@ fn layout_top_mode_toolbar(
         home_btn: Rect::ZERO,
         url_box: Rect::ZERO,
         shield_btn: Rect::ZERO,
+        zoom_btn: Rect::ZERO,
         passwords_btn: Rect::ZERO,
+        downloads_btn: Rect::ZERO,
+        game_mode_btn: Rect::ZERO,
         split_btn: Rect::ZERO,
         ram_btn: Rect::ZERO,
         settings_btn: Rect::ZERO,
@@ -1073,10 +1230,11 @@ fn layout_top_mode_toolbar(
     let sq = scale_px(28, dpi_scale);
     let ws_sz = scale_px(26, dpi_scale);
     let shield_w = scale_px(58, dpi_scale);
+    let zoom_w = scale_px(44, dpi_scale);
     let ram_w = scale_px(58, dpi_scale);
 
     // Order: left cluster left-to-right, right cluster right-to-left.
-    // Visually left-to-right on right: [workspaces...] [shield] [passwords?] [split] [ram?] [settings] [menu]
+    // Visually left-to-right on right: [workspaces...] [shield] [zoom?] [passwords?] [downloads?] [game?] [split] [ram?] [settings] [menu]
     let mut slots = vec![
         ToolbarSlot {
             kind: ToolbarSlotKind::Back,
@@ -1135,11 +1293,32 @@ fn layout_top_mode_toolbar(
             active: true,
         },
         ToolbarSlot {
+            kind: ToolbarSlotKind::GameMode,
+            is_left: false,
+            width: sq,
+            priority: 16,
+            active: options.show_game_mode_btn,
+        },
+        ToolbarSlot {
+            kind: ToolbarSlotKind::Downloads,
+            is_left: false,
+            width: sq,
+            priority: 15,
+            active: options.show_downloads_btn,
+        },
+        ToolbarSlot {
             kind: ToolbarSlotKind::Passwords,
             is_left: false,
             width: sq,
             priority: 13,
             active: options.show_passwords_btn,
+        },
+        ToolbarSlot {
+            kind: ToolbarSlotKind::ZoomPill,
+            is_left: false,
+            width: zoom_w,
+            priority: 14,
+            active: options.show_zoom_pill,
         },
         ToolbarSlot {
             kind: ToolbarSlotKind::Shield,
@@ -1272,7 +1451,10 @@ fn layout_top_mode_toolbar(
             ToolbarSlotKind::Settings => out.settings_btn = rect,
             ToolbarSlotKind::Ram => out.ram_btn = rect,
             ToolbarSlotKind::Split => out.split_btn = rect,
+            ToolbarSlotKind::GameMode => out.game_mode_btn = rect,
+            ToolbarSlotKind::Downloads => out.downloads_btn = rect,
             ToolbarSlotKind::Passwords => out.passwords_btn = rect,
+            ToolbarSlotKind::ZoomPill => out.zoom_btn = rect,
             ToolbarSlotKind::Shield => out.shield_btn = rect,
             ToolbarSlotKind::Workspace(idx) => {
                 if let Some(entry) = out.workspace_rects.get_mut(idx) {
@@ -1322,6 +1504,7 @@ fn clip_horizontal(clip: Rect, raw_x: i64, item_y: i32, item_w: i32, item_h: i32
 struct LeftRailItems {
     tab_list_clip: Rect,
     tab_rects: Vec<(TabId, Rect, Rect)>,
+    tab_mute_rects: Vec<(TabId, Rect)>,
     new_tab_btn: Rect,
     workspace_rects: Vec<(WorkspaceId, Rect)>,
     settings_btn: Rect,
@@ -1338,11 +1521,13 @@ fn layout_left_rail(
     tab_scroll_offset: i32,
     workspace_ids: &[WorkspaceId],
     show_workspaces: bool,
+    audio_tab_ids: &[TabId],
 ) -> LeftRailItems {
     let rail_wide_enough = sidebar_expanded && rail_logical_w >= 130;
     let mut out = LeftRailItems {
         tab_list_clip: Rect::ZERO,
         tab_rects: Vec::with_capacity(tab_ids.len()),
+        tab_mute_rects: Vec::new(),
         new_tab_btn: Rect::ZERO,
         workspace_rects: Vec::with_capacity(workspace_ids.len()),
         settings_btn: Rect::ZERO,
@@ -1444,6 +1629,14 @@ fn layout_left_rail(
         }
     }
 
+    // Pin `+ Yeni Sekme` right below `tab_list_clip` (outside the scrollable list)
+    // so it never scrolls off-screen when many tabs are open.
+    let new_tab_h = scale_px(NEW_TAB_HEIGHT_LOGICAL, dpi_scale);
+    if cursor_bottom - avail_top >= new_tab_h {
+        out.new_tab_btn = Rect::new(content_x, cursor_bottom - new_tab_h, content_w, new_tab_h);
+        cursor_bottom = (out.new_tab_btn.y - row_gap).max(avail_top);
+    }
+
     let clip_bottom = cursor_bottom.max(avail_top);
     out.tab_list_clip = if clip_bottom > avail_top {
         Rect::new(content_x, avail_top, content_w, clip_bottom - avail_top)
@@ -1452,8 +1645,11 @@ fn layout_left_rail(
     };
 
     let stride = (row_h as i64) + (row_gap as i64);
-    let new_tab_h = scale_px(NEW_TAB_HEIGHT_LOGICAL, dpi_scale);
-    let total_content_h = (tab_ids.len() as i64) * stride + (new_tab_h as i64);
+    let total_content_h = if tab_ids.is_empty() {
+        0
+    } else {
+        ((tab_ids.len() as i64) * stride - (row_gap as i64)).max(0)
+    };
     out.max_tab_scroll = if out.tab_list_clip.is_empty() {
         0
     } else {
@@ -1465,6 +1661,8 @@ fn layout_left_rail(
 
     let close_size = scale_px(18, dpi_scale);
     let close_pad = scale_px(6, dpi_scale);
+    let mute_size = scale_px(MUTE_BTN_SIZE_LOGICAL, dpi_scale).max(12);
+    let mute_gap = scale_px(2, dpi_scale);
 
     for (idx, &tab_id) in tab_ids.iter().enumerate() {
         let raw_y = (out.tab_list_clip.y as i64) + (idx as i64) * stride - scroll;
@@ -1487,11 +1685,42 @@ fn layout_left_rail(
             } else {
                 Rect::ZERO
             };
+        if !tab_rect.is_empty() && audio_tab_ids.contains(&tab_id) {
+            let mute_rect = if rail_wide_enough {
+                let min_w = close_size + mute_size + mute_gap + 2 * close_pad + scale_px(24, dpi_scale);
+                if tab_rect.w >= min_w {
+                    let raw_mute_y = raw_y + ((row_h - mute_size) / 2) as i64;
+                    let clipped_v = clip_vertical(tab_rect, raw_mute_y, mute_size);
+                    if clipped_v.is_empty() {
+                        Rect::ZERO
+                    } else {
+                        let mute_right = if !close_rect.is_empty() {
+                            close_rect.x - mute_gap
+                        } else {
+                            tab_rect.right() - close_pad
+                        };
+                        Rect::new(mute_right - mute_size, clipped_v.y, mute_size, clipped_v.h)
+                    }
+                } else {
+                    Rect::ZERO
+                }
+            } else if tab_rect.w >= mute_size {
+                let raw_mute_y = raw_y + (row_h - mute_size) as i64;
+                let clipped_v = clip_vertical(tab_rect, raw_mute_y, mute_size);
+                if clipped_v.is_empty() {
+                    Rect::ZERO
+                } else {
+                    Rect::new(tab_rect.right() - mute_size, clipped_v.y, mute_size, clipped_v.h)
+                }
+            } else {
+                Rect::ZERO
+            };
+            if !mute_rect.is_empty() {
+                out.tab_mute_rects.push((tab_id, mute_rect));
+            }
+        }
         out.tab_rects.push((tab_id, tab_rect, close_rect));
     }
-
-    let new_tab_raw_y = (out.tab_list_clip.y as i64) + (tab_ids.len() as i64) * stride - scroll;
-    out.new_tab_btn = clip_vertical(out.tab_list_clip, new_tab_raw_y, new_tab_h);
 
     out
 }
@@ -1521,13 +1750,34 @@ fn clip_vertical(clip: Rect, raw_y: i64, item_h: i32) -> Rect {
     )
 }
 
-fn compute_split_panes(
+struct SplitLayout {
+    primary_webview: Rect,
+    split_divider: Option<Rect>,
+    secondary_webview: Option<Rect>,
+    split_left_header: Rect,
+    split_left_close: Rect,
+    split_swap_btn: Rect,
+    split_right_header: Rect,
+    split_right_close: Rect,
+}
+
+fn compute_split_panes_with_headers(
     inner: Rect,
     dpi_scale: f32,
     split_ratio: Option<f32>,
-) -> (Rect, Option<Rect>, Option<Rect>) {
+    show_headers: bool,
+) -> SplitLayout {
     let Some(raw_ratio) = split_ratio else {
-        return (inner, None, None);
+        return SplitLayout {
+            primary_webview: inner,
+            split_divider: None,
+            secondary_webview: None,
+            split_left_header: Rect::ZERO,
+            split_left_close: Rect::ZERO,
+            split_swap_btn: Rect::ZERO,
+            split_right_header: Rect::ZERO,
+            split_right_close: Rect::ZERO,
+        };
     };
     let ratio = if raw_ratio.is_finite() {
         raw_ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
@@ -1540,10 +1790,79 @@ fn compute_split_panes(
     let primary_w = primary_w.clamp(0, avail_w);
     let secondary_w = avail_w - primary_w;
 
-    let primary = Rect::new(inner.x, inner.y, primary_w, inner.h);
-    let divider = Rect::new(primary.right(), inner.y, gap, inner.h);
-    let secondary = Rect::new(divider.right(), inner.y, secondary_w, inner.h);
-    (primary, Some(divider), Some(secondary))
+    let hdr_h = if show_headers && inner.h > 0 {
+        scale_px(SPLIT_HEADER_HEIGHT_LOGICAL, dpi_scale).min(inner.h)
+    } else {
+        0
+    };
+    let web_y = inner.y + hdr_h;
+    let web_h = (inner.h - hdr_h).max(0);
+
+    let divider = Rect::new(inner.x + primary_w, inner.y, gap, inner.h);
+    let sec_x = divider.right();
+    let btn_sz = scale_px(SPLIT_HEADER_BTN_SIZE_LOGICAL, dpi_scale).min(hdr_h);
+    let btn_pad = scale_px(3, dpi_scale);
+    let btn_gap = scale_px(2, dpi_scale);
+
+    let split_left_header = if hdr_h > 0 && primary_w > 0 {
+        Rect::new(inner.x, inner.y, primary_w, hdr_h)
+    } else {
+        Rect::ZERO
+    };
+    let (split_left_close, split_swap_btn) = if !split_left_header.is_empty() && btn_sz > 0 {
+        let by = split_left_header.y + (split_left_header.h - btn_sz) / 2;
+        let close = if split_left_header.w >= btn_sz + 2 * btn_pad {
+            Rect::new(
+                split_left_header.right() - btn_pad - btn_sz,
+                by,
+                btn_sz,
+                btn_sz,
+            )
+        } else {
+            Rect::ZERO
+        };
+        let swap = if !close.is_empty()
+            && split_left_header.w >= 2 * btn_sz + btn_gap + 2 * btn_pad
+        {
+            Rect::new(close.x - btn_gap - btn_sz, by, btn_sz, btn_sz)
+        } else {
+            Rect::ZERO
+        };
+        (close, swap)
+    } else {
+        (Rect::ZERO, Rect::ZERO)
+    };
+
+    let split_right_header = if hdr_h > 0 && secondary_w > 0 {
+        Rect::new(sec_x, inner.y, secondary_w, hdr_h)
+    } else {
+        Rect::ZERO
+    };
+    let split_right_close = if !split_right_header.is_empty()
+        && btn_sz > 0
+        && split_right_header.w >= btn_sz + 2 * btn_pad
+    {
+        let by = split_right_header.y + (split_right_header.h - btn_sz) / 2;
+        Rect::new(
+            split_right_header.right() - btn_pad - btn_sz,
+            by,
+            btn_sz,
+            btn_sz,
+        )
+    } else {
+        Rect::ZERO
+    };
+
+    SplitLayout {
+        primary_webview: Rect::new(inner.x, web_y, primary_w, web_h),
+        split_divider: Some(divider),
+        secondary_webview: Some(Rect::new(sec_x, web_y, secondary_w, web_h)),
+        split_left_header,
+        split_left_close,
+        split_swap_btn,
+        split_right_header,
+        split_right_close,
+    }
 }
 
 #[cfg(test)]
@@ -1600,7 +1919,10 @@ mod tests {
             layout.home_btn,
             layout.url_box,
             layout.shield_btn,
+            layout.zoom_btn,
             layout.passwords_btn,
+            layout.downloads_btn,
+            layout.game_mode_btn,
             layout.split_btn,
             layout.ram_btn,
             layout.menu_btn,
@@ -1612,6 +1934,11 @@ mod tests {
             layout.settings_btn,
             layout.canvas_outer,
             layout.primary_webview,
+            layout.split_left_header,
+            layout.split_left_close,
+            layout.split_swap_btn,
+            layout.split_right_header,
+            layout.split_right_close,
         ];
         for r in all_chrome_rects {
             assert!(r.w >= 0 && r.h >= 0, "negative size in {r:?}");
@@ -1655,6 +1982,15 @@ mod tests {
                 assert!(rect_contains_rect(layout.tab_list_clip, tab_r));
                 assert!(rect_contains_rect(tab_r, close_r));
             }
+            for &(mute_tid, mute_r) in &layout.tab_mute_rects {
+                let &(_, tab_r, close_r) = layout
+                    .tab_rects
+                    .iter()
+                    .find(|&&(id, _, _)| id == mute_tid)
+                    .expect("mute tab must exist");
+                assert!(rect_contains_rect(tab_r, mute_r));
+                assert!(!rects_overlap(mute_r, close_r));
+            }
 
             let mut toolbar_items = vec![
                 layout.back_btn,
@@ -1663,7 +1999,10 @@ mod tests {
                 layout.home_btn,
                 layout.url_box,
                 layout.shield_btn,
+                layout.zoom_btn,
                 layout.passwords_btn,
+                layout.downloads_btn,
+                layout.game_mode_btn,
                 layout.split_btn,
                 layout.ram_btn,
                 layout.settings_btn,
@@ -1690,7 +2029,10 @@ mod tests {
                 layout.home_btn,
                 layout.url_box,
                 layout.shield_btn,
+                layout.zoom_btn,
                 layout.passwords_btn,
+                layout.downloads_btn,
+                layout.game_mode_btn,
                 layout.split_btn,
                 layout.ram_btn,
                 layout.menu_btn,
@@ -1708,7 +2050,7 @@ mod tests {
             assert_pairwise_disjoint(&top_items, "top_bar_items");
 
             // Left rail items must stay inside left_rail and not overlap each other.
-            let mut rail_sections = vec![layout.tab_list_clip, layout.settings_btn];
+            let mut rail_sections = vec![layout.tab_list_clip, layout.new_tab_btn, layout.settings_btn];
             for &(_, tab_r, close_r) in &layout.tab_rects {
                 assert!(tab_r.w >= 0 && tab_r.h >= 0);
                 assert!(close_r.w >= 0 && close_r.h >= 0);
@@ -1722,11 +2064,20 @@ mod tests {
                     "close_r {close_r:?} outside tab_r {tab_r:?}"
                 );
             }
+            for &(mute_tid, mute_r) in &layout.tab_mute_rects {
+                let &(_, tab_r, close_r) = layout
+                    .tab_rects
+                    .iter()
+                    .find(|&&(id, _, _)| id == mute_tid)
+                    .expect("mute tab must exist");
+                assert!(rect_contains_rect(tab_r, mute_r));
+                assert!(!rects_overlap(mute_r, close_r));
+            }
             assert!(
-                rect_contains_rect(layout.tab_list_clip, layout.new_tab_btn),
-                "new_tab_btn {:?} outside tab_list_clip {:?}",
+                rect_contains_rect(layout.left_rail, layout.new_tab_btn),
+                "new_tab_btn {:?} outside left_rail {:?}",
                 layout.new_tab_btn,
-                layout.tab_list_clip
+                layout.left_rail
             );
             for &(_, ws_r) in &layout.workspace_rects {
                 assert!(ws_r.w >= 0 && ws_r.h >= 0);
@@ -1752,7 +2103,20 @@ mod tests {
             assert!(!rects_overlap(layout.left_rail, sec));
             assert!(!rects_overlap(layout.top_bar, div));
             assert!(!rects_overlap(layout.left_rail, div));
-            assert_pairwise_disjoint(&[layout.primary_webview, div, sec], "split_panes");
+            assert_pairwise_disjoint(
+                &[
+                    layout.split_left_header,
+                    layout.primary_webview,
+                    div,
+                    layout.split_right_header,
+                    sec,
+                ],
+                "split_panes",
+            );
+            assert!(rect_contains_rect(layout.split_left_header, layout.split_left_close));
+            assert!(rect_contains_rect(layout.split_left_header, layout.split_swap_btn));
+            assert!(!rects_overlap(layout.split_left_close, layout.split_swap_btn));
+            assert!(rect_contains_rect(layout.split_right_header, layout.split_right_close));
         }
     }
 
@@ -2164,7 +2528,7 @@ mod tests {
                 show_ram_pill: true,
                 show_workspaces: true,
                 show_passwords_btn: false,
-                sidebar_width_override_logical: None,
+                ..LayoutOptions::default()
             },
         );
         assert_layout_invariants(&no_home);
@@ -2189,7 +2553,7 @@ mod tests {
                 show_ram_pill: false,
                 show_workspaces: true,
                 show_passwords_btn: false,
-                sidebar_width_override_logical: None,
+                ..LayoutOptions::default()
             },
         );
         assert_layout_invariants(&no_ram);
@@ -2214,7 +2578,7 @@ mod tests {
                 show_ram_pill: true,
                 show_workspaces: false,
                 show_passwords_btn: false,
-                sidebar_width_override_logical: None,
+                ..LayoutOptions::default()
             },
         );
         assert_layout_invariants(&no_ws);
@@ -2239,7 +2603,7 @@ mod tests {
                 show_ram_pill: false,
                 show_workspaces: false,
                 show_passwords_btn: true,
-                sidebar_width_override_logical: None,
+                ..LayoutOptions::default()
             },
         );
         assert_layout_invariants(&minimal);
@@ -2262,7 +2626,7 @@ mod tests {
             show_ram_pill: true,
             show_workspaces: true,
             show_passwords_btn: true,
-            sidebar_width_override_logical: None,
+            ..LayoutOptions::default()
         };
 
         let layout = compute_layout_with_options(
@@ -2275,7 +2639,7 @@ mod tests {
             &tabs,
             0,
             &workspaces,
-            opts,
+            opts.clone(),
         );
         assert_layout_invariants(&layout);
         assert!(layout.is_top_tabs);
@@ -2339,7 +2703,7 @@ mod tests {
             &many_tabs,
             0,
             &workspaces,
-            opts,
+            opts.clone(),
         );
         assert_layout_invariants(&overflow_start);
         assert!(overflow_start.max_tab_scroll > 0);
@@ -2356,7 +2720,7 @@ mod tests {
             &many_tabs,
             overflow_start.max_tab_scroll,
             &workspaces,
-            opts,
+            opts.clone(),
         );
         assert_layout_invariants(&overflow_end);
         assert!(overflow_end.tab_rects.first().unwrap().1.is_empty());
@@ -2373,7 +2737,7 @@ mod tests {
             &tabs,
             0,
             &workspaces,
-            opts,
+            opts.clone(),
         );
         assert_layout_invariants(&fs);
         assert!(!fs.is_top_tabs);
@@ -2393,7 +2757,7 @@ mod tests {
                     &many_tabs,
                     50,
                     &workspaces,
-                    opts,
+                    opts.clone(),
                 );
                 assert_layout_invariants(&l);
                 assert!(!l.win_close_btn.is_empty());
@@ -2487,5 +2851,98 @@ mod tests {
             },
         );
         assert_eq!(hi.left_rail.w, 220);
+    }
+
+    #[test]
+    fn wave3_pinned_new_tab_split_headers_mute_rects_and_new_toolbar_pills() {
+        let many_tabs: Vec<TabId> = (1..=30).collect();
+        let workspaces = [1u64, 2, 3];
+
+        // Pinned `+ Yeni Sekme` stays visible & clickable at scroll=0 even with 30 tabs.
+        let top = compute_layout(1280, 600, 1.0, true, false, None, &many_tabs, 0, &workspaces);
+        assert_layout_invariants(&top);
+        assert!(top.max_tab_scroll > 0);
+        assert!(!top.new_tab_btn.is_empty());
+        assert!(top.new_tab_btn.y >= top.tab_list_clip.bottom());
+        let (nx, ny) = rect_center(top.new_tab_btn);
+        assert_eq!(hit_test(&top, nx, ny), HitTarget::NewTab);
+
+        // Split view reserves 26px headers with clickable close & swap buttons in Left & Top modes.
+        for pos in [TabBarPosition::Left, TabBarPosition::Top] {
+            let opts = LayoutOptions {
+                tab_bar_position: pos,
+                show_zoom_pill: true,
+                show_downloads_btn: true,
+                show_game_mode_btn: true,
+                show_passwords_btn: true,
+                audio_tab_ids: vec![2],
+                ..LayoutOptions::default()
+            };
+            let l = compute_layout_with_options(
+                1440,
+                800,
+                1.0,
+                true,
+                false,
+                Some(0.5),
+                &[1, 2, 3],
+                0,
+                &workspaces,
+                opts,
+            );
+            assert_layout_invariants(&l);
+            assert_eq!(l.split_left_header.h, 26);
+            assert_eq!(l.split_right_header.h, 26);
+            assert_eq!(l.primary_webview.y, l.split_left_header.bottom());
+            assert_eq!(l.secondary_webview.unwrap().y, l.split_right_header.bottom());
+            assert_eq!(hit_test(&l, rect_center(l.split_left_close).0, rect_center(l.split_left_close).1), HitTarget::SplitCloseLeft);
+            assert_eq!(hit_test(&l, rect_center(l.split_swap_btn).0, rect_center(l.split_swap_btn).1), HitTarget::SplitSwap);
+            assert_eq!(hit_test(&l, rect_center(l.split_right_close).0, rect_center(l.split_right_close).1), HitTarget::SplitCloseRight);
+            assert_eq!(hit_test(&l, rect_center(l.zoom_btn).0, rect_center(l.zoom_btn).1), HitTarget::ZoomPill);
+            assert_eq!(hit_test(&l, rect_center(l.downloads_btn).0, rect_center(l.downloads_btn).1), HitTarget::Downloads);
+            assert_eq!(hit_test(&l, rect_center(l.game_mode_btn).0, rect_center(l.game_mode_btn).1), HitTarget::GameMode);
+
+            // TabMute hits before Tab(2) and never overlaps TabClose(2).
+            let &(_, mute_r) = l.tab_mute_rects.iter().find(|&&(id, _)| id == 2).expect("mute rect");
+            assert!(!mute_r.is_empty());
+            let (mx, my) = rect_center(mute_r);
+            assert_eq!(hit_test(&l, mx, my), HitTarget::TabMute(2));
+            let &(_, _, close_r) = l.tab_rects.iter().find(|&&(id, _, _)| id == 2).unwrap();
+            let (cx, cy) = rect_center(close_r);
+            assert_eq!(hit_test(&l, cx, cy), HitTarget::TabClose(2));
+        }
+
+        // Collapsed left rail also exposes clickable 18x18 mute rect for audio tabs.
+        let collapsed = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            false,
+            false,
+            None,
+            &[1, 2],
+            0,
+            &workspaces,
+            LayoutOptions {
+                audio_tab_ids: vec![2],
+                ..LayoutOptions::default()
+            },
+        );
+        assert_layout_invariants(&collapsed);
+        let &(_, mute_r) = collapsed.tab_mute_rects.iter().find(|&&(id, _)| id == 2).unwrap();
+        assert_eq!((mute_r.w, mute_r.h), (18, 18));
+        assert_eq!(
+            hit_test(&collapsed, rect_center(mute_r).0, rect_center(mute_r).1),
+            HitTarget::TabMute(2)
+        );
+        let &(_, tab_r, _) = collapsed.tab_rects.iter().find(|&&(id, _, _)| id == 2).unwrap();
+        assert_eq!(hit_test(&collapsed, tab_r.x + 4, tab_r.y + 4), HitTarget::Tab(2));
+
+        // Fullscreen suppresses split headers.
+        let fs_split = compute_layout(1280, 720, 1.0, true, true, Some(0.5), &[1, 2], 0, &workspaces);
+        assert!(fs_split.split_left_header.is_empty());
+        assert!(fs_split.split_right_header.is_empty());
+        assert_eq!(fs_split.primary_webview.y, 0);
+        assert_eq!(fs_split.primary_webview.h, 720);
     }
 }

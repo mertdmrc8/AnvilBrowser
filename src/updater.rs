@@ -6,6 +6,7 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,6 +30,216 @@ const PE_LFANEW_OFFSET: usize = 0x3c;
 const SETUP_PREFIX: &str = "AnvilBrowser-Setup-Update-";
 const STALE_FORCE_CLEAN_AGE: Duration = Duration::from_secs(3600); // 1 saat
 const STALE_OTHER_PID_AGE: Duration = Duration::from_secs(600); // 10 dk
+const SILENT_CHECK_COOLDOWN_SECS: u64 = 12 * 3600; // 12 saat
+const PROGRESS_THROTTLE_BYTES: u64 = 256 * 1024;
+const MAX_SHA256SUMS_BYTES: u64 = 256 * 1024;
+
+const SHA256_INIT: [u32; 8] = [
+    0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+    0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+];
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+    0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+    0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+    0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+    0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+    0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+    0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+];
+
+/// Pure-Rust RFC 6234 / FIPS 180-4 SHA-256 streaming hasher.
+#[derive(Clone, Debug)]
+pub struct Sha256Hasher {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self {
+            state: SHA256_INIT,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        let mut offset = 0usize;
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            offset += take;
+            if self.buf_len == 64 {
+                let block = self.buf;
+                compress_sha256_block(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while offset + 64 <= data.len() {
+            let block: &[u8; 64] = data[offset..offset + 64].try_into().expect("64 bytes");
+            compress_sha256_block(&mut self.state, block);
+            offset += 64;
+        }
+        if offset < data.len() {
+            let rem = data.len() - offset;
+            self.buf[..rem].copy_from_slice(&data[offset..]);
+            self.buf_len = rem;
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            compress_sha256_block(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        compress_sha256_block(&mut self.state, &block);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    pub fn finalize_hex(self) -> String {
+        let digest = self.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+}
+
+fn compress_sha256_block(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            block[i * 4],
+            block[i * 4 + 1],
+            block[i * 4 + 2],
+            block[i * 4 + 3],
+        ]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize_hex()
+}
+
+/// Parses standard `sha256sum` output (`<64-hex>  <filename>` or `<64-hex> *<filename>`)
+/// and returns the lowercase 64-char digest matching `expected_filename`.
+pub fn parse_sha256sums(content: &str, expected_filename: &str) -> Option<String> {
+    let target = expected_filename.trim();
+    if target.is_empty() {
+        return None;
+    }
+    for raw_line in content.lines() {
+        let line = raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line).trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((digest_raw, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let digest = digest_raw.trim();
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let filename_raw = rest.trim_start();
+        let filename = filename_raw
+            .strip_prefix('*')
+            .unwrap_or(filename_raw)
+            .strip_prefix("./")
+            .unwrap_or(filename_raw.strip_prefix('*').unwrap_or(filename_raw))
+            .trim();
+        if filename == target {
+            return Some(digest.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Sessiz güncelleme denetiminin 12 saatlik bekleme süresini doldurup doldurmadığını döndürür.
+pub fn should_run_silent_check(last_check_secs: u64, now_secs: u64) -> bool {
+    last_check_secs == 0 || now_secs.saturating_sub(last_check_secs) >= SILENT_CHECK_COOLDOWN_SECS
+}
+
+fn portable_asset_name() -> &'static str {
+    #[cfg(target_arch = "aarch64")]
+    {
+        "AnvilBrowser-windows-aarch64.exe"
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        "AnvilBrowser-windows-x86_64.exe"
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseInfo {
@@ -38,6 +249,8 @@ pub struct ReleaseInfo {
     pub download_url: Option<String>,
     pub asset_name: Option<String>,
     pub is_setup_installer: bool,
+    pub release_notes: String,
+    pub expected_sha256: Option<String>,
 }
 
 #[derive(Debug)]
@@ -45,6 +258,10 @@ pub enum UpdateEvent {
     UpToDate,
     Available(ReleaseInfo),
     Error(String),
+    DownloadProgress {
+        bytes_received: u64,
+        total_bytes: Option<u64>,
+    },
     /// Kurulum sihirbazı UAC ile başlatıldı — uygulama kapanıp güncellemeye izin vermeli.
     InstallerLaunched,
     /// Taşınabilir `.exe` güncellendi — yeni binary yeniden başlatılabilir.
@@ -234,6 +451,18 @@ pub fn stream_and_verify_pe(
     dst_path: &Path,
     expected_len: Option<u64>,
 ) -> Result<u64, String> {
+    let cancel = AtomicBool::new(false);
+    stream_and_verify_pe_with_options(reader, dst_path, expected_len, None, &cancel, |_, _| {})
+}
+
+pub fn stream_and_verify_pe_with_options(
+    reader: impl Read,
+    dst_path: &Path,
+    expected_len: Option<u64>,
+    expected_sha256: Option<&str>,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<u64, String> {
     if let Some(exp) = expected_len {
         if exp <= MIN_VALID_PE_BYTES {
             return Err(format!(
@@ -253,11 +482,16 @@ pub fn stream_and_verify_pe(
     let mut limited = reader.take(MAX_DOWNLOAD_BYTES + 1);
     let mut buf = vec![0u8; CHUNK_BYTES];
     let mut total_written: u64 = 0;
+    let mut last_reported: u64 = 0;
     let mut dos_header = [0u8; DOS_HEADER_BYTES];
     let mut dos_len = 0usize;
+    let mut hasher = Sha256Hasher::new();
 
     let result = (|| -> Result<u64, String> {
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("İndirme kullanıcı tarafından iptal edildi.".to_string());
+            }
             match limited.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -272,12 +506,21 @@ pub fn stream_and_verify_pe(
                         dos_header[dos_len..dos_len + take].copy_from_slice(&buf[..take]);
                         dos_len += take;
                     }
+                    hasher.update(&buf[..n]);
                     out_file
                         .write_all(&buf[..n])
                         .map_err(|e| format!("İndirme yazma hatası: {e}"))?;
+                    if total_written.saturating_sub(last_reported) >= PROGRESS_THROTTLE_BYTES {
+                        last_reported = total_written;
+                        on_progress(total_written, expected_len);
+                    }
                 }
                 Err(e) => return Err(format!("İndirme kesildi: {e}")),
             }
+        }
+
+        if total_written != last_reported {
+            on_progress(total_written, expected_len);
         }
 
         out_file
@@ -332,6 +575,15 @@ pub fn stream_and_verify_pe(
             );
         }
 
+        if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+            let actual = hasher.finalize_hex();
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(format!(
+                    "Güvenlik reddi: SHA-256 doğrulaması başarısız (beklenen {expected}, hesaplanan {actual})."
+                ));
+            }
+        }
+
         Ok(total_written)
     })();
 
@@ -347,6 +599,7 @@ fn build_check_agent() -> ureq::Agent {
         .https_only(true)
         .http_status_as_error(false)
         .max_redirects(0)
+        .proxy(ureq::Proxy::try_from_env())
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_global(Some(CHECK_GLOBAL_TIMEOUT))
         .build()
@@ -358,6 +611,7 @@ fn build_download_agent() -> ureq::Agent {
         .https_only(true)
         .http_status_as_error(false)
         .max_redirects(0)
+        .proxy(ureq::Proxy::try_from_env())
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_recv_response(Some(READ_TIMEOUT))
         .timeout_per_read(Some(READ_TIMEOUT))
@@ -554,7 +808,7 @@ pub fn fetch_latest_release_event() -> UpdateEvent {
     let setup_url = format!(
         "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag_name}/{setup_name}"
     );
-    let portable_name = "AnvilBrowser-windows-x86_64.exe".to_string();
+    let portable_name = portable_asset_name().to_string();
     let portable_url = format!(
         "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag_name}/{portable_name}"
     );
@@ -574,6 +828,13 @@ pub fn fetch_latest_release_event() -> UpdateEvent {
         (None, None, false)
     };
 
+    let expected_sha256 = asset_name.as_deref().and_then(|name| {
+        let sums_url = format!(
+            "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag_name}/SHA256SUMS.txt"
+        );
+        fetch_expected_sha256(&agent, &sums_url, &ua, name)
+    });
+
     UpdateEvent::Available(ReleaseInfo {
         version,
         tag_name,
@@ -581,7 +842,38 @@ pub fn fetch_latest_release_event() -> UpdateEvent {
         download_url,
         asset_name,
         is_setup_installer,
+        release_notes: String::new(),
+        expected_sha256,
     })
+}
+
+fn fetch_expected_sha256(
+    agent: &ureq::Agent,
+    sums_url: &str,
+    ua: &str,
+    asset_name: &str,
+) -> Option<String> {
+    let (mut resp, final_url) = call_with_validated_redirects(
+        agent,
+        false,
+        sums_url,
+        ua,
+        false,
+        true,
+        is_trusted_download_url,
+    )
+    .ok()?;
+    if !is_trusted_download_url(&final_url) || !resp.status().is_success() {
+        return None;
+    }
+    let body = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_SHA256SUMS_BYTES)
+        .lossy_utf8(true)
+        .read_to_string()
+        .ok()?;
+    parse_sha256sums(&body, asset_name)
 }
 
 fn head_asset_available(agent: &ureq::Agent, url: &str, ua: &str) -> bool {
@@ -621,9 +913,45 @@ pub fn download_and_install_async(
     tx: Sender<UpdateEvent>,
     wake_ui: Arc<dyn Fn() + Send + Sync>,
 ) {
+    download_and_apply_update_cancellable(
+        download_url,
+        is_setup_installer,
+        None,
+        owner_hwnd,
+        Arc::new(AtomicBool::new(false)),
+        tx,
+        wake_ui,
+    );
+}
+
+/// İptal edilebilir, ilerleme bildirimi ve isteğe bağlı SHA-256 doğrulamalı güncelleme indirme.
+pub fn download_and_apply_update_cancellable(
+    download_url: String,
+    is_setup_installer: bool,
+    expected_sha256: Option<String>,
+    owner_hwnd: isize,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<UpdateEvent>,
+    wake_ui: Arc<dyn Fn() + Send + Sync>,
+) {
     std::thread::spawn(move || {
+        let tx_progress = tx.clone();
+        let wake_progress = Arc::clone(&wake_ui);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            download_and_install_worker(&download_url, is_setup_installer, owner_hwnd)
+            download_and_install_worker(
+                &download_url,
+                is_setup_installer,
+                expected_sha256.as_deref(),
+                owner_hwnd,
+                &cancel,
+                move |bytes_received, total_bytes| {
+                    let _ = tx_progress.send(UpdateEvent::DownloadProgress {
+                        bytes_received,
+                        total_bytes,
+                    });
+                    wake_progress();
+                },
+            )
         }));
         let ev = match res {
             Ok(ev) => ev,
@@ -639,7 +967,10 @@ pub fn download_and_install_async(
 fn download_and_install_worker(
     download_url: &str,
     is_setup_installer: bool,
+    expected_sha256: Option<&str>,
     owner_hwnd: isize,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(u64, Option<u64>),
 ) -> UpdateEvent {
     if !is_trusted_download_url(download_url) {
         return UpdateEvent::DownloadError(
@@ -699,7 +1030,14 @@ fn download_and_install_worker(
             return UpdateEvent::DownloadError(format!("Güncelleme klasörü oluşturulamadı: {e}"));
         }
         let setup_path = dir.join(format!("{SETUP_PREFIX}{tag}.exe"));
-        if let Err(e) = stream_and_verify_pe(reader, &setup_path, expected_len) {
+        if let Err(e) = stream_and_verify_pe_with_options(
+            reader,
+            &setup_path,
+            expected_len,
+            expected_sha256,
+            cancel,
+            on_progress,
+        ) {
             return UpdateEvent::DownloadError(e);
         }
 
@@ -718,7 +1056,14 @@ fn download_and_install_worker(
         Err(e) => return UpdateEvent::DownloadError(e.to_string()),
     };
     let new_path = exe_path.with_extension(format!("new.{tag}.exe"));
-    if let Err(e) = stream_and_verify_pe(reader, &new_path, expected_len) {
+    if let Err(e) = stream_and_verify_pe_with_options(
+        reader,
+        &new_path,
+        expected_len,
+        expected_sha256,
+        cancel,
+        on_progress,
+    ) {
         return UpdateEvent::DownloadError(e);
     }
 
@@ -1088,5 +1433,86 @@ mod tests {
             .expect_err("mismatched Content-Length must fail");
         assert!(err.contains("eksik"));
         assert!(!mismatch_path.exists());
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors_and_enforces_checksum_fail_closed() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        let sums = "\
+# Release checksums
+BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  AnvilBrowser-Setup-v1.0.0.exe
+248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1 *./AnvilBrowser-windows-x86_64.exe
+";
+        assert_eq!(
+            parse_sha256sums(sums, "AnvilBrowser-Setup-v1.0.0.exe").as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(
+            parse_sha256sums(sums, "AnvilBrowser-windows-x86_64.exe").as_deref(),
+            Some("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+        );
+        assert_eq!(parse_sha256sums(sums, "AnvilBrowser-Setup-v1.0.0.exe.sig"), None);
+
+        let valid_len = (MIN_VALID_PE_BYTES as usize) + 1024;
+        let valid = synthetic_pe(valid_len);
+        let expected = sha256_hex(&valid);
+        let cancel = AtomicBool::new(false);
+        let mut progress_hits = 0usize;
+        let ok_path = temp_test_path("sha_ok");
+        stream_and_verify_pe_with_options(
+            valid.as_slice(),
+            &ok_path,
+            Some(valid_len as u64),
+            Some(&expected),
+            &cancel,
+            |_, _| progress_hits += 1,
+        )
+        .expect("matching SHA-256 must pass");
+        assert!(ok_path.exists());
+        assert!(progress_hits >= 1);
+        let _ = std::fs::remove_file(&ok_path);
+
+        let bad_sha_path = temp_test_path("sha_bad");
+        let err = stream_and_verify_pe_with_options(
+            valid.as_slice(),
+            &bad_sha_path,
+            Some(valid_len as u64),
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            &cancel,
+            |_, _| {},
+        )
+        .expect_err("mismatched SHA-256 must fail closed");
+        assert!(err.contains("SHA-256"));
+        assert!(!bad_sha_path.exists());
+
+        let pre_cancelled = AtomicBool::new(true);
+        let cancel_path = temp_test_path("sha_cancel");
+        let cancel_err = stream_and_verify_pe_with_options(
+            valid.as_slice(),
+            &cancel_path,
+            None,
+            None,
+            &pre_cancelled,
+            |_, _| {},
+        )
+        .expect_err("cancelled download must abort");
+        assert!(cancel_err.contains("iptal"));
+        assert!(!cancel_path.exists());
+
+        assert!(should_run_silent_check(0, 100));
+        assert!(!should_run_silent_check(1_000, 1_000 + 12 * 3600 - 1));
+        assert!(should_run_silent_check(1_000, 1_000 + 12 * 3600));
     }
 }
