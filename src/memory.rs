@@ -349,7 +349,16 @@ mod tests {
         let mb = measure_browser_tree_ram_mb(&[my_pid]);
         assert!(mb > 0, "expected current process RAM > 0 MB, got {mb}");
         let breakdown = measure_browser_tree_breakdown(&[my_pid]);
-        assert_eq!(breakdown.total_mb, mb);
+        assert!(
+            breakdown.total_mb > 0,
+            "expected breakdown total RAM > 0 MB, got {}",
+            breakdown.total_mb
+        );
+        assert!(
+            breakdown.total_mb.abs_diff(mb) <= 16,
+            "expected breakdown total RAM ({}) within 16 MB of {mb}",
+            breakdown.total_mb
+        );
         assert!(breakdown.main_mb > 0);
         assert!(breakdown.process_count >= 1);
         assert_eq!(

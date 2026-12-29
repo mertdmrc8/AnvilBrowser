@@ -1,0 +1,397 @@
+use std::collections::BTreeSet;
+
+use crate::adblock_engine::AdblockService;
+use crate::session::{NavHistory, SplitPane, SplitState, TabId};
+use crate::ui::layout::{scale_px, Rect};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserAction {
+    NewTab,
+    NewNormalWindow,
+    CloseTab,
+    ReopenClosedTab,
+    NextTab,
+    PrevTab,
+    /// 0-based tab index (`Ctrl+1` -> `0`, ..., `Ctrl+9` -> `8`).
+    JumpToTab(usize),
+    FocusUrlBar,
+    OpenCommandPalette,
+    OpenHistory,
+    OpenDownloads,
+    OpenSettingsPage,
+    PrintPage,
+    SavePage,
+    ViewSource,
+    ToggleSidebar,
+    ToggleSplitView,
+    OpenFindBar,
+    FindNext,
+    FindPrev,
+    Reload,
+    HardReload,
+    ToggleMuteTab,
+    ToggleGameFlowMode,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ToggleBookmark,
+    OpenPrivateWindow,
+    ToggleFullscreen,
+    OpenDevTools,
+    GoBack,
+    GoForward,
+    GoHome,
+    Escape,
+}
+
+pub(super) const VK_TAB: u16 = 0x09;
+pub(super) const VK_ESCAPE: u16 = 0x1B;
+pub(super) const VK_PRIOR: u16 = 0x21;
+pub(super) const VK_NEXT: u16 = 0x22;
+pub(super) const VK_HOME: u16 = 0x24;
+pub(super) const VK_LEFT: u16 = 0x25;
+pub(super) const VK_RIGHT: u16 = 0x27;
+pub(super) const VK_0: u16 = 0x30;
+pub(super) const VK_1: u16 = 0x31;
+pub(super) const VK_9: u16 = 0x39;
+pub(super) const VK_B: u16 = 0x42;
+pub(super) const VK_D: u16 = 0x44;
+pub(super) const VK_F: u16 = 0x46;
+pub(super) const VK_G: u16 = 0x47;
+pub(super) const VK_H: u16 = 0x48;
+pub(super) const VK_J: u16 = 0x4A;
+pub(super) const VK_K: u16 = 0x4B;
+pub(super) const VK_L: u16 = 0x4C;
+pub(super) const VK_M: u16 = 0x4D;
+pub(super) const VK_N: u16 = 0x4E;
+pub(super) const VK_P: u16 = 0x50;
+pub(super) const VK_R: u16 = 0x52;
+pub(super) const VK_S: u16 = 0x53;
+pub(super) const VK_T: u16 = 0x54;
+pub(super) const VK_U: u16 = 0x55;
+pub(super) const VK_W: u16 = 0x57;
+pub(super) const VK_NUMPAD0: u16 = 0x60;
+pub(super) const VK_ADD: u16 = 0x6B;
+pub(super) const VK_SUBTRACT: u16 = 0x6D;
+pub(super) const VK_F3: u16 = 0x72;
+pub(super) const VK_F5: u16 = 0x74;
+pub(super) const VK_F6: u16 = 0x75;
+pub(super) const VK_F11: u16 = 0x7A;
+pub(super) const VK_F12: u16 = 0x7B;
+pub(super) const VK_OEM_PLUS: u16 = 0xBB;
+pub(super) const VK_OEM_COMMA: u16 = 0xBC;
+pub(super) const VK_OEM_MINUS: u16 = 0xBD;
+
+/// Computes the initial window rectangle, clamping any persisted bounds safely into `mon_work`
+/// so unplugged secondary monitors never leave the window off-screen.
+pub(crate) fn compute_restored_window_rect(
+    saved: Option<(i32, i32, i32, i32)>,
+    mon_work: Rect,
+    default_w: i32,
+    default_h: i32,
+    min_w: i32,
+    min_h: i32,
+) -> Rect {
+    let mw = mon_work.w.max(min_w);
+    let mh = mon_work.h.max(min_h);
+    let eff_min_w = min_w.min(mw);
+    let eff_min_h = min_h.min(mh);
+    if let Some((sx, sy, sw, sh)) = saved {
+        if sw > 0 && sh > 0 {
+            let final_w = sw.clamp(eff_min_w, mw);
+            let final_h = sh.clamp(eff_min_h, mh);
+            let max_x = (mon_work.right() - final_w).max(mon_work.x);
+            let max_y = (mon_work.bottom() - final_h).max(mon_work.y);
+            let final_x = sx.clamp(mon_work.x, max_x);
+            let final_y = sy.clamp(mon_work.y, max_y);
+            return Rect::new(final_x, final_y, final_w, final_h);
+        }
+    }
+    let final_w = default_w.clamp(eff_min_w, mw);
+    let final_h = default_h.clamp(eff_min_h, mh);
+    let final_x = mon_work.x + (mw - final_w) / 2;
+    let final_y = mon_work.y + (mh - final_h) / 2;
+    Rect::new(final_x, final_y, final_w, final_h)
+}
+
+/// Returns which split pane contains `tab_id`, if any.
+pub(crate) fn split_pane_for_tab(split: Option<SplitState>, tab_id: TabId) -> Option<SplitPane> {
+    let s = split?;
+    if s.left == tab_id {
+        Some(SplitPane::Left)
+    } else if s.right == tab_id {
+        Some(SplitPane::Right)
+    } else {
+        None
+    }
+}
+
+/// Maps a Win32 virtual-key code and modifier state to a browser shortcut action.
+///
+/// Leaves standard text-editing combos (`Ctrl+A/C/V/X/Z`) and unmodified typing keys as `None`
+/// so native inputs handle them directly.
+pub fn shortcut_to_action(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<BrowserAction> {
+    if ctrl && !shift && !alt {
+        return match vk {
+            VK_T => Some(BrowserAction::NewTab),
+            VK_N => Some(BrowserAction::NewNormalWindow),
+            VK_W => Some(BrowserAction::CloseTab),
+            VK_TAB | VK_NEXT => Some(BrowserAction::NextTab),
+            VK_PRIOR => Some(BrowserAction::PrevTab),
+            VK_1..=VK_9 => Some(BrowserAction::JumpToTab((vk - VK_1) as usize)),
+            VK_L => Some(BrowserAction::FocusUrlBar),
+            VK_K => Some(BrowserAction::OpenCommandPalette),
+            VK_H => Some(BrowserAction::OpenHistory),
+            VK_J => Some(BrowserAction::OpenDownloads),
+            VK_OEM_COMMA => Some(BrowserAction::OpenSettingsPage),
+            VK_P => Some(BrowserAction::PrintPage),
+            VK_S => Some(BrowserAction::SavePage),
+            VK_U => Some(BrowserAction::ViewSource),
+            VK_M => Some(BrowserAction::ToggleMuteTab),
+            VK_B => Some(BrowserAction::ToggleSidebar),
+            VK_F => Some(BrowserAction::OpenFindBar),
+            VK_G => Some(BrowserAction::FindNext),
+            VK_R | VK_F5 => Some(if vk == VK_F5 {
+                BrowserAction::HardReload
+            } else {
+                BrowserAction::Reload
+            }),
+            VK_OEM_PLUS | VK_ADD => Some(BrowserAction::ZoomIn),
+            VK_OEM_MINUS | VK_SUBTRACT => Some(BrowserAction::ZoomOut),
+            VK_0 | VK_NUMPAD0 => Some(BrowserAction::ZoomReset),
+            VK_D => Some(BrowserAction::ToggleBookmark),
+            _ => None,
+        };
+    }
+
+    if ctrl && shift && !alt {
+        return match vk {
+            VK_T => Some(BrowserAction::ReopenClosedTab),
+            VK_TAB => Some(BrowserAction::PrevTab),
+            VK_S => Some(BrowserAction::ToggleSplitView),
+            VK_N => Some(BrowserAction::OpenPrivateWindow),
+            VK_R => Some(BrowserAction::HardReload),
+            VK_G => Some(BrowserAction::FindPrev),
+            // Allow Ctrl+Shift+= on US/Turkish layouts where '+' sits on the shifted '=' key.
+            VK_OEM_PLUS => Some(BrowserAction::ZoomIn),
+            _ => None,
+        };
+    }
+
+    if ctrl && alt && !shift {
+        return match vk {
+            VK_G => Some(BrowserAction::ToggleGameFlowMode),
+            _ => None,
+        };
+    }
+
+    if alt && !ctrl && !shift {
+        return match vk {
+            VK_LEFT => Some(BrowserAction::GoBack),
+            VK_RIGHT => Some(BrowserAction::GoForward),
+            VK_HOME => Some(BrowserAction::GoHome),
+            VK_D => Some(BrowserAction::FocusUrlBar),
+            _ => None,
+        };
+    }
+
+    if shift && !ctrl && !alt {
+        return match vk {
+            VK_F3 => Some(BrowserAction::FindPrev),
+            _ => None,
+        };
+    }
+
+    if !ctrl && !shift && !alt {
+        return match vk {
+            VK_F3 => Some(BrowserAction::FindNext),
+            VK_F5 => Some(BrowserAction::Reload),
+            VK_F6 => Some(BrowserAction::FocusUrlBar),
+            VK_F11 => Some(BrowserAction::ToggleFullscreen),
+            VK_F12 => Some(BrowserAction::OpenDevTools),
+            VK_ESCAPE => Some(BrowserAction::Escape),
+            _ => None,
+        };
+    }
+
+    None
+}
+
+/// Computes the native child `EDIT` rectangle inset cleanly inside `url_box` so text
+/// never overlaps the left lock/globe icon or the right `"Gizli"` private badge.
+///
+/// Mirrors `draw_url_box` geometry in `crate::ui::renderer`.
+pub fn compute_url_edit_rect(url_box: Rect, dpi_scale: f32, is_private: bool) -> Rect {
+    if url_box.is_empty() {
+        return Rect::ZERO;
+    }
+    let dpi = if dpi_scale.is_finite() {
+        dpi_scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let pad_x = scale_px(9, dpi);
+    let icon_sz = scale_px(13, dpi).max(1);
+    let text_x = url_box.x + pad_x + icon_sz + scale_px(7, dpi);
+    let mut right_limit = url_box.right() - pad_x;
+    if is_private && url_box.w >= scale_px(170, dpi) {
+        let badge_w = scale_px(42, dpi);
+        right_limit = right_limit - badge_w - scale_px(6, dpi);
+    }
+    let text_w = right_limit - text_x;
+    let v_inset = scale_px(3, dpi);
+    let edit_h = url_box.h - 2 * v_inset;
+    if text_w <= 0 || edit_h <= 0 {
+        return Rect::ZERO;
+    }
+    Rect::new(text_x, url_box.y + v_inset, text_w, edit_h)
+}
+
+/// Returns `true` when `AcceleratorKeyPressed` inside WebView2 should intercept `action`.
+///
+/// `Escape` is intentionally left unhandled inside WebView2 so HTML5 fullscreen exit,
+/// Unity Pointer Lock, and web dialogs receive it natively.
+pub(crate) fn should_intercept_webview_accelerator(action: BrowserAction) -> bool {
+    !matches!(action, BrowserAction::Escape)
+}
+
+/// Returns `true` when the main Win32 message loop should consume `Escape` instead of
+/// forwarding it to WebView2 (only when URL edit, user `F11` fullscreen, or a popup is active).
+pub(crate) fn should_consume_escape(
+    url_edit_active: bool,
+    user_fullscreen: bool,
+    popup_active: bool,
+) -> bool {
+    url_edit_active || user_fullscreen || popup_active
+}
+
+fn nav_urls_equivalent(a: &str, b: &str) -> bool {
+    let at = a.trim();
+    let bt = b.trim();
+    if at == bt {
+        return true;
+    }
+    match (url::Url::parse(at), url::Url::parse(bt)) {
+        (Ok(ua), Ok(ub)) => ua == ub,
+        _ => false,
+    }
+}
+
+/// Updates `history` for a `UrlChanged` notification, stepping Back/Forward instead of
+/// pushing a duplicate when a native WebView2 `GoBack`/`GoForward` navigation was pending.
+pub(crate) fn apply_pending_nav_direction(
+    history: &mut NavHistory,
+    new_url: &str,
+    pending_dir: Option<i8>,
+) {
+    match pending_dir {
+        Some(-1) if history.can_go_back() => {
+            if let Some(prev) = history.entries.get(history.index - 1) {
+                if nav_urls_equivalent(prev, new_url) {
+                    let _ = history.go_back();
+                    return;
+                }
+            }
+            history.push_url(new_url);
+        }
+        Some(1) if history.can_go_forward() => {
+            if let Some(next) = history.entries.get(history.index + 1) {
+                if nav_urls_equivalent(next, new_url) {
+                    let _ = history.go_forward();
+                    return;
+                }
+            }
+            history.push_url(new_url);
+        }
+        _ => history.push_url(new_url),
+    }
+}
+
+pub(crate) fn step_history_if_about_blank_home(
+    history: &mut NavHistory,
+    url: &str,
+    pending_dir: Option<i8>,
+) -> bool {
+    if !url.trim().eq_ignore_ascii_case("about:blank") {
+        return false;
+    }
+    let Some(dir) = pending_dir else {
+        return false;
+    };
+    if target_history_is_home(history, dir) {
+        if dir < 0 {
+            let _ = history.go_back();
+        } else {
+            let _ = history.go_forward();
+        }
+        return true;
+    }
+    false
+}
+
+pub(crate) fn target_history_is_home(history: &NavHistory, dir: i8) -> bool {
+    if dir < 0 {
+        history.can_go_back()
+            && history
+                .entries
+                .get(history.index - 1)
+                .is_some_and(|u| u == crate::config::HOME_PAGE_URL)
+    } else if dir > 0 {
+        history.can_go_forward()
+            && history
+                .entries
+                .get(history.index + 1)
+                .is_some_and(|u| u == crate::config::HOME_PAGE_URL)
+    } else {
+        false
+    }
+}
+
+pub(crate) fn favicon_source_matches_tab(source_url: &str, tab_url: &str) -> bool {
+    match (
+        crate::url_input::extract_domain(source_url),
+        crate::url_input::extract_domain(tab_url),
+    ) {
+        (Some(src_dom), Some(tab_dom)) => src_dom == tab_dom,
+        _ => false,
+    }
+}
+
+/// Toggles adblock pause for `page_url`/`clicked_domain` using the same subdomain/`www.`
+/// matching semantics as [`AdblockService::is_page_paused`].
+///
+/// When `page_url` is currently paused, every matching entry is removed so toggling on
+/// `www.example.com` cleanly unpauses `example.com`. When enabling pause, strips a single
+/// leading `www.` prefix if the remainder still contains a dot.
+pub(crate) fn toggle_adblock_paused_domain(
+    paused: &mut BTreeSet<String>,
+    page_url: &str,
+    clicked_domain: &str,
+) {
+    let normalized_clicked = clicked_domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let effective_url = if !page_url.trim().is_empty() {
+        page_url.to_string()
+    } else if !normalized_clicked.is_empty() {
+        format!("https://{normalized_clicked}/")
+    } else {
+        return;
+    };
+
+    if AdblockService::is_page_paused(&effective_url, paused) {
+        paused.retain(|entry| {
+            let mut single = BTreeSet::new();
+            single.insert(entry.clone());
+            !AdblockService::is_page_paused(&effective_url, &single)
+        });
+    } else if !normalized_clicked.is_empty() {
+        let canonical = normalized_clicked
+            .strip_prefix("www.")
+            .filter(|rest| rest.contains('.'))
+            .unwrap_or(&normalized_clicked)
+            .to_string();
+        paused.insert(canonical);
+    }
+}

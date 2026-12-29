@@ -1,6 +1,6 @@
 [package]
 name = "anvil-browser"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 
 [dependencies]
@@ -40,4 +40,6 @@ windows = { version = "0.62", features = [
 
 [profile.release]
 opt-level = 3
+lto = "thin"
+codegen-units = 1
 strip = true

@@ -1,0 +1,88 @@
+mod helpers;
+#[cfg(windows)]
+mod handlers;
+#[cfg(windows)]
+mod host;
+#[cfg(windows)]
+mod popups;
+
+pub use self::helpers::*;
+#[cfg(windows)]
+pub use self::host::{check_webview2_runtime_version, WebViewManager};
+
+use std::path::PathBuf;
+
+
+use crate::session::TabId;
+
+#[derive(Debug, Clone)]
+pub enum WebViewEvent {
+    EnvironmentReady {
+        browser_pid: Option<u32>,
+    },
+    EnvironmentFailed(String),
+    TabReady(TabId),
+    TabFailed(TabId, String),
+    TabFocused(TabId),
+    TitleChanged(TabId, String),
+    UrlChanged(TabId, String),
+    LoadingChanged(TabId, bool),
+    NavigationCompleted {
+        tab_id: TabId,
+        ok: bool,
+        error_status: i32,
+    },
+    SecurityStateChanged {
+        tab_id: TabId,
+        tls_valid: bool,
+    },
+    ProcessCrashed {
+        tab_id: TabId,
+        kind: String,
+    },
+    StatusTextChanged(TabId, String),
+    PermissionSeen {
+        tab_id: TabId,
+        origin: String,
+        permission: String,
+    },
+    AudioStateChanged(TabId, bool),
+    FullscreenChanged(TabId, bool),
+    AcceleratorKey {
+        vk: u16,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    },
+    AdBlocked(TabId),
+    OpenNewTab(String),
+    DownloadState {
+        download_id: u64,
+        tab_id: TabId,
+        url: String,
+        filename: String,
+        dest_path: String,
+        state: String,
+    },
+    DownloadProgress {
+        download_id: u64,
+        bytes_received: i64,
+        total_bytes: Option<i64>,
+    },
+    PreviewCaptured(TabId, PathBuf),
+    FaviconCaptured {
+        tab_id: TabId,
+        source_url: String,
+        png_bytes: Vec<u8>,
+    },
+    WebMessage(TabId, String),
+    ScrollCaptured(TabId, f64),
+    TabSlept {
+        tab_id: TabId,
+        preview_path: Option<PathBuf>,
+        scroll_y: Option<f64>,
+    },
+}
+
+#[cfg(test)]
+mod tests;

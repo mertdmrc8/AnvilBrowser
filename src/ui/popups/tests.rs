@@ -1,0 +1,581 @@
+use std::collections::HashSet;
+
+use super::layout::build_popover_regions_with_scroll;
+use super::*;
+use crate::theme::{all_themes, theme_by_id, Color};
+
+fn sample_popover_data() -> PopoverData {
+    PopoverData {
+        is_private: false,
+        current_url: "https://example.com/article".to_string(),
+        current_domain: "example.com".to_string(),
+        current_tab_blocked: 12,
+        total_blocked: 84,
+        adblock_enabled: true,
+        adblock_paused_on_site: false,
+        adblock_refresh_status: None,
+        adblock_refreshing: false,
+        update_status_text: "Güncel sürümü kullanıyorsunuz".to_string(),
+        update_available_version: None,
+        update_busy: false,
+        is_bookmarked: false,
+        ram_mb: 152,
+        active_tab_count: 1,
+        live_bg_tab_count: 2,
+        sleeping_tab_count: 5,
+        settings: Settings::default(),
+        target_tab_id: Some(7),
+        target_tab_pinned: false,
+        target_muted: false,
+        target_tab_can_sleep: true,
+        target_tab_is_visible: false,
+        target_tab_can_split: true,
+        target_has_right_tabs: true,
+        target_has_other_tabs: true,
+        can_reopen_closed: true,
+        target_is_focused: true,
+        command_palette_items: vec![
+            CommandEntry {
+                icon: IconId::Plus,
+                title: "Yeni Sekme".to_string(),
+                subtitle: "Yeni sekme aç".to_string(),
+                badge: Some("Ctrl+T".to_string()),
+                action: PopupAction::Navigate(crate::config::HOME_PAGE_URL.to_string()),
+            },
+            CommandEntry {
+                icon: IconId::Settings,
+                title: "Ayarlar".to_string(),
+                subtitle: "anvil://settings".to_string(),
+                badge: Some("Ctrl+,".to_string()),
+                action: PopupAction::Navigate(crate::config::SETTINGS_PAGE_URL.to_string()),
+            },
+        ],
+        command_palette_query: String::new(),
+        active_workspace_id: 1,
+        workspaces: vec![
+            (1, "Genel".to_string(), "GN".to_string()),
+            (2, "Video / Flow".to_string(), "VF".to_string()),
+            (3, "Oyun".to_string(), "OY".to_string()),
+        ],
+        bookmarks: vec![Bookmark {
+            id: 1,
+            url: "https://rust-lang.org/".to_string(),
+            title: "Rust".to_string(),
+            group_name: "Genel".to_string(),
+            created_ms: 1000,
+        }],
+        history: vec![HistoryEntry {
+            id: 1,
+            url: "https://example.com/".to_string(),
+            title: "Example".to_string(),
+            visit_count: 3,
+            last_visited_ms: 2000,
+        }],
+        downloads: vec![DownloadEntry {
+            id: 1,
+            url: "https://example.com/file.zip".to_string(),
+            filename: "file.zip".to_string(),
+            dest_path: "C:\\Downloads\\file.zip".to_string(),
+            status: "completed".to_string(),
+            created_ms: 3000,
+        }],
+        autocomplete_items: vec![
+            AutocompleteEntry {
+                kind_label: "Sekme".to_string(),
+                title: "Example Tab".to_string(),
+                url: "https://example.com/".to_string(),
+                tab_id: Some(2),
+            },
+            AutocompleteEntry {
+                kind_label: "Yer İmi".to_string(),
+                title: "Rust".to_string(),
+                url: "https://rust-lang.org/".to_string(),
+                tab_id: None,
+            },
+        ],
+        matching_passwords: vec![PasswordSummary {
+            id: 101,
+            site_name: "Example".to_string(),
+            host: "example.com".to_string(),
+            username: "ali@example.com".to_string(),
+        }],
+        saved_passwords: vec![PasswordSummary {
+            id: 101,
+            site_name: "Example".to_string(),
+            host: "example.com".to_string(),
+            username: "ali@example.com".to_string(),
+        }],
+        saved_password_count: 1,
+        confirm_clear_passwords: false,
+        password_import_status: None,
+        privacy_status: None,
+    }
+}
+
+fn collect_actions_for(kind: &PopupKind, data: &PopoverData, dpi: f32) -> Vec<PopupAction> {
+    let (w, h) = popover_preferred_size(kind, data, dpi);
+    let (_, max_scroll, _) = build_popover_regions_with_scroll(kind, data, w, h, dpi, 0);
+    let mut found = Vec::new();
+    let mut offsets = vec![0];
+    if max_scroll > 0 {
+        offsets.push(max_scroll / 2);
+        offsets.push(max_scroll);
+    }
+    for scroll in offsets {
+        for y in (0..h).step_by(4) {
+            for x in (0..w).step_by(6) {
+                if let Some(action) = hit_test_popover_scrolled(kind, data, w, h, dpi, scroll, x, y) {
+                    if !found.contains(&action) {
+                        found.push(action);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn hover_preview_rect_places_right_and_clamps_including_negative_monitor_x() {
+    let primary = Rect::new(0, 0, 1920, 1080);
+    let tab = Rect::new(8, 120, 200, 34);
+    let placed = compute_hover_preview_rect(tab, primary, 1.0);
+    assert_eq!(placed.x, tab.right() + 8);
+    assert_eq!(placed.y, tab.y);
+    assert_eq!(placed.w, 248);
+    assert_eq!(placed.h, 174);
+
+    let hidpi = compute_hover_preview_rect(Rect::new(12, 180, 300, 51), primary, 1.5);
+    assert_eq!(hidpi.w, 372);
+    assert_eq!(hidpi.h, 261);
+    assert_eq!(hidpi.x, 312 + 12);
+
+    let low_tab = Rect::new(8, 1000, 200, 34);
+    let low_rect = compute_hover_preview_rect(low_tab, primary, 1.0);
+    assert!(low_rect.bottom() <= primary.bottom());
+    assert!(low_rect.y >= primary.y);
+
+    let right_tab = Rect::new(1720, 200, 190, 34);
+    let right_rect = compute_hover_preview_rect(right_tab, primary, 1.0);
+    assert!(right_rect.right() <= primary.right());
+    assert!(right_rect.x >= primary.x);
+
+    let left_mon = Rect::new(-1920, 0, 1920, 1080);
+    let left_tab = Rect::new(-1912, 150, 200, 34);
+    let left_placed = compute_hover_preview_rect(left_tab, left_mon, 1.0);
+    assert_eq!(left_placed.x, left_tab.right() + 8);
+    assert!(left_placed.x >= left_mon.x && left_placed.right() <= left_mon.right());
+
+    let left_edge_tab = Rect::new(-220, 990, 210, 34);
+    let left_edge_placed = compute_hover_preview_rect(left_edge_tab, left_mon, 1.0);
+    assert!(left_edge_placed.right() <= left_mon.right());
+    assert!(left_edge_placed.x >= left_mon.x);
+    assert!(left_edge_placed.bottom() <= left_mon.bottom());
+}
+
+#[test]
+fn anchored_popup_rect_flips_and_clamps_within_monitor_bounds() {
+    let mon = Rect::new(0, 0, 1280, 720);
+
+    let top_anchor = Rect::new(500, 4, 58, 28);
+    let below = compute_anchored_popup_rect(top_anchor, 272, 220, mon);
+    assert!(below.y >= top_anchor.bottom());
+    assert!(below.right() <= mon.right());
+    assert!(below.bottom() <= mon.bottom());
+
+    let bottom_anchor = Rect::new(8, 680, 200, 32);
+    let above = compute_anchored_popup_rect(bottom_anchor, 352, 420, mon);
+    assert!(above.y >= mon.y);
+    assert!(above.bottom() <= bottom_anchor.y);
+    assert!(above.x >= mon.x && above.right() <= mon.right());
+
+    let right_anchor = Rect::new(1210, 4, 34, 28);
+    let right_aligned = compute_anchored_popup_rect(right_anchor, 256, 260, mon);
+    assert!(right_aligned.right() <= mon.right());
+    assert!(right_aligned.x >= mon.x);
+
+    let neg_mon = Rect::new(-1280, 0, 1280, 720);
+    let neg_anchor = Rect::new(-80, 680, 60, 32);
+    let neg_rect = compute_anchored_popup_rect(neg_anchor, 300, 250, neg_mon);
+    assert!(neg_rect.x >= neg_mon.x && neg_rect.right() <= neg_mon.right());
+    assert!(neg_rect.y >= neg_mon.y && neg_rect.bottom() <= neg_mon.bottom());
+}
+
+#[test]
+fn render_hover_preview_card_handles_active_jpeg_and_sleeping_placeholder_across_themes() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "anvil_popup_preview_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let jpg_path = tmp_dir.join("tab-1.jpg");
+
+    let mut img = image::RgbImage::new(240, 140);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        *px = image::Rgb([
+            ((x * 255) / 240) as u8,
+            ((y * 255) / 140) as u8,
+            160,
+        ]);
+    }
+    img.save_with_format(&jpg_path, image::ImageFormat::Jpeg)
+        .expect("save synthetic JPEG preview");
+
+    let active_data = HoverPreviewData {
+        tab_id: 1,
+        title: "Rust Dili — Sistem Programlama".to_string(),
+        domain: "rust-lang.org".to_string(),
+        status_label: "Aktif".to_string(),
+        is_sleeping: false,
+        preview_path: Some(jpg_path.clone()),
+    };
+    let sleeping_data = HoverPreviewData {
+        tab_id: 2,
+        title: "Uyuyan Sekme — İstanbul Arşivi".to_string(),
+        domain: "example.com".to_string(),
+        status_label: "Uykuda · 0 MB".to_string(),
+        is_sleeping: true,
+        preview_path: None,
+    };
+
+    for tid in [ThemeId::OledCarbon, ThemeId::FrostedGlass, ThemeId::NordicTeal] {
+        let theme = theme_by_id(tid);
+        let active_buf = render_hover_preview_card(&active_data, theme, 1.0, 248, 174);
+        assert_eq!(active_buf.len(), 248 * 174 * 4);
+        let sleep_buf = render_hover_preview_card(&sleeping_data, theme, 1.0, 248, 174);
+        assert_eq!(sleep_buf.len(), 248 * 174 * 4);
+        assert_ne!(active_buf, sleep_buf);
+
+        for buf in [&active_buf, &sleep_buf] {
+            let mut distinct = HashSet::new();
+            for px in buf.as_chunks::<4>().0 {
+                assert_eq!(px[3], 255, "hover card pixels must be opaque over base bg");
+                distinct.insert((px[0], px[1], px[2]));
+            }
+            assert!(
+                distinct.len() >= 10,
+                "theme {:?} rendered too few colors ({})",
+                tid,
+                distinct.len()
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn popover_hit_testing_covers_all_six_settings_categories_passwords_and_menus() {
+    let data = sample_popover_data();
+
+    // General category
+    let gen_actions = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::General), &data, 1.0);
+    for cat in SettingsCategory::ALL {
+        assert!(gen_actions.contains(&PopupAction::SetSettingsCategory(cat)));
+    }
+    assert!(gen_actions.contains(&PopupAction::SetStartupBehavior(StartupBehavior::OpenHomepage)));
+    assert!(gen_actions.contains(&PopupAction::SetHomepage("https://www.google.com/".to_string())));
+    assert!(gen_actions.contains(&PopupAction::SetHomepageToCurrent));
+    assert!(gen_actions.contains(&PopupAction::SetNewTabBehavior(NewTabBehavior::Blank)));
+    assert!(gen_actions.contains(&PopupAction::SetSearchEngine(SearchEngine::Brave)));
+    assert!(gen_actions.contains(&PopupAction::SetDefaultZoomPercent(125)));
+
+    // Appearance category (all 10 themes + toggles + tab bar position)
+    let app_actions = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Appearance), &data, 1.0);
+    for theme in all_themes() {
+        assert!(
+            app_actions.contains(&PopupAction::SelectTheme(theme.id)),
+            "missing SelectTheme tile for {:?}",
+            theme.id
+        );
+    }
+    assert!(app_actions.contains(&PopupAction::SetTabBarPosition(TabBarPosition::Top)));
+    assert!(app_actions.contains(&PopupAction::SetSidebarExpanded(true)));
+    assert!(app_actions.contains(&PopupAction::ToggleShowHomeButton));
+    assert!(app_actions.contains(&PopupAction::ToggleShowRamPill));
+    assert!(app_actions.contains(&PopupAction::ToggleShowWorkspaces));
+    assert!(app_actions.contains(&PopupAction::ToggleHoverPreview));
+
+    // Passwords category
+    let pw_actions = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Passwords), &data, 1.0);
+    assert!(pw_actions.contains(&PopupAction::ImportPasswordsCsv));
+    assert!(pw_actions.contains(&PopupAction::TogglePasswordAutosave));
+    assert!(pw_actions.contains(&PopupAction::ToggleGeneralAutofill));
+    assert!(pw_actions.contains(&PopupAction::DeleteSavedPassword(101)));
+    assert!(pw_actions.contains(&PopupAction::ClearAllPasswords));
+
+    // Armed two-step confirmation swaps label to confirmation prompt.
+    let (unarmed_regions, _, _) = build_popover_regions_with_scroll(
+        &PopupKind::SettingsDrawer(SettingsCategory::Passwords),
+        &data,
+        640,
+        560,
+        1.0,
+        0,
+    );
+    assert!(unarmed_regions.iter().any(|r| matches!(
+        &r.kind,
+        RegionKind::PillButton { label, primary: false, .. } if label == "Tüm Şifreleri Sil"
+    )));
+    let mut armed_data = data.clone();
+    armed_data.confirm_clear_passwords = true;
+    let (armed_regions, _, _) = build_popover_regions_with_scroll(
+        &PopupKind::SettingsDrawer(SettingsCategory::Passwords),
+        &armed_data,
+        640,
+        560,
+        1.0,
+        0,
+    );
+    assert!(armed_regions.iter().any(|r| matches!(
+        &r.kind,
+        RegionKind::PillButton { label, primary: true, active: true, .. } if label == "Emin misiniz? Tekrar Tıkla"
+    )));
+
+    // Performance category
+    let perf_actions = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Performance), &data, 1.0);
+    assert!(perf_actions.contains(&PopupAction::SetAutoSleepMinutes(2)));
+    assert!(perf_actions.contains(&PopupAction::SetAutoSleepMinutes(0)));
+    assert!(perf_actions.contains(&PopupAction::SetWorkspaceGraceSeconds(5)));
+    assert!(perf_actions.contains(&PopupAction::SleepBackgroundTabsNow));
+    assert!(perf_actions.contains(&PopupAction::AddNeverSleepDomain("example.com".to_string())));
+
+    // Privacy category
+    let priv_cat_actions = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Privacy), &data, 1.0);
+    assert!(priv_cat_actions.contains(&PopupAction::ToggleAdblockGlobal));
+    assert!(priv_cat_actions.contains(&PopupAction::RefreshAdblockLists));
+    assert!(priv_cat_actions.contains(&PopupAction::ToggleClearHistoryOnExit));
+    assert!(priv_cat_actions.contains(&PopupAction::ClearHistoryNow));
+    assert!(priv_cat_actions.contains(&PopupAction::ClearPreviewCacheNow));
+
+    // Updates category
+    let upd_actions = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Updates), &data, 1.0);
+    assert!(upd_actions.contains(&PopupAction::PickDownloadDir));
+    assert!(upd_actions.contains(&PopupAction::ToggleAutoCheckUpdates));
+    assert!(upd_actions.contains(&PopupAction::CheckForUpdates));
+
+    // Passwords popover (with match & empty)
+    let pop_pw = collect_actions_for(&PopupKind::PasswordsPopover, &data, 1.0);
+    assert!(pop_pw.contains(&PopupAction::AutofillPassword(101)));
+    assert!(pop_pw.contains(&PopupAction::CopyPassword(101)));
+    let mut empty_pw_data = data.clone();
+    empty_pw_data.matching_passwords.clear();
+    let pop_pw_empty = collect_actions_for(&PopupKind::PasswordsPopover, &empty_pw_data, 1.0);
+    assert!(pop_pw_empty.contains(&PopupAction::ImportPasswordsCsv));
+
+    let shield_actions = collect_actions_for(&PopupKind::ShieldMenu, &data, 1.0);
+    assert!(shield_actions.contains(&PopupAction::ToggleAdblockSite("example.com".to_string())));
+    assert!(shield_actions.contains(&PopupAction::ToggleAdblockGlobal));
+
+    let ram_actions = collect_actions_for(&PopupKind::RamMenu, &data, 1.0);
+    assert!(ram_actions.contains(&PopupAction::SleepAllInactive));
+
+    let ctx_actions = collect_actions_for(&PopupKind::TabContextMenu(7), &data, 1.0);
+    assert!(ctx_actions.contains(&PopupAction::ToggleMuteTab(7)));
+    assert!(ctx_actions.contains(&PopupAction::ReloadTab(7)));
+    assert!(ctx_actions.contains(&PopupAction::CopyTabUrl(7)));
+    assert!(ctx_actions.contains(&PopupAction::BookmarkTab(7)));
+    assert!(ctx_actions.contains(&PopupAction::TogglePinTab(7)));
+    assert!(ctx_actions.contains(&PopupAction::SleepTabNow(7)));
+    assert!(ctx_actions.contains(&PopupAction::OpenTabInSplit(7)));
+    assert!(ctx_actions.contains(&PopupAction::MoveTabWorkspace(7, 2)));
+    assert!(ctx_actions.contains(&PopupAction::MoveTabWorkspace(7, 3)));
+    assert!(ctx_actions.contains(&PopupAction::DuplicateTab(7)));
+    assert!(ctx_actions.contains(&PopupAction::CloseTabsToRight(7)));
+    assert!(ctx_actions.contains(&PopupAction::CloseOtherTabs(7)));
+    assert!(ctx_actions.contains(&PopupAction::ReopenClosedTab));
+    assert!(ctx_actions.contains(&PopupAction::CloseTab(7)));
+
+    let mut unfocused_ctx = data.clone();
+    unfocused_ctx.target_is_focused = false;
+    let (unfoc_regs, _, _) = build_popover_regions_with_scroll(
+        &PopupKind::TabContextMenu(7),
+        &unfocused_ctx,
+        252,
+        520,
+        1.0,
+        0,
+    );
+    assert!(unfoc_regs.iter().any(|r| matches!(
+        &r.kind,
+        RegionKind::MenuRow { label, shortcut, .. } if label == "Kapat" && shortcut.is_empty()
+    )));
+
+    let palette_actions = collect_actions_for(&PopupKind::CommandPalette, &data, 1.0);
+    assert!(palette_actions.contains(&PopupAction::Navigate(crate::config::SETTINGS_PAGE_URL.to_string())));
+
+    let (pw, ph) = popover_preferred_size(&PopupKind::CommandPalette, &data, 1.0);
+    let pbuf = render_popover_bgra_scrolled_sel(
+        &PopupKind::CommandPalette,
+        &data,
+        theme_by_id(ThemeId::LiquidGlass),
+        1.0,
+        pw as u32,
+        ph as u32,
+        None,
+        Some(3),
+        0,
+    );
+    assert_eq!(pbuf.len(), (pw * ph * 4) as usize);
+    assert!(pbuf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+
+    let (fw, fh) = find_bar_size(1.0);
+    let fbuf = render_find_bar_bgra_ex(
+        theme_by_id(ThemeId::LiquidGlass),
+        1.0,
+        fw as u32,
+        fh as u32,
+        Some(3),
+        true,
+        "2/14",
+    );
+    assert_eq!(fbuf.len(), (fw * fh * 4) as usize);
+    assert!(fbuf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+
+    let mut priv_data = data.clone();
+    priv_data.is_private = true;
+    let priv_menu = collect_actions_for(&PopupKind::MainMenu, &priv_data, 1.0);
+    assert!(!priv_menu.contains(&PopupAction::ToggleBookmark));
+    assert!(priv_menu.contains(&PopupAction::OpenSettings));
+
+    let priv_perf = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Performance), &priv_data, 1.0);
+    assert!(
+        !priv_perf.iter().any(|a| matches!(a, PopupAction::AddNeverSleepDomain(_))),
+        "private mode SettingsDrawer must not emit AddNeverSleepDomain"
+    );
+    assert!(
+        !priv_perf.iter().any(|a| matches!(a, PopupAction::RemoveNeverSleepDomain(_))),
+        "private mode SettingsDrawer must not emit RemoveNeverSleepDomain"
+    );
+
+    let lib_actions =
+        collect_actions_for(&PopupKind::LibraryDrawer(LibraryTab::Bookmarks), &data, 1.0);
+    assert!(lib_actions.contains(&PopupAction::Navigate("https://rust-lang.org/".to_string())));
+    assert!(lib_actions.contains(&PopupAction::RemoveBookmark("https://rust-lang.org/".to_string())));
+    assert!(lib_actions.contains(&PopupAction::OpenLibrary(LibraryTab::History)));
+    assert!(lib_actions.contains(&PopupAction::OpenLibrary(LibraryTab::Downloads)));
+
+    let auto_actions = collect_actions_for(&PopupKind::Autocomplete, &data, 1.0);
+    assert!(auto_actions.contains(&PopupAction::SwitchToTab(2)));
+    assert!(auto_actions.contains(&PopupAction::Navigate("https://rust-lang.org/".to_string())));
+
+    let frosted = theme_by_id(ThemeId::LiquidGlass);
+    let (sw, sh) = popover_preferred_size(&PopupKind::SettingsDrawer(SettingsCategory::Appearance), &data, 1.0);
+    let buf = render_popover_bgra(
+        &PopupKind::SettingsDrawer(SettingsCategory::Appearance),
+        &data,
+        frosted,
+        1.0,
+        sw as u32,
+        sh as u32,
+        None,
+    );
+    assert_eq!(buf.len(), (sw * sh * 4) as usize);
+    assert!(buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+
+    // Top-tab hover preview drops below anchor, and tooltip renders cleanly.
+    let top_tab = Rect::new(120, 4, 180, 30);
+    let mon = Rect::new(0, 0, 1280, 720);
+    let below = compute_hover_preview_rect_at(top_tab, mon, 1.0, true);
+    assert!(below.y >= top_tab.bottom());
+    assert!(below.right() <= mon.right());
+    let (tw, th) = tooltip_preferred_size("Çalışma Alanı: Genel (3 sekme)", 1.0);
+    let tip_buf = render_tooltip_bgra("Çalışma Alanı: Genel (3 sekme)", frosted, 1.0, tw as u32, th as u32);
+    assert_eq!(tip_buf.len(), (tw * th * 4) as usize);
+    assert!(tip_buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+}
+
+#[test]
+fn settings_drawer_hit_tests_check_and_install_update_actions() {
+    let mut data = sample_popover_data();
+    let kind = PopupKind::SettingsDrawer(SettingsCategory::Updates);
+    let idle_actions = collect_actions_for(&kind, &data, 1.0);
+    assert!(idle_actions.contains(&PopupAction::CheckForUpdates));
+    assert!(!idle_actions.contains(&PopupAction::InstallUpdate));
+
+    data.update_busy = true;
+    let busy_actions = collect_actions_for(&kind, &data, 1.0);
+    assert!(!busy_actions.contains(&PopupAction::CheckForUpdates));
+    assert!(!busy_actions.contains(&PopupAction::InstallUpdate));
+
+    data.update_busy = false;
+    data.update_available_version = Some("0.2.0".to_string());
+    data.update_status_text = "Yeni sürüm hazır: v0.2.0".to_string();
+    let avail_actions = collect_actions_for(&kind, &data, 1.0);
+    assert!(avail_actions.contains(&PopupAction::InstallUpdate));
+    assert!(!avail_actions.contains(&PopupAction::CheckForUpdates));
+
+    // Verify zero overlap across all 6 categories at scroll=0 and max_scroll.
+    data.saved_passwords = (1..=14)
+        .map(|i| PasswordSummary {
+            id: i,
+            site_name: format!("Site {i}"),
+            host: format!("s{i}.example"),
+            username: format!("user{i}@s{i}.example"),
+        })
+        .collect();
+    data.saved_password_count = 14;
+    for cat in SettingsCategory::ALL {
+        let ck = PopupKind::SettingsDrawer(cat);
+        let (w, h) = popover_preferred_size(&ck, &data, 1.0);
+        assert_eq!((w, h), (SETTINGS_W_LOGICAL, SETTINGS_H_LOGICAL));
+        let (regions, max_scroll, _) = build_popover_regions_with_scroll(&ck, &data, w, h, 1.0, 0);
+        if cat == SettingsCategory::Passwords {
+            assert!(max_scroll > 0, "Passwords with 14 rows should be scrollable");
+        }
+        for (i, a) in regions.iter().enumerate() {
+            if a.clip.is_none() {
+                assert!(
+                    a.rect.x >= 0 && a.rect.y >= 0 && a.rect.right() <= w && a.rect.bottom() <= h,
+                    "{cat:?} fixed region {i} {:?} overflows {w}x{h}",
+                    a.rect
+                );
+            }
+            for (j, b) in regions.iter().enumerate().skip(i + 1) {
+                if a.clip != b.clip {
+                    continue;
+                }
+                let overlap_x = a.rect.x.max(b.rect.x) < a.rect.right().min(b.rect.right());
+                let overlap_y = a.rect.y.max(b.rect.y) < a.rect.bottom().min(b.rect.bottom());
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "{cat:?} regions {i} {:?} and {j} {:?} overlap",
+                    a.rect,
+                    b.rect
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn active_pill_labels_meet_wcag_aa_contrast_across_all_eight_themes() {
+    use crate::theme::contrast_ratio;
+
+    let backdrops = [Color::hex(0x000000), Color::hex(0xFFFFFF)];
+    for theme in all_themes() {
+        for backdrop in backdrops {
+            let base_bg = theme.bg.opaque_over(backdrop);
+            let pop_bg = theme.pop_bg.opaque_over(base_bg);
+            let accent_soft = theme.accent_soft.opaque_over(pop_bg);
+            let accent_border = theme.accent_border.opaque_over(pop_bg);
+
+            let soft_ratio = contrast_ratio(theme.fg, accent_soft);
+            assert!(
+                soft_ratio >= 4.5,
+                "{} active pill fg/accent_soft over {} contrast {:.2} < 4.5",
+                theme.name,
+                backdrop.to_hex_rgb(),
+                soft_ratio
+            );
+            let border_ratio = contrast_ratio(theme.fg, accent_border);
+            assert!(
+                border_ratio >= 4.5,
+                "{} active pill fg/accent_border over {} contrast {:.2} < 4.5",
+                theme.name,
+                backdrop.to_hex_rgb(),
+                border_ratio
+            );
+        }
+    }
+}

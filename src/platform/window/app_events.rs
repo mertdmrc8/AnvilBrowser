@@ -1,0 +1,1080 @@
+use std::mem::size_of;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use windows::Win32::Foundation::{
+    LPARAM, POINT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_CONTROL,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IsIconic, IsZoomed, KillTimer, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
+};
+
+use crate::adblock_engine::AdblockService;
+use crate::config::{
+    atomic_write_bytes, canonical_internal_url, is_internal_url, CRASH_PAGE_URL, DOWNLOADS_PAGE_URL,
+    HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
+};
+use crate::home_page::{self, HomeBridgeMessage};
+use crate::internal_pages::{
+    self,
+    InternalPageMessage,
+};
+use crate::platform::webview::WebViewEvent;
+use crate::session::{
+    SplitPane, TabId, TabLifecycleState,
+};
+use crate::ui::anim::ChromeMotionState;
+use crate::ui::layout::{
+    hit_test, scale_px, split_ratio_from_x,
+    HitTarget, Rect, TAB_ROW_HEIGHT_LOGICAL,
+};
+use crate::ui::popups::PopupKind;
+use crate::ui::renderer::{
+    decode_favicon_pixmap, tab_favicon_slot_px,
+};
+use crate::url_input::{extract_domain, resolve_omnibox_with_custom};
+
+use super::actions::{
+    apply_pending_nav_direction,
+    favicon_source_matches_tab, should_intercept_webview_accelerator,
+    shortcut_to_action, split_pane_for_tab, step_history_if_about_blank_home, BrowserAction,
+};
+
+const TIMER_ID_MAINTENANCE: usize = 1;
+
+use super::app_core::*;
+use super::win32_helpers::*;
+
+impl BrowserApp {
+    pub(super) fn drain_webview_events(&mut self) {
+        self.webview.poll_internal();
+        let mut needs_paint = false;
+        let mut pending_fs: Option<(TabId, bool)> = None;
+        let mut pending_actions: Vec<BrowserAction> = Vec::new();
+        let mut new_tabs: Vec<String> = Vec::new();
+        let mut home_messages: Vec<(TabId, HomeBridgeMessage)> = Vec::new();
+        let mut internal_messages: Vec<(TabId, InternalPageMessage)> = Vec::new();
+        let mut refresh_pw_badge = false;
+        let now_ms = now_epoch_ms();
+
+        while let Ok(ev) = self.event_rx.try_recv() {
+            match ev {
+                WebViewEvent::EnvironmentReady { .. } => {
+                    self.request_ram_sample();
+                    needs_paint = true;
+                }
+                WebViewEvent::EnvironmentFailed(err) => {
+                    self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                        title: "WebView2 Hatası".to_string(),
+                        text: format!(
+                            "WebView2 motoru başlatılamadı.\n\nLütfen Microsoft Edge WebView2 Runtime kurulu olduğundan emin olun.\n\nAyrıntı: {err}"
+                        ),
+                        is_error: true,
+                    });
+                    needs_paint = true;
+                }
+                WebViewEvent::TabReady(tab_id) => {
+                    let is_visible = self.session.visible_tab_ids().contains(&tab_id);
+                    if let Some(tab) = self.session.tab_mut(tab_id) {
+                        tab.lifecycle = if is_visible {
+                            TabLifecycleState::Active
+                        } else {
+                            TabLifecycleState::BackgroundLive
+                        };
+                    }
+                    needs_paint = true;
+                }
+                WebViewEvent::TabFailed(tab_id, _err) => {
+                    if let Some(tab) = self.session.tab_mut(tab_id) {
+                        tab.lifecycle = TabLifecycleState::Sleeping;
+                    }
+                    needs_paint = true;
+                }
+                WebViewEvent::TabFocused(tab_id) => {
+                    let split = self.session.active_workspace().split;
+                    if let Some(pane) = split_pane_for_tab(split, tab_id) {
+                        if split.is_some_and(|s| s.focused != pane) {
+                            self.session.focus_split_pane(pane);
+                            self.sync_url_display();
+                            needs_paint = true;
+                        }
+                    }
+                }
+                WebViewEvent::TitleChanged(tab_id, title) => {
+                    if let Some(tab) = self.session.tab_mut(tab_id) {
+                        if !title.trim().is_empty() {
+                            tab.title = title;
+                        }
+                    }
+                    needs_paint = true;
+                }
+                WebViewEvent::UrlChanged(tab_id, url) => {
+                    let pending_dir = self.pending_nav_dir.remove(&tab_id);
+                    let mut changed_url = None;
+                    let mut rerender_home = false;
+                    if let Some(tab) = self.session.tab_mut(tab_id) {
+                        let trimmed = url.trim();
+                        if step_history_if_about_blank_home(
+                            &mut tab.history,
+                            trimmed,
+                            pending_dir,
+                        ) {
+                            tab.url = HOME_PAGE_URL.to_string();
+                            tab.title = "Yeni Sekme".to_string();
+                            changed_url = Some(HOME_PAGE_URL.to_string());
+                            rerender_home = true;
+                        } else if !trimmed.is_empty()
+                            && !trimmed.eq_ignore_ascii_case("about:blank")
+                        {
+                            tab.url = trimmed.to_string();
+                            apply_pending_nav_direction(&mut tab.history, trimmed, pending_dir);
+                            changed_url = Some(trimmed.to_string());
+                        }
+                    }
+                    if rerender_home {
+                        self.loaded_home_tabs.insert(tab_id);
+                        self.tab_favicons.remove(&tab_id);
+                        let html = self.render_current_home_html();
+                        self.webview.navigate_to_html(tab_id, &html);
+                    } else if let Some(ref u) = changed_url {
+                        if u != HOME_PAGE_URL {
+                            self.loaded_home_tabs.remove(&tab_id);
+                        }
+                        self.load_tab_favicon_from_cache(tab_id, u);
+                    }
+                    if tab_id == self.session.focused_tab_id() {
+                        self.sync_url_display();
+                        refresh_pw_badge = true;
+                    }
+                    needs_paint = true;
+                }
+                WebViewEvent::LoadingChanged(tab_id, loading) => {
+                    if let Some(tab) = self.session.tab_mut(tab_id) {
+                        tab.is_loading = loading;
+                    }
+                    if loading {
+                        self.tab_loading_progress
+                            .entry(tab_id)
+                            .and_modify(|p| *p = (*p).max(0.25))
+                            .or_insert(0.25);
+                    } else {
+                        self.tab_loading_progress.remove(&tab_id);
+                    }
+                    needs_paint = true;
+                }
+                WebViewEvent::NavigationCompleted {
+                    tab_id,
+                    ok,
+                    error_status: _,
+                } => {
+                    self.pending_nav_dir.remove(&tab_id);
+                    if let Some(tab) = self.session.tab_mut(tab_id) {
+                        tab.is_loading = false;
+                    }
+                    self.tab_loading_progress.remove(&tab_id);
+                    if ok && !self.is_private {
+                        if let (Some(ref db), Some(tab)) =
+                            (&self.db, self.session.tab(tab_id))
+                        {
+                            if extract_domain(&tab.url).is_some() {
+                                let _ = db.add_history(&tab.url, &tab.title, now_ms as i64);
+                            }
+                        }
+                    }
+                    if tab_id == self.session.focused_tab_id() {
+                        self.sync_url_display();
+                    }
+                    needs_paint = true;
+                }
+                WebViewEvent::SecurityStateChanged { tab_id, tls_valid } => {
+                    if let Some(tab) = self.session.tab_mut(tab_id) {
+                        tab.tls_valid = Some(tls_valid);
+                    }
+                    needs_paint = true;
+                }
+                WebViewEvent::ProcessCrashed { tab_id, kind } => {
+                    let prev_url = self
+                        .session
+                        .tab(tab_id)
+                        .map(|t| t.url.clone())
+                        .unwrap_or_default();
+                    self.crashed_tab_info.insert(
+                        tab_id,
+                        (prev_url.clone(), format!("Süreç sonlandı ({kind})")),
+                    );
+                    if let Some(tab) = self.session.tab_mut(tab_id) {
+                        tab.crashed = true;
+                        tab.is_loading = false;
+                        tab.url = CRASH_PAGE_URL.to_string();
+                        tab.title = "Sekme Hata Verdi".to_string();
+                    }
+                    self.loaded_home_tabs.insert(tab_id);
+                    let html = self.render_internal_page(CRASH_PAGE_URL, tab_id);
+                    self.webview.navigate_to_html(tab_id, &html);
+                    if tab_id == self.session.focused_tab_id() {
+                        self.sync_url_display();
+                    }
+                    needs_paint = true;
+                }
+                WebViewEvent::StatusTextChanged(tab_id, text) => {
+                    if text.trim().is_empty() {
+                        self.tab_status_text.remove(&tab_id);
+                    } else {
+                        self.tab_status_text.insert(tab_id, text);
+                    }
+                    if tab_id == self.session.focused_tab_id() {
+                        needs_paint = true;
+                    }
+                }
+                WebViewEvent::PermissionSeen {
+                    tab_id: _,
+                    origin,
+                    permission,
+                } => {
+                    if !self.is_private {
+                        self.settings
+                            .site_permissions
+                            .entry(origin)
+                            .or_default()
+                            .entry(permission)
+                            .or_insert(true);
+                        self.save_settings_if_normal();
+                    }
+                }
+                WebViewEvent::DownloadProgress {
+                    download_id,
+                    bytes_received,
+                    total_bytes,
+                } => {
+                    if let Some(track) = self.download_rows.get_mut(&download_id) {
+                        track.bytes_received = bytes_received.max(0) as u64;
+                        track.total_bytes = total_bytes.filter(|&t| t > 0).map(|t| t as u64);
+                    }
+                    needs_paint = true;
+                }
+                WebViewEvent::AudioStateChanged(tab_id, playing) => {
+                    if let Some(tab) = self.session.tab_mut(tab_id) {
+                        tab.playing_audio = playing;
+                    }
+                    needs_paint = true;
+                }
+                WebViewEvent::FullscreenChanged(tab_id, entering) => {
+                    if self.session.visible_tab_ids().contains(&tab_id)
+                        || (!entering && self.html_fullscreen)
+                    {
+                        pending_fs = Some((tab_id, entering));
+                    }
+                }
+                WebViewEvent::AcceleratorKey {
+                    vk,
+                    ctrl,
+                    shift,
+                    alt,
+                } => {
+                    if let Some(action) = shortcut_to_action(vk, ctrl, shift, alt) {
+                        if should_intercept_webview_accelerator(action) {
+                            pending_actions.push(action);
+                        }
+                    }
+                }
+                WebViewEvent::AdBlocked(tab_id) => {
+                    if let Some(tab) = self.session.tab_mut(tab_id) {
+                        tab.blocked_count = tab.blocked_count.saturating_add(1);
+                    }
+                    if tab_id == self.session.focused_tab_id() {
+                        needs_paint = true;
+                    }
+                }
+                WebViewEvent::OpenNewTab(url) => {
+                    new_tabs.push(url);
+                }
+                WebViewEvent::DownloadState {
+                    download_id,
+                    tab_id,
+                    url,
+                    filename,
+                    dest_path,
+                    state,
+                } => {
+                    let in_progress = state == "in_progress";
+                    let mut db_row_id = self
+                        .download_rows
+                        .get(&download_id)
+                        .and_then(|t| t.db_row_id);
+                    if !self.is_private {
+                        if let Some(ref db) = self.db {
+                            if let Some(row_id) = db_row_id {
+                                let _ = db.update_download_status(row_id, &state);
+                            } else if let Ok(row_id) = db.record_download(
+                                &url,
+                                &filename,
+                                &dest_path,
+                                &state,
+                                now_ms as i64,
+                            ) {
+                                db_row_id = Some(row_id);
+                            }
+                        }
+                    }
+                    if in_progress {
+                        self.has_any_downloads = true;
+                        let prev = self.download_rows.get(&download_id);
+                        self.download_rows.insert(
+                            download_id,
+                            DownloadTrack {
+                                tab_id,
+                                db_row_id,
+                                in_progress: true,
+                                bytes_received: prev.map(|p| p.bytes_received).unwrap_or(0),
+                                total_bytes: prev.and_then(|p| p.total_bytes),
+                            },
+                        );
+                    } else {
+                        self.download_rows.remove(&download_id);
+                        self.has_any_downloads = true;
+                    }
+                    let any_active = self
+                        .download_rows
+                        .values()
+                        .any(|t| t.tab_id == tab_id && t.in_progress);
+                    if let Some(tab) = self.session.tab_mut(tab_id) {
+                        tab.active_download = any_active;
+                    }
+                    self.sync_layout_and_views();
+                    self.refresh_open_internal_tabs(Some(DOWNLOADS_PAGE_URL));
+                    needs_paint = true;
+                }
+                WebViewEvent::PreviewCaptured(tab_id, path) => {
+                    if let Some(tab) = self.session.tab_mut(tab_id) {
+                        tab.preview_path = Some(path.to_string_lossy().to_string());
+                    }
+                }
+                WebViewEvent::FaviconCaptured {
+                    tab_id,
+                    source_url,
+                    png_bytes,
+                } => {
+                    if !png_bytes.is_empty() && png_bytes.len() <= MAX_FAVICON_CACHE_BYTES {
+                        let tab_url = self.session.tab(tab_id).map(|t| t.url.clone());
+                        if let Some(url) = tab_url {
+                            if url != HOME_PAGE_URL
+                                && url != "about:blank"
+                                && favicon_source_matches_tab(&source_url, &url)
+                            {
+                                let icon_px = tab_favicon_slot_px(self.dpi_scale);
+                                if let Some(pm) = decode_favicon_pixmap(&png_bytes, icon_px) {
+                                    self.tab_favicons.insert(tab_id, pm);
+                                    needs_paint = true;
+                                }
+                                if !self.is_private {
+                                    if let Some(host) = extract_domain(&url) {
+                                        let path = favicon_cache_path(
+                                            &self.paths.favicons_dir(),
+                                            &host,
+                                        );
+                                        let _ = atomic_write_bytes(&path, &png_bytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                WebViewEvent::WebMessage(tab_id, json) => {
+                    let tab_route = self
+                        .session
+                        .tab(tab_id)
+                        .and_then(|t| canonical_internal_url(&t.url));
+                    if tab_route == Some(HOME_PAGE_URL) {
+                        if let Some(msg) = home_page::parse_home_message(&json) {
+                            home_messages.push((tab_id, msg));
+                        }
+                    } else if tab_route.is_some() {
+                        if let Some(msg) = internal_pages::parse_internal_message(&json) {
+                            internal_messages.push((tab_id, msg));
+                        }
+                    } else if self.find_visible_flag.get() {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
+                            if v.get("type").and_then(|t| t.as_str())
+                                == Some("anvil_find_count")
+                            {
+                                let cur = v
+                                    .get("current")
+                                    .and_then(|n| n.as_u64())
+                                    .unwrap_or(0)
+                                    .min(1_000_000) as usize;
+                                let tot = v
+                                    .get("total")
+                                    .and_then(|n| n.as_u64())
+                                    .unwrap_or(0)
+                                    .min(1_000_000) as usize;
+                                self.deferred_ops.push(DeferredWinOp::UpdateFindMatchCount {
+                                    current: cur.min(tot),
+                                    total: tot,
+                                });
+                            }
+                        }
+                    }
+                }
+                WebViewEvent::ScrollCaptured(tab_id, scroll_y) => {
+                    if let Some(tab) = self.session.tab_mut(tab_id) {
+                        tab.scroll_y = scroll_y;
+                    }
+                }
+                WebViewEvent::TabSlept {
+                    tab_id,
+                    preview_path,
+                    scroll_y,
+                } => {
+                    let is_visible = self.session.visible_tab_ids().contains(&tab_id);
+                    if !is_visible {
+                        self.loaded_home_tabs.remove(&tab_id);
+                        if let Some(tab) = self.session.tab_mut(tab_id) {
+                            tab.lifecycle = TabLifecycleState::Sleeping;
+                            if let Some(y) = scroll_y {
+                                tab.scroll_y = y;
+                            }
+                            if let Some(path) = preview_path {
+                                tab.preview_path = Some(path.to_string_lossy().to_string());
+                            }
+                        }
+                    }
+                    needs_paint = true;
+                }
+            }
+        }
+
+        if refresh_pw_badge {
+            self.refresh_password_match_cache();
+        }
+        if let Some((_, entering)) = pending_fs {
+            self.set_fullscreen_state(self.user_fullscreen, entering);
+        }
+        for action in pending_actions {
+            self.handle_action(action);
+        }
+        for url in new_tabs {
+            self.open_new_tab(url);
+        }
+        for (tab_id, msg) in home_messages {
+            match msg {
+                HomeBridgeMessage::Search { query } => {
+                    let target = resolve_omnibox_with_custom(
+                        &query,
+                        self.settings.search_engine,
+                        self.settings.custom_search_url.as_deref(),
+                    );
+                    self.navigate_tab(tab_id, &target);
+                }
+                HomeBridgeMessage::Navigate { url } => {
+                    if is_internal_url(&url)
+                        || url == "about:blank"
+                        || url.starts_with("http://")
+                        || url.starts_with("https://")
+                    {
+                        self.navigate_tab(tab_id, &url);
+                    }
+                }
+                HomeBridgeMessage::AddBookmark {
+                    url,
+                    title,
+                    group_name,
+                } => {
+                    if !self.is_private {
+                        if let Some(ref db) = self.db {
+                            let _ = db.add_bookmark_in_group(
+                                &url,
+                                &title,
+                                &group_name,
+                                now_ms as i64,
+                            );
+                        }
+                        self.refresh_open_home_tabs();
+                    }
+                }
+                HomeBridgeMessage::RemoveBookmark { url } => {
+                    if !self.is_private {
+                        if let Some(ref db) = self.db {
+                            let _ = db.remove_bookmark(&url);
+                        }
+                        self.refresh_open_home_tabs();
+                    }
+                }
+                HomeBridgeMessage::MoveBookmarkGroup { url, group_name } => {
+                    if !self.is_private {
+                        if let Some(ref db) = self.db {
+                            let _ = db.update_bookmark_group(&url, &group_name);
+                        }
+                        self.refresh_open_home_tabs();
+                    }
+                }
+                HomeBridgeMessage::OpenNewTab { url } => {
+                    self.open_new_tab(url);
+                }
+                HomeBridgeMessage::EditBookmark {
+                    old_url,
+                    url,
+                    title,
+                    group_name,
+                } => {
+                    if !self.is_private {
+                        if let Some(ref db) = self.db {
+                            let _ = db.update_bookmark(
+                                &old_url,
+                                &url,
+                                &title,
+                                &group_name,
+                            );
+                        }
+                        self.refresh_open_home_tabs();
+                    }
+                }
+                HomeBridgeMessage::ReorderBookmarks { ordered_urls } => {
+                    if !self.is_private {
+                        if let Some(ref db) = self.db {
+                            let _ = db.reorder_bookmarks_in_group(&ordered_urls);
+                        }
+                        self.refresh_open_home_tabs();
+                    }
+                }
+                HomeBridgeMessage::OpenSettings => {
+                    self.open_or_focus_internal_page(SETTINGS_PAGE_URL);
+                }
+            }
+        }
+        for (tab_id, msg) in internal_messages {
+            self.handle_internal_page_message(tab_id, msg, now_ms);
+        }
+        if needs_paint {
+            self.invalidate();
+        }
+    }
+
+
+    pub(super) fn request_ram_sample(&self) {
+        let mut roots = Vec::with_capacity(2);
+        roots.push(std::process::id());
+        if let Some(bp) = self.webview.browser_process_id() {
+            if bp != 0 {
+                roots.push(bp);
+            }
+        }
+        self.ram_monitor.request(roots);
+    }
+
+    pub(super) fn drain_ram_updates(&mut self) {
+        if let Some(breakdown) = self.ram_monitor.try_recv() {
+            if breakdown.total_mb != self.ram_mb {
+                self.ram_mb = breakdown.total_mb;
+                self.invalidate();
+                if matches!(self.last_popover_kind, Some(PopupKind::RamMenu)) {
+                    let data = self.build_popover_data(None, Vec::new(), false);
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(PopupKind::RamMenu),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+            }
+        }
+    }
+
+    pub(super) fn drain_csv_import(&mut self) {
+        let mut got = false;
+        while let Ok(res) = self.csv_import_rx.try_recv() {
+            got = true;
+            match res {
+                Ok(mut creds) => {
+                    let now_ms = now_epoch_ms() as i64;
+                    let msg = if let Some(ref db) = self.db {
+                        match db.import_credentials(&creds, now_ms) {
+                            Ok((ins, upd)) => {
+                                format!("İçe aktarıldı: {ins} yeni, {upd} güncellendi")
+                            }
+                            Err(e) => format!("Hata: {e}"),
+                        }
+                    } else {
+                        "Veritabanı kullanılamıyor.".to_string()
+                    };
+                    for cred in &mut creds {
+                        zeroize_string(&mut cred.password);
+                    }
+                    self.password_import_status = Some(msg);
+                    self.refresh_password_match_cache();
+                }
+                Err(err) => {
+                    self.password_import_status = Some(err);
+                }
+            }
+        }
+        if got {
+            self.invalidate();
+            self.refresh_settings_popover();
+            self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
+        }
+    }
+
+    pub(super) fn on_maintenance_timer(&mut self) {
+        let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
+        let wants_ram = !minimized
+            && !self.is_fullscreen()
+            && (self.settings.show_ram_pill
+                || matches!(self.last_popover_kind, Some(PopupKind::RamMenu)));
+        if wants_ram {
+            self.request_ram_sample();
+        }
+        let now_ms = now_epoch_ms();
+        let now_secs = now_ms / 1000;
+        let mut dirty = false;
+        let due = self
+            .sleep
+            .evaluate_due_sleeps(&self.session, &self.settings, now_ms);
+        for tab_id in due {
+            let preview = self.preview_path_for(tab_id);
+            self.webview.prepare_and_sleep_tab(tab_id, preview);
+            dirty = true;
+        }
+        if !self.is_private
+            && self.session_dirty
+            && self.last_session_save.elapsed() >= Duration::from_secs(SESSION_AUTOSAVE_SECS)
+        {
+            self.save_state_if_normal();
+        }
+        if !self.is_private
+            && self.settings.adblock_enabled
+            && !self.adblock_refreshing
+            && AdblockService::should_auto_refresh(
+                self.settings.last_adblock_update_secs,
+                now_secs,
+            )
+        {
+            self.start_adblock_refresh_background();
+        }
+        if dirty {
+            self.invalidate();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Mouse handling
+    // ------------------------------------------------------------------
+
+    pub(super) fn find_tab_rect(&self, tab_id: TabId) -> Option<Rect> {
+        self.layout
+            .tab_rects
+            .iter()
+            .find(|(id, _, _)| *id == tab_id)
+            .map(|(_, r, _)| *r)
+    }
+
+    pub(super) fn on_mouse_move(&mut self, x: i32, y: i32) {
+        if !self.tracking_mouse_leave {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                self.tracking_mouse_leave = true;
+            }
+        }
+
+        if self.dragging_split {
+            if let Some(ratio) = split_ratio_from_x(&self.layout, x) {
+                self.session.set_split_ratio(ratio);
+                self.sync_layout_and_views();
+                self.invalidate();
+            }
+            return;
+        }
+
+        if let Some(mut drag) = self.tab_drag.take() {
+            let threshold = scale_px(TAB_DRAG_THRESHOLD_LOGICAL, self.dpi_scale);
+            let is_top = self.layout.is_top_tabs;
+            let moved = if is_top {
+                (x - drag.start_x).abs() > threshold
+            } else {
+                (y - drag.start_y).abs() > threshold
+            };
+            if !drag.active && moved {
+                drag.active = true;
+            }
+            if drag.active {
+                if let Some(from_idx) = self
+                    .session
+                    .active_workspace()
+                    .tabs
+                    .iter()
+                    .position(|t| t.id == drag.tab_id)
+                {
+                    if let Some((target_id, _, _)) = self
+                        .layout
+                        .tab_rects
+                        .iter()
+                        .find(|(_, r, _)| {
+                            !r.is_empty()
+                                && if is_top {
+                                    x >= r.x && x < r.right()
+                                } else {
+                                    y >= r.y && y < r.bottom()
+                                }
+                        })
+                        .copied()
+                    {
+                        if let Some(to_idx) = self
+                            .session
+                            .active_workspace()
+                            .tabs
+                            .iter()
+                            .position(|t| t.id == target_id)
+                        {
+                            if from_idx != to_idx {
+                                self.session.reorder_tab(from_idx, to_idx);
+                                self.sync_layout_and_views();
+                                self.sync_active_tab_indicator_target(false);
+                                self.invalidate();
+                            }
+                        }
+                    }
+                }
+            }
+            self.tab_drag = Some(drag);
+            return;
+        }
+
+        let target = hit_test(&self.layout, x, y);
+        if target != self.hovered_target {
+            self.hovered_target = target;
+            if target != HitTarget::None && target != HitTarget::DragArea {
+                self.motion.hover_alpha.snap(0.15);
+                self.motion
+                    .hover_alpha
+                    .set_target(1.0, ChromeMotionState::HOVER_DURATION_SECS);
+                self.ensure_anim_timer();
+            } else {
+                self.motion.hover_alpha.snap(1.0);
+            }
+            self.invalidate();
+        }
+
+        let next_hover_tab = match target {
+            HitTarget::Tab(id) | HitTarget::TabClose(id) => Some(id),
+            _ => None,
+        };
+        if next_hover_tab != self.hovered_preview_tab {
+            self.hovered_preview_tab = next_hover_tab;
+            let rect = next_hover_tab.and_then(|id| self.find_tab_rect(id));
+            self.on_tab_hover_changed(next_hover_tab, rect);
+        }
+
+        let next_tip_target = match target {
+            HitTarget::Workspace(_)
+            | HitTarget::Home
+            | HitTarget::Passwords
+            | HitTarget::Settings => target,
+            _ => HitTarget::None,
+        };
+        if next_tip_target != self.hovered_tooltip_target {
+            self.hovered_tooltip_target = next_tip_target;
+            if next_hover_tab.is_none() {
+                self.on_tooltip_hover_changed(next_tip_target);
+            }
+        }
+    }
+
+    pub(super) fn on_mouse_leave(&mut self) {
+        self.tracking_mouse_leave = false;
+        let mut dirty = false;
+        if self.hovered_target != HitTarget::None {
+            self.hovered_target = HitTarget::None;
+            self.motion.hover_alpha.snap(1.0);
+            dirty = true;
+        }
+        if self.hovered_preview_tab.take().is_some() {
+            self.on_tab_hover_changed(None, None);
+        }
+        if self.hovered_tooltip_target != HitTarget::None {
+            self.hovered_tooltip_target = HitTarget::None;
+            self.on_tooltip_hover_changed(HitTarget::None);
+        }
+        if dirty {
+            self.invalidate();
+        }
+    }
+
+    pub(super) fn on_left_button_down(&mut self, x: i32, y: i32) {
+        if !self.popup_open_flag.get() {
+            self.last_popover_kind = None;
+            self.confirm_clear_passwords_until = None;
+        }
+        let target = hit_test(&self.layout, x, y);
+        self.pending_hover = None;
+        self.hovered_preview_tab = None;
+        self.hovered_tooltip_target = HitTarget::None;
+        self.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
+        if self.url_edit_active && !matches!(target, HitTarget::UrlBox | HitTarget::NewTab) {
+            self.cancel_url_edit(matches!(target, HitTarget::DragArea | HitTarget::None));
+        }
+        match target {
+            HitTarget::SidebarToggle => self.toggle_sidebar(),
+            HitTarget::Back => {
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                if ctrl {
+                    self.open_history_target_in_new_tab(-1);
+                } else {
+                    self.go_back();
+                }
+            }
+            HitTarget::Forward => {
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                if ctrl {
+                    self.open_history_target_in_new_tab(1);
+                } else {
+                    self.go_forward();
+                }
+            }
+            HitTarget::Reload => {
+                let focused = self.session.focused_tab_id();
+                let is_loading = self.session.tab(focused).is_some_and(|t| t.is_loading);
+                if is_loading {
+                    self.webview.stop(focused);
+                } else {
+                    self.reload_focused_tab();
+                }
+            }
+            HitTarget::Home => {
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                let target_url = self.settings.resolved_homepage_url();
+                if ctrl {
+                    self.open_new_tab(target_url);
+                } else {
+                    let focused = self.session.focused_tab_id();
+                    self.navigate_tab(focused, &target_url);
+                }
+            }
+            HitTarget::UrlBox => self.focus_url_bar(),
+            HitTarget::Shield => self.on_shield_clicked(self.layout.shield_btn),
+            HitTarget::ZoomPill => self.adjust_zoom(None),
+            HitTarget::Passwords => self.on_passwords_clicked(self.layout.passwords_btn),
+            HitTarget::Downloads => self.open_or_focus_internal_page(DOWNLOADS_PAGE_URL),
+            HitTarget::GameMode => self.toggle_game_flow_mode(),
+            HitTarget::SplitToggle => self.toggle_split_view(),
+            HitTarget::RamPill => self.on_ram_pill_clicked(self.layout.ram_btn),
+            HitTarget::Menu => self.on_menu_clicked(self.layout.menu_btn),
+            HitTarget::WinMin => {
+                self.deferred_ops.push(DeferredWinOp::ShowWindow(SW_MINIMIZE));
+            }
+            HitTarget::WinMax => {
+                let cmd = if unsafe { IsZoomed(self.hwnd).as_bool() } {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                self.deferred_ops.push(DeferredWinOp::ShowWindow(cmd));
+            }
+            HitTarget::WinClose => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+            HitTarget::Tab(tab_id) => {
+                self.activate_tab_by_id(tab_id);
+                self.tab_drag = Some(TabDragState {
+                    tab_id,
+                    start_x: x,
+                    start_y: y,
+                    active: false,
+                });
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+            HitTarget::TabMute(tab_id) => self.toggle_mute_tab(tab_id),
+            HitTarget::TabClose(tab_id) => self.close_tab_by_id_ex(tab_id, true, false),
+            HitTarget::NewTab => {
+                let url = self.settings.resolved_new_tab_url();
+                let focus = url == HOME_PAGE_URL || url == "about:blank";
+                self.open_new_tab(url);
+                if focus {
+                    self.focus_url_bar_with_options(true, Some(String::new()));
+                } else if self.url_edit_active {
+                    self.cancel_url_edit(true);
+                }
+            }
+            HitTarget::Workspace(ws_id) => self.switch_workspace_by_id(ws_id),
+            HitTarget::Settings => self.on_settings_clicked(self.layout.settings_btn),
+            HitTarget::SplitDivider => {
+                self.dragging_split = true;
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+            HitTarget::SplitCloseLeft | HitTarget::SplitCloseRight => {
+                let pane = if target == HitTarget::SplitCloseLeft {
+                    SplitPane::Left
+                } else {
+                    SplitPane::Right
+                };
+                let old_visible = self.session.visible_tab_ids();
+                if self.session.close_split_pane(pane, now_epoch_ms()) {
+                    self.session_dirty = true;
+                    let new_visible = self.session.visible_tab_ids();
+                    for prev_id in old_visible {
+                        if !new_visible.contains(&prev_id) {
+                            self.webview.set_tab_visible(prev_id, false, true);
+                        }
+                    }
+                    self.sync_layout_and_views();
+                    self.sync_url_display();
+                    self.refresh_password_match_cache();
+                    self.invalidate();
+                }
+            }
+            HitTarget::SplitSwap => {
+                if self.session.swap_split_panes() {
+                    self.session_dirty = true;
+                    self.sync_layout_and_views();
+                    self.invalidate();
+                }
+            }
+            HitTarget::DragArea | HitTarget::None => {
+                if self.url_edit_active {
+                    self.cancel_url_edit(true);
+                }
+                self.dismiss_popups();
+            }
+        }
+    }
+
+    pub(super) fn open_history_target_in_new_tab(&mut self, dir: i8) {
+        let focused = self.session.focused_tab_id();
+        let url = self.session.tab(focused).and_then(|t| {
+            if dir < 0 && t.history.can_go_back() {
+                t.history.entries.get(t.history.index - 1).cloned()
+            } else if dir > 0 && t.history.can_go_forward() {
+                t.history.entries.get(t.history.index + 1).cloned()
+            } else {
+                None
+            }
+        });
+        if let Some(u) = url {
+            self.open_new_tab(u);
+        }
+    }
+
+    pub(super) fn on_left_button_up(&mut self) {
+        let had_capture = self.dragging_split || self.tab_drag.is_some();
+        self.dragging_split = false;
+        self.tab_drag = None;
+        if had_capture {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    pub(super) fn on_middle_button_down(&mut self, x: i32, y: i32) {
+        match hit_test(&self.layout, x, y) {
+            HitTarget::Tab(tab_id) | HitTarget::TabClose(tab_id) => {
+                self.pending_hover = None;
+                self.hovered_preview_tab = None;
+                self.deferred_ops
+                    .push(DeferredWinOp::CancelHoverTimerAndHide);
+                self.close_tab_by_id(tab_id);
+            }
+            HitTarget::Back => self.open_history_target_in_new_tab(-1),
+            HitTarget::Forward => self.open_history_target_in_new_tab(1),
+            HitTarget::Home => self.open_new_tab(self.settings.resolved_homepage_url()),
+            _ => {}
+        }
+    }
+
+    pub(super) fn on_right_button_up(&mut self, x: i32, y: i32) {
+        if let HitTarget::Tab(tab_id) | HitTarget::TabClose(tab_id) =
+            hit_test(&self.layout, x, y)
+        {
+            self.on_tab_context_menu(tab_id, x, y);
+        }
+    }
+
+    pub(super) fn on_mouse_wheel(&mut self, screen_x: i32, screen_y: i32, delta: i32) {
+        let mut pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        if !unsafe { ScreenToClient(self.hwnd, &mut pt) }.as_bool() {
+            return;
+        }
+        let in_strip = if self.layout.is_top_tabs {
+            self.layout.top_tab_strip.contains(pt.x, pt.y)
+        } else {
+            self.layout.left_rail.contains(pt.x, pt.y)
+        };
+        if !in_strip || self.layout.max_tab_scroll <= 0 {
+            return;
+        }
+        let step = if self.layout.is_top_tabs {
+            scale_px(88, self.dpi_scale).max(1) as i64
+        } else {
+            scale_px(TAB_ROW_HEIGHT_LOGICAL, self.dpi_scale).max(1) as i64
+        };
+        self.tab_wheel_accum = self.tab_wheel_accum.saturating_add(delta);
+        let scroll_delta = -((self.tab_wheel_accum as i64 * step) / 120) as i32;
+        if scroll_delta == 0 {
+            return;
+        }
+        let consumed = ((scroll_delta as i64 * 120) / step) as i32;
+        self.tab_wheel_accum = self.tab_wheel_accum.saturating_add(consumed);
+        let base = if self.motion.tab_scroll.is_active() {
+            self.motion.tab_scroll.target().round() as i32
+        } else {
+            self.tab_scroll_offset
+        };
+        let next = (base.saturating_add(scroll_delta)).clamp(0, self.layout.max_tab_scroll);
+        if next != base || (!self.motion.tab_scroll.is_active() && next != self.tab_scroll_offset)
+        {
+            if !self.motion.tab_scroll.is_active() {
+                self.motion.tab_scroll.snap(self.tab_scroll_offset as f32);
+            }
+            self.motion
+                .tab_scroll
+                .set_target(next as f32, ChromeMotionState::TAB_SCROLL_DURATION_SECS);
+            self.ensure_anim_timer();
+            self.pending_hover = None;
+            self.hovered_preview_tab = None;
+            self.hovered_tooltip_target = HitTarget::None;
+            self.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
+        } else {
+            self.tab_wheel_accum = 0;
+        }
+    }
+
+    pub(super) fn on_mouse_hwheel(&mut self, screen_x: i32, screen_y: i32, delta: i32) {
+        if !self.layout.is_top_tabs {
+            return;
+        }
+        self.on_mouse_wheel(screen_x, screen_y, -delta);
+    }
+
+    pub(super) fn take_deferred_ops(&mut self) -> Vec<DeferredWinOp> {
+        std::mem::take(&mut self.deferred_ops)
+    }
+
+    pub(super) fn shutdown_resources(&mut self) {
+        self.window_alive.store(false, Ordering::Release);
+        self.update_cancel.store(true, Ordering::Release);
+        self.anim_timer_running = false;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_MAINTENANCE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_HOVER_PREVIEW);
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_ANIM);
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_CLIPBOARD_CLEAR);
+        }
+        self.webview.close_all();
+    }
+}
+

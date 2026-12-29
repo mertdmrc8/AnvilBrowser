@@ -1,0 +1,1010 @@
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, RwLock};
+
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2, ICoreWebView2Controller,
+    ICoreWebView2Environment, ICoreWebView2_12, ICoreWebView2_14,
+    ICoreWebView2_15, ICoreWebView2_2,
+    ICoreWebView2_4, ICoreWebView2_8,
+    COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+    COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_PERMISSION_KIND,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PROCESS_FAILED_KIND,
+    COREWEBVIEW2_WEB_ERROR_STATUS,
+};
+use webview2_com::{
+    take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler, ContainsFullScreenElementChangedEventHandler,
+    CreateCoreWebView2ControllerCompletedHandler, DOMContentLoadedEventHandler,
+    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, FaviconChangedEventHandler, FocusChangedEventHandler,
+    GetFaviconCompletedHandler, IsDocumentPlayingAudioChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler,
+    ProcessFailedEventHandler, ServerCertificateErrorDetectedEventHandler,
+    SourceChangedEventHandler, StateChangedEventHandler, StatusBarTextChangedEventHandler,
+    WebMessageReceivedEventHandler,
+    WindowCloseRequestedEventHandler,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IsWindow, SetWindowTextW,
+};
+use windows_core::{BOOL, HSTRING, Interface, PWSTR};
+
+use crate::session::TabId;
+
+use super::helpers::{
+    deduplicate_download_path, format_popup_title,
+    is_allowed_external_protocol, is_allowed_home_message_source, is_certificate_error_status,
+    is_oauth_or_popup_request, is_safe_popup_or_tab_uri,
+    normalize_permission_origin, sanitize_download_filename, update_home_flag_on_nav_starting,
+};
+
+const MAX_FAVICON_BYTES: usize = 1024 * 1024;
+use super::WebViewEvent;
+
+use super::host::*;
+use super::popups::*;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn wire_tab_handlers(
+    tab_id: TabId,
+    parent_hwnd: isize,
+    env: &ICoreWebView2Environment,
+    is_private: bool,
+    controller: &ICoreWebView2Controller,
+    webview: &ICoreWebView2,
+    adblock_ctx: &SharedAdblockContext,
+    download_dir: &Arc<RwLock<Option<PathBuf>>>,
+    active_downloads: &SharedDownloads,
+    site_permissions: &SharedPermissions,
+    default_bg: &Rc<Cell<(u8, u8, u8, u8)>>,
+    autofill_state: &Rc<Cell<(bool, bool)>>,
+    event_tx: &Sender<WebViewEvent>,
+    wake_ui: &Arc<dyn Fn() + Send + Sync>,
+    internal_queue: &SharedQueue,
+    pending_popups: &SharedPendingPopups,
+    cancelled_popups: &SharedCancelledPopups,
+    next_popup_id: &Rc<Cell<u64>>,
+    next_download_id: &Rc<Cell<u64>>,
+    pending_scroll_restore: Rc<Cell<Option<f64>>>,
+    is_home_page: Rc<Cell<bool>>,
+    pending_home_load: Rc<Cell<bool>>,
+) -> TabTokens {
+    let mut accelerator_token = 0i64;
+    {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut kind = COREWEBVIEW2_KEY_EVENT_KIND(0);
+            if unsafe { args.KeyEventKind(&mut kind) }.is_err() {
+                return Ok(());
+            }
+            if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+            {
+                return Ok(());
+            }
+            let mut vk_raw = 0u32;
+            if unsafe { args.VirtualKey(&mut vk_raw) }.is_err() {
+                return Ok(());
+            }
+            let vk = vk_raw as u16;
+            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+            if let Some(action) =
+                crate::platform::window::shortcut_to_action(vk, ctrl, shift, alt)
+            {
+                if crate::platform::window::should_intercept_webview_accelerator(action) {
+                    unsafe {
+                        let _ = args.SetHandled(true);
+                    }
+                    let _ = tx.send(WebViewEvent::AcceleratorKey {
+                        vk,
+                        ctrl,
+                        shift,
+                        alt,
+                    });
+                    wake();
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = controller.add_AcceleratorKeyPressed(&handler, &mut accelerator_token);
+        }
+    }
+
+    let mut got_focus_token = 0i64;
+    {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
+            let _ = tx.send(WebViewEvent::TabFocused(tab_id));
+            wake();
+            Ok(())
+        }));
+        unsafe {
+            let _ = controller.add_GotFocus(&handler, &mut got_focus_token);
+        }
+    }
+
+    let pending_main_nav: PendingMainNav = Rc::new(RefCell::new(None));
+    let cert_error_seen = Rc::new(Cell::new(false));
+
+    let mut nav_starting_token = 0i64;
+    {
+        let pending_nav = Rc::clone(&pending_main_nav);
+        let is_home_for_nav = Rc::clone(&is_home_page);
+        let pending_home_for_nav = Rc::clone(&pending_home_load);
+        let cert_err_nav = Rc::clone(&cert_error_seen);
+        let tx_nav = event_tx.clone();
+        let wake_nav = Arc::clone(wake_ui);
+        let handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                let mut uri_raw = PWSTR::null();
+                if unsafe { args.Uri(&mut uri_raw) }.is_ok() {
+                    let uri = take_pwstr(uri_raw);
+                    if is_allowed_external_protocol(&uri) {
+                        unsafe {
+                            let _ = args.SetCancel(true);
+                        }
+                        launch_external_protocol(&uri);
+                        return Ok(());
+                    }
+                    let (next_is_home, next_pending) = update_home_flag_on_nav_starting(
+                        &uri,
+                        is_home_for_nav.get(),
+                        pending_home_for_nav.get(),
+                    );
+                    is_home_for_nav.set(next_is_home);
+                    pending_home_for_nav.set(next_pending);
+                    *pending_nav.borrow_mut() = Some(uri);
+                } else {
+                    is_home_for_nav.set(false);
+                    pending_home_for_nav.set(false);
+                }
+                cert_err_nav.set(false);
+                let _ = tx_nav.send(WebViewEvent::LoadingChanged(tab_id, true));
+                wake_nav();
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_NavigationStarting(&handler, &mut nav_starting_token);
+        }
+    }
+    let mut title_token = 0i64;
+    {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let handler = DocumentTitleChangedEventHandler::create(Box::new(move |sender, _| {
+            if let Some(wv) = sender {
+                let title = read_webview_title(&wv);
+                let _ = tx.send(WebViewEvent::TitleChanged(tab_id, title));
+                wake();
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_DocumentTitleChanged(&handler, &mut title_token);
+        }
+    }
+
+    let mut source_token = 0i64;
+    {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let handler = SourceChangedEventHandler::create(Box::new(move |sender, _| {
+            if let Some(wv) = sender {
+                let url = read_webview_source(&wv);
+                let _ = tx.send(WebViewEvent::UrlChanged(tab_id, url));
+                wake();
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_SourceChanged(&handler, &mut source_token);
+        }
+    }
+
+    let dom_loaded_token = webview.cast::<ICoreWebView2_2>().ok().map(|wv2| {
+        let ctx = adblock_ctx.clone();
+        let mut token = 0i64;
+        let handler = DOMContentLoadedEventHandler::create(Box::new(move |sender, _| {
+            if let Some(wv) = sender {
+                inject_page_scripts(&wv, &ctx);
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv2.add_DOMContentLoaded(&handler, &mut token);
+        }
+        token
+    });
+
+    let mut nav_completed_token = 0i64;
+    {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let ctx = adblock_ctx.clone();
+        let scroll_cell = Rc::clone(&pending_scroll_restore);
+        let pending_nav = Rc::clone(&pending_main_nav);
+        let cert_err_done = Rc::clone(&cert_error_seen);
+        let handler = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
+            *pending_nav.borrow_mut() = None;
+            let (nav_ok, error_status) = if let Some(a) = args {
+                let mut ok = BOOL::default();
+                let ok_val = unsafe { a.IsSuccess(&mut ok) }.is_ok() && ok.as_bool();
+                let mut st = COREWEBVIEW2_WEB_ERROR_STATUS(0);
+                let _ = unsafe { a.WebErrorStatus(&mut st) };
+                (ok_val, st.0)
+            } else {
+                (false, 0)
+            };
+            if let Some(wv) = sender {
+                inject_page_scripts(&wv, &ctx);
+                if let Some(y) = scroll_cell.take() {
+                    if nav_ok && y.is_finite() && y > 0.0 {
+                        let js = HSTRING::from(format!("window.scrollTo(0, {y});"));
+                        unsafe {
+                            let _ = wv.ExecuteScript(&js, None);
+                        }
+                    }
+                }
+                let _ = tx.send(WebViewEvent::LoadingChanged(tab_id, false));
+                let _ = tx.send(WebViewEvent::NavigationCompleted {
+                    tab_id,
+                    ok: nav_ok,
+                    error_status,
+                });
+                if !nav_ok && is_certificate_error_status(error_status) {
+                    cert_err_done.set(true);
+                    let _ = tx.send(WebViewEvent::SecurityStateChanged {
+                        tab_id,
+                        tls_valid: false,
+                    });
+                } else if nav_ok && !cert_err_done.get() {
+                    let url = read_webview_source(&wv);
+                    if url
+                        .get(..8)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                    {
+                        let _ = tx.send(WebViewEvent::SecurityStateChanged {
+                            tab_id,
+                            tls_valid: true,
+                        });
+                    }
+                }
+                wake();
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_NavigationCompleted(&handler, &mut nav_completed_token);
+        }
+    }
+
+    let mut process_failed_token = 0i64;
+    {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let weak_q_pf = Rc::downgrade(internal_queue);
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+            if let Some(a) = args {
+                let _ = unsafe { a.ProcessFailedKind(&mut kind) };
+            }
+            let (reason, clear_pid) = map_process_failed_kind(kind);
+            if clear_pid {
+                let _ = push_internal(&weak_q_pf, &wake, InternalMsg::ClearBrowserPid);
+            }
+            let _ = tx.send(WebViewEvent::LoadingChanged(tab_id, false));
+            let _ = tx.send(WebViewEvent::ProcessCrashed {
+                tab_id,
+                kind: reason.to_string(),
+            });
+            wake();
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_ProcessFailed(&handler, &mut process_failed_token);
+        }
+    }
+
+    let mut permission_token = 0i64;
+    {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let perms = Arc::clone(site_permissions);
+        let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut uri_raw = PWSTR::null();
+            let uri = if unsafe { args.Uri(&mut uri_raw) }.is_ok() {
+                take_pwstr(uri_raw)
+            } else {
+                String::new()
+            };
+            let mut kind = COREWEBVIEW2_PERMISSION_KIND(0);
+            if unsafe { args.PermissionKind(&mut kind) }.is_err() {
+                return Ok(());
+            }
+            let Some(origin) = normalize_permission_origin(&uri) else {
+                return Ok(());
+            };
+            let permission = map_permission_kind(kind);
+            let decision = perms
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(origin.clone(), permission.to_string()))
+                .copied();
+            match decision {
+                Some(true) => unsafe {
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                },
+                Some(false) => unsafe {
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                },
+                None => {
+                    let _ = tx.send(WebViewEvent::PermissionSeen {
+                        tab_id,
+                        origin,
+                        permission: permission.to_string(),
+                    });
+                    wake();
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_PermissionRequested(&handler, &mut permission_token);
+        }
+    }
+
+    let status_bar_token = webview.cast::<ICoreWebView2_12>().ok().map(|wv12| {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let mut token = 0i64;
+        let handler = StatusBarTextChangedEventHandler::create(Box::new(move |sender, _| {
+            if let Some(wv) = sender {
+                if let Ok(inner12) = wv.cast::<ICoreWebView2_12>() {
+                    let mut raw = PWSTR::null();
+                    let text = if unsafe { inner12.StatusBarText(&mut raw) }.is_ok() {
+                        take_pwstr(raw)
+                    } else {
+                        String::new()
+                    };
+                    let _ = tx.send(WebViewEvent::StatusTextChanged(tab_id, text));
+                    wake();
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv12.add_StatusBarTextChanged(&handler, &mut token);
+        }
+        token
+    });
+
+    let cert_error_token = webview.cast::<ICoreWebView2_14>().ok().map(|wv14| {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let cert_err_cb = Rc::clone(&cert_error_seen);
+        let mut token = 0i64;
+        let handler = ServerCertificateErrorDetectedEventHandler::create(Box::new(
+            move |_, _| {
+                // Do NOT bypass invalid TLS certificates; only report unsafe state to UI.
+                cert_err_cb.set(true);
+                let _ = tx.send(WebViewEvent::SecurityStateChanged {
+                    tab_id,
+                    tls_valid: false,
+                });
+                wake();
+                Ok(())
+            },
+        ));
+        unsafe {
+            let _ = wv14.add_ServerCertificateErrorDetected(&handler, &mut token);
+        }
+        token
+    });
+
+    let mut fullscreen_token = 0i64;
+    {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let handler =
+            ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(wv) = sender {
+                    let mut is_fs = BOOL::default();
+                    if unsafe { wv.ContainsFullScreenElement(&mut is_fs) }.is_ok() {
+                        let _ = tx.send(WebViewEvent::FullscreenChanged(tab_id, is_fs.as_bool()));
+                        wake();
+                    }
+                }
+                Ok(())
+            }));
+        unsafe {
+            let _ = webview.add_ContainsFullScreenElementChanged(&handler, &mut fullscreen_token);
+        }
+    }
+
+    let audio_token = webview.cast::<ICoreWebView2_8>().ok().map(|wv8| {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let mut token = 0i64;
+        let handler =
+            IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(wv) = sender {
+                    if let Ok(wv8_inner) = wv.cast::<ICoreWebView2_8>() {
+                        let mut playing = BOOL::default();
+                        if unsafe { wv8_inner.IsDocumentPlayingAudio(&mut playing) }.is_ok() {
+                            let _ = tx.send(WebViewEvent::AudioStateChanged(
+                                tab_id,
+                                playing.as_bool(),
+                            ));
+                            wake();
+                        }
+                    }
+                }
+                Ok(())
+            }));
+        unsafe {
+            let _ = wv8.add_IsDocumentPlayingAudioChanged(&handler, &mut token);
+        }
+        token
+    });
+
+    let download_token = webview.cast::<ICoreWebView2_4>().ok().map(|wv4| {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let dl_counter = Rc::clone(next_download_id);
+        let dl_dir = Arc::clone(download_dir);
+        let downloads_map = Rc::clone(active_downloads);
+        let mut token = 0i64;
+        let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let Ok(op) = (unsafe { args.DownloadOperation() }) else {
+                return Ok(());
+            };
+            // Suppress Edge's duplicate download flyout.
+            unsafe {
+                let _ = args.SetHandled(true);
+            }
+            let download_id = dl_counter.get();
+            dl_counter.set(download_id.wrapping_add(1).max(1));
+            let mut uri_raw = PWSTR::null();
+            let url = if unsafe { op.Uri(&mut uri_raw) }.is_ok() {
+                take_pwstr(uri_raw)
+            } else {
+                String::new()
+            };
+            let mut path_raw = PWSTR::null();
+            let mut dest_path = if unsafe { args.ResultFilePath(&mut path_raw) }.is_ok() {
+                take_pwstr(path_raw)
+            } else {
+                String::new()
+            };
+            let filename =
+                sanitize_download_filename(&extract_download_filename(&dest_path, &url));
+            let custom_dir = dl_dir
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let target_dir = custom_dir
+                .filter(|d| d.is_dir())
+                .or_else(|| Path::new(&dest_path).parent().map(Path::to_path_buf));
+            if let Some(dir) = target_dir {
+                let target = deduplicate_download_path(&dir, &filename);
+                let target_w = HSTRING::from(target.as_os_str());
+                if unsafe { args.SetResultFilePath(&target_w) }.is_ok() {
+                    dest_path = target.to_string_lossy().to_string();
+                }
+            }
+            let final_filename =
+                sanitize_download_filename(&extract_download_filename(&dest_path, &url));
+
+            downloads_map.borrow_mut().insert(download_id, op.clone());
+
+            let _ = tx.send(WebViewEvent::DownloadState {
+                download_id,
+                tab_id,
+                url: url.clone(),
+                filename: final_filename,
+                dest_path: dest_path.clone(),
+                state: "in_progress".to_string(),
+            });
+            wake();
+
+            let bytes_token = Rc::new(Cell::new(0i64));
+            let bytes_token_cleanup = Rc::clone(&bytes_token);
+            let tx_bytes = tx.clone();
+            let wake_bytes = Arc::clone(&wake);
+            let bytes_handler =
+                BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
+                    let Some(dl_op) = sender else {
+                        return Ok(());
+                    };
+                    let mut received = 0i64;
+                    let mut total = -1i64;
+                    let _ = unsafe { dl_op.BytesReceived(&mut received) };
+                    let _ = unsafe { dl_op.TotalBytesToReceive(&mut total) };
+                    let _ = tx_bytes.send(WebViewEvent::DownloadProgress {
+                        download_id,
+                        bytes_received: received.max(0),
+                        total_bytes: (total > 0).then_some(total),
+                    });
+                    wake_bytes();
+                    Ok(())
+                }));
+            let mut btok = 0i64;
+            if unsafe { op.add_BytesReceivedChanged(&bytes_handler, &mut btok) }.is_ok() {
+                bytes_token.set(btok);
+            }
+
+            let state_token = Rc::new(Cell::new(0i64));
+            let state_token_cb = Rc::clone(&state_token);
+            let downloads_cleanup = Rc::clone(&downloads_map);
+            let tx_state = tx.clone();
+            let wake_state = Arc::clone(&wake);
+            let state_handler = StateChangedEventHandler::create(Box::new(move |sender, _| {
+                let Some(dl_op) = sender else {
+                    return Ok(());
+                };
+                let mut st = COREWEBVIEW2_DOWNLOAD_STATE(0);
+                if unsafe { dl_op.State(&mut st) }.is_err() {
+                    return Ok(());
+                }
+                let state_str = download_state_label(st);
+                let mut final_path_raw = PWSTR::null();
+                let cur_dest = if unsafe { dl_op.ResultFilePath(&mut final_path_raw) }.is_ok() {
+                    let p = take_pwstr(final_path_raw);
+                    if p.is_empty() {
+                        dest_path.clone()
+                    } else {
+                        p
+                    }
+                } else {
+                    dest_path.clone()
+                };
+                let cur_filename =
+                    sanitize_download_filename(&extract_download_filename(&cur_dest, &url));
+                let _ = tx_state.send(WebViewEvent::DownloadState {
+                    download_id,
+                    tab_id,
+                    url: url.clone(),
+                    filename: cur_filename,
+                    dest_path: cur_dest,
+                    state: state_str.to_string(),
+                });
+                wake_state();
+                if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
+                    || st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
+                {
+                    downloads_cleanup.borrow_mut().remove(&download_id);
+                    let b_tok = bytes_token_cleanup.get();
+                    if b_tok != 0 {
+                        unsafe {
+                            let _ = dl_op.remove_BytesReceivedChanged(b_tok);
+                        }
+                        bytes_token_cleanup.set(0);
+                    }
+                    let tok = state_token_cb.get();
+                    if tok != 0 {
+                        unsafe {
+                            let _ = dl_op.remove_StateChanged(tok);
+                        }
+                        state_token_cb.set(0);
+                    }
+                }
+                Ok(())
+            }));
+            let mut tok = 0i64;
+            if unsafe { op.add_StateChanged(&state_handler, &mut tok) }.is_ok() {
+                state_token.set(tok);
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv4.add_DownloadStarting(&handler, &mut token);
+        }
+        token
+    });
+
+    let web_resource_token = attach_adblock_handler(
+        webview,
+        env,
+        adblock_ctx,
+        Some(tab_id),
+        Some(pending_main_nav),
+        event_tx,
+        wake_ui,
+    );
+
+    let mut web_message_token = 0i64;
+    {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let is_home_for_msg = Rc::clone(&is_home_page);
+        let handler = WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
+            // Security guard: accept WebMessage ONLY from NavigateToString anvil://home.
+            let Some(wv) = sender else {
+                return Ok(());
+            };
+            let wv_source = read_webview_source(&wv);
+            if !is_allowed_home_message_source(is_home_for_msg.get(), &wv_source) {
+                return Ok(());
+            }
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut arg_source_raw = PWSTR::null();
+            if unsafe { args.Source(&mut arg_source_raw) }.is_ok() {
+                let arg_source = take_pwstr(arg_source_raw);
+                if !is_allowed_home_message_source(true, &arg_source) {
+                    return Ok(());
+                }
+            } else {
+                return Ok(());
+            }
+            let mut msg_raw = PWSTR::null();
+            if unsafe { args.TryGetWebMessageAsString(&mut msg_raw) }.is_ok() {
+                let json = take_pwstr(msg_raw);
+                if !json.is_empty() && json.len() <= MAX_WEB_MESSAGE_BYTES {
+                    let _ = tx.send(WebViewEvent::WebMessage(tab_id, json));
+                    wake();
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_WebMessageReceived(&handler, &mut web_message_token);
+        }
+    }
+
+    let favicon_changed_token = webview.cast::<ICoreWebView2_15>().ok().map(|wv15| {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let mut token = 0i64;
+        let handler = FaviconChangedEventHandler::create(Box::new(move |sender, _| {
+            let Some(wv) = sender else {
+                return Ok(());
+            };
+            let Ok(wv15_inner) = wv.cast::<ICoreWebView2_15>() else {
+                return Ok(());
+            };
+            let source_url = read_webview_source(&wv);
+            let tx_done = tx.clone();
+            let wake_done = Arc::clone(&wake);
+            let get_handler = GetFaviconCompletedHandler::create(Box::new(move |hr, stream| {
+                if hr.is_ok() {
+                    if let Some(stream) = stream {
+                        if let Ok(bytes) = read_istream_bytes_capped(&stream, MAX_FAVICON_BYTES)
+                        {
+                            if !bytes.is_empty() {
+                                let _ = tx_done.send(WebViewEvent::FaviconCaptured {
+                                    tab_id,
+                                    source_url: source_url.clone(),
+                                    png_bytes: bytes,
+                                });
+                                wake_done();
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = wv15_inner
+                    .GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &get_handler);
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv15.add_FaviconChanged(&handler, &mut token);
+        }
+        token
+    });
+
+    let mut new_window_token = 0i64;
+    {
+        let env_popup = env.clone();
+        let ctx_popup = adblock_ctx.clone();
+        let default_bg_popup = Rc::clone(default_bg);
+        let autofill_popup = Rc::clone(autofill_state);
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let weak_q = Rc::downgrade(internal_queue);
+        let weak_pending = Rc::downgrade(pending_popups);
+        let weak_cancelled = Rc::downgrade(cancelled_popups);
+        let popup_counter = Rc::clone(next_popup_id);
+        let handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut uri_raw = PWSTR::null();
+            let uri = if unsafe { args.Uri(&mut uri_raw) }.is_ok() {
+                take_pwstr(uri_raw)
+            } else {
+                String::new()
+            };
+
+            if is_allowed_external_protocol(&uri) {
+                unsafe {
+                    let _ = args.SetHandled(true);
+                }
+                launch_external_protocol(&uri);
+                return Ok(());
+            }
+
+            let features = read_window_features(&args);
+            if !is_oauth_or_popup_request(&uri, features.has_features) {
+                unsafe {
+                    let _ = args.SetHandled(true);
+                }
+                if is_safe_popup_or_tab_uri(&uri) {
+                    let _ = tx.send(WebViewEvent::OpenNewTab(uri));
+                    wake();
+                }
+                return Ok(());
+            }
+
+            let Ok(deferral) = (unsafe { args.GetDeferral() }) else {
+                unsafe {
+                    let _ = args.SetHandled(true);
+                }
+                if is_safe_popup_or_tab_uri(&uri) {
+                    let _ = tx.send(WebViewEvent::OpenNewTab(uri));
+                    wake();
+                }
+                return Ok(());
+            };
+
+            let popup_id = popup_counter.get();
+            popup_counter.set(popup_id.wrapping_add(1).max(1));
+
+            let Ok(popup_hwnd) =
+                create_oauth_popup_window(parent_hwnd, popup_id, features, &weak_q, &wake)
+            else {
+                unsafe {
+                    let _ = args.SetHandled(false);
+                    let _ = deferral.Complete();
+                }
+                return Ok(());
+            };
+
+            if let Some(pending) = weak_pending.upgrade() {
+                pending.borrow_mut().insert(popup_id, popup_hwnd.0 as isize);
+            }
+
+            let env_for_adblock = env_popup.clone();
+            let ctx_for_adblock = ctx_popup.clone();
+            let bg_for_popup = default_bg_popup.get();
+            let (pw_auto_popup, gen_auto_popup) = autofill_popup.get();
+            let initial_uri = uri.clone();
+            let tx_popup = tx.clone();
+            let wake_popup = Arc::clone(&wake);
+            let weak_q_popup = weak_q.clone();
+            let weak_pending_cb = weak_pending.clone();
+            let weak_cancelled_cb = weak_cancelled.clone();
+            let args_cb = args.clone();
+            let deferral_cb = deferral.clone();
+
+            let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                move |hr, controller| {
+                    let manager_alive = weak_q_popup.upgrade().is_some();
+                    let is_cancelled = weak_cancelled_cb
+                        .upgrade()
+                        .is_some_and(|c| c.borrow_mut().remove(&popup_id));
+                    let window_alive = unsafe { IsWindow(Some(popup_hwnd)) }.as_bool();
+
+                    if !manager_alive || is_cancelled || !window_alive {
+                        if let Some(pending) = weak_pending_cb.upgrade() {
+                            pending.borrow_mut().remove(&popup_id);
+                        }
+                        if let Some(ctrl) = controller {
+                            unsafe {
+                                let _ = ctrl.Close();
+                            }
+                        }
+                        destroy_window_if_valid(popup_hwnd);
+                        unsafe {
+                            let _ = args_cb.SetHandled(false);
+                            let _ = deferral_cb.Complete();
+                        }
+                        return Ok(());
+                    }
+
+                    let setup_ok = if hr.is_ok() {
+                        if let Some(ctrl) = controller {
+                            apply_default_background_color(&ctrl, bg_for_popup);
+                            resize_popup_controller(popup_hwnd, &ctrl);
+                            unsafe {
+                                let _ = ctrl.SetIsVisible(true);
+                            }
+                            if let Ok(popup_wv) = unsafe { ctrl.CoreWebView2() } {
+                                apply_autofill_to_webview(
+                                    &popup_wv,
+                                    pw_auto_popup,
+                                    gen_auto_popup,
+                                );
+                                let init_title = format_popup_title("", &initial_uri);
+                                let init_title_w = HSTRING::from(init_title);
+                                unsafe {
+                                    let _ = SetWindowTextW(popup_hwnd, &init_title_w);
+                                }
+                                let mut src_tok = 0i64;
+                                let src_handler = SourceChangedEventHandler::create(Box::new(
+                                    move |sender, _| {
+                                        if let Some(wv) = sender {
+                                            let url = read_webview_source(&wv);
+                                            let title = read_webview_title(&wv);
+                                            let caption =
+                                                HSTRING::from(format_popup_title(&title, &url));
+                                            unsafe {
+                                                let _ = SetWindowTextW(popup_hwnd, &caption);
+                                            }
+                                        }
+                                        Ok(())
+                                    },
+                                ));
+                                unsafe {
+                                    let _ = popup_wv
+                                        .add_SourceChanged(&src_handler, &mut src_tok);
+                                }
+                                let mut title_tok = 0i64;
+                                let title_handler = DocumentTitleChangedEventHandler::create(
+                                    Box::new(move |sender, _| {
+                                        if let Some(wv) = sender {
+                                            let url = read_webview_source(&wv);
+                                            let title = read_webview_title(&wv);
+                                            let caption =
+                                                HSTRING::from(format_popup_title(&title, &url));
+                                            unsafe {
+                                                let _ = SetWindowTextW(popup_hwnd, &caption);
+                                            }
+                                        }
+                                        Ok(())
+                                    }),
+                                );
+                                unsafe {
+                                    let _ = popup_wv.add_DocumentTitleChanged(
+                                        &title_handler,
+                                        &mut title_tok,
+                                    );
+                                }
+                                let wr_tok = attach_adblock_handler(
+                                    &popup_wv,
+                                    &env_for_adblock,
+                                    &ctx_for_adblock,
+                                    None,
+                                    None,
+                                    &tx_popup,
+                                    &wake_popup,
+                                );
+                                let weak_q_close = weak_q_popup.clone();
+                                let wake_close = Arc::clone(&wake_popup);
+                                let mut close_tok = 0i64;
+                                let close_handler =
+                                    WindowCloseRequestedEventHandler::create(Box::new(
+                                        move |_, _| {
+                                            let _ = push_internal(
+                                                &weak_q_close,
+                                                &wake_close,
+                                                InternalMsg::ClosePopup(popup_id),
+                                            );
+                                            Ok(())
+                                        },
+                                    ));
+                                unsafe {
+                                    let _ = popup_wv.add_WindowCloseRequested(
+                                        &close_handler,
+                                        &mut close_tok,
+                                    );
+                                    let _ = args_cb.SetNewWindow(&popup_wv);
+                                    let _ = args_cb.SetHandled(true);
+                                }
+                                if let Some(dropped) = push_internal(
+                                    &weak_q_popup,
+                                    &wake_popup,
+                                    InternalMsg::PopupReady {
+                                        popup_id,
+                                        hwnd: popup_hwnd,
+                                        controller: ctrl,
+                                        webview: popup_wv,
+                                        close_token: close_tok,
+                                        web_resource_token: wr_tok,
+                                        source_token: src_tok,
+                                        title_token: title_tok,
+                                    },
+                                ) {
+                                    cleanup_dropped_msg(dropped);
+                                }
+                                true
+                            } else {
+                                unsafe {
+                                    let _ = ctrl.Close();
+                                }
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+
+                    if !setup_ok {
+                        if let Some(pending) = weak_pending_cb.upgrade() {
+                            pending.borrow_mut().remove(&popup_id);
+                        }
+                        unsafe {
+                            let _ = args_cb.SetHandled(false);
+                        }
+                        destroy_window_if_valid(popup_hwnd);
+                    }
+                    unsafe {
+                        let _ = deferral_cb.Complete();
+                    }
+                    Ok(())
+                },
+            ));
+
+            if create_controller_with_profile(&env_popup, is_private, popup_hwnd, &ctrl_handler)
+                .is_err()
+            {
+                if let Some(pending) = weak_pending.upgrade() {
+                    pending.borrow_mut().remove(&popup_id);
+                }
+                unsafe {
+                    let _ = args.SetHandled(false);
+                }
+                destroy_window_if_valid(popup_hwnd);
+                unsafe {
+                    let _ = deferral.Complete();
+                }
+            }
+
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_NewWindowRequested(&handler, &mut new_window_token);
+        }
+    }
+
+    TabTokens {
+        accelerator: accelerator_token,
+        got_focus: got_focus_token,
+        title: title_token,
+        source: source_token,
+        nav_starting: nav_starting_token,
+        nav_completed: nav_completed_token,
+        fullscreen: fullscreen_token,
+        new_window: new_window_token,
+        web_resource: web_resource_token,
+        web_message: web_message_token,
+        process_failed: process_failed_token,
+        permission: permission_token,
+        status_bar: status_bar_token,
+        cert_error: cert_error_token,
+        dom_loaded: dom_loaded_token,
+        download: download_token,
+        audio: audio_token,
+        favicon_changed: favicon_changed_token,
+    }
+}
+

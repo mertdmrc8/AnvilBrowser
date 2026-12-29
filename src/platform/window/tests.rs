@@ -1,0 +1,368 @@
+use std::collections::BTreeSet;
+
+use super::*;
+use crate::session::{NavHistory, SplitPane, SplitState};
+use crate::ui::layout::Rect;
+
+const VK_A: u16 = 0x41;
+const VK_C: u16 = 0x43;
+const VK_V: u16 = 0x56;
+const VK_X: u16 = 0x58;
+const VK_Z: u16 = 0x5A;
+
+#[test]
+fn shortcut_to_action_maps_all_spec_and_navigation_shortcuts() {
+    assert_eq!(
+        shortcut_to_action(VK_T, true, false, false),
+        Some(BrowserAction::NewTab)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_W, true, false, false),
+        Some(BrowserAction::CloseTab)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_T, true, true, false),
+        Some(BrowserAction::ReopenClosedTab)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_TAB, true, false, false),
+        Some(BrowserAction::NextTab)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_TAB, true, true, false),
+        Some(BrowserAction::PrevTab)
+    );
+    for digit in 0..9u16 {
+        assert_eq!(
+            shortcut_to_action(VK_1 + digit, true, false, false),
+            Some(BrowserAction::JumpToTab(digit as usize))
+        );
+    }
+    assert_eq!(
+        shortcut_to_action(VK_9, true, false, false),
+        Some(BrowserAction::JumpToTab(8))
+    );
+    assert_eq!(
+        shortcut_to_action(VK_L, true, false, false),
+        Some(BrowserAction::FocusUrlBar)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_B, true, false, false),
+        Some(BrowserAction::ToggleSidebar)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_S, true, true, false),
+        Some(BrowserAction::ToggleSplitView)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_F, true, false, false),
+        Some(BrowserAction::OpenFindBar)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_R, true, false, false),
+        Some(BrowserAction::Reload)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_F5, false, false, false),
+        Some(BrowserAction::Reload)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_OEM_PLUS, true, false, false),
+        Some(BrowserAction::ZoomIn)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_OEM_PLUS, true, true, false),
+        Some(BrowserAction::ZoomIn)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_ADD, true, false, false),
+        Some(BrowserAction::ZoomIn)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_OEM_MINUS, true, false, false),
+        Some(BrowserAction::ZoomOut)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_SUBTRACT, true, false, false),
+        Some(BrowserAction::ZoomOut)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_0, true, false, false),
+        Some(BrowserAction::ZoomReset)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_NUMPAD0, true, false, false),
+        Some(BrowserAction::ZoomReset)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_D, true, false, false),
+        Some(BrowserAction::ToggleBookmark)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_N, true, true, false),
+        Some(BrowserAction::OpenPrivateWindow)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_F11, false, false, false),
+        Some(BrowserAction::ToggleFullscreen)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_F12, false, false, false),
+        Some(BrowserAction::OpenDevTools)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_LEFT, false, false, true),
+        Some(BrowserAction::GoBack)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_RIGHT, false, false, true),
+        Some(BrowserAction::GoForward)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_ESCAPE, false, false, false),
+        Some(BrowserAction::Escape)
+    );
+}
+
+#[test]
+fn shortcut_to_action_ignores_unmodified_edit_and_mismatched_modifiers() {
+    for vk in [
+        VK_T, VK_W, VK_L, VK_B, VK_S, VK_F, VK_R, VK_D, VK_N, VK_1, VK_0, VK_LEFT, VK_RIGHT,
+        VK_TAB,
+    ] {
+        assert_eq!(shortcut_to_action(vk, false, false, false), None);
+    }
+    for vk in [VK_A, VK_C, VK_V, VK_X, VK_Z] {
+        assert_eq!(shortcut_to_action(vk, true, false, false), None);
+    }
+    assert_eq!(shortcut_to_action(VK_W, true, true, false), None);
+    assert_eq!(shortcut_to_action(VK_T, true, false, true), None);
+    assert_eq!(shortcut_to_action(VK_TAB, false, false, true), None);
+    assert_eq!(shortcut_to_action(VK_F11, true, false, false), None);
+    assert_eq!(shortcut_to_action(VK_F12, true, false, false), None);
+    assert_eq!(shortcut_to_action(VK_F5, false, false, true), None);
+    assert_eq!(shortcut_to_action(VK_LEFT, true, false, false), None);
+    assert_eq!(shortcut_to_action(VK_RIGHT, false, true, true), None);
+    assert_eq!(shortcut_to_action(VK_ESCAPE, true, false, false), None);
+    assert_eq!(shortcut_to_action(VK_ESCAPE, false, true, false), None);
+
+    // Wave 4A shortcuts
+    assert_eq!(shortcut_to_action(VK_K, true, false, false), Some(BrowserAction::OpenCommandPalette));
+    assert_eq!(shortcut_to_action(VK_N, true, false, false), Some(BrowserAction::NewNormalWindow));
+    assert_eq!(shortcut_to_action(VK_H, true, false, false), Some(BrowserAction::OpenHistory));
+    assert_eq!(shortcut_to_action(VK_J, true, false, false), Some(BrowserAction::OpenDownloads));
+    assert_eq!(shortcut_to_action(VK_OEM_COMMA, true, false, false), Some(BrowserAction::OpenSettingsPage));
+    assert_eq!(shortcut_to_action(VK_P, true, false, false), Some(BrowserAction::PrintPage));
+    assert_eq!(shortcut_to_action(VK_S, true, false, false), Some(BrowserAction::SavePage));
+    assert_eq!(shortcut_to_action(VK_U, true, false, false), Some(BrowserAction::ViewSource));
+    assert_eq!(shortcut_to_action(VK_M, true, false, false), Some(BrowserAction::ToggleMuteTab));
+    assert_eq!(shortcut_to_action(VK_R, true, true, false), Some(BrowserAction::HardReload));
+    assert_eq!(shortcut_to_action(VK_F5, true, false, false), Some(BrowserAction::HardReload));
+    assert_eq!(shortcut_to_action(VK_G, true, false, true), Some(BrowserAction::ToggleGameFlowMode));
+    assert_eq!(shortcut_to_action(VK_F3, false, false, false), Some(BrowserAction::FindNext));
+    assert_eq!(shortcut_to_action(VK_F3, false, true, false), Some(BrowserAction::FindPrev));
+    assert_eq!(shortcut_to_action(VK_G, true, false, false), Some(BrowserAction::FindNext));
+    assert_eq!(shortcut_to_action(VK_G, true, true, false), Some(BrowserAction::FindPrev));
+    assert_eq!(shortcut_to_action(VK_HOME, false, false, true), Some(BrowserAction::GoHome));
+    assert_eq!(shortcut_to_action(VK_D, false, false, true), Some(BrowserAction::FocusUrlBar));
+    assert_eq!(shortcut_to_action(VK_F6, false, false, false), Some(BrowserAction::FocusUrlBar));
+    assert_eq!(shortcut_to_action(VK_NEXT, true, false, false), Some(BrowserAction::NextTab));
+    assert_eq!(shortcut_to_action(VK_PRIOR, true, false, false), Some(BrowserAction::PrevTab));
+
+    // Multi-monitor unplug recovery clamps persisted geometry cleanly inside primary work area.
+    let primary = Rect::new(0, 0, 1920, 1040);
+    let recovered = compute_restored_window_rect(Some((-2500, -400, 3000, 2000)), primary, 1280, 800, 420, 300);
+    assert_eq!(recovered, Rect::new(0, 0, 1920, 1040));
+    let kept = compute_restored_window_rect(Some((120, 80, 1200, 720)), primary, 1280, 800, 420, 300);
+    assert_eq!(kept, Rect::new(120, 80, 1200, 720));
+    let centered = compute_restored_window_rect(None, primary, 1280, 800, 420, 300);
+    assert_eq!(centered, Rect::new(320, 120, 1280, 800));
+}
+
+#[test]
+fn compute_url_edit_rect_clears_lock_icon_and_private_badge() {
+    let url_box = Rect::new(200, 5, 400, 26);
+
+    let normal = compute_url_edit_rect(url_box, 1.0, false);
+    assert_eq!(normal.x, 229);
+    assert_eq!(normal.right(), 591);
+    assert!(normal.y > url_box.y && normal.bottom() < url_box.bottom());
+    assert_eq!(normal.h, 20);
+
+    let private = compute_url_edit_rect(url_box, 1.0, true);
+    assert_eq!(private.x, normal.x);
+    assert_eq!(private.right(), 543);
+    assert_eq!(private.w, normal.w - 48);
+
+    let hidpi_box = Rect::new(300, 8, 600, 39);
+    let hidpi_priv = compute_url_edit_rect(hidpi_box, 1.5, true);
+    assert_eq!(hidpi_priv.x, 300 + 14 + 20 + 11);
+    assert_eq!(hidpi_priv.right(), 900 - 14 - 63 - 9);
+    assert!(hidpi_priv.y > hidpi_box.y && hidpi_priv.bottom() < hidpi_box.bottom());
+
+    let narrow = Rect::new(100, 5, 160, 26);
+    assert_eq!(
+        compute_url_edit_rect(narrow, 1.0, true),
+        compute_url_edit_rect(narrow, 1.0, false)
+    );
+
+    assert_eq!(compute_url_edit_rect(Rect::ZERO, 1.0, false), Rect::ZERO);
+    assert_eq!(
+        compute_url_edit_rect(Rect::new(0, 0, 30, 26), 1.0, false),
+        Rect::ZERO
+    );
+    assert_eq!(
+        compute_url_edit_rect(Rect::new(0, 0, 200, 1), 1.0, false),
+        Rect::ZERO
+    );
+    assert_eq!(compute_url_edit_rect(url_box, f32::NAN, false), normal);
+}
+
+#[test]
+fn escape_consumption_and_webview_accelerator_rules() {
+    // WebView2 intercepts browser shortcuts, never Escape.
+    assert!(should_intercept_webview_accelerator(BrowserAction::NewTab));
+    assert!(should_intercept_webview_accelerator(
+        BrowserAction::ToggleFullscreen
+    ));
+    assert!(should_intercept_webview_accelerator(
+        BrowserAction::FocusUrlBar
+    ));
+    assert!(should_intercept_webview_accelerator(
+        BrowserAction::GoBack
+    ));
+    assert!(!should_intercept_webview_accelerator(BrowserAction::Escape));
+
+    // Main loop consumes Escape only when URL edit, user F11 fullscreen, or a popup is active.
+    assert!(!should_consume_escape(false, false, false));
+    assert!(should_consume_escape(true, false, false));
+    assert!(should_consume_escape(false, true, false));
+    assert!(should_consume_escape(false, false, true));
+}
+
+#[test]
+fn apply_pending_nav_direction_syncs_back_forward_without_duplicates() {
+    let mut hist = NavHistory::new("https://a.example/");
+    hist.push_url("https://b.example/");
+    hist.push_url("https://c.example/");
+    assert_eq!(hist.index, 2);
+
+    // Native Back matching previous entry (including trailing-slash equivalence) steps index.
+    apply_pending_nav_direction(&mut hist, "https://b.example", Some(-1));
+    assert_eq!(hist.index, 1);
+    assert_eq!(hist.entries.len(), 3);
+    assert!(hist.can_go_forward());
+
+    // Native Forward matching next entry steps forward cleanly.
+    apply_pending_nav_direction(&mut hist, "https://c.example/", Some(1));
+    assert_eq!(hist.index, 2);
+    assert_eq!(hist.entries.len(), 3);
+
+    // Back followed by a server redirect mismatch pushes instead of corrupting history.
+    apply_pending_nav_direction(&mut hist, "https://login.example/", Some(-1));
+    assert_eq!(hist.index, 3);
+    assert_eq!(hist.current(), "https://login.example/");
+
+    // Normal navigation (no pending direction) pushes directly.
+    apply_pending_nav_direction(&mut hist, "https://d.example/", None);
+    assert_eq!(hist.index, 4);
+    assert_eq!(hist.entries.len(), 5);
+}
+
+#[test]
+fn toggle_adblock_paused_domain_handles_www_and_subdomains() {
+    let mut paused = BTreeSet::new();
+    // Pausing on www.example.com inserts canonical example.com.
+    toggle_adblock_paused_domain(&mut paused, "https://www.example.com/news", "www.example.com");
+    assert!(paused.contains("example.com"));
+    assert!(!paused.contains("www.example.com"));
+
+    // Toggling again from www.example.com unpauses cleanly.
+    toggle_adblock_paused_domain(&mut paused, "https://www.example.com/news", "www.example.com");
+    assert!(paused.is_empty());
+
+    // Pausing root example.com then toggling on sub.example.com removes matching entry.
+    paused.insert("example.com".to_string());
+    paused.insert("other.org".to_string());
+    toggle_adblock_paused_domain(&mut paused, "https://sub.example.com/", "sub.example.com");
+    assert!(!paused.contains("example.com"));
+    assert!(paused.contains("other.org"));
+
+    // Single-label remainder after www. is preserved as www.com.
+    paused.clear();
+    toggle_adblock_paused_domain(&mut paused, "https://www.com/", "www.com");
+    assert!(paused.contains("www.com"));
+}
+
+#[test]
+fn split_pane_for_tab_matches_left_right_or_none() {
+    let split = Some(SplitState {
+        left: 10,
+        right: 20,
+        ratio: 0.5,
+        focused: SplitPane::Left,
+    });
+    assert_eq!(split_pane_for_tab(split, 10), Some(SplitPane::Left));
+    assert_eq!(split_pane_for_tab(split, 20), Some(SplitPane::Right));
+    assert_eq!(split_pane_for_tab(split, 30), None);
+    assert_eq!(split_pane_for_tab(None, 10), None);
+}
+
+#[test]
+fn home_history_and_favicon_domain_helpers_work() {
+    let mut hist = NavHistory::new(crate::config::HOME_PAGE_URL);
+    hist.push_url("https://example.com/");
+    assert!(target_history_is_home(&hist, -1));
+    assert!(!target_history_is_home(&hist, 1));
+    assert!(!step_history_if_about_blank_home(
+        &mut hist,
+        "https://example.com/",
+        Some(-1)
+    ));
+    assert!(!step_history_if_about_blank_home(
+        &mut hist,
+        "about:blank",
+        None
+    ));
+    assert!(step_history_if_about_blank_home(
+        &mut hist,
+        "ABOUT:BLANK",
+        Some(-1)
+    ));
+    assert_eq!(hist.current(), crate::config::HOME_PAGE_URL);
+    assert!(hist.can_go_forward());
+
+    // Forward back to site, then back again to home via non-home check.
+    hist.go_forward();
+    hist.push_url(crate::config::HOME_PAGE_URL);
+    hist.go_back();
+    assert!(target_history_is_home(&hist, 1));
+    assert!(step_history_if_about_blank_home(
+        &mut hist,
+        "about:blank",
+        Some(1)
+    ));
+    assert_eq!(hist.current(), crate::config::HOME_PAGE_URL);
+
+    // Favicon cross-domain poisoning guard (strict extract_domain equality).
+    assert!(favicon_source_matches_tab(
+        "https://GITHUB.COM/login",
+        "https://github.com/settings"
+    ));
+    assert!(!favicon_source_matches_tab(
+        "https://www.github.com/login",
+        "https://github.com/settings"
+    ));
+    assert!(!favicon_source_matches_tab(
+        "https://a.example/",
+        "https://b.example/"
+    ));
+    assert!(!favicon_source_matches_tab(
+        "about:blank",
+        "https://example.com/"
+    ));
+    assert!(!favicon_source_matches_tab(
+        "https://example.com/",
+        crate::config::HOME_PAGE_URL
+    ));
+}

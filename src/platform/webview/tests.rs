@@ -1,0 +1,597 @@
+use super::*;
+use image::{ImageFormat, Rgba, RgbaImage};
+use std::collections::BTreeSet;
+use std::io::Cursor;
+
+fn make_synthetic_png(width: u32, height: u32) -> Vec<u8> {
+    let mut img = RgbaImage::new(width, height);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let r = ((x * 255) / width.max(1)) as u8;
+        let g = ((y * 255) / height.max(1)) as u8;
+        let b = (((x + y) * 127) / (width + height).max(1)) as u8;
+        *px = Rgba([r, g, b, 255]);
+    }
+    let mut buf = Vec::new();
+    img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .expect("encode synthetic PNG");
+    buf
+}
+
+#[test]
+fn map_resource_context_covers_all_webview2_values() {
+    assert_eq!(map_resource_context(1), "document");
+    assert_eq!(map_resource_context(2), "stylesheet");
+    assert_eq!(map_resource_context(3), "image");
+    assert_eq!(map_resource_context(4), "media");
+    assert_eq!(map_resource_context(5), "font");
+    assert_eq!(map_resource_context(6), "script");
+    assert_eq!(map_resource_context(7), "xmlhttprequest");
+    assert_eq!(map_resource_context(8), "xmlhttprequest");
+    assert_eq!(map_resource_context(0), "other");
+    assert_eq!(map_resource_context(9), "other");
+    assert_eq!(map_resource_context(10), "other");
+    assert_eq!(map_resource_context(11), "websocket");
+    assert_eq!(map_resource_context(12), "other");
+    assert_eq!(map_resource_context(13), "other");
+    assert_eq!(map_resource_context(14), "ping");
+    assert_eq!(map_resource_context(15), "csp_report");
+    assert_eq!(map_resource_context(16), "other");
+    assert_eq!(map_resource_context(999), "other");
+}
+
+#[test]
+fn resize_preview_jpeg_downscales_and_rejects_corrupt_bytes() {
+    let png = make_synthetic_png(800, 600);
+    let jpeg = resize_preview_jpeg(&png).expect("valid PNG should resize to JPEG");
+    assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]), "JPEG SOI header");
+    assert!(
+        jpeg.len() < 40 * 1024,
+        "preview JPEG must be under 40 KB, got {} bytes",
+        jpeg.len()
+    );
+
+    let decoded = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg)
+        .expect("decode output JPEG");
+    assert!(decoded.width() <= 240, "width {}", decoded.width());
+    assert!(decoded.height() <= 140, "height {}", decoded.height());
+    assert!(decoded.width() > 0 && decoded.height() > 0);
+
+    let small_png = make_synthetic_png(120, 80);
+    let small_jpeg = resize_preview_jpeg(&small_png).expect("small PNG");
+    let small_decoded = image::load_from_memory_with_format(&small_jpeg, ImageFormat::Jpeg)
+        .expect("decode small JPEG");
+    assert_eq!((small_decoded.width(), small_decoded.height()), (120, 80));
+
+    assert!(resize_preview_jpeg(b"").is_err());
+    assert!(resize_preview_jpeg(b"not a png at all").is_err());
+}
+
+#[test]
+fn build_cosmetic_inject_js_safely_escapes_special_and_utf8_content() {
+    let css = ".ad[data-tr=\"şekerığüöç\"] { display: none !important; }\n/* </script> ' \\ */";
+    let js = build_cosmetic_inject_js(css);
+    assert!(js.contains("__anvil_cosmetic"));
+    assert!(js.contains("if(!r)return;"));
+    assert!(!js.contains("</script>"), "raw </script> must not appear");
+    assert!(js.contains("şekerığüöç"));
+    assert!(js.contains("\\n"));
+    assert!(js.contains("\\\""));
+}
+
+#[test]
+fn build_find_js_encodes_query_safely() {
+    assert!(build_find_js("", true).contains("removeAllRanges"));
+    let js = build_find_js("a\"b</script>ş", false);
+    assert!(!js.contains("</script>"));
+    assert!(js.contains("true,true,false,false,false"));
+    assert!(build_find_js("hello", true).contains("false,true,false,false,false"));
+}
+
+#[test]
+fn is_oauth_or_popup_request_distinguishes_oauth_and_popups() {
+    assert!(is_oauth_or_popup_request(
+        "https://accounts.google.com/o/oauth2/v2/auth",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://oauth2.googleapis.com/token",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://sub.accounts.google.com/login",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://login.live.com/oauth20_authorize.srf",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://github.com/login/oauth/authorize",
+        false
+    ));
+    assert!(!is_oauth_or_popup_request(
+        "https://github.com/openai/whisper",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://appleid.apple.com/auth/authorize",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://tenant.us.auth0.com/authorize",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://company.okta.com/oauth2/default/v1/authorize",
+        false
+    ));
+    assert!(!is_oauth_or_popup_request(
+        "https://evil-okta.com/login",
+        false
+    ));
+    assert!(!is_oauth_or_popup_request(
+        "https://auth0.com.evil.com/login",
+        false
+    ));
+    assert!(is_oauth_or_popup_request("https://example.com/popup", true));
+    assert!(is_oauth_or_popup_request("about:blank", true));
+
+    // Unsafe schemes must be rejected even with explicit window features.
+    assert!(!is_oauth_or_popup_request("javascript:alert(1)", true));
+    assert!(!is_oauth_or_popup_request("file:///C:/Windows/win.ini", true));
+    assert!(!is_oauth_or_popup_request("data:text/html,<script>", true));
+    assert!(!is_safe_popup_or_tab_uri("javascript:alert(1)"));
+    assert!(!is_safe_popup_or_tab_uri("file:///C:/secret.txt"));
+    assert!(!is_safe_popup_or_tab_uri("data:text/html,hi"));
+    assert!(is_safe_popup_or_tab_uri("about:blank"));
+    assert!(is_safe_popup_or_tab_uri("https://example.com"));
+
+    assert!(!is_oauth_or_popup_request("https://example.com/article", false));
+    assert!(!is_oauth_or_popup_request(
+        "https://evil-accounts.google.com/",
+        false
+    ));
+    assert!(!is_oauth_or_popup_request(
+        "https://accounts.google.com.evil.com/",
+        false
+    ));
+    assert!(!is_oauth_or_popup_request("about:blank", false));
+    assert!(!is_oauth_or_popup_request("not a url", false));
+}
+
+#[test]
+fn classify_document_request_separates_main_nav_from_iframes() {
+    assert_eq!(
+        classify_document_request(
+            "https://news.example.com",
+            "",
+            Some("https://news.example.com"),
+            true
+        ),
+        ("document", "https://news.example.com")
+    );
+    assert_eq!(
+        classify_document_request(
+            "https://news.example.com/",
+            "https://prev.example.com/",
+            Some("https://news.example.com"),
+            true
+        ),
+        ("document", "https://news.example.com/")
+    );
+    assert_eq!(
+        classify_document_request(
+            "https://ads.tracker.test/frame",
+            "https://paused.example.com/",
+            None,
+            true
+        ),
+        ("subdocument", "https://paused.example.com/")
+    );
+    assert_eq!(
+        classify_document_request(
+            "https://accounts.google.com/login",
+            "https://other.example.com/",
+            None,
+            false
+        ),
+        ("document", "https://accounts.google.com/login")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn map_resource_context_matches_webview2_constants() {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+    };
+    assert_eq!(map_resource_context(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT.0), "document");
+    assert_eq!(map_resource_context(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET.0), "stylesheet");
+    assert_eq!(map_resource_context(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE.0), "image");
+    assert_eq!(map_resource_context(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA.0), "media");
+    assert_eq!(map_resource_context(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT.0), "font");
+    assert_eq!(map_resource_context(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT.0), "script");
+    assert_eq!(
+        map_resource_context(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST.0),
+        "xmlhttprequest"
+    );
+    assert_eq!(map_resource_context(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH.0), "xmlhttprequest");
+    assert_eq!(
+        map_resource_context(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET.0),
+        "websocket"
+    );
+    assert_eq!(map_resource_context(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING.0), "ping");
+    assert_eq!(
+        map_resource_context(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT.0),
+        "csp_report"
+    );
+    assert_eq!(map_resource_context(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL.0), "other");
+    assert_eq!(map_resource_context(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER.0), "other");
+}
+
+#[test]
+fn should_navigate_on_wake_uses_url_equivalence() {
+    assert!(!should_navigate_on_wake("https://example.com/", "https://example.com"));
+    assert!(!should_navigate_on_wake("https://example.com", "https://example.com/"));
+    assert!(!should_navigate_on_wake("https://example.com/page", ""));
+    assert!(should_navigate_on_wake("", "https://example.com/"));
+    assert!(should_navigate_on_wake(
+        "https://example.com/a",
+        "https://example.com/b"
+    ));
+}
+
+#[test]
+fn home_web_message_security_guards_block_external_origins() {
+    assert!(is_allowed_home_message_source(true, ""));
+    assert!(is_allowed_home_message_source(true, "   "));
+    assert!(is_allowed_home_message_source(true, "about:blank"));
+    assert!(is_allowed_home_message_source(true, "ABOUT:BLANK"));
+
+    assert!(!is_allowed_home_message_source(false, ""));
+    assert!(!is_allowed_home_message_source(false, "about:blank"));
+    assert!(!is_allowed_home_message_source(true, "https://example.com/"));
+    assert!(!is_allowed_home_message_source(true, "http://localhost:8080/"));
+    assert!(!is_allowed_home_message_source(true, "file:///C:/evil.html"));
+
+    assert!(is_http_or_https_url("http://example.com"));
+    assert!(is_http_or_https_url("HTTPS://EXAMPLE.COM/path"));
+    assert!(!is_http_or_https_url("about:blank"));
+    assert!(!is_http_or_https_url("anvil://home"));
+    assert!(!is_http_or_https_url(""));
+
+    // Initial empty/about:blank navigation and NavigateToString's second about:blank
+    // both keep is_home_page = true while consuming pending_home_load.
+    assert_eq!(
+        update_home_flag_on_nav_starting("about:blank", true, true),
+        (true, false)
+    );
+    assert_eq!(
+        update_home_flag_on_nav_starting("about:blank", true, false),
+        (true, false)
+    );
+    assert_eq!(
+        update_home_flag_on_nav_starting("ABOUT:BLANK", false, true),
+        (true, false)
+    );
+    assert_eq!(
+        update_home_flag_on_nav_starting("", true, false),
+        (true, false)
+    );
+    // Once on an external page (is_home_page == false), about:blank stays false.
+    assert_eq!(
+        update_home_flag_on_nav_starting("about:blank", false, false),
+        (false, false)
+    );
+    assert_eq!(
+        update_home_flag_on_nav_starting("", false, false),
+        (false, false)
+    );
+    for other in [
+        "https://example.com/",
+        "http://localhost:8080/",
+        "data:text/html,<script>x</script>",
+        "file:///C:/evil.html",
+        "blob:https://example.com/123",
+    ] {
+        assert_eq!(
+            update_home_flag_on_nav_starting(other, true, true),
+            (false, false),
+            "uri={other}"
+        );
+        assert_eq!(
+            update_home_flag_on_nav_starting(other, true, false),
+            (false, false),
+            "uri={other}"
+        );
+        assert_eq!(
+            update_home_flag_on_nav_starting(other, false, false),
+            (false, false),
+            "uri={other}"
+        );
+    }
+    // Double about:blank during initial home load stays home; navigating to https resets it;
+    // subsequent about:blank stays false.
+    let (h1, p1) = update_home_flag_on_nav_starting("about:blank", true, true);
+    assert_eq!((h1, p1), (true, false));
+    let (h2, p2) = update_home_flag_on_nav_starting("about:blank", h1, p1);
+    assert_eq!((h2, p2), (true, false));
+    let (h3, p3) = update_home_flag_on_nav_starting("https://example.com/", h2, p2);
+    assert_eq!((h3, p3), (false, false));
+    let (h4, p4) = update_home_flag_on_nav_starting("about:blank", h3, p3);
+    assert_eq!((h4, p4), (false, false));
+}
+
+#[cfg(windows)]
+#[test]
+fn webview_manager_sleep_uninitialized_tab_emits_tab_slept() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::sync::{Arc, RwLock};
+    use crate::adblock_engine::AdblockService;
+    use crate::config::AppPaths;
+    use crate::ui::layout::Rect;
+
+    let (tx, rx) = mpsc::channel();
+    let mut mgr = WebViewManager::new(
+        AppPaths::from_base(std::env::temp_dir().join("anvil_wv_unit")),
+        false,
+        Arc::new(RwLock::new(AdblockService::from_rules_for_test(&[]))),
+        Arc::new(RwLock::new(std::collections::BTreeSet::new())),
+        Arc::new(AtomicBool::new(true)),
+        tx,
+        Arc::new(|| {}),
+    );
+
+    assert!(!mgr.is_ready());
+    assert_eq!(mgr.browser_process_id(), None);
+
+    mgr.create_or_wake_tab(0, 42, "https://example.com".to_string(), Rect::new(0, 0, 800, 600), 120.0, 1.25);
+    mgr.prepare_and_sleep_tab(42, Some(PathBuf::from("unused.jpg")));
+    match rx.try_recv().expect("expected TabSlept event") {
+        WebViewEvent::TabSlept {
+            tab_id,
+            preview_path,
+            scroll_y,
+        } => {
+            assert_eq!(tab_id, 42);
+            assert_eq!(preview_path, None);
+            assert_eq!(scroll_y, None);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Private mode passes `None` preview path and still sleeps cleanly with zero disk capture.
+    mgr.create_or_wake_tab(0, 43, "https://example.org".to_string(), Rect::new(0, 0, 800, 600), 0.0, 1.0);
+    mgr.prepare_and_sleep_tab(43, None);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(WebViewEvent::TabSlept {
+            tab_id: 43,
+            preview_path: None,
+            scroll_y: None,
+        })
+    ));
+
+    // Sleeping an unknown tab also completes cleanly without hanging.
+    mgr.prepare_and_sleep_tab(999, Some(PathBuf::from("unused.jpg")));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(WebViewEvent::TabSlept {
+            tab_id: 999,
+            scroll_y: None,
+            ..
+        })
+    ));
+
+    // Queueing anvil://home HTML and navigating away before controller creation updates pending state.
+    mgr.create_or_wake_tab(
+        0,
+        44,
+        crate::config::HOME_PAGE_URL.to_string(),
+        Rect::new(0, 0, 800, 600),
+        0.0,
+        1.0,
+    );
+    mgr.navigate_to_html(44, "<!DOCTYPE html><title>Home</title>");
+    assert_eq!(
+        mgr.pending_tab_target(44),
+        Some((
+            crate::config::HOME_PAGE_URL,
+            Some("<!DOCTYPE html><title>Home</title>")
+        ))
+    );
+    mgr.navigate(44, "https://www.google.com/search?q=anvil");
+    assert_eq!(
+        mgr.pending_tab_target(44),
+        Some(("https://www.google.com/search?q=anvil", None))
+    );
+    mgr.navigate(44, crate::config::HOME_PAGE_URL);
+    assert_eq!(
+        mgr.pending_tab_target(44),
+        Some(("https://www.google.com/search?q=anvil", None))
+    );
+    mgr.close_tab(44);
+    assert_eq!(mgr.pending_tab_target(44), None);
+
+    // Autofill, default bg, permissions, and download dir state update cleanly even before controllers exist.
+    assert_eq!(mgr.autofill_settings(), (true, true));
+    mgr.apply_autofill_settings(false, true);
+    assert_eq!(mgr.autofill_settings(), (false, true));
+    mgr.set_default_background_color(12, 34, 56);
+    assert_eq!(mgr.default_background_color(), (12, 34, 56, 255));
+    assert_eq!(
+        mgr.get_site_permission("https://example.com/app", "camera"),
+        None
+    );
+    mgr.set_site_permission("https://EXAMPLE.COM/page", "CAMERA", Some(true));
+    assert_eq!(
+        mgr.get_site_permission("https://example.com", "camera"),
+        Some(true)
+    );
+    mgr.set_site_permission("https://example.com", "camera", None);
+    assert_eq!(
+        mgr.get_site_permission("https://example.com", "camera"),
+        None
+    );
+    mgr.clear_browsing_data(true, true, true);
+    mgr.stop(999);
+    mgr.reload_bypass_cache(999);
+    mgr.set_tab_muted(999, true);
+    mgr.print_tab(999);
+    mgr.save_page_as(999);
+    assert!(!mgr.pause_download(999));
+    assert!(!mgr.resume_download(999));
+    assert!(!mgr.cancel_download(999));
+    mgr.sync_adblock_scripts();
+    assert_eq!(mgr.current_download_dir(), None);
+    let custom_dir = PathBuf::from(r"C:\Temp\AnvilDownloads");
+    mgr.set_download_dir(Some(custom_dir.clone()));
+    assert_eq!(mgr.current_download_dir(), Some(custom_dir));
+    mgr.execute_script(999, "1+1");
+}
+
+#[test]
+fn sanitize_download_filename_blocks_traversal_reserved_names_and_caps_len() {
+    assert_eq!(
+        sanitize_download_filename(r"..\..\Windows\evil:file?.exe"),
+        "evilfile.exe"
+    );
+    assert_eq!(sanitize_download_filename(".."), "download");
+    assert_eq!(sanitize_download_filename("   ...  "), "download");
+    assert_eq!(
+        sanitize_download_filename("report_2026.pdf"),
+        "report_2026.pdf"
+    );
+    assert_eq!(
+        sanitize_download_filename("https://host/dir/arşiv.zip"),
+        "arşiv.zip"
+    );
+    assert_eq!(sanitize_download_filename("CON"), "_CON");
+    assert_eq!(sanitize_download_filename("con.txt"), "_con.txt");
+    assert_eq!(sanitize_download_filename("LPT9.tar.gz"), "_LPT9.tar.gz");
+    assert_eq!(sanitize_download_filename("nul"), "_nul");
+    assert_eq!(sanitize_download_filename("COM1.bin"), "_COM1.bin");
+    assert_eq!(sanitize_download_filename("console.txt"), "console.txt");
+
+    let long_name = format!("{}.pdf", "a".repeat(220));
+    let capped = sanitize_download_filename(&long_name);
+    assert!(capped.chars().count() <= 180, "len={}", capped.chars().count());
+    assert!(capped.ends_with(".pdf"));
+}
+
+#[test]
+fn deduplicate_download_path_auto_numbers_collisions() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "anvil_dedup_dl_{}_{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let p0 = deduplicate_download_path(&dir, "report.pdf");
+    assert_eq!(p0, dir.join("report.pdf"));
+    std::fs::write(&p0, b"0").expect("write p0");
+
+    let p1 = deduplicate_download_path(&dir, "report.pdf");
+    assert_eq!(p1, dir.join("report (1).pdf"));
+    std::fs::write(&p1, b"1").expect("write p1");
+
+    let p2 = deduplicate_download_path(&dir, "report.pdf");
+    assert_eq!(p2, dir.join("report (2).pdf"));
+
+    let reserved = deduplicate_download_path(&dir, "CON.txt");
+    assert_eq!(reserved, dir.join("_CON.txt"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn is_allowed_external_protocol_enforces_strict_allowlist() {
+    assert!(is_allowed_external_protocol("mailto:hello@example.com"));
+    assert!(is_allowed_external_protocol("tel:+905551234567"));
+    assert!(is_allowed_external_protocol("magnet:?xt=urn:btih:abcdef"));
+    assert!(is_allowed_external_protocol("steam://run/440"));
+    assert!(is_allowed_external_protocol("zoommtg://zoom.us/join?confno=123"));
+    assert!(is_allowed_external_protocol("vscode://file/C:/repo/main.rs"));
+    assert!(is_allowed_external_protocol("discord://-/invite/abc"));
+    assert!(is_allowed_external_protocol("tg://resolve?domain=anvil"));
+
+    assert!(!is_allowed_external_protocol("javascript:alert(1)"));
+    assert!(!is_allowed_external_protocol("file:///C:/Windows/win.ini"));
+    assert!(!is_allowed_external_protocol("cmd://whoami"));
+    assert!(!is_allowed_external_protocol("powershell://-enc"));
+    assert!(!is_allowed_external_protocol("ms-msdt:/id PCWDiagnostic"));
+    assert!(!is_allowed_external_protocol("data:text/html,hi"));
+    assert!(!is_allowed_external_protocol("https://example.com"));
+    assert!(!is_allowed_external_protocol("http://example.com"));
+    assert!(!is_allowed_external_protocol("steam:run/440"));
+    assert!(!is_allowed_external_protocol("steam://"));
+    assert!(!is_allowed_external_protocol("mailto:"));
+    assert!(!is_allowed_external_protocol("mailto:a@b.com\nInjected"));
+}
+
+#[test]
+fn format_popup_title_includes_origin_for_anti_phishing() {
+    assert_eq!(
+        format_popup_title("Sign in", "https://accounts.google.com/o/oauth2/auth"),
+        "Sign in — https://accounts.google.com"
+    );
+    assert_eq!(
+        format_popup_title("", "https://login.microsoftonline.com/common"),
+        "https://login.microsoftonline.com"
+    );
+    assert_eq!(
+        format_popup_title("Loading", "about:blank"),
+        "Loading — about:blank"
+    );
+    assert_eq!(format_popup_title("", ""), "AnvilBrowser");
+}
+
+#[test]
+fn build_early_adblock_doc_created_js_escapes_and_guards_domains() {
+    let mut paused = BTreeSet::new();
+    paused.insert("Example.COM.".to_string());
+    let js = build_early_adblock_doc_created_js(
+        Some(".ad </script> { display: none !important; }"),
+        "window.__yt=1;",
+        &["www.youtube.com"],
+        &["accounts.google.com"],
+        &paused,
+    );
+    assert!(js.contains("accounts.google.com"));
+    assert!(js.contains("example.com"));
+    assert!(js.contains("www.youtube.com"));
+    assert!(js.contains("__anvil_cosmetic_early"));
+    assert!(js.contains("MutationObserver"));
+    assert!(!js.contains("</script>"));
+}
+
+#[test]
+fn is_certificate_error_status_matches_webview2_cert_range() {
+    for s in 1..=5 {
+        assert!(is_certificate_error_status(s));
+    }
+    assert!(!is_certificate_error_status(0));
+    assert!(!is_certificate_error_status(6));
+    assert!(!is_certificate_error_status(14));
+}

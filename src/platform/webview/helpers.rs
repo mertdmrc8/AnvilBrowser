@@ -1,0 +1,437 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::ImageFormat;
+use url::Url;
+
+
+const MAX_PREVIEW_WIDTH: u32 = 240;
+const MAX_PREVIEW_HEIGHT: u32 = 140;
+const MAX_PREVIEW_BYTES: usize = 40 * 1024;
+const DEFAULT_JPEG_QUALITY: u8 = 72;
+const MAX_DOWNLOAD_FILENAME_CHARS: usize = 180;
+const MAX_DOWNLOAD_EXT_CHARS: usize = 40;
+
+pub fn map_resource_context(ctx: i32) -> &'static str {
+    match ctx {
+        1 => "document",
+        2 => "stylesheet",
+        3 => "image",
+        4 => "media",
+        5 => "font",
+        6 => "script",
+        7 | 8 => "xmlhttprequest",
+        11 => "websocket",
+        14 => "ping",
+        15 => "csp_report",
+        _ => "other",
+    }
+}
+
+/// Decodes PNG bytes, downscales preserving aspect ratio to fit within `240x140`
+/// using the fast `Triangle` filter, and encodes an RGB8 JPEG (quality ~72, <= 40 KB target).
+pub fn resize_preview_jpeg(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if png_bytes.is_empty() {
+        return Err("empty PNG preview buffer".to_string());
+    }
+    let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
+        .map_err(|err| format!("failed to decode preview PNG: {err}"))?;
+    if img.width() == 0 || img.height() == 0 {
+        return Err("preview image has zero dimensions".to_string());
+    }
+
+    let resized = if img.width() > MAX_PREVIEW_WIDTH || img.height() > MAX_PREVIEW_HEIGHT {
+        img.resize(MAX_PREVIEW_WIDTH, MAX_PREVIEW_HEIGHT, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgb = resized.to_rgb8();
+
+    for quality in [DEFAULT_JPEG_QUALITY, 50, 35] {
+        let mut out = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut out, quality);
+        encoder
+            .encode(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|err| format!("failed to encode preview JPEG: {err}"))?;
+        if out.len() <= MAX_PREVIEW_BYTES || quality == 35 {
+            return Ok(out);
+        }
+    }
+
+    Err("failed to encode preview JPEG".to_string())
+}
+
+pub(super) fn encode_js_string(value: &str) -> String {
+    let json = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+    json.replace("</", "<\\/")
+}
+
+/// Builds an idempotent JS snippet that installs or replaces `<style id="__anvil_cosmetic">`.
+pub fn build_cosmetic_inject_js(css: &str) -> String {
+    let css_json = encode_js_string(css);
+    format!(
+        "(function(){{var id=\"__anvil_cosmetic\";var r=document.head||document.documentElement;if(!r)return;var s=document.getElementById(id);if(!s){{s=document.createElement(\"style\");s.id=id;r.appendChild(s);}}s.textContent={css_json};}})();"
+    )
+}
+
+/// Builds a document-start JS snippet for zero-FOUC generic cosmetic CSS and host-gated YouTube
+/// mitigation while respecting paused domains and protected Google endpoints.
+pub fn build_early_adblock_doc_created_js(
+    generic_css: Option<&str>,
+    yt_js: &str,
+    yt_hosts: &[&str],
+    protected_google: &[&str],
+    paused_domains: &BTreeSet<String>,
+) -> String {
+    let mut skip: Vec<String> = protected_google
+        .iter()
+        .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+        .collect();
+    skip.extend(
+        paused_domains
+            .iter()
+            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty()),
+    );
+    skip.sort();
+    skip.dedup();
+    let skip_json = serde_json::to_string(&skip).unwrap_or_else(|_| "[]".to_string());
+    let yt_hosts_json = serde_json::to_string(yt_hosts).unwrap_or_else(|_| "[]".to_string());
+    let css_inject = if let Some(css) = generic_css.filter(|c| !c.is_empty()) {
+        let css_json = encode_js_string(css);
+        format!(
+            "function __anvilApplyEarlyCss(){{var r=document.head||document.documentElement;if(!r)return false;var id=\"__anvil_cosmetic_early\";var s=document.getElementById(id);if(!s){{s=document.createElement(\"style\");s.id=id;r.appendChild(s);}}s.textContent={css_json};return true;}}if(!__anvilApplyEarlyCss()){{var __anvilObs=new MutationObserver(function(){{if(__anvilApplyEarlyCss()){{__anvilObs.disconnect();}}}});__anvilObs.observe(document,{{childList:true,subtree:true}});}}"
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        "(function(){{if(location.protocol!==\"http:\"&&location.protocol!==\"https:\")return;var h=(location.hostname||\"\").replace(/\\.+$/,\"\").toLowerCase();if(!h)return;var skip={skip_json};for(var i=0;i<skip.length;i++){{var d=skip[i];if(h===d||(h.length>d.length&&h.slice(-d.length-1)===\".\"+d))return;}}{css_inject}var yt={yt_hosts_json};if(yt.indexOf(h)!==-1){{{yt_js}}}}})();"
+    )
+}
+
+/// Normalizes an HTTP/HTTPS URL into an ASCII origin string (`https://host[:port]`).
+pub fn normalize_permission_origin(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let origin = parsed.origin().ascii_serialization();
+    (!origin.is_empty() && origin != "null").then_some(origin)
+}
+
+/// Formats a popup native window title as `"<title> — <origin>"` so users always see
+/// the real origin and cannot be misled by a hardcoded browser title.
+pub fn format_popup_title(title: &str, url: &str) -> String {
+    let clean_title = title.trim();
+    let origin = normalize_permission_origin(url).or_else(|| {
+        let trimmed = url.trim();
+        trimmed
+            .eq_ignore_ascii_case("about:blank")
+            .then(|| "about:blank".to_string())
+    });
+    match (clean_title.is_empty(), origin) {
+        (false, Some(orig)) => format!("{clean_title} — {orig}"),
+        (true, Some(orig)) => orig,
+        (false, None) => clean_title.to_string(),
+        (true, None) => "AnvilBrowser".to_string(),
+    }
+}
+
+/// Returns `true` for the strict allowlist of external protocols safe to hand off to
+/// `ShellExecuteW("open")`. Rejects scripting, local file, and OS command schemes.
+pub fn is_allowed_external_protocol(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "mailto" | "tel" | "magnet" => !parsed.path().is_empty() || parsed.query().is_some(),
+        "steam" => lower.starts_with("steam://") && has_non_empty_target(&parsed),
+        "zoommtg" => lower.starts_with("zoommtg://") && has_non_empty_target(&parsed),
+        "vscode" => lower.starts_with("vscode://") && has_non_empty_target(&parsed),
+        "discord" => lower.starts_with("discord://") && has_non_empty_target(&parsed),
+        "tg" => lower.starts_with("tg://") && has_non_empty_target(&parsed),
+        _ => false,
+    }
+}
+
+pub(super) fn has_non_empty_target(url: &Url) -> bool {
+    url.host_str().is_some_and(|h| !h.is_empty())
+        || (!url.path().is_empty() && url.path() != "/")
+        || url.query().is_some()
+}
+
+/// Returns `true` for `COREWEBVIEW2_WEB_ERROR_STATUS` certificate errors (discriminants `1..=5`).
+pub fn is_certificate_error_status(status: i32) -> bool {
+    matches!(status, 1..=5)
+}
+
+/// Sanitizes a download filename by stripping directory components, invalid NTFS characters,
+/// control characters, guarding Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`..`COM9`, `LPT1`..`LPT9`), and capping length to 180 chars while preserving extension.
+pub fn sanitize_download_filename(raw: &str) -> String {
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let cleaned: String = leaf
+        .chars()
+        .filter(|&c| {
+            !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control()
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c == ' ' || c == '.');
+    let mut name = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "download".to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    let base_before_first_dot = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    if is_windows_reserved_device_name(&base_before_first_dot) {
+        name.insert(0, '_');
+    }
+
+    cap_filename_preserving_extension(&name, MAX_DOWNLOAD_FILENAME_CHARS)
+}
+
+pub(super) fn is_windows_reserved_device_name(upper_stem: &str) -> bool {
+    matches!(upper_stem, "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            upper_stem,
+            "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
+}
+
+pub(super) fn cap_filename_preserving_extension(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        return name.to_string();
+    }
+    let (stem, ext_with_dot) = split_filename_ext(name);
+    if !ext_with_dot.is_empty() && ext_with_dot.chars().count() <= MAX_DOWNLOAD_EXT_CHARS {
+        let budget = max_chars.saturating_sub(ext_with_dot.chars().count());
+        let clipped_stem: String = stem.chars().take(budget).collect();
+        let trimmed_stem = clipped_stem.trim_end_matches([' ', '.']);
+        let final_stem = if trimmed_stem.is_empty() {
+            "file"
+        } else {
+            trimmed_stem
+        };
+        format!("{final_stem}{ext_with_dot}")
+    } else {
+        let clipped: String = name.chars().take(max_chars).collect();
+        let trimmed = clipped.trim_end_matches([' ', '.']);
+        if trimmed.is_empty() {
+            "download".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+pub(super) fn split_filename_ext(name: &str) -> (&str, &str) {
+    if let Some(dot) = name.rfind('.') {
+        if dot > 0 && dot + 1 < name.len() {
+            return (&name[..dot], &name[dot..]);
+        }
+    }
+    (name, "")
+}
+
+/// Returns a non-colliding download target inside `dir`, auto-numbering duplicates as
+/// `file (1).pdf`, `file (2).pdf`, etc.
+pub fn deduplicate_download_path(dir: &Path, filename: &str) -> PathBuf {
+    let safe = sanitize_download_filename(filename);
+    let candidate = dir.join(&safe);
+    if !candidate.exists() {
+        return candidate;
+    }
+
+    let (stem, ext_with_dot) = split_filename_ext(&safe);
+    for n in 1..=9999u32 {
+        let suffix = format!(" ({n})");
+        let stem_budget = MAX_DOWNLOAD_FILENAME_CHARS
+            .saturating_sub(suffix.chars().count() + ext_with_dot.chars().count());
+        let clipped_stem: String = stem.chars().take(stem_budget).collect();
+        let numbered = format!("{}{suffix}{ext_with_dot}", clipped_stem.trim_end_matches(' '));
+        let path = dir.join(numbered);
+        if !path.exists() {
+            return path;
+        }
+    }
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    dir.join(format!("{stem} ({ts}){ext_with_dot}"))
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn build_find_js(query: &str, forward: bool) -> String {
+    if query.is_empty() {
+        "window.getSelection&&window.getSelection().removeAllRanges();".to_string()
+    } else {
+        let encoded = encode_js_string(query);
+        let backwards = if forward { "false" } else { "true" };
+        format!("window.find({encoded},false,{backwards},true,false,false,false);")
+    }
+}
+
+/// Returns `true` only for `http:`, `https:`, or `about:blank` URIs safe to open in a tab/popup.
+pub(crate) fn is_safe_popup_or_tab_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    Url::parse(trimmed)
+        .map(|parsed| matches!(parsed.scheme(), "http" | "https"))
+        .unwrap_or(false)
+}
+
+/// Returns `true` for major OAuth provider popup navigations or requests with explicit popup
+/// window features (`HasPosition` or `HasSize`), ensuring `window.opener` is preserved while
+/// rejecting unsafe schemes (`javascript:`, `file:`, `data:`, etc.).
+pub fn is_oauth_or_popup_request(uri: &str, has_window_features: bool) -> bool {
+    if !is_safe_popup_or_tab_uri(uri) {
+        return false;
+    }
+    if has_window_features {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(uri.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if is_exact_or_subdomain(&lower, "accounts.google.com")
+        || is_exact_or_subdomain(&lower, "oauth2.googleapis.com")
+        || is_exact_or_subdomain(&lower, "login.microsoftonline.com")
+        || is_exact_or_subdomain(&lower, "login.live.com")
+        || is_exact_or_subdomain(&lower, "appleid.apple.com")
+        || is_exact_or_subdomain(&lower, "auth0.com")
+        || is_exact_or_subdomain(&lower, "okta.com")
+    {
+        return true;
+    }
+    if lower == "github.com" {
+        let path = parsed.path().to_ascii_lowercase();
+        if path == "/login/oauth" || path.starts_with("/login/oauth/") {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn classify_document_request<'a>(
+    req_url: &'a str,
+    source_url: &'a str,
+    pending_main_nav: Option<&str>,
+    track_main_nav: bool,
+) -> (&'static str, &'a str) {
+    if !track_main_nav || source_url.is_empty() || source_url.eq_ignore_ascii_case("about:blank") {
+        return ("document", req_url);
+    }
+    if pending_main_nav.is_some_and(|pending| urls_equivalent(pending, req_url)) {
+        ("document", req_url)
+    } else {
+        ("subdocument", source_url)
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn urls_equivalent(a: &str, b: &str) -> bool {
+    let at = a.trim();
+    let bt = b.trim();
+    if at == bt {
+        return true;
+    }
+    match (Url::parse(at), Url::parse(bt)) {
+        (Ok(ua), Ok(ub)) => ua == ub,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn is_http_or_https_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn update_home_flag_on_nav_starting(
+    uri: &str,
+    current_is_home: bool,
+    pending_home_load: bool,
+) -> (bool, bool) {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        (current_is_home || pending_home_load, false)
+    } else {
+        (false, false)
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn is_allowed_home_message_source(is_home_page: bool, source_url: &str) -> bool {
+    if !is_home_page {
+        return false;
+    }
+    let trimmed = source_url.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank")
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn should_navigate_on_wake(current_url: &str, target_url: &str) -> bool {
+    !target_url.is_empty() && !urls_equivalent(current_url, target_url)
+}
+
+pub(super) fn is_exact_or_subdomain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}

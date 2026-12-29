@@ -1,14 +1,15 @@
 ﻿; AnvilBrowser Windows Kurulum Betiği (Inno Setup 6)
-; Varsayılan kurulum yeri: C:\Program Files\AnvilBrowser (kullanıcı değiştirebilir)
+; Varsayılan kurulum yeri: C:\Program Files\AnvilBrowser (kullanıcı değiştirebilir veya kullanıcı bazlı kurabilir)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.1"
+  #define MyAppVersion "0.3.0"
 #endif
 
 #define MyAppName "AnvilBrowser"
-#define MyAppPublisher "mertdmrc8"
+#define MyAppPublisher "Anvil Forge (mertdmrc8)"
 #define MyAppURL "https://github.com/mertdmrc8/AnvilBrowser"
 #define MyAppExeName "AnvilBrowser.exe"
+#define MyAppIconFile "anvilbrowser-v" + MyAppVersion + ".ico"
 
 [Setup]
 AppId={{BC62C329-58B9-4CF7-8D80-063DE8A24C3E}
@@ -19,7 +20,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
-; Varsayılan olarak 64-bit Program Files altında kurar, kullanıcı kurulum yolunu seçebilir
+; Varsayılan olarak 64-bit Program Files altında kurar, kullanıcı kurulum yolunu seçebilir veya kullanıcı bazlı kurabilir
 DefaultDirName={autopf}\{#MyAppName}
 DisableDirPage=no
 UsePreviousAppDir=yes
@@ -29,11 +30,12 @@ AllowNoIcons=yes
 OutputDir=..\dist
 OutputBaseFilename=AnvilBrowser-Setup-v{#MyAppVersion}
 SetupIconFile=anvilbrowser.ico
-UninstallDisplayIcon={app}\anvilbrowser.ico
+UninstallDisplayIcon={app}\{#MyAppIconFile}
 UninstallDisplayName={#MyAppName}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=dialog
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -60,25 +62,116 @@ turkish.LaunchAppDesc={#MyAppName} uygulamasını şimdi başlat
 Name: "desktopicon"; Description: "{cm:DesktopIconDesc}"; GroupDescription: "{cm:ShortcutsGroup}"
 Name: "startmenuicon"; Description: "{cm:StartMenuIconDesc}"; GroupDescription: "{cm:ShortcutsGroup}"
 
+[InstallDelete]
+Type: files; Name: "{app}\anvilbrowser-v*.ico"
+
 [Files]
 Source: "..\target\release\anvil-browser.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
 Source: "..\target\release\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "anvilbrowser.ico"; DestDir: "{app}"; DestName: "{#MyAppIconFile}"; Flags: ignoreversion
 Source: "anvilbrowser.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\anvilbrowser.ico"; Tasks: startmenuicon
-Name: "{autoprograms}\{#MyAppName}\{cm:UninstallName}"; Filename: "{uninstallexe}"; IconFilename: "{app}\anvilbrowser.ico"; Tasks: startmenuicon
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\anvilbrowser.ico"; Tasks: desktopicon
+Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppIconFile}"; Tasks: startmenuicon
+Name: "{autoprograms}\{#MyAppName}\{cm:UninstallName}"; Filename: "{uninstallexe}"; IconFilename: "{app}\{#MyAppIconFile}"; Tasks: startmenuicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppIconFile}"; Tasks: desktopicon
+
+[Registry]
+; Default Browser registration using HKA (HKLM for admin installs, HKCU for per-user installs)
+Root: HKA; Subkey: "Software\Classes\AnvilBrowserHTML"; ValueType: string; ValueName: ""; ValueData: "AnvilBrowser HTML Document"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\AnvilBrowserHTML\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppIconFile},0"
+Root: HKA; Subkey: "Software\Classes\AnvilBrowserHTML\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser"; ValueType: string; ValueName: ""; ValueData: "{#MyAppName}"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppIconFile},0"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"""
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#MyAppName}"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "AnvilBrowser - Hızlı ve hafif Windows web tarayıcısı"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\{#MyAppIconFile},0"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\URLAssociations"; ValueType: string; ValueName: "http"; ValueData: "AnvilBrowserHTML"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\URLAssociations"; ValueType: string; ValueName: "https"; ValueData: "AnvilBrowserHTML"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\FileAssociations"; ValueType: string; ValueName: ".html"; ValueData: "AnvilBrowserHTML"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\FileAssociations"; ValueType: string; ValueName: ".htm"; ValueData: "AnvilBrowserHTML"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\FileAssociations"; ValueType: string; ValueName: ".pdf"; ValueData: "AnvilBrowserHTML"
+Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "AnvilBrowser"; ValueData: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities"; Flags: uninsdeletevalue
 
 [Run]
-; Windows Masaüstü ve Görev Çubuğu simge önbelleğini yenile
-Filename: "{sys}\ie4uinit.exe"; Parameters: "-ClearIconCache"; Flags: runhidden nowait
-Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait
 ; Explorer üzerinden normal (Medium IL) haklarla isteğe bağlı başlat — /VERYSILENT veya /NOAUTOSTART sırasında otomatik açılmaz
 Filename: "{win}\explorer.exe"; Parameters: """{app}\{#MyAppExeName}"""; Description: "{cm:LaunchAppDesc}"; Flags: nowait postinstall skipifsilent
 Filename: "{win}\explorer.exe"; Parameters: """{app}\{#MyAppExeName}"""; Flags: nowait skipifnotsilent; Check: ShouldAutoLaunchSilent
 
 [Code]
+procedure SHChangeNotify(wEventId: LongInt; uFlags: Cardinal; dwItem1, dwItem2: LongInt);
+  external 'SHChangeNotify@shell32.dll stdcall';
+
+function IsWebView2Installed: Boolean;
+var
+  Ver: String;
+begin
+  Result := False;
+  if RegQueryStringValue(HKLM, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Trim(Ver) <> '') then
+    Result := True
+  else if RegQueryStringValue(HKLM, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Trim(Ver) <> '') then
+    Result := True
+  else if RegQueryStringValue(HKLM32, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Trim(Ver) <> '') then
+    Result := True
+  else if RegQueryStringValue(HKCU, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Trim(Ver) <> '') then
+    Result := True
+  else if RegQueryStringValue(HKCU, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Trim(Ver) <> '') then
+    Result := True;
+end;
+
+function InitializeSetup: Boolean;
+var
+  ErrorCode: Integer;
+begin
+  Result := True;
+  if (not IsWebView2Installed) and (not WizardSilent) then
+  begin
+    if MsgBox(
+      'Sisteminizde Microsoft Edge WebView2 Runtime bulunamadı.' + #13#10 +
+      'AnvilBrowser''ın çalışması için Microsoft Edge WebView2 Runtime gereklidir.' + #13#10 + #13#10 +
+      'Resmi indirme sayfasını şimdi açmak ister misiniz?',
+      mbConfirmation,
+      MB_YESNO
+    ) = IDYES then
+    begin
+      ShellExec('open', 'https://go.microsoft.com/fwlink/p/?LinkId=2124703', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    { SHCNE_ASSOCCHANGED = $08000000, SHCNF_IDLIST = $0000 }
+    SHChangeNotify($08000000, $0000, 0, 0);
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir: String;
+begin
+  if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
+  begin
+    DataDir := ExpandConstant('{localappdata}\AnvilBrowser');
+    if DirExists(DataDir) then
+    begin
+      if MsgBox(
+        'Yer imleri, kayıtlı şifreler ve önbellek dahil tüm AnvilBrowser kullanıcı verilerini silmek ister misiniz?' + #13#10 + #13#10 +
+        DataDir,
+        mbConfirmation,
+        MB_YESNO or MB_DEFBUTTON2
+      ) = IDYES then
+      begin
+        DelTree(DataDir, True, True, True);
+      end;
+    end;
+  end;
+end;
+
 function ShouldAutoLaunchSilent: Boolean;
 var
   I: Integer;
