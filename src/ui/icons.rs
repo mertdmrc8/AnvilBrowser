@@ -10,6 +10,7 @@ pub enum IconId {
     Back,
     Forward,
     Reload,
+    Home,
     Lock,
     Shield,
     Split,
@@ -24,14 +25,18 @@ pub enum IconId {
     WinMin,
     WinMax,
     WinClose,
+    WsGeneral,
+    WsVideo,
+    WsGame,
 }
 
 impl IconId {
-    pub const ALL: [IconId; 18] = [
+    pub const ALL: [IconId; 22] = [
         IconId::Sidebar,
         IconId::Back,
         IconId::Forward,
         IconId::Reload,
+        IconId::Home,
         IconId::Lock,
         IconId::Shield,
         IconId::Split,
@@ -46,6 +51,9 @@ impl IconId {
         IconId::WinMin,
         IconId::WinMax,
         IconId::WinClose,
+        IconId::WsGeneral,
+        IconId::WsVideo,
+        IconId::WsGame,
     ];
 
     pub fn svg_source(self) -> &'static str {
@@ -54,6 +62,7 @@ impl IconId {
             IconId::Back => include_str!("../../assets/icons/back.svg"),
             IconId::Forward => include_str!("../../assets/icons/forward.svg"),
             IconId::Reload => include_str!("../../assets/icons/reload.svg"),
+            IconId::Home => include_str!("../../assets/icons/home.svg"),
             IconId::Lock => include_str!("../../assets/icons/lock.svg"),
             IconId::Shield => include_str!("../../assets/icons/shield.svg"),
             IconId::Split => include_str!("../../assets/icons/split.svg"),
@@ -68,6 +77,9 @@ impl IconId {
             IconId::WinMin => include_str!("../../assets/icons/win_min.svg"),
             IconId::WinMax => include_str!("../../assets/icons/win_max.svg"),
             IconId::WinClose => include_str!("../../assets/icons/win_close.svg"),
+            IconId::WsGeneral => include_str!("../../assets/icons/ws_general.svg"),
+            IconId::WsVideo => include_str!("../../assets/icons/ws_video.svg"),
+            IconId::WsGame => include_str!("../../assets/icons/ws_game.svg"),
         }
     }
 }
@@ -161,7 +173,7 @@ mod tests {
 
     #[test]
     fn svg_assets_have_no_emojis_and_use_1_8_stroke() {
-        assert_eq!(IconId::ALL.len(), 18);
+        assert_eq!(IconId::ALL.len(), 22);
         for id in IconId::ALL {
             let src = id.svg_source();
             assert!(

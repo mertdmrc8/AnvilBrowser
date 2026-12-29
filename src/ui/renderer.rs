@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use cosmic_text::{
@@ -5,6 +6,7 @@ use cosmic_text::{
     SwashCache, SwashContent, Weight, Wrap,
 };
 
+use crate::config::HOME_PAGE_URL;
 use crate::session::{
     NavHistory, SplitPane, TabId, TabLifecycleState, TabState, Workspace, WorkspaceId,
 };
@@ -36,6 +38,7 @@ pub struct ChromeRenderState<'a> {
     pub workspaces: &'a [Workspace],
     pub active_workspace_id: WorkspaceId,
     pub active_tab_id: TabId,
+    pub tab_favicons: &'a HashMap<TabId, tiny_skia::Pixmap>,
     pub split_focused_pane: Option<SplitPane>,
     pub url_display: &'a str,
     pub url_edit_active: bool,
@@ -137,6 +140,63 @@ fn sample_workspaces() -> &'static [Workspace] {
     })
 }
 
+fn empty_favicons() -> &'static HashMap<TabId, tiny_skia::Pixmap> {
+    static EMPTY: OnceLock<HashMap<TabId, tiny_skia::Pixmap>> = OnceLock::new();
+    EMPTY.get_or_init(HashMap::new)
+}
+
+/// Decodes PNG favicon bytes with strict `image::Limits` (`512x512`, `4 MiB` alloc)
+/// and smoothly resizes into a centered `target_px x target_px` premultiplied-RGBA pixmap.
+pub fn decode_favicon_pixmap(png_bytes: &[u8], target_px: u32) -> Option<tiny_skia::Pixmap> {
+    if png_bytes.is_empty() || target_px == 0 {
+        return None;
+    }
+    let target = target_px.clamp(1, 128);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(512);
+    limits.max_image_height = Some(512);
+    limits.max_alloc = Some(4 * 1024 * 1024);
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(png_bytes));
+    reader.set_format(image::ImageFormat::Png);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    if img.width() == 0 || img.height() == 0 {
+        return None;
+    }
+
+    let resized = if img.width() != target || img.height() != target {
+        img.resize(target, target, image::imageops::FilterType::CatmullRom)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let mut pixmap = tiny_skia::Pixmap::new(target, target)?;
+    let dst_w = target as usize;
+    let src_w = rgba.width() as usize;
+    let src_h = rgba.height() as usize;
+    let off_x = (target.saturating_sub(rgba.width()) / 2) as usize;
+    let off_y = (target.saturating_sub(rgba.height()) / 2) as usize;
+    let dst_data = pixmap.data_mut();
+
+    for sy in 0..src_h {
+        for sx in 0..src_w {
+            let px = rgba.get_pixel(sx as u32, sy as u32).0;
+            let a = px[3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let di = ((off_y + sy) * dst_w + (off_x + sx)) * 4;
+            dst_data[di] = ((px[0] as u32 * a + 127) / 255) as u8;
+            dst_data[di + 1] = ((px[1] as u32 * a + 127) / 255) as u8;
+            dst_data[di + 2] = ((px[2] as u32 * a + 127) / 255) as u8;
+            dst_data[di + 3] = px[3];
+        }
+    }
+
+    Some(pixmap)
+}
+
 impl<'a> ChromeRenderState<'a> {
     pub fn sample(theme: &'a ThemeTokens, layout: &'a ChromeLayout) -> ChromeRenderState<'a> {
         ChromeRenderState {
@@ -147,6 +207,7 @@ impl<'a> ChromeRenderState<'a> {
             workspaces: sample_workspaces(),
             active_workspace_id: 1,
             active_tab_id: 1,
+            tab_favicons: empty_favicons(),
             split_focused_pane: layout.secondary_webview.map(|_| SplitPane::Left),
             url_display: "https://example.com/istanbul/şekerleme",
             url_edit_active: false,
@@ -677,6 +738,19 @@ fn draw_top_bar(
         top,
         icons,
     );
+    draw_icon_button(
+        pm,
+        layout.home_btn,
+        IconId::Home,
+        icon_sz,
+        state.hovered_target == HitTarget::Home,
+        false,
+        theme,
+        pal,
+        ctrl_r,
+        top,
+        icons,
+    );
 
     // URL box.
     if !layout.url_box.is_empty() {
@@ -1037,26 +1111,80 @@ fn draw_left_rail(
                 );
             }
 
-            let tab_icon = match tab {
-                Some(t) if t.playing_audio => IconId::Audio,
-                Some(t) if t.lifecycle == TabLifecycleState::Sleeping => IconId::Sleep,
-                Some(t) if t.pinned => IconId::Pin,
-                _ => IconId::Globe,
+            let is_home_tab = tab.is_some_and(|t| t.url.eq_ignore_ascii_case(HOME_PAGE_URL));
+            let favicon = if is_home_tab {
+                None
+            } else {
+                state.tab_favicons.get(&tab_id)
             };
-            let icon_tint = match tab_icon {
-                IconId::Audio => theme.accent,
-                IconId::Pin if is_active => theme.accent,
-                _ if is_active => theme.fg,
-                _ => theme.muted_fg,
+            let fallback_icon = if is_home_tab {
+                IconId::Home
+            } else if is_sleeping {
+                IconId::Sleep
+            } else {
+                IconId::Globe
+            };
+            let icon_tint = if is_active {
+                theme.fg
+            } else {
+                theme.muted_fg
             };
             let opacity = if is_sleeping { SLEEP_OPACITY } else { 1.0 };
+            let (ix, iy) = if state.sidebar_expanded {
+                let pad_x = scale_px(9, dpi);
+                (
+                    unclipped_tab.x + pad_x,
+                    unclipped_tab.y + (unclipped_tab.h - icon_sz as i32) / 2,
+                )
+            } else {
+                (
+                    unclipped_tab.x + (unclipped_tab.w - icon_sz as i32) / 2,
+                    unclipped_tab.y + (unclipped_tab.h - icon_sz as i32) / 2,
+                )
+            };
+            if let Some(fav_pm) = favicon {
+                blit_favicon_clipped(pm, fav_pm, ix, iy, icon_sz, clip, opacity);
+            } else {
+                draw_icon(pm, icons, fallback_icon, icon_sz, icon_tint, ix, iy, clip, opacity);
+            }
+
+            let show_audio = tab.is_some_and(|t| t.playing_audio);
+            let show_pinned = tab.is_some_and(|t| t.pinned);
+            if show_audio || show_pinned {
+                let dot_sz = scale_px(if show_audio { 6 } else { 5 }, dpi).max(4);
+                let ring_pad = scale_px(1, dpi).max(1);
+                let outer_sz = dot_sz + ring_pad * 2;
+                let dot_x = ix + icon_sz as i32 - dot_sz + scale_px(2, dpi);
+                let dot_y = iy + icon_sz as i32 - dot_sz + scale_px(2, dpi);
+                let row_bg = if is_active {
+                    pal.tab_active_eff
+                } else if is_hovered {
+                    pal.hover_eff
+                } else {
+                    pal.surface_eff
+                };
+                let ring_rect =
+                    Rect::new(dot_x - ring_pad, dot_y - ring_pad, outer_sz, outer_sz);
+                draw_rounded_rect_clipped(
+                    pm,
+                    ring_rect,
+                    outer_sz as f32 * 0.5,
+                    Some(row_bg),
+                    None,
+                    clip,
+                );
+                let dot_rect = Rect::new(dot_x, dot_y, dot_sz, dot_sz);
+                draw_rounded_rect_clipped(
+                    pm,
+                    dot_rect,
+                    dot_sz as f32 * 0.5,
+                    Some(theme.accent),
+                    None,
+                    clip,
+                );
+            }
 
             if state.sidebar_expanded {
-                let pad_x = scale_px(9, dpi);
-                let ix = unclipped_tab.x + pad_x;
-                let iy = unclipped_tab.y + (unclipped_tab.h - icon_sz as i32) / 2;
-                draw_icon(pm, icons, tab_icon, icon_sz, icon_tint, ix, iy, clip, opacity);
-
                 let show_close =
                     !close_rect.is_empty() && (is_primary_active || is_hovered || is_close_hovered);
                 let title_right = if show_close {
@@ -1125,10 +1253,6 @@ fn draw_left_rail(
                         1.0,
                     );
                 }
-            } else {
-                let ix = unclipped_tab.x + (unclipped_tab.w - icon_sz as i32) / 2;
-                let iy = unclipped_tab.y + (unclipped_tab.h - icon_sz as i32) / 2;
-                draw_icon(pm, icons, tab_icon, icon_sz, icon_tint, ix, iy, clip, opacity);
             }
         }
 
@@ -1177,38 +1301,70 @@ fn draw_left_rail(
         }
     }
 
-    // Bottom workspace badges.
+    // Bottom workspace vector icons (+ short label when sidebar expanded and wide enough).
     for &(ws_id, ws_rect) in &layout.workspace_rects {
         if ws_rect.is_empty() {
             continue;
         }
         let is_active = ws_id == state.active_workspace_id;
         let is_hovered = state.hovered_target == HitTarget::Workspace(ws_id);
-        let (fill, border, fg) = if is_active {
-            (pal.accent_soft_eff, pal.accent_border_eff, theme.fg)
+        let (fill, border, icon_tint, fg) = if is_active {
+            (
+                pal.accent_soft_eff,
+                pal.accent_border_eff,
+                theme.accent,
+                theme.fg,
+            )
         } else if is_hovered {
-            (pal.hover_eff, pal.border_eff, theme.fg)
+            (pal.hover_eff, pal.border_eff, theme.fg, theme.fg)
         } else {
-            (pal.input_bg_eff, pal.border_eff, theme.muted_fg)
+            (
+                pal.input_bg_eff,
+                pal.border_eff,
+                theme.muted_fg,
+                theme.muted_fg,
+            )
         };
         draw_rounded_rect(pm, ws_rect, ctrl_r, Some(fill), Some((border, 1.0)));
 
-        let badge = state
+        let ws_name = state
             .workspaces
             .iter()
             .find(|w| w.id == ws_id)
-            .map_or("?", |w| w.badge.as_str());
-        text.draw_line(
-            pm,
-            badge,
-            ws_rect,
-            10.5 * dpi,
-            fg,
-            false,
-            is_active,
-            TextAlign::Center,
-            ws_rect,
-        );
+            .map_or("", |w| w.name.as_str());
+        let ws_icon = workspace_icon(ws_name);
+        let ws_icon_sz = scale_px(if state.sidebar_expanded { 12 } else { 15 }, dpi).max(1) as u32;
+        let label = short_workspace_label(ws_name);
+        let show_label = state.sidebar_expanded
+            && !label.is_empty()
+            && ws_rect.w >= scale_px(46, dpi);
+        if show_label {
+            let pad_x = scale_px(4, dpi);
+            let gap = scale_px(3, dpi);
+            let ix = ws_rect.x + pad_x;
+            let iy = ws_rect.y + (ws_rect.h - ws_icon_sz as i32) / 2;
+            draw_icon(pm, icons, ws_icon, ws_icon_sz, icon_tint, ix, iy, ws_rect, 1.0);
+            let tx = ix + ws_icon_sz as i32 + gap;
+            let tw = (ws_rect.right() - pad_x - tx).max(0);
+            if tw > 0 {
+                let text_rect = Rect::new(tx, ws_rect.y, tw, ws_rect.h);
+                text.draw_line(
+                    pm,
+                    label,
+                    text_rect,
+                    9.5 * dpi,
+                    fg,
+                    false,
+                    is_active,
+                    TextAlign::Left,
+                    ws_rect,
+                );
+            }
+        } else {
+            let ix = ws_rect.x + (ws_rect.w - ws_icon_sz as i32) / 2;
+            let iy = ws_rect.y + (ws_rect.h - ws_icon_sz as i32) / 2;
+            draw_icon(pm, icons, ws_icon, ws_icon_sz, icon_tint, ix, iy, ws_rect, 1.0);
+        }
     }
 
     // Bottom Settings button.
@@ -1339,6 +1495,68 @@ fn draw_icon(
     if let Some(icon_pm) = icons.get_pixmap(id, size_px, tint) {
         blit_pixmap_clipped(pm, icon_pm, dst_x, dst_y, clip, opacity);
     }
+}
+
+fn workspace_icon(name: &str) -> IconId {
+    let lower = name.to_lowercase();
+    if lower.contains("video") || lower.contains("flow") || lower.contains("medya") {
+        IconId::WsVideo
+    } else if lower.contains("oyun") || lower.contains("game") {
+        IconId::WsGame
+    } else {
+        IconId::WsGeneral
+    }
+}
+
+fn short_workspace_label(name: &str) -> &str {
+    let trimmed = name.trim();
+    let head = trimmed.split('/').next().unwrap_or(trimmed).trim();
+    if head.is_empty() {
+        trimmed
+    } else {
+        head
+    }
+}
+
+fn blit_favicon_clipped(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    fav_pm: &tiny_skia::Pixmap,
+    slot_x: i32,
+    slot_y: i32,
+    slot_sz: u32,
+    clip: Rect,
+    opacity: f32,
+) {
+    let fw = fav_pm.width();
+    let fh = fav_pm.height();
+    if fw == 0 || fh == 0 || slot_sz == 0 {
+        return;
+    }
+    if fw == slot_sz && fh == slot_sz {
+        blit_pixmap_clipped(pm, fav_pm, slot_x, slot_y, clip, opacity);
+        return;
+    }
+    let scale = (slot_sz as f32 / fw as f32).min(slot_sz as f32 / fh as f32);
+    let draw_w = fw as f32 * scale;
+    let draw_h = fh as f32 * scale;
+    let tx = (slot_sz as f32 - draw_w) * 0.5;
+    let ty = (slot_sz as f32 - draw_h) * 0.5;
+    let Some(mut scaled) = tiny_skia::Pixmap::new(slot_sz, slot_sz) else {
+        return;
+    };
+    let paint = tiny_skia::PixmapPaint {
+        quality: tiny_skia::FilterQuality::Bilinear,
+        ..tiny_skia::PixmapPaint::default()
+    };
+    scaled.draw_pixmap(
+        0,
+        0,
+        fav_pm.as_ref(),
+        &paint,
+        tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty),
+        None,
+    );
+    blit_pixmap_clipped(pm, &scaled, slot_x, slot_y, clip, opacity);
 }
 
 fn unclipped_row_rect(clipped: Rect, clip: Rect, full_h: i32) -> Rect {
@@ -2213,5 +2431,140 @@ mod tests {
                 rect,
             );
         }
+    }
+
+    fn encode_test_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut img = image::RgbaImage::new(width, height);
+        for px in img.pixels_mut() {
+            *px = image::Rgba(rgba);
+        }
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .expect("encode test PNG");
+        out
+    }
+
+    #[test]
+    fn decode_favicon_pixmap_validates_limits_resizes_and_premultiplies() {
+        let png = encode_test_png(64, 64, [0xFF, 0x00, 0x80, 0x80]);
+        let pm = decode_favicon_pixmap(&png, 16).expect("valid PNG should decode");
+        assert_eq!((pm.width(), pm.height()), (16, 16));
+        for px in pm.pixels() {
+            assert!(px.red() <= px.alpha());
+            assert!(px.green() <= px.alpha());
+            assert!(px.blue() <= px.alpha());
+        }
+        let center = pm.pixel(8, 8).unwrap();
+        assert_eq!(center.alpha(), 0x80);
+        assert_eq!(center.red(), 0x80);
+        assert_eq!(center.green(), 0x00);
+
+        // Reject oversized PNG (> 512px), corrupt bytes, empty bytes, and 0 target size.
+        let oversized = encode_test_png(513, 16, [0xFF, 0x00, 0x00, 0xFF]);
+        assert!(decode_favicon_pixmap(&oversized, 16).is_none());
+        assert!(decode_favicon_pixmap(b"not a png", 16).is_none());
+        assert!(decode_favicon_pixmap(b"", 16).is_none());
+        assert!(decode_favicon_pixmap(&png, 0).is_none());
+    }
+
+    #[test]
+    fn home_button_real_favicon_and_workspace_icons_render_properly() {
+        let mut renderer = ChromeRenderer::new();
+        let theme = theme_by_id(ThemeId::OledCarbon);
+        let tab_ids = [1u64, 2, 3];
+        let ws_ids = [1u64, 2, 3];
+        let layout = compute_layout(1024, 640, 1.0, false, false, None, &tab_ids, 0, &ws_ids);
+
+        // Home button renders and responds to hover.
+        let base_state = ChromeRenderState::sample(theme, &layout);
+        let base_buf = renderer.render_to_bgra(1024, 640, &base_state).to_vec();
+        let mut home_hover = ChromeRenderState::sample(theme, &layout);
+        home_hover.hovered_target = HitTarget::Home;
+        let hover_buf = renderer.render_to_bgra(1024, 640, &home_hover).to_vec();
+        let mut home_diff = 0usize;
+        for y in layout.home_btn.y..layout.home_btn.bottom() {
+            for x in layout.home_btn.x..layout.home_btn.right() {
+                let off = (y as usize * 1024 + x as usize) * 4;
+                if base_buf[off..off + 4] != hover_buf[off..off + 4] {
+                    home_diff += 1;
+                }
+            }
+        }
+        assert!(home_diff > 0, "hovering Home button must repaint its rect");
+
+        // Real bright magenta favicon renders visibly on tab 1 and dims on sleeping tab 3.
+        let fav_png = encode_test_png(32, 32, [0xFF, 0x00, 0xFF, 0xFF]);
+        let fav_pm = decode_favicon_pixmap(&fav_png, 15).expect("favicon pixmap");
+        let mut fav_map = HashMap::new();
+        fav_map.insert(1u64, fav_pm.clone());
+        fav_map.insert(2u64, fav_pm.clone()); // pinned + playing_audio keeps favicon visible!
+        fav_map.insert(3u64, fav_pm);
+
+        let mut fav_state = ChromeRenderState::sample(theme, &layout);
+        fav_state.tab_favicons = &fav_map;
+        let fav_buf = renderer.render_to_bgra(1024, 640, &fav_state).to_vec();
+
+        let count_magenta_in_tab = |buf: &[u8], tab_r: Rect| -> usize {
+            let mut count = 0usize;
+            for y in tab_r.y..tab_r.bottom() {
+                for x in tab_r.x..tab_r.right() {
+                    let off = (y as usize * 1024 + x as usize) * 4;
+                    let [b, g, r, _] = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
+                    if r > 200 && b > 200 && g < 60 {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        assert!(
+            count_magenta_in_tab(&fav_buf, layout.tab_rects[0].1) > 40,
+            "active tab must display real favicon"
+        );
+        assert!(
+            count_magenta_in_tab(&fav_buf, layout.tab_rects[1].1) > 40,
+            "pinned/audio tab must keep real favicon visible"
+        );
+        assert_eq!(
+            count_magenta_in_tab(&fav_buf, layout.tab_rects[2].1),
+            0,
+            "sleeping tab favicon must be dimmed at 50% opacity"
+        );
+
+        // Workspace icon mapping check.
+        assert_eq!(workspace_icon("Genel"), IconId::WsGeneral);
+        assert_eq!(workspace_icon("Video / Flow"), IconId::WsVideo);
+        assert_eq!(workspace_icon("Medya"), IconId::WsVideo);
+        assert_eq!(workspace_icon("Oyun"), IconId::WsGame);
+        assert_eq!(workspace_icon("Game Lab"), IconId::WsGame);
+        assert_eq!(workspace_icon("Araştırma"), IconId::WsGeneral);
+        assert_eq!(short_workspace_label("Video / Flow"), "Video");
+
+        // anvil://home tab renders Home icon instead of favicon.
+        let home_tabs = vec![TabState {
+            id: 1,
+            url: HOME_PAGE_URL.to_string(),
+            title: "Anasayfa".to_string(),
+            history: NavHistory::new(HOME_PAGE_URL),
+            pinned: false,
+            playing_audio: false,
+            active_download: false,
+            blocked_count: 0,
+            scroll_y: 0.0,
+            zoom_factor: 1.0,
+            preview_path: None,
+            favicon_path: None,
+            lifecycle: TabLifecycleState::Active,
+            last_active_epoch_ms: 1,
+        }];
+        let mut home_tab_state = ChromeRenderState::sample(theme, &layout);
+        home_tab_state.tabs = &home_tabs;
+        home_tab_state.tab_favicons = &fav_map;
+        let home_tab_buf = renderer.render_to_bgra(1024, 640, &home_tab_state);
+        assert_eq!(
+            count_magenta_in_tab(home_tab_buf, layout.tab_rects[0].1),
+            0,
+            "anvil://home tab must show Home icon instead of favicon"
+        );
     }
 }

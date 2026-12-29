@@ -981,6 +981,7 @@ mod win_window {
                     (false, 0, false)
                 };
 
+            let empty_favicons = HashMap::new();
             let ws = self.session.active_workspace();
             let state = ChromeRenderState {
                 theme: self.theme(),
@@ -990,6 +991,7 @@ mod win_window {
                 workspaces: self.session.workspaces(),
                 active_workspace_id: self.session.active_workspace_id(),
                 active_tab_id: focused_id,
+                tab_favicons: &empty_favicons,
                 split_focused_pane: ws.split.map(|s| s.focused),
                 url_display: &self.url_display,
                 url_edit_active: self.url_edit_active,
@@ -2650,6 +2652,8 @@ mod win_window {
                             tab.preview_path = Some(path.to_string_lossy().to_string());
                         }
                     }
+                    WebViewEvent::FaviconCaptured(_tab_id, _png_bytes) => {}
+                    WebViewEvent::WebMessage(_tab_id, _json) => {}
                     WebViewEvent::ScrollCaptured(tab_id, scroll_y) => {
                         if let Some(tab) = self.session.tab_mut(tab_id) {
                             tab.scroll_y = scroll_y;
@@ -2843,6 +2847,7 @@ mod win_window {
                 HitTarget::Back => self.go_back(),
                 HitTarget::Forward => self.go_forward(),
                 HitTarget::Reload => self.reload_focused_tab(),
+                HitTarget::Home => {}
                 HitTarget::UrlBox => self.focus_url_bar(),
                 HitTarget::Shield => self.on_shield_clicked(self.layout.shield_btn),
                 HitTarget::SplitToggle => self.toggle_split_view(),
@@ -3550,6 +3555,7 @@ mod win_window {
                                 | HitTarget::Back
                                 | HitTarget::Forward
                                 | HitTarget::Reload
+                                | HitTarget::Home
                                 | HitTarget::Shield
                                 | HitTarget::SplitToggle
                                 | HitTarget::RamPill

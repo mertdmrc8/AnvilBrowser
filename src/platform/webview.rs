@@ -43,6 +43,8 @@ pub enum WebViewEvent {
         state: String,
     },
     PreviewCaptured(TabId, PathBuf),
+    FaviconCaptured(TabId, Vec<u8>),
+    WebMessage(TabId, String),
     ScrollCaptured(TabId, f64),
     TabSlept {
         tab_id: TabId,
@@ -196,6 +198,26 @@ fn urls_equivalent(a: &str, b: &str) -> bool {
 }
 
 #[cfg(any(windows, test))]
+fn is_http_or_https_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+#[cfg(any(windows, test))]
+fn is_allowed_home_message_source(is_home_page: bool, source_url: &str) -> bool {
+    if !is_home_page {
+        return false;
+    }
+    let trimmed = source_url.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank")
+}
+
+#[cfg(any(windows, test))]
 fn should_navigate_on_wake(current_url: &str, target_url: &str) -> bool {
     !target_url.is_empty() && !urls_equivalent(current_url, target_url)
 }
@@ -220,9 +242,10 @@ mod win_host {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
         ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, ICoreWebView2Environment,
-        ICoreWebView2Environment10, ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_4,
-        ICoreWebView2_8, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_DOWNLOAD_STATE,
-        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
+        ICoreWebView2Environment10, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_2,
+        ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+        COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+        COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
         COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
@@ -234,11 +257,12 @@ mod win_host {
         CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, DOMContentLoadedEventHandler,
         DocumentTitleChangedEventHandler, DownloadStartingEventHandler,
-        ExecuteScriptCompletedHandler, FocusChangedEventHandler,
-        IsDocumentPlayingAudioChangedEventHandler,
+        ExecuteScriptCompletedHandler, FaviconChangedEventHandler, FocusChangedEventHandler,
+        GetFaviconCompletedHandler, IsDocumentPlayingAudioChangedEventHandler,
         NavigationCompletedEventHandler, NavigationStartingEventHandler,
         NewWindowRequestedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
-        WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
+        WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+        WindowCloseRequestedEventHandler,
     };
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
@@ -256,17 +280,20 @@ mod win_host {
     use windows_core::{w, BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 
     use crate::adblock_engine::AdblockService;
-    use crate::config::{atomic_write_bytes, AppPaths};
+    use crate::config::{atomic_write_bytes, AppPaths, HOME_PAGE_URL};
     use crate::session::TabId;
     use crate::ui::layout::Rect;
 
     use super::{
         build_cosmetic_inject_js, build_find_js, classify_document_request,
-        is_oauth_or_popup_request, is_safe_popup_or_tab_uri, map_resource_context,
-        resize_preview_jpeg, should_navigate_on_wake, WebViewEvent,
+        is_allowed_home_message_source, is_http_or_https_url, is_oauth_or_popup_request,
+        is_safe_popup_or_tab_uri, map_resource_context, resize_preview_jpeg,
+        should_navigate_on_wake, WebViewEvent,
     };
 
     const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_FAVICON_BYTES: usize = 1024 * 1024;
+    const MAX_WEB_MESSAGE_BYTES: usize = 64 * 1024;
     const POPUP_CLASS_NAME: PCWSTR = w!("AnvilBrowserOAuthPopup");
     const MIN_ZOOM: f64 = 0.25;
     const MAX_ZOOM: f64 = 5.0;
@@ -311,6 +338,7 @@ mod win_host {
         gen: u64,
         parent_hwnd: isize,
         url: String,
+        pending_html: Option<String>,
         bounds: Rect,
         scroll_y: f64,
         zoom_factor: f64,
@@ -337,15 +365,18 @@ mod win_host {
         fullscreen: i64,
         new_window: i64,
         web_resource: i64,
+        web_message: i64,
         dom_loaded: Option<i64>,
         download: Option<i64>,
         audio: Option<i64>,
+        favicon_changed: Option<i64>,
     }
 
     struct LiveTab {
         controller: ICoreWebView2Controller,
         webview: ICoreWebView2,
         tokens: TabTokens,
+        is_home_page: Rc<Cell<bool>>,
         pending_scroll_restore: Rc<Cell<Option<f64>>>,
         active_sleep_op: Arc<AtomicU64>,
         sleep_op: Option<SleepOp>,
@@ -530,8 +561,13 @@ mod win_host {
                 apply_zoom(&tab.controller, safe_zoom);
                 set_controller_visibility_and_memory(&tab.controller, &tab.webview, true, false);
                 let current_url = read_webview_source(&tab.webview);
+                if url.eq_ignore_ascii_case(HOME_PAGE_URL) {
+                    // Do not pass `anvil://home` to Chromium Navigate(); caller invokes navigate_to_html.
+                    return;
+                }
                 let will_navigate = should_navigate_on_wake(&current_url, &url);
                 if will_navigate {
+                    tab.is_home_page.set(false);
                     tab.pending_scroll_restore.set(safe_scroll);
                     navigate_webview(&tab.webview, &url);
                 }
@@ -540,6 +576,9 @@ mod win_host {
 
             if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
                 if !req.cancelled && req.parent_hwnd == parent_hwnd {
+                    if !url.eq_ignore_ascii_case(HOME_PAGE_URL) && req.url != url {
+                        req.pending_html = None;
+                    }
                     req.url = url;
                     req.bounds = bounds;
                     req.scroll_y = safe_scroll.unwrap_or(0.0);
@@ -555,6 +594,7 @@ mod win_host {
                 gen,
                 parent_hwnd,
                 url,
+                pending_html: None,
                 bounds,
                 scroll_y: safe_scroll.unwrap_or(0.0),
                 zoom_factor: safe_zoom,
@@ -760,12 +800,34 @@ mod win_host {
         }
 
         pub fn navigate(&mut self, tab_id: TabId, url: &str) {
+            if url.eq_ignore_ascii_case(HOME_PAGE_URL) {
+                return;
+            }
             if let Some(tab) = self.tabs.get(&tab_id) {
+                tab.is_home_page.set(false);
                 navigate_webview(&tab.webview, url);
             } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
                 req.url = url.to_string();
+                req.pending_html = None;
             } else if let Some(req) = self.pending_tabs.get_mut(&tab_id) {
                 req.url = url.to_string();
+                req.pending_html = None;
+            }
+        }
+
+        pub fn navigate_to_html(&mut self, tab_id: TabId, html: &str) {
+            if let Some(tab) = self.tabs.get(&tab_id) {
+                tab.is_home_page.set(true);
+                tab.pending_scroll_restore.set(None);
+                navigate_webview_html(&tab.webview, html);
+            } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
+                req.url = HOME_PAGE_URL.to_string();
+                req.pending_html = Some(html.to_string());
+                req.scroll_y = 0.0;
+            } else if let Some(req) = self.pending_tabs.get_mut(&tab_id) {
+                req.url = HOME_PAGE_URL.to_string();
+                req.pending_html = Some(html.to_string());
+                req.scroll_y = 0.0;
             }
         }
 
@@ -1093,6 +1155,7 @@ mod win_host {
             let pending_scroll_restore =
                 (req.scroll_y.is_finite() && req.scroll_y > 0.0).then_some(req.scroll_y);
             let scroll_cell = Rc::new(Cell::new(pending_scroll_restore));
+            let is_home_cell = Rc::new(Cell::new(false));
 
             let tokens = wire_tab_handlers(
                 tab_id,
@@ -1110,6 +1173,7 @@ mod win_host {
                 &self.next_popup_id,
                 &self.next_download_id,
                 Rc::clone(&scroll_cell),
+                Rc::clone(&is_home_cell),
             );
 
             apply_bounds(&controller, req.bounds);
@@ -1122,6 +1186,7 @@ mod win_host {
                     controller,
                     webview,
                     tokens,
+                    is_home_page: is_home_cell,
                     pending_scroll_restore: scroll_cell,
                     active_sleep_op: Arc::new(AtomicU64::new(0)),
                     sleep_op: None,
@@ -1130,7 +1195,13 @@ mod win_host {
                 teardown_live_tab(old);
             }
 
-            if !req.url.is_empty() {
+            if let Some(html) = req.pending_html {
+                if let Some(tab) = self.tabs.get(&tab_id) {
+                    tab.is_home_page.set(true);
+                    tab.pending_scroll_restore.set(None);
+                    navigate_webview_html(&tab.webview, &html);
+                }
+            } else if !req.url.is_empty() && !req.url.eq_ignore_ascii_case(HOME_PAGE_URL) {
                 if let Some(tab) = self.tabs.get(&tab_id) {
                     navigate_webview(&tab.webview, &req.url);
                 }
@@ -1303,6 +1374,13 @@ mod win_host {
         }
     }
 
+    fn navigate_webview_html(webview: &ICoreWebView2, html: &str) {
+        let wide = HSTRING::from(html);
+        unsafe {
+            let _ = webview.NavigateToString(&wide);
+        }
+    }
+
     fn read_webview_source(webview: &ICoreWebView2) -> String {
         let mut raw = PWSTR::null();
         if unsafe { webview.Source(&mut raw) }.is_ok() {
@@ -1468,6 +1546,7 @@ mod win_host {
         next_popup_id: &Rc<Cell<u64>>,
         next_download_id: &Rc<Cell<u64>>,
         pending_scroll_restore: Rc<Cell<Option<f64>>>,
+        is_home_page: Rc<Cell<bool>>,
     ) -> TabTokens {
         let mut accelerator_token = 0i64;
         {
@@ -1536,11 +1615,16 @@ mod win_host {
         let mut nav_starting_token = 0i64;
         {
             let pending_nav = Rc::clone(&pending_main_nav);
+            let is_home_for_nav = Rc::clone(&is_home_page);
             let handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
                     let mut uri_raw = PWSTR::null();
                     if unsafe { args.Uri(&mut uri_raw) }.is_ok() {
-                        *pending_nav.borrow_mut() = Some(take_pwstr(uri_raw));
+                        let uri = take_pwstr(uri_raw);
+                        if is_http_or_https_url(&uri) {
+                            is_home_for_nav.set(false);
+                        }
+                        *pending_nav.borrow_mut() = Some(uri);
                     }
                 }
                 Ok(())
@@ -1784,6 +1868,84 @@ mod win_host {
             wake_ui,
         );
 
+        let mut web_message_token = 0i64;
+        {
+            let tx = event_tx.clone();
+            let wake = Arc::clone(wake_ui);
+            let is_home_for_msg = Rc::clone(&is_home_page);
+            let handler = WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
+                // Security guard: accept WebMessage ONLY from NavigateToString anvil://home.
+                let Some(wv) = sender else {
+                    return Ok(());
+                };
+                let wv_source = read_webview_source(&wv);
+                if !is_allowed_home_message_source(is_home_for_msg.get(), &wv_source) {
+                    return Ok(());
+                }
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut arg_source_raw = PWSTR::null();
+                if unsafe { args.Source(&mut arg_source_raw) }.is_ok() {
+                    let arg_source = take_pwstr(arg_source_raw);
+                    if !is_allowed_home_message_source(true, &arg_source) {
+                        return Ok(());
+                    }
+                }
+                let mut msg_raw = PWSTR::null();
+                if unsafe { args.TryGetWebMessageAsString(&mut msg_raw) }.is_ok() {
+                    let json = take_pwstr(msg_raw);
+                    if !json.is_empty() && json.len() <= MAX_WEB_MESSAGE_BYTES {
+                        let _ = tx.send(WebViewEvent::WebMessage(tab_id, json));
+                        wake();
+                    }
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = webview.add_WebMessageReceived(&handler, &mut web_message_token);
+            }
+        }
+
+        let favicon_changed_token = webview.cast::<ICoreWebView2_15>().ok().map(|wv15| {
+            let tx = event_tx.clone();
+            let wake = Arc::clone(wake_ui);
+            let mut token = 0i64;
+            let handler = FaviconChangedEventHandler::create(Box::new(move |sender, _| {
+                let Some(wv) = sender else {
+                    return Ok(());
+                };
+                let Ok(wv15_inner) = wv.cast::<ICoreWebView2_15>() else {
+                    return Ok(());
+                };
+                let tx_done = tx.clone();
+                let wake_done = Arc::clone(&wake);
+                let get_handler = GetFaviconCompletedHandler::create(Box::new(move |hr, stream| {
+                    if hr.is_ok() {
+                        if let Some(stream) = stream {
+                            if let Ok(bytes) = read_istream_bytes_capped(&stream, MAX_FAVICON_BYTES)
+                            {
+                                if !bytes.is_empty() {
+                                    let _ = tx_done.send(WebViewEvent::FaviconCaptured(tab_id, bytes));
+                                    wake_done();
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                }));
+                unsafe {
+                    let _ = wv15_inner
+                        .GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &get_handler);
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = wv15.add_FaviconChanged(&handler, &mut token);
+            }
+            token
+        });
+
         let mut new_window_token = 0i64;
         {
             let env_popup = env.clone();
@@ -1994,9 +2156,11 @@ mod win_host {
             fullscreen: fullscreen_token,
             new_window: new_window_token,
             web_resource: web_resource_token,
+            web_message: web_message_token,
             dom_loaded: dom_loaded_token,
             download: download_token,
             audio: audio_token,
+            favicon_changed: favicon_changed_token,
         }
     }
 
@@ -2024,6 +2188,9 @@ mod win_host {
             let _ = tab
                 .webview
                 .remove_WebResourceRequested(tab.tokens.web_resource);
+            let _ = tab
+                .webview
+                .remove_WebMessageReceived(tab.tokens.web_message);
             if let Some(tok) = tab.tokens.dom_loaded {
                 if let Ok(wv2) = tab.webview.cast::<ICoreWebView2_2>() {
                     let _ = wv2.remove_DOMContentLoaded(tok);
@@ -2037,6 +2204,11 @@ mod win_host {
             if let Some(tok) = tab.tokens.audio {
                 if let Ok(wv8) = tab.webview.cast::<ICoreWebView2_8>() {
                     let _ = wv8.remove_IsDocumentPlayingAudioChanged(tok);
+                }
+            }
+            if let Some(tok) = tab.tokens.favicon_changed {
+                if let Ok(wv15) = tab.webview.cast::<ICoreWebView2_15>() {
+                    let _ = wv15.remove_FaviconChanged(tok);
                 }
             }
             let _ = tab.controller.Close();
@@ -2154,6 +2326,10 @@ mod win_host {
     }
 
     fn read_istream_bytes(stream: &IStream) -> Result<Vec<u8>, String> {
+        read_istream_bytes_capped(stream, MAX_STREAM_BYTES)
+    }
+
+    fn read_istream_bytes_capped(stream: &IStream, max_bytes: usize) -> Result<Vec<u8>, String> {
         unsafe {
             stream
                 .Seek(0, STREAM_SEEK_SET, None)
@@ -2165,8 +2341,8 @@ mod win_host {
                 .Stat(&mut stat, STATFLAG_NONAME)
                 .map_err(|err| format!("IStream::Stat failed: {err}"))?;
         }
-        if stat.cbSize > MAX_STREAM_BYTES as u64 {
-            return Err("preview stream exceeded 64 MiB limit".to_string());
+        if stat.cbSize > max_bytes as u64 {
+            return Err(format!("stream exceeded {max_bytes} byte limit"));
         }
         let expected = stat.cbSize as usize;
         let mut buf = Vec::with_capacity(expected.min(256 * 1024));
@@ -2187,8 +2363,8 @@ mod win_host {
                 break;
             }
             let next_len = buf.len().saturating_add(bytes_read as usize);
-            if next_len > MAX_STREAM_BYTES {
-                return Err("preview stream exceeded 64 MiB limit".to_string());
+            if next_len > max_bytes {
+                return Err(format!("stream exceeded {max_bytes} byte limit"));
             }
             buf.extend_from_slice(&chunk[..bytes_read as usize]);
         }
@@ -2657,6 +2833,26 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn home_web_message_security_guards_block_external_origins() {
+        assert!(is_allowed_home_message_source(true, ""));
+        assert!(is_allowed_home_message_source(true, "   "));
+        assert!(is_allowed_home_message_source(true, "about:blank"));
+        assert!(is_allowed_home_message_source(true, "ABOUT:BLANK"));
+
+        assert!(!is_allowed_home_message_source(false, ""));
+        assert!(!is_allowed_home_message_source(false, "about:blank"));
+        assert!(!is_allowed_home_message_source(true, "https://example.com/"));
+        assert!(!is_allowed_home_message_source(true, "http://localhost:8080/"));
+        assert!(!is_allowed_home_message_source(true, "file:///C:/evil.html"));
+
+        assert!(is_http_or_https_url("http://example.com"));
+        assert!(is_http_or_https_url("HTTPS://EXAMPLE.COM/path"));
+        assert!(!is_http_or_https_url("about:blank"));
+        assert!(!is_http_or_https_url("anvil://home"));
+        assert!(!is_http_or_https_url(""));
+    }
+
     #[cfg(windows)]
     #[test]
     fn webview_manager_sleep_uninitialized_tab_emits_tab_slept() {
@@ -2718,5 +2914,18 @@ mod tests {
                 ..
             })
         ));
+
+        // Queueing anvil://home HTML and navigating away before controller creation is safe.
+        mgr.create_or_wake_tab(
+            0,
+            44,
+            crate::config::HOME_PAGE_URL.to_string(),
+            Rect::new(0, 0, 800, 600),
+            0.0,
+            1.0,
+        );
+        mgr.navigate_to_html(44, "<!DOCTYPE html><title>Home</title>");
+        mgr.navigate(44, crate::config::HOME_PAGE_URL);
+        mgr.close_tab(44);
     }
 }

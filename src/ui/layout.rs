@@ -58,6 +58,23 @@ impl Rect {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutOptions {
+    pub show_home_button: bool,
+    pub show_ram_pill: bool,
+    pub show_workspaces: bool,
+}
+
+impl Default for LayoutOptions {
+    fn default() -> Self {
+        Self {
+            show_home_button: true,
+            show_ram_pill: true,
+            show_workspaces: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChromeLayout {
     pub window: Rect,
@@ -67,6 +84,7 @@ pub struct ChromeLayout {
     pub back_btn: Rect,
     pub forward_btn: Rect,
     pub reload_btn: Rect,
+    pub home_btn: Rect,
     pub url_box: Rect,
     pub shield_btn: Rect,
     pub split_btn: Rect,
@@ -95,6 +113,7 @@ pub enum HitTarget {
     Back,
     Forward,
     Reload,
+    Home,
     UrlBox,
     Shield,
     SplitToggle,
@@ -122,7 +141,8 @@ pub fn scale_px(logical: i32, dpi_scale: f32) -> i32 {
     scaled.clamp(i32::MIN as f64, i32::MAX as f64) as i32
 }
 
-/// Computes the complete zero-occlusion N1 Zen Precision chrome and webview layout.
+/// Computes the complete zero-occlusion N1 Zen Precision chrome and webview layout
+/// using default [`LayoutOptions`].
 #[allow(clippy::too_many_arguments)]
 pub fn compute_layout(
     win_w: i32,
@@ -134,6 +154,35 @@ pub fn compute_layout(
     tab_ids: &[TabId],
     tab_scroll_offset: i32,
     workspace_ids: &[WorkspaceId],
+) -> ChromeLayout {
+    compute_layout_with_options(
+        win_w,
+        win_h,
+        dpi_scale,
+        sidebar_expanded,
+        fullscreen,
+        split_ratio,
+        tab_ids,
+        tab_scroll_offset,
+        workspace_ids,
+        LayoutOptions::default(),
+    )
+}
+
+/// Computes the complete zero-occlusion N1 Zen Precision chrome and webview layout
+/// honoring optional chrome visibility toggles.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_layout_with_options(
+    win_w: i32,
+    win_h: i32,
+    dpi_scale: f32,
+    sidebar_expanded: bool,
+    fullscreen: bool,
+    split_ratio: Option<f32>,
+    tab_ids: &[TabId],
+    tab_scroll_offset: i32,
+    workspace_ids: &[WorkspaceId],
+    options: LayoutOptions,
 ) -> ChromeLayout {
     let w = win_w.max(0);
     let h = win_h.max(0);
@@ -151,6 +200,7 @@ pub fn compute_layout(
             back_btn: Rect::ZERO,
             forward_btn: Rect::ZERO,
             reload_btn: Rect::ZERO,
+            home_btn: Rect::ZERO,
             url_box: Rect::ZERO,
             shield_btn: Rect::ZERO,
             split_btn: Rect::ZERO,
@@ -174,7 +224,7 @@ pub fn compute_layout(
 
     let top_bar_h = scale_px(TOP_BAR_HEIGHT_LOGICAL, dpi_scale).min(h);
     let top_bar = Rect::new(0, 0, w, top_bar_h);
-    let top_items = layout_top_bar(top_bar, dpi_scale);
+    let top_items = layout_top_bar(top_bar, dpi_scale, options);
 
     let desired_rail_w = scale_px(
         if sidebar_expanded {
@@ -194,6 +244,7 @@ pub fn compute_layout(
         tab_ids,
         tab_scroll_offset,
         workspace_ids,
+        options.show_workspaces,
     );
 
     let canvas_outer = Rect::new(
@@ -222,6 +273,7 @@ pub fn compute_layout(
         back_btn: top_items.back_btn,
         forward_btn: top_items.forward_btn,
         reload_btn: top_items.reload_btn,
+        home_btn: top_items.home_btn,
         url_box: top_items.url_box,
         shield_btn: top_items.shield_btn,
         split_btn: top_items.split_btn,
@@ -254,6 +306,7 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
         (layout.back_btn, HitTarget::Back),
         (layout.forward_btn, HitTarget::Forward),
         (layout.reload_btn, HitTarget::Reload),
+        (layout.home_btn, HitTarget::Home),
         (layout.url_box, HitTarget::UrlBox),
         (layout.shield_btn, HitTarget::Shield),
         (layout.split_btn, HitTarget::SplitToggle),
@@ -329,6 +382,7 @@ struct TopBarItems {
     back_btn: Rect,
     forward_btn: Rect,
     reload_btn: Rect,
+    home_btn: Rect,
     url_box: Rect,
     shield_btn: Rect,
     split_btn: Rect,
@@ -345,6 +399,7 @@ enum TopSlotKind {
     Back,
     Forward,
     Reload,
+    Home,
     Shield,
     Split,
     Ram,
@@ -363,12 +418,13 @@ struct TopSlot {
     active: bool,
 }
 
-fn layout_top_bar(top_bar: Rect, dpi_scale: f32) -> TopBarItems {
+fn layout_top_bar(top_bar: Rect, dpi_scale: f32, options: LayoutOptions) -> TopBarItems {
     let mut out = TopBarItems {
         sidebar_toggle_btn: Rect::ZERO,
         back_btn: Rect::ZERO,
         forward_btn: Rect::ZERO,
         reload_btn: Rect::ZERO,
+        home_btn: Rect::ZERO,
         url_box: Rect::ZERO,
         shield_btn: Rect::ZERO,
         split_btn: Rect::ZERO,
@@ -423,6 +479,14 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32) -> TopBarItems {
             active: true,
         },
         TopSlot {
+            kind: TopSlotKind::Home,
+            is_left: true,
+            width: sq,
+            priority: 11,
+            full_height: false,
+            active: options.show_home_button,
+        },
+        TopSlot {
             kind: TopSlotKind::WinClose,
             is_left: false,
             width: win_w,
@@ -460,7 +524,7 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32) -> TopBarItems {
             width: ram_w,
             priority: 10,
             full_height: false,
-            active: true,
+            active: options.show_ram_pill,
         },
         TopSlot {
             kind: TopSlotKind::Split,
@@ -567,6 +631,7 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32) -> TopBarItems {
             TopSlotKind::Back => out.back_btn = rect,
             TopSlotKind::Forward => out.forward_btn = rect,
             TopSlotKind::Reload => out.reload_btn = rect,
+            TopSlotKind::Home => out.home_btn = rect,
             TopSlotKind::Shield => out.shield_btn = rect,
             TopSlotKind::Split => out.split_btn = rect,
             TopSlotKind::Ram => out.ram_btn = rect,
@@ -641,6 +706,7 @@ fn layout_left_rail(
     tab_ids: &[TabId],
     tab_scroll_offset: i32,
     workspace_ids: &[WorkspaceId],
+    show_workspaces: bool,
 ) -> LeftRailItems {
     let mut out = LeftRailItems {
         tab_list_clip: Rect::ZERO,
@@ -692,7 +758,7 @@ fn layout_left_rail(
         avail_above_settings
     };
 
-    if !workspace_ids.is_empty() && max_ws_budget > 0 {
+    if show_workspaces && !workspace_ids.is_empty() && max_ws_budget > 0 {
         if sidebar_expanded {
             let min_pill_w = scale_px(50, dpi_scale).max(1);
             let cols = ((content_w + ws_gap) / (min_pill_w + ws_gap)).clamp(1, 3) as usize;
@@ -898,6 +964,7 @@ mod tests {
             layout.back_btn,
             layout.forward_btn,
             layout.reload_btn,
+            layout.home_btn,
             layout.url_box,
             layout.shield_btn,
             layout.split_btn,
@@ -936,6 +1003,7 @@ mod tests {
             layout.back_btn,
             layout.forward_btn,
             layout.reload_btn,
+            layout.home_btn,
             layout.url_box,
             layout.shield_btn,
             layout.split_btn,
@@ -1073,6 +1141,7 @@ mod tests {
             (expanded.back_btn, HitTarget::Back),
             (expanded.forward_btn, HitTarget::Forward),
             (expanded.reload_btn, HitTarget::Reload),
+            (expanded.home_btn, HitTarget::Home),
             (expanded.url_box, HitTarget::UrlBox),
             (expanded.shield_btn, HitTarget::Shield),
             (expanded.split_btn, HitTarget::SplitToggle),
@@ -1090,8 +1159,8 @@ mod tests {
             assert_eq!(hit_test(&expanded, cx, cy), expected);
         }
 
-        // Drag area in empty top_bar gap between reload and url_box.
-        let drag_x = expanded.reload_btn.right() + 4;
+        // Drag area in empty top_bar gap between home and url_box.
+        let drag_x = expanded.home_btn.right() + 4;
         assert!(drag_x < expanded.url_box.x);
         assert_eq!(hit_test(&expanded, drag_x, 18), HitTarget::DragArea);
 
@@ -1376,5 +1445,109 @@ mod tests {
                 assert!(!l.win_close_btn.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn home_button_and_layout_options_toggle_chrome_cleanly() {
+        let tabs = [1, 2, 3];
+        let workspaces = [1, 2, 3];
+
+        let default_layout =
+            compute_layout(1280, 720, 1.0, false, false, None, &tabs, 0, &workspaces);
+        assert_layout_invariants(&default_layout);
+        assert!(!default_layout.home_btn.is_empty());
+        assert!(default_layout.home_btn.x >= default_layout.reload_btn.right());
+        assert!(default_layout.home_btn.right() <= default_layout.url_box.x);
+        let (hx, hy) = rect_center(default_layout.home_btn);
+        assert_eq!(hit_test(&default_layout, hx, hy), HitTarget::Home);
+
+        // Hide Home button only.
+        let no_home = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            false,
+            false,
+            None,
+            &tabs,
+            0,
+            &workspaces,
+            LayoutOptions {
+                show_home_button: false,
+                show_ram_pill: true,
+                show_workspaces: true,
+            },
+        );
+        assert_layout_invariants(&no_home);
+        assert_eq!(no_home.home_btn, Rect::ZERO);
+        assert!(!no_home.ram_btn.is_empty());
+        assert!(no_home.workspace_rects.iter().all(|(_, r)| !r.is_empty()));
+
+        // Hide RAM pill only.
+        let no_ram = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            false,
+            false,
+            None,
+            &tabs,
+            0,
+            &workspaces,
+            LayoutOptions {
+                show_home_button: true,
+                show_ram_pill: false,
+                show_workspaces: true,
+            },
+        );
+        assert_layout_invariants(&no_ram);
+        assert!(!no_ram.home_btn.is_empty());
+        assert_eq!(no_ram.ram_btn, Rect::ZERO);
+        assert!(no_ram.workspace_rects.iter().all(|(_, r)| !r.is_empty()));
+
+        // Hide workspaces only -> 1:1 length preserved, all ZERO, extra height returned to tab_list_clip.
+        let no_ws = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            false,
+            false,
+            None,
+            &tabs,
+            0,
+            &workspaces,
+            LayoutOptions {
+                show_home_button: true,
+                show_ram_pill: true,
+                show_workspaces: false,
+            },
+        );
+        assert_layout_invariants(&no_ws);
+        assert_eq!(no_ws.workspace_rects.len(), workspaces.len());
+        assert!(no_ws.workspace_rects.iter().all(|(_, r)| *r == Rect::ZERO));
+        assert!(no_ws.tab_list_clip.h > default_layout.tab_list_clip.h);
+
+        // Hide all three together.
+        let minimal = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            true,
+            false,
+            None,
+            &tabs,
+            0,
+            &workspaces,
+            LayoutOptions {
+                show_home_button: false,
+                show_ram_pill: false,
+                show_workspaces: false,
+            },
+        );
+        assert_layout_invariants(&minimal);
+        assert_eq!(minimal.home_btn, Rect::ZERO);
+        assert_eq!(minimal.ram_btn, Rect::ZERO);
+        assert!(minimal.workspace_rects.iter().all(|(_, r)| *r == Rect::ZERO));
+        assert!(!minimal.url_box.is_empty());
     }
 }
