@@ -1,0 +1,1263 @@
+use crate::session::{TabId, WorkspaceId};
+
+const TOP_BAR_HEIGHT_LOGICAL: i32 = 36;
+const RAIL_COLLAPSED_WIDTH_LOGICAL: i32 = 48;
+const RAIL_EXPANDED_WIDTH_LOGICAL: i32 = 190;
+const CANVAS_PAD_LOGICAL: i32 = 6;
+const SPLIT_GAP_LOGICAL: i32 = 6;
+const URL_MAX_WIDTH_LOGICAL: i32 = 560;
+const TAB_ROW_HEIGHT_LOGICAL: i32 = 34;
+const TAB_ROW_GAP_LOGICAL: i32 = 4;
+const NEW_TAB_HEIGHT_LOGICAL: i32 = 32;
+const MIN_SPLIT_RATIO: f32 = 0.30;
+const MAX_SPLIT_RATIO: f32 = 0.70;
+const DEFAULT_SPLIT_RATIO: f32 = 0.50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub const ZERO: Rect = Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self {
+            x,
+            y,
+            w: if w < 0 { 0 } else { w },
+            h: if h < 0 { 0 } else { h },
+        }
+    }
+
+    pub const fn right(self) -> i32 {
+        self.x.saturating_add(self.w)
+    }
+
+    pub const fn bottom(self) -> i32 {
+        self.y.saturating_add(self.h)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+
+    pub const fn contains(self, px: i32, py: i32) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChromeLayout {
+    pub window: Rect,
+    pub top_bar: Rect,
+    pub left_rail: Rect,
+    pub sidebar_toggle_btn: Rect,
+    pub back_btn: Rect,
+    pub forward_btn: Rect,
+    pub reload_btn: Rect,
+    pub url_box: Rect,
+    pub shield_btn: Rect,
+    pub split_btn: Rect,
+    pub ram_btn: Rect,
+    pub menu_btn: Rect,
+    pub win_min_btn: Rect,
+    pub win_max_btn: Rect,
+    pub win_close_btn: Rect,
+    pub tab_list_clip: Rect,
+    pub tab_rects: Vec<(TabId, Rect, Rect)>,
+    pub new_tab_btn: Rect,
+    pub workspace_rects: Vec<(WorkspaceId, Rect)>,
+    pub settings_btn: Rect,
+    pub canvas_outer: Rect,
+    pub primary_webview: Rect,
+    pub secondary_webview: Option<Rect>,
+    pub split_divider: Option<Rect>,
+    pub max_tab_scroll: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitTarget {
+    None,
+    DragArea,
+    SidebarToggle,
+    Back,
+    Forward,
+    Reload,
+    UrlBox,
+    Shield,
+    SplitToggle,
+    RamPill,
+    Menu,
+    WinMin,
+    WinMax,
+    WinClose,
+    Tab(TabId),
+    TabClose(TabId),
+    NewTab,
+    Workspace(WorkspaceId),
+    Settings,
+    SplitDivider,
+}
+
+/// Scales a logical pixel measurement by `dpi_scale` (clamped to `1.0..=4.0`, non-finite -> `1.0`).
+pub fn scale_px(logical: i32, dpi_scale: f32) -> i32 {
+    let scale = if dpi_scale.is_finite() {
+        dpi_scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let scaled = (logical as f64 * scale as f64).round();
+    scaled.clamp(i32::MIN as f64, i32::MAX as f64) as i32
+}
+
+/// Computes the complete zero-occlusion N1 Zen Precision chrome and webview layout.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_layout(
+    win_w: i32,
+    win_h: i32,
+    dpi_scale: f32,
+    sidebar_expanded: bool,
+    fullscreen: bool,
+    split_ratio: Option<f32>,
+    tab_ids: &[TabId],
+    tab_scroll_offset: i32,
+    workspace_ids: &[WorkspaceId],
+) -> ChromeLayout {
+    let w = win_w.max(0);
+    let h = win_h.max(0);
+    let window = Rect::new(0, 0, w, h);
+
+    if fullscreen || w == 0 || h == 0 {
+        let canvas_outer = window;
+        let (primary_webview, split_divider, secondary_webview) =
+            compute_split_panes(canvas_outer, dpi_scale, split_ratio);
+        return ChromeLayout {
+            window,
+            top_bar: Rect::ZERO,
+            left_rail: Rect::ZERO,
+            sidebar_toggle_btn: Rect::ZERO,
+            back_btn: Rect::ZERO,
+            forward_btn: Rect::ZERO,
+            reload_btn: Rect::ZERO,
+            url_box: Rect::ZERO,
+            shield_btn: Rect::ZERO,
+            split_btn: Rect::ZERO,
+            ram_btn: Rect::ZERO,
+            menu_btn: Rect::ZERO,
+            win_min_btn: Rect::ZERO,
+            win_max_btn: Rect::ZERO,
+            win_close_btn: Rect::ZERO,
+            tab_list_clip: Rect::ZERO,
+            tab_rects: Vec::new(),
+            new_tab_btn: Rect::ZERO,
+            workspace_rects: Vec::new(),
+            settings_btn: Rect::ZERO,
+            canvas_outer,
+            primary_webview,
+            secondary_webview,
+            split_divider,
+            max_tab_scroll: 0,
+        };
+    }
+
+    let top_bar_h = scale_px(TOP_BAR_HEIGHT_LOGICAL, dpi_scale).min(h);
+    let top_bar = Rect::new(0, 0, w, top_bar_h);
+    let top_items = layout_top_bar(top_bar, dpi_scale);
+
+    let desired_rail_w = scale_px(
+        if sidebar_expanded {
+            RAIL_EXPANDED_WIDTH_LOGICAL
+        } else {
+            RAIL_COLLAPSED_WIDTH_LOGICAL
+        },
+        dpi_scale,
+    );
+    let rail_w = desired_rail_w.min(w);
+    let rail_h = h.saturating_sub(top_bar.bottom());
+    let left_rail = Rect::new(0, top_bar.bottom(), rail_w, rail_h);
+    let rail_items = layout_left_rail(
+        left_rail,
+        dpi_scale,
+        sidebar_expanded,
+        tab_ids,
+        tab_scroll_offset,
+        workspace_ids,
+    );
+
+    let canvas_outer = Rect::new(
+        left_rail.right(),
+        top_bar.bottom(),
+        w.saturating_sub(left_rail.right()),
+        h.saturating_sub(top_bar.bottom()),
+    );
+    let pad = scale_px(CANVAS_PAD_LOGICAL, dpi_scale);
+    let pad_x = pad.min(canvas_outer.w / 2);
+    let pad_y = pad.min(canvas_outer.h / 2);
+    let inner_canvas = Rect::new(
+        canvas_outer.x + pad_x,
+        canvas_outer.y + pad_y,
+        canvas_outer.w - 2 * pad_x,
+        canvas_outer.h - 2 * pad_y,
+    );
+    let (primary_webview, split_divider, secondary_webview) =
+        compute_split_panes(inner_canvas, dpi_scale, split_ratio);
+
+    ChromeLayout {
+        window,
+        top_bar,
+        left_rail,
+        sidebar_toggle_btn: top_items.sidebar_toggle_btn,
+        back_btn: top_items.back_btn,
+        forward_btn: top_items.forward_btn,
+        reload_btn: top_items.reload_btn,
+        url_box: top_items.url_box,
+        shield_btn: top_items.shield_btn,
+        split_btn: top_items.split_btn,
+        ram_btn: top_items.ram_btn,
+        menu_btn: top_items.menu_btn,
+        win_min_btn: top_items.win_min_btn,
+        win_max_btn: top_items.win_max_btn,
+        win_close_btn: top_items.win_close_btn,
+        tab_list_clip: rail_items.tab_list_clip,
+        tab_rects: rail_items.tab_rects,
+        new_tab_btn: rail_items.new_tab_btn,
+        workspace_rects: rail_items.workspace_rects,
+        settings_btn: rail_items.settings_btn,
+        canvas_outer,
+        primary_webview,
+        secondary_webview,
+        split_divider,
+        max_tab_scroll: rail_items.max_tab_scroll,
+    }
+}
+
+/// Hit-tests pointer coordinates against all interactive chrome targets in priority order.
+pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
+    if !layout.window.contains(x, y) {
+        return HitTarget::None;
+    }
+
+    let top_targets = [
+        (layout.sidebar_toggle_btn, HitTarget::SidebarToggle),
+        (layout.back_btn, HitTarget::Back),
+        (layout.forward_btn, HitTarget::Forward),
+        (layout.reload_btn, HitTarget::Reload),
+        (layout.url_box, HitTarget::UrlBox),
+        (layout.shield_btn, HitTarget::Shield),
+        (layout.split_btn, HitTarget::SplitToggle),
+        (layout.ram_btn, HitTarget::RamPill),
+        (layout.menu_btn, HitTarget::Menu),
+        (layout.win_min_btn, HitTarget::WinMin),
+        (layout.win_max_btn, HitTarget::WinMax),
+        (layout.win_close_btn, HitTarget::WinClose),
+    ];
+    for (rect, target) in top_targets {
+        if rect.contains(x, y) {
+            return target;
+        }
+    }
+    if layout.top_bar.contains(x, y) {
+        return HitTarget::DragArea;
+    }
+
+    if layout.tab_list_clip.contains(x, y) {
+        for &(tab_id, tab_rect, close_rect) in &layout.tab_rects {
+            if close_rect.contains(x, y) {
+                return HitTarget::TabClose(tab_id);
+            }
+            if tab_rect.contains(x, y) {
+                return HitTarget::Tab(tab_id);
+            }
+        }
+        if layout.new_tab_btn.contains(x, y) {
+            return HitTarget::NewTab;
+        }
+    }
+
+    for &(ws_id, ws_rect) in &layout.workspace_rects {
+        if ws_rect.contains(x, y) {
+            return HitTarget::Workspace(ws_id);
+        }
+    }
+    if layout.settings_btn.contains(x, y) {
+        return HitTarget::Settings;
+    }
+
+    if let Some(divider) = layout.split_divider {
+        if divider.contains(x, y) {
+            return HitTarget::SplitDivider;
+        }
+    }
+
+    HitTarget::None
+}
+
+/// Converts pointer X during Split View divider drag into a clamped `0.30..=0.70` ratio.
+pub fn split_ratio_from_x(layout: &ChromeLayout, x: i32) -> Option<f32> {
+    let divider = layout.split_divider?;
+    let secondary = layout.secondary_webview?;
+    let avail_w = layout.primary_webview.w.saturating_add(secondary.w);
+    if avail_w <= 0 {
+        return None;
+    }
+    let target_primary_w =
+        (x as f64) - (layout.primary_webview.x as f64) - (divider.w as f64) * 0.5;
+    let ratio = (target_primary_w / (avail_w as f64)) as f32;
+    if !ratio.is_finite() {
+        return Some(DEFAULT_SPLIT_RATIO);
+    }
+    Some(ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO))
+}
+
+struct TopBarItems {
+    sidebar_toggle_btn: Rect,
+    back_btn: Rect,
+    forward_btn: Rect,
+    reload_btn: Rect,
+    url_box: Rect,
+    shield_btn: Rect,
+    split_btn: Rect,
+    ram_btn: Rect,
+    menu_btn: Rect,
+    win_min_btn: Rect,
+    win_max_btn: Rect,
+    win_close_btn: Rect,
+}
+
+#[derive(Clone, Copy)]
+enum TopSlotKind {
+    SidebarToggle,
+    Back,
+    Forward,
+    Reload,
+    Shield,
+    Split,
+    Ram,
+    Menu,
+    WinMin,
+    WinMax,
+    WinClose,
+}
+
+struct TopSlot {
+    kind: TopSlotKind,
+    is_left: bool,
+    width: i32,
+    priority: u8,
+    full_height: bool,
+    active: bool,
+}
+
+fn layout_top_bar(top_bar: Rect, dpi_scale: f32) -> TopBarItems {
+    let mut out = TopBarItems {
+        sidebar_toggle_btn: Rect::ZERO,
+        back_btn: Rect::ZERO,
+        forward_btn: Rect::ZERO,
+        reload_btn: Rect::ZERO,
+        url_box: Rect::ZERO,
+        shield_btn: Rect::ZERO,
+        split_btn: Rect::ZERO,
+        ram_btn: Rect::ZERO,
+        menu_btn: Rect::ZERO,
+        win_min_btn: Rect::ZERO,
+        win_max_btn: Rect::ZERO,
+        win_close_btn: Rect::ZERO,
+    };
+    if top_bar.is_empty() {
+        return out;
+    }
+
+    let w = top_bar.w;
+    let sq = scale_px(28, dpi_scale);
+    let shield_w = scale_px(48, dpi_scale);
+    let ram_w = scale_px(58, dpi_scale);
+    let win_w = scale_px(34, dpi_scale);
+
+    // Order in slots: left cluster left-to-right, then right cluster right-to-left.
+    let mut slots = [
+        TopSlot {
+            kind: TopSlotKind::SidebarToggle,
+            is_left: true,
+            width: sq,
+            priority: 1,
+            full_height: false,
+            active: true,
+        },
+        TopSlot {
+            kind: TopSlotKind::Back,
+            is_left: true,
+            width: sq,
+            priority: 5,
+            full_height: false,
+            active: true,
+        },
+        TopSlot {
+            kind: TopSlotKind::Forward,
+            is_left: true,
+            width: sq,
+            priority: 7,
+            full_height: false,
+            active: true,
+        },
+        TopSlot {
+            kind: TopSlotKind::Reload,
+            is_left: true,
+            width: sq,
+            priority: 6,
+            full_height: false,
+            active: true,
+        },
+        TopSlot {
+            kind: TopSlotKind::WinClose,
+            is_left: false,
+            width: win_w,
+            priority: 0,
+            full_height: true,
+            active: true,
+        },
+        TopSlot {
+            kind: TopSlotKind::WinMax,
+            is_left: false,
+            width: win_w,
+            priority: 2,
+            full_height: true,
+            active: true,
+        },
+        TopSlot {
+            kind: TopSlotKind::WinMin,
+            is_left: false,
+            width: win_w,
+            priority: 3,
+            full_height: true,
+            active: true,
+        },
+        TopSlot {
+            kind: TopSlotKind::Menu,
+            is_left: false,
+            width: sq,
+            priority: 4,
+            full_height: false,
+            active: true,
+        },
+        TopSlot {
+            kind: TopSlotKind::Ram,
+            is_left: false,
+            width: ram_w,
+            priority: 10,
+            full_height: false,
+            active: true,
+        },
+        TopSlot {
+            kind: TopSlotKind::Split,
+            is_left: false,
+            width: sq,
+            priority: 9,
+            full_height: false,
+            active: true,
+        },
+        TopSlot {
+            kind: TopSlotKind::Shield,
+            is_left: false,
+            width: shield_w,
+            priority: 8,
+            full_height: false,
+            active: true,
+        },
+    ];
+
+    let mut pad = scale_px(6, dpi_scale);
+    let mut gap = scale_px(4, dpi_scale);
+
+    // If all desired buttons exceed available width, compact widths/gaps first before dropping any.
+    if required_top_bar_width(&slots, pad, gap) > w {
+        pad = scale_px(4, dpi_scale).min(w / 8);
+        gap = scale_px(2, dpi_scale).min(w / 16);
+        let desired_sum: i32 = slots.iter().map(|s| s.width).sum();
+        let overhead = required_top_bar_width(&slots, pad, gap) - desired_sum;
+        let avail_for_btns = w - overhead;
+        if avail_for_btns > 0 && desired_sum > 0 {
+            let factor = (avail_for_btns as f32 / desired_sum as f32).clamp(0.68, 1.0);
+            for s in &mut slots {
+                s.width = ((s.width as f32 * factor).floor() as i32).max(1);
+            }
+        }
+    }
+
+    // If still too narrow, deactivate lowest-priority items until active items fit strictly within w.
+    while required_top_bar_width(&slots, pad, gap) > w {
+        if let Some(victim) = slots
+            .iter_mut()
+            .filter(|s| s.active)
+            .max_by_key(|s| s.priority)
+        {
+            victim.active = false;
+        } else {
+            break;
+        }
+    }
+
+    let btn_h = scale_px(26, dpi_scale).min(top_bar.h);
+    let btn_y = top_bar.y + (top_bar.h - btn_h) / 2;
+
+    let mut left_x = top_bar.x + pad;
+    let mut right_x = top_bar.right() - pad;
+    let mut left_count = 0usize;
+    let mut right_count = 0usize;
+
+    for slot in &slots {
+        if !slot.active {
+            continue;
+        }
+        let item_y = if slot.full_height { top_bar.y } else { btn_y };
+        let item_h = if slot.full_height { top_bar.h } else { btn_h };
+        let rect = if slot.is_left {
+            if left_count > 0 {
+                left_x += gap;
+            }
+            left_count += 1;
+            let r = Rect::new(left_x, item_y, slot.width, item_h);
+            left_x = r.right();
+            r
+        } else {
+            if right_count > 0 {
+                right_x -= gap;
+            }
+            right_count += 1;
+            let r = Rect::new(right_x - slot.width, item_y, slot.width, item_h);
+            right_x = r.x;
+            r
+        };
+
+        match slot.kind {
+            TopSlotKind::SidebarToggle => out.sidebar_toggle_btn = rect,
+            TopSlotKind::Back => out.back_btn = rect,
+            TopSlotKind::Forward => out.forward_btn = rect,
+            TopSlotKind::Reload => out.reload_btn = rect,
+            TopSlotKind::Shield => out.shield_btn = rect,
+            TopSlotKind::Split => out.split_btn = rect,
+            TopSlotKind::Ram => out.ram_btn = rect,
+            TopSlotKind::Menu => out.menu_btn = rect,
+            TopSlotKind::WinMin => out.win_min_btn = rect,
+            TopSlotKind::WinMax => out.win_max_btn = rect,
+            TopSlotKind::WinClose => out.win_close_btn = rect,
+        }
+    }
+
+    let left_end = if left_count > 0 { left_x } else { top_bar.x };
+    let right_start = if right_count > 0 {
+        right_x
+    } else {
+        top_bar.right()
+    };
+    let url_margin = scale_px(8, dpi_scale);
+    let remaining = right_start - left_end;
+    let avail = (remaining - 2 * url_margin).max(0);
+    let min_url_w = scale_px(24, dpi_scale);
+    if avail >= min_url_w {
+        let max_url_w = scale_px(URL_MAX_WIDTH_LOGICAL, dpi_scale);
+        let url_w = avail.min(max_url_w);
+        let url_x = left_end + url_margin + (avail - url_w) / 2;
+        out.url_box = Rect::new(url_x, btn_y, url_w, btn_h);
+    }
+
+    out
+}
+
+fn required_top_bar_width(slots: &[TopSlot], pad: i32, gap: i32) -> i32 {
+    let mut left_w = 0i64;
+    let mut left_n = 0i64;
+    let mut right_w = 0i64;
+    let mut right_n = 0i64;
+    for s in slots.iter().filter(|s| s.active) {
+        if s.is_left {
+            left_w += s.width as i64;
+            left_n += 1;
+        } else {
+            right_w += s.width as i64;
+            right_n += 1;
+        }
+    }
+    if left_n == 0 && right_n == 0 {
+        return 0;
+    }
+    let mut total = 0i64;
+    if left_n > 0 {
+        total += pad as i64 + left_w + (left_n - 1) * (gap as i64);
+    }
+    if right_n > 0 {
+        total += pad as i64 + right_w + (right_n - 1) * (gap as i64);
+    }
+    if left_n > 0 && right_n > 0 {
+        total += gap as i64;
+    }
+    total.clamp(0, i32::MAX as i64) as i32
+}
+
+struct LeftRailItems {
+    tab_list_clip: Rect,
+    tab_rects: Vec<(TabId, Rect, Rect)>,
+    new_tab_btn: Rect,
+    workspace_rects: Vec<(WorkspaceId, Rect)>,
+    settings_btn: Rect,
+    max_tab_scroll: i32,
+}
+
+fn layout_left_rail(
+    left_rail: Rect,
+    dpi_scale: f32,
+    sidebar_expanded: bool,
+    tab_ids: &[TabId],
+    tab_scroll_offset: i32,
+    workspace_ids: &[WorkspaceId],
+) -> LeftRailItems {
+    let mut out = LeftRailItems {
+        tab_list_clip: Rect::ZERO,
+        tab_rects: Vec::with_capacity(tab_ids.len()),
+        new_tab_btn: Rect::ZERO,
+        workspace_rects: Vec::with_capacity(workspace_ids.len()),
+        settings_btn: Rect::ZERO,
+        max_tab_scroll: 0,
+    };
+
+    if left_rail.is_empty() {
+        return out;
+    }
+
+    let rail_pad = scale_px(6, dpi_scale).min(left_rail.w / 4);
+    let content_x = left_rail.x + rail_pad;
+    let content_w = (left_rail.w - 2 * rail_pad).max(0);
+    let avail_top = left_rail.y + rail_pad;
+    let avail_bottom = left_rail.bottom() - rail_pad;
+
+    if content_w <= 0 || avail_bottom <= avail_top {
+        for &tid in tab_ids {
+            out.tab_rects.push((tid, Rect::ZERO, Rect::ZERO));
+        }
+        for &wid in workspace_ids {
+            out.workspace_rects.push((wid, Rect::ZERO));
+        }
+        return out;
+    }
+
+    let ws_gap = scale_px(4, dpi_scale);
+    let settings_h = scale_px(30, dpi_scale);
+    let mut cursor_bottom = avail_bottom;
+
+    if cursor_bottom - avail_top >= settings_h {
+        out.settings_btn = Rect::new(content_x, cursor_bottom - settings_h, content_w, settings_h);
+        cursor_bottom = out.settings_btn.y - ws_gap;
+    }
+
+    if !workspace_ids.is_empty() && cursor_bottom > avail_top {
+        if sidebar_expanded {
+            let min_pill_w = scale_px(50, dpi_scale).max(1);
+            let cols = ((content_w + ws_gap) / (min_pill_w + ws_gap)).clamp(1, 3) as usize;
+            let pill_w = ((content_w - ((cols as i32) - 1) * ws_gap) / (cols as i32)).max(1);
+            let ws_h = scale_px(26, dpi_scale);
+            let total_rows = workspace_ids.len().div_ceil(cols);
+            let max_rows = max_fitting_rows(cursor_bottom - avail_top, ws_h, ws_gap);
+            let rows_to_place = total_rows.min(max_rows);
+            if rows_to_place > 0 {
+                let block_h = (rows_to_place as i32) * ws_h + ((rows_to_place as i32) - 1) * ws_gap;
+                let block_top = cursor_bottom - block_h;
+                for (idx, &wid) in workspace_ids.iter().enumerate() {
+                    let row = idx / cols;
+                    if row >= rows_to_place {
+                        out.workspace_rects.push((wid, Rect::ZERO));
+                        continue;
+                    }
+                    let col = idx % cols;
+                    let rx = content_x + (col as i32) * (pill_w + ws_gap);
+                    let ry = block_top + (row as i32) * (ws_h + ws_gap);
+                    out.workspace_rects
+                        .push((wid, Rect::new(rx, ry, pill_w, ws_h)));
+                }
+                cursor_bottom = block_top - ws_gap;
+            } else {
+                for &wid in workspace_ids {
+                    out.workspace_rects.push((wid, Rect::ZERO));
+                }
+            }
+        } else {
+            let ws_h = scale_px(28, dpi_scale);
+            let max_items = max_fitting_rows(cursor_bottom - avail_top, ws_h, ws_gap);
+            let count = workspace_ids.len().min(max_items);
+            if count > 0 {
+                let block_h = (count as i32) * ws_h + ((count as i32) - 1) * ws_gap;
+                let block_top = cursor_bottom - block_h;
+                for (idx, &wid) in workspace_ids.iter().enumerate() {
+                    if idx >= count {
+                        out.workspace_rects.push((wid, Rect::ZERO));
+                        continue;
+                    }
+                    let ry = block_top + (idx as i32) * (ws_h + ws_gap);
+                    out.workspace_rects
+                        .push((wid, Rect::new(content_x, ry, content_w, ws_h)));
+                }
+                cursor_bottom = block_top - ws_gap;
+            } else {
+                for &wid in workspace_ids {
+                    out.workspace_rects.push((wid, Rect::ZERO));
+                }
+            }
+        }
+    }
+
+    let clip_bottom = cursor_bottom.max(avail_top);
+    out.tab_list_clip = if clip_bottom > avail_top {
+        Rect::new(content_x, avail_top, content_w, clip_bottom - avail_top)
+    } else {
+        Rect::ZERO
+    };
+
+    let row_h = scale_px(TAB_ROW_HEIGHT_LOGICAL, dpi_scale);
+    let row_gap = scale_px(TAB_ROW_GAP_LOGICAL, dpi_scale);
+    let stride = (row_h as i64) + (row_gap as i64);
+    let new_tab_h = scale_px(NEW_TAB_HEIGHT_LOGICAL, dpi_scale);
+    let total_content_h = (tab_ids.len() as i64) * stride + (new_tab_h as i64);
+    out.max_tab_scroll = (total_content_h - (out.tab_list_clip.h as i64))
+        .max(0)
+        .min(i32::MAX as i64) as i32;
+    let scroll = tab_scroll_offset.clamp(0, out.max_tab_scroll) as i64;
+
+    let close_size = scale_px(18, dpi_scale);
+    let close_pad = scale_px(6, dpi_scale);
+
+    for (idx, &tab_id) in tab_ids.iter().enumerate() {
+        let raw_y = (out.tab_list_clip.y as i64) + (idx as i64) * stride - scroll;
+        let tab_rect = clip_vertical(out.tab_list_clip, raw_y, row_h);
+        let close_rect =
+            if sidebar_expanded && !tab_rect.is_empty() && tab_rect.w >= close_size + 2 * close_pad
+            {
+                let raw_close_y = raw_y + ((row_h - close_size) / 2) as i64;
+                let clipped_v = clip_vertical(tab_rect, raw_close_y, close_size);
+                if clipped_v.is_empty() {
+                    Rect::ZERO
+                } else {
+                    Rect::new(
+                        tab_rect.right() - close_pad - close_size,
+                        clipped_v.y,
+                        close_size,
+                        clipped_v.h,
+                    )
+                }
+            } else {
+                Rect::ZERO
+            };
+        out.tab_rects.push((tab_id, tab_rect, close_rect));
+    }
+
+    let new_tab_raw_y = (out.tab_list_clip.y as i64) + (tab_ids.len() as i64) * stride - scroll;
+    out.new_tab_btn = clip_vertical(out.tab_list_clip, new_tab_raw_y, new_tab_h);
+
+    out
+}
+
+fn max_fitting_rows(avail_h: i32, row_h: i32, gap: i32) -> usize {
+    if avail_h < row_h || row_h <= 0 {
+        return 0;
+    }
+    let step = (row_h as i64) + (gap as i64);
+    (1 + ((avail_h - row_h) as i64) / step).max(0) as usize
+}
+
+fn clip_vertical(clip: Rect, raw_y: i64, item_h: i32) -> Rect {
+    if clip.is_empty() || item_h <= 0 {
+        return Rect::ZERO;
+    }
+    let vis_top = raw_y.max(clip.y as i64);
+    let vis_bottom = (raw_y + item_h as i64).min(clip.bottom() as i64);
+    if vis_bottom <= vis_top {
+        return Rect::ZERO;
+    }
+    Rect::new(
+        clip.x,
+        vis_top as i32,
+        clip.w,
+        (vis_bottom - vis_top) as i32,
+    )
+}
+
+fn compute_split_panes(
+    inner: Rect,
+    dpi_scale: f32,
+    split_ratio: Option<f32>,
+) -> (Rect, Option<Rect>, Option<Rect>) {
+    let Some(raw_ratio) = split_ratio else {
+        return (inner, None, None);
+    };
+    let ratio = if raw_ratio.is_finite() {
+        raw_ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+    } else {
+        DEFAULT_SPLIT_RATIO
+    };
+    let gap = scale_px(SPLIT_GAP_LOGICAL, dpi_scale).min(inner.w);
+    let avail_w = inner.w - gap;
+    let primary_w = ((avail_w as f32) * ratio).round() as i32;
+    let primary_w = primary_w.clamp(0, avail_w);
+    let secondary_w = avail_w - primary_w;
+
+    let primary = Rect::new(inner.x, inner.y, primary_w, inner.h);
+    let divider = Rect::new(primary.right(), inner.y, gap, inner.h);
+    let secondary = Rect::new(divider.right(), inner.y, secondary_w, inner.h);
+    (primary, Some(divider), Some(secondary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rects_overlap(a: Rect, b: Rect) -> bool {
+        if a.is_empty() || b.is_empty() {
+            return false;
+        }
+        a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
+    }
+
+    fn rect_contains_rect(outer: Rect, inner: Rect) -> bool {
+        if inner.is_empty() {
+            return true;
+        }
+        if outer.is_empty() {
+            return false;
+        }
+        inner.x >= outer.x
+            && inner.y >= outer.y
+            && inner.right() <= outer.right()
+            && inner.bottom() <= outer.bottom()
+    }
+
+    fn rect_center(r: Rect) -> (i32, i32) {
+        (r.x + r.w / 2, r.y + r.h / 2)
+    }
+
+    fn assert_pairwise_disjoint(rects: &[Rect], label: &str) {
+        for (i, &a) in rects.iter().enumerate() {
+            for &b in rects.iter().skip(i + 1) {
+                assert!(
+                    !rects_overlap(a, b),
+                    "{label}: rects overlapped: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    fn assert_layout_invariants(layout: &ChromeLayout) {
+        assert!(layout.window.w >= 0 && layout.window.h >= 0);
+        assert!(layout.max_tab_scroll >= 0);
+
+        let all_chrome_rects = [
+            layout.top_bar,
+            layout.left_rail,
+            layout.sidebar_toggle_btn,
+            layout.back_btn,
+            layout.forward_btn,
+            layout.reload_btn,
+            layout.url_box,
+            layout.shield_btn,
+            layout.split_btn,
+            layout.ram_btn,
+            layout.menu_btn,
+            layout.win_min_btn,
+            layout.win_max_btn,
+            layout.win_close_btn,
+            layout.tab_list_clip,
+            layout.new_tab_btn,
+            layout.settings_btn,
+            layout.canvas_outer,
+            layout.primary_webview,
+        ];
+        for r in all_chrome_rects {
+            assert!(r.w >= 0 && r.h >= 0, "negative size in {r:?}");
+            assert!(
+                rect_contains_rect(layout.window, r),
+                "rect {r:?} outside window {:?}",
+                layout.window
+            );
+        }
+
+        // Top bar vs left rail vs webviews must never overlap.
+        assert!(!rects_overlap(layout.top_bar, layout.left_rail));
+        assert!(!rects_overlap(layout.top_bar, layout.primary_webview));
+        assert!(!rects_overlap(layout.left_rail, layout.primary_webview));
+        assert!(rect_contains_rect(
+            layout.canvas_outer,
+            layout.primary_webview
+        ));
+
+        // Top bar buttons & url_box must fit in top_bar and not overlap each other.
+        let top_items = [
+            layout.sidebar_toggle_btn,
+            layout.back_btn,
+            layout.forward_btn,
+            layout.reload_btn,
+            layout.url_box,
+            layout.shield_btn,
+            layout.split_btn,
+            layout.ram_btn,
+            layout.menu_btn,
+            layout.win_min_btn,
+            layout.win_max_btn,
+            layout.win_close_btn,
+        ];
+        for r in top_items {
+            assert!(
+                rect_contains_rect(layout.top_bar, r),
+                "top bar item {r:?} outside top_bar {:?}",
+                layout.top_bar
+            );
+        }
+        assert_pairwise_disjoint(&top_items, "top_bar_items");
+
+        // Left rail items must stay inside left_rail and not overlap each other.
+        let mut rail_sections = vec![layout.tab_list_clip, layout.settings_btn];
+        for &(_, tab_r, close_r) in &layout.tab_rects {
+            assert!(tab_r.w >= 0 && tab_r.h >= 0);
+            assert!(close_r.w >= 0 && close_r.h >= 0);
+            assert!(
+                rect_contains_rect(layout.tab_list_clip, tab_r),
+                "tab_r {tab_r:?} outside tab_list_clip {:?}",
+                layout.tab_list_clip
+            );
+            assert!(
+                rect_contains_rect(tab_r, close_r),
+                "close_r {close_r:?} outside tab_r {tab_r:?}"
+            );
+        }
+        assert!(
+            rect_contains_rect(layout.tab_list_clip, layout.new_tab_btn),
+            "new_tab_btn {:?} outside tab_list_clip {:?}",
+            layout.new_tab_btn,
+            layout.tab_list_clip
+        );
+        for &(_, ws_r) in &layout.workspace_rects {
+            assert!(ws_r.w >= 0 && ws_r.h >= 0);
+            assert!(
+                rect_contains_rect(layout.left_rail, ws_r),
+                "ws_r {ws_r:?} outside left_rail {:?}",
+                layout.left_rail
+            );
+            rail_sections.push(ws_r);
+        }
+        assert!(rect_contains_rect(layout.left_rail, layout.tab_list_clip));
+        assert!(rect_contains_rect(layout.left_rail, layout.settings_btn));
+        assert_pairwise_disjoint(&rail_sections, "left_rail_sections");
+
+        // Split view invariants.
+        if let (Some(sec), Some(div)) = (layout.secondary_webview, layout.split_divider) {
+            assert!(sec.w >= 0 && sec.h >= 0);
+            assert!(div.w >= 0 && div.h >= 0);
+            assert!(rect_contains_rect(layout.canvas_outer, sec));
+            assert!(rect_contains_rect(layout.canvas_outer, div));
+            assert!(!rects_overlap(layout.top_bar, sec));
+            assert!(!rects_overlap(layout.left_rail, sec));
+            assert!(!rects_overlap(layout.top_bar, div));
+            assert!(!rects_overlap(layout.left_rail, div));
+            assert_pairwise_disjoint(&[layout.primary_webview, div, sec], "split_panes");
+        }
+    }
+
+    #[test]
+    fn rect_primitives_behave_safely() {
+        assert!(Rect::ZERO.is_empty());
+        assert!(!Rect::ZERO.contains(0, 0));
+        let r = Rect::new(10, 20, -5, -1);
+        assert_eq!(r, Rect::new(10, 20, 0, 0));
+        assert!(r.is_empty());
+        assert!(!r.contains(10, 20));
+
+        let box_r = Rect::new(10, 20, 30, 40);
+        assert_eq!(box_r.right(), 40);
+        assert_eq!(box_r.bottom(), 60);
+        assert!(box_r.contains(10, 20));
+        assert!(box_r.contains(39, 59));
+        assert!(!box_r.contains(40, 20));
+        assert!(!box_r.contains(10, 60));
+
+        let max_r = Rect::new(i32::MAX - 5, i32::MAX - 5, 100, 100);
+        assert_eq!(max_r.right(), i32::MAX);
+        assert_eq!(max_r.bottom(), i32::MAX);
+    }
+
+    #[test]
+    fn scale_px_clamps_non_finite_and_out_of_range_dpi() {
+        assert_eq!(scale_px(36, 1.0), 36);
+        assert_eq!(scale_px(36, 1.5), 54);
+        assert_eq!(scale_px(36, f32::NAN), 36);
+        assert_eq!(scale_px(36, f32::INFINITY), 36);
+        assert_eq!(scale_px(36, 0.0), 36);
+        assert_eq!(scale_px(36, -2.0), 36);
+        assert_eq!(scale_px(36, 100.0), 144);
+    }
+
+    #[test]
+    fn normal_1280x720_collapsed_and_expanded_zero_occlusion_and_hit_testing() {
+        let tabs = [10, 20, 30];
+        let workspaces = [1, 2, 3];
+
+        // Collapsed (48px rail)
+        let collapsed = compute_layout(1280, 720, 1.0, false, false, None, &tabs, 0, &workspaces);
+        assert_layout_invariants(&collapsed);
+        assert_eq!(collapsed.top_bar, Rect::new(0, 0, 1280, 36));
+        assert_eq!(collapsed.left_rail, Rect::new(0, 36, 48, 684));
+        assert_eq!(collapsed.canvas_outer, Rect::new(48, 36, 1232, 684));
+        assert_eq!(collapsed.primary_webview, Rect::new(54, 42, 1220, 672));
+        assert!(collapsed.secondary_webview.is_none());
+        assert!(collapsed.split_divider.is_none());
+
+        // Collapsed tab close buttons must be ZERO so clicking a tab icon never closes it.
+        assert_eq!(collapsed.tab_rects.len(), 3);
+        for &(tid, tab_r, close_r) in &collapsed.tab_rects {
+            assert!(!tab_r.is_empty());
+            assert_eq!(close_r, Rect::ZERO);
+            let (cx, cy) = rect_center(tab_r);
+            assert_eq!(hit_test(&collapsed, cx, cy), HitTarget::Tab(tid));
+        }
+
+        // Expanded (190px rail)
+        let expanded = compute_layout(1280, 720, 1.0, true, false, None, &tabs, 0, &workspaces);
+        assert_layout_invariants(&expanded);
+        assert_eq!(expanded.top_bar, Rect::new(0, 0, 1280, 36));
+        assert_eq!(expanded.left_rail, Rect::new(0, 36, 190, 684));
+        assert_eq!(expanded.canvas_outer, Rect::new(190, 36, 1090, 684));
+        assert_eq!(expanded.primary_webview, Rect::new(196, 42, 1078, 672));
+
+        // Verify all top bar & rail controls are hit-testable.
+        let checks = [
+            (expanded.sidebar_toggle_btn, HitTarget::SidebarToggle),
+            (expanded.back_btn, HitTarget::Back),
+            (expanded.forward_btn, HitTarget::Forward),
+            (expanded.reload_btn, HitTarget::Reload),
+            (expanded.url_box, HitTarget::UrlBox),
+            (expanded.shield_btn, HitTarget::Shield),
+            (expanded.split_btn, HitTarget::SplitToggle),
+            (expanded.ram_btn, HitTarget::RamPill),
+            (expanded.menu_btn, HitTarget::Menu),
+            (expanded.win_min_btn, HitTarget::WinMin),
+            (expanded.win_max_btn, HitTarget::WinMax),
+            (expanded.win_close_btn, HitTarget::WinClose),
+            (expanded.new_tab_btn, HitTarget::NewTab),
+            (expanded.settings_btn, HitTarget::Settings),
+        ];
+        for (rect, expected) in checks {
+            assert!(!rect.is_empty(), "expected non-empty rect for {expected:?}");
+            let (cx, cy) = rect_center(rect);
+            assert_eq!(hit_test(&expanded, cx, cy), expected);
+        }
+
+        // Drag area in empty top_bar gap between reload and url_box.
+        let drag_x = expanded.reload_btn.right() + 4;
+        assert!(drag_x < expanded.url_box.x);
+        assert_eq!(hit_test(&expanded, drag_x, 18), HitTarget::DragArea);
+
+        // Expanded tabs have non-empty close_btn that hits TabClose.
+        for &(tid, tab_r, close_r) in &expanded.tab_rects {
+            assert!(!close_r.is_empty());
+            let (cx, cy) = rect_center(close_r);
+            assert_eq!(hit_test(&expanded, cx, cy), HitTarget::TabClose(tid));
+            assert_eq!(hit_test(&expanded, tab_r.x + 4, cy), HitTarget::Tab(tid));
+        }
+
+        // Workspace buttons hit Workspace(id).
+        for &(wid, ws_r) in &expanded.workspace_rects {
+            assert!(!ws_r.is_empty());
+            let (cx, cy) = rect_center(ws_r);
+            assert_eq!(hit_test(&expanded, cx, cy), HitTarget::Workspace(wid));
+        }
+
+        // Clicking inside webview hits None.
+        let (wx, wy) = rect_center(expanded.primary_webview);
+        assert_eq!(hit_test(&expanded, wx, wy), HitTarget::None);
+    }
+
+    #[test]
+    fn fullscreen_collapses_chrome_and_supports_split_view() {
+        let tabs = [1, 2];
+        let workspaces = [1];
+
+        let fs_single = compute_layout(1280, 720, 1.0, true, true, None, &tabs, 0, &workspaces);
+        assert_layout_invariants(&fs_single);
+        assert!(fs_single.top_bar.is_empty());
+        assert!(fs_single.left_rail.is_empty());
+        assert!(fs_single.url_box.is_empty());
+        assert!(fs_single.settings_btn.is_empty());
+        assert!(fs_single.new_tab_btn.is_empty());
+        assert!(fs_single.tab_rects.is_empty());
+        assert!(fs_single.workspace_rects.is_empty());
+        assert_eq!(fs_single.primary_webview, Rect::new(0, 0, 1280, 720));
+        assert_eq!(hit_test(&fs_single, 10, 10), HitTarget::None);
+        assert_eq!(hit_test(&fs_single, 640, 360), HitTarget::None);
+
+        let fs_split = compute_layout(1280, 720, 1.0, true, true, Some(0.5), &tabs, 0, &workspaces);
+        assert_layout_invariants(&fs_split);
+        let div = fs_split.split_divider.expect("split divider in fullscreen");
+        let sec = fs_split
+            .secondary_webview
+            .expect("secondary webview in fullscreen");
+        assert_eq!(fs_split.primary_webview.w + div.w + sec.w, 1280);
+        assert_eq!(fs_split.primary_webview.h, 720);
+        let (dx, dy) = rect_center(div);
+        assert_eq!(hit_test(&fs_split, dx, dy), HitTarget::SplitDivider);
+    }
+
+    #[test]
+    fn extreme_sizes_and_bad_floats_never_panic_or_overlap() {
+        let tabs: Vec<TabId> = (1..=10).collect();
+        let workspaces = [1, 2, 3, 4];
+
+        // Review Focus #5: 500x320 at 1.5 DPI with expanded 190px rail + Split View
+        let narrow = compute_layout(500, 320, 1.5, true, false, Some(0.5), &tabs, 0, &workspaces);
+        assert_layout_invariants(&narrow);
+        let div = narrow.split_divider.unwrap();
+        let sec = narrow.secondary_webview.unwrap();
+        let inner_w = narrow.canvas_outer.w - 2 * scale_px(6, 1.5);
+        assert_eq!(narrow.primary_webview.w + div.w + sec.w, inner_w);
+
+        // 0x0 and negative window dimensions
+        for (w, h) in [(0, 0), (-100, -50), (1, 1), (40, 20), (200, 60)] {
+            let l = compute_layout(w, h, 1.5, true, false, Some(0.5), &tabs, 0, &workspaces);
+            assert_layout_invariants(&l);
+        }
+
+        // Non-finite / out-of-range DPI, split_ratio, tab_scroll_offset
+        for dpi in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -3.0, 100.0] {
+            for ratio in [
+                None,
+                Some(f32::NAN),
+                Some(f32::INFINITY),
+                Some(-5.0),
+                Some(9.0),
+            ] {
+                for scroll in [-500, i32::MIN, 0, i32::MAX] {
+                    let l = compute_layout(
+                        500,
+                        320,
+                        dpi,
+                        true,
+                        false,
+                        ratio,
+                        &tabs,
+                        scroll,
+                        &workspaces,
+                    );
+                    assert_layout_invariants(&l);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tab_scrolling_clips_and_never_steals_clicks() {
+        let tabs: Vec<TabId> = (1..=30).collect();
+        let workspaces = [1, 2, 3];
+
+        let top = compute_layout(1280, 600, 1.0, true, false, None, &tabs, 0, &workspaces);
+        assert_layout_invariants(&top);
+        assert!(top.max_tab_scroll > 0);
+        // Bottom tabs should be clipped out when scrolled to 0.
+        assert!(top.tab_rects.last().unwrap().1.is_empty());
+
+        let mid = compute_layout(
+            1280,
+            600,
+            1.0,
+            true,
+            false,
+            None,
+            &tabs,
+            top.max_tab_scroll / 2,
+            &workspaces,
+        );
+        assert_layout_invariants(&mid);
+        // First tab scrolled above top should be empty and must not steal top_bar clicks.
+        assert!(mid.tab_rects[0].1.is_empty());
+        assert_eq!(hit_test(&mid, 20, 18), HitTarget::SidebarToggle);
+
+        let bottom = compute_layout(
+            1280,
+            600,
+            1.0,
+            true,
+            false,
+            None,
+            &tabs,
+            top.max_tab_scroll + 9999,
+            &workspaces,
+        );
+        assert_layout_invariants(&bottom);
+        assert!(!bottom.new_tab_btn.is_empty());
+        let (nx, ny) = rect_center(bottom.new_tab_btn);
+        assert_eq!(hit_test(&bottom, nx, ny), HitTarget::NewTab);
+        for &(wid, ws_r) in &bottom.workspace_rects {
+            let (wx, wy) = rect_center(ws_r);
+            assert_eq!(hit_test(&bottom, wx, wy), HitTarget::Workspace(wid));
+        }
+        let (sx, sy) = rect_center(bottom.settings_btn);
+        assert_eq!(hit_test(&bottom, sx, sy), HitTarget::Settings);
+    }
+
+    #[test]
+    fn split_ratio_from_x_clamps_and_round_trips() {
+        let single = compute_layout(1280, 720, 1.0, false, false, None, &[1], 0, &[1]);
+        assert_eq!(split_ratio_from_x(&single, 500), None);
+
+        let split = compute_layout(1280, 720, 1.0, false, false, Some(0.5), &[1, 2], 0, &[1]);
+        assert_layout_invariants(&split);
+        let div = split.split_divider.unwrap();
+        let (dx, _) = rect_center(div);
+        let round_trip = split_ratio_from_x(&split, dx).expect("ratio");
+        assert!((round_trip - 0.5).abs() < 0.01, "got {round_trip}");
+
+        assert_eq!(split_ratio_from_x(&split, -1000), Some(0.30));
+        assert_eq!(split_ratio_from_x(&split, 10000), Some(0.70));
+
+        for expected_r in [0.30_f32, 0.70_f32] {
+            let s = compute_layout(
+                1280,
+                720,
+                1.0,
+                false,
+                false,
+                Some(expected_r),
+                &[1, 2],
+                0,
+                &[1],
+            );
+            let d = s.split_divider.unwrap();
+            let (cx, _) = rect_center(d);
+            let got = split_ratio_from_x(&s, cx).unwrap();
+            assert!(
+                (got - expected_r).abs() < 0.01,
+                "expected {expected_r}, got {got}"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_workspaces_wrap_cleanly_across_multiple_rows() {
+        let workspaces = [1, 2, 3, 4, 5];
+        let layout = compute_layout(1280, 720, 1.0, true, false, None, &[1], 0, &workspaces);
+        assert_layout_invariants(&layout);
+        assert_eq!(layout.workspace_rects.len(), 5);
+        for &(wid, r) in &layout.workspace_rects {
+            assert!(!r.is_empty());
+            let (cx, cy) = rect_center(r);
+            assert_eq!(hit_test(&layout, cx, cy), HitTarget::Workspace(wid));
+        }
+        // First 3 on row 0, next 2 on row 1 (lower y).
+        assert_eq!(layout.workspace_rects[0].1.y, layout.workspace_rects[2].1.y);
+        assert!(layout.workspace_rects[3].1.y > layout.workspace_rects[0].1.y);
+    }
+}
