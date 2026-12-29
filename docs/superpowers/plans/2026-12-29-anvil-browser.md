@@ -716,3 +716,30 @@ Verify:
 git add src/ui/mod.rs src/ui/popups.rs src/platform/window.rs
 git commit -m "feat: add transient owned popups, hover page previews, and settings/theme drawer"
 ```
+
+---
+
+### Task 11: Windows Setup Installer (`AnvilBrowser-Setup-v0.1.0.exe` via Inno Setup 6)
+
+**Files:**
+- Create: `AnvilBrowser/installer/anvilbrowser.ico` (crisp multi-resolution `.ico` generated from AnvilBrowser SVG emblem)
+- Create: `AnvilBrowser/installer/AnvilBrowser.iss`
+- Create: `AnvilBrowser/dist/AnvilBrowser-Setup-v0.1.0.exe` (built by `ISCC.exe`, ignored or tracked per `.gitignore` — add `/dist` check cleanly)
+
+**Interfaces:**
+- Consumes: `target/release/anvil-browser.exe` (installed as `AnvilBrowser.exe`) and `target/release/WebView2Loader.dll`
+- Produces: `AnvilBrowser/installer/AnvilBrowser.iss`, `AnvilBrowser/installer/anvilbrowser.ico`, and compiled `AnvilBrowser/dist/AnvilBrowser-Setup-v0.1.0.exe`
+
+**Requirements:**
+- Turkish + English Inno Setup 6 wizard (`Turkish.isl`, `Default.isl`, `WizardStyle=modern`, `ArchitecturesAllowed=x64compatible`, `ArchitecturesInstallIn64BitMode=x64compatible`, `PrivilegesRequired=admin`).
+- Default install directory: `{autopf}\AnvilBrowser` (`C:\Program Files\AnvilBrowser`, `DisableDirPage=no` so user can change it).
+- Interactive checkboxes asking the user:
+  - `desktopicon`: `"Masaüstünde kısayol oluştur"` (Desktop shortcut)
+  - `startmenuicon`: `"Başlat Menüsünde kısayol oluştur"` (Start Menu shortcut + uninstaller shortcut under `{group}`, `AllowNoIcons=yes`, `DisableProgramGroupPage=yes` so it asks via the clean checkbox without duplicate confusing prompts).
+- Packages `AnvilBrowser.exe`, `WebView2Loader.dll`, and `anvilbrowser.ico`.
+- Launches `AnvilBrowser.exe` via `explorer.exe` (Medium IL) on optional post-install checkbox, refreshes icon cache (`ie4uinit.exe`), and includes clean Windows uninstaller.
+
+- [ ] **Step 1:** Generate crisp multi-size `installer/anvilbrowser.ico` (`16x16`, `32x32`, `48x48`, `256x256`) and create `installer/AnvilBrowser.iss`.
+- [ ] **Step 2:** Build `cargo build --release --offline`, verify both `target/release/anvil-browser.exe` and `target/release/WebView2Loader.dll` exist.
+- [ ] **Step 3:** Compile `installer/AnvilBrowser.iss` with `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe` and verify `dist/AnvilBrowser-Setup-v0.1.0.exe` is produced cleanly with exit code 0.
+- [ ] **Step 4:** Commit `installer/AnvilBrowser.iss` and `installer/anvilbrowser.ico`.
