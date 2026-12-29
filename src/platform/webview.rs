@@ -25,9 +25,16 @@ pub enum WebViewEvent {
     NavigationCompleted(TabId),
     AudioStateChanged(TabId, bool),
     FullscreenChanged(TabId, bool),
+    AcceleratorKey {
+        vk: u16,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    },
     AdBlocked(TabId),
     OpenNewTab(String),
     DownloadState {
+        download_id: u64,
         tab_id: TabId,
         url: String,
         filename: String,
@@ -208,11 +215,14 @@ mod win_host {
         ICoreWebView2Environment10, ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_4,
         ICoreWebView2_8, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_DOWNLOAD_STATE,
         COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
-        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+        COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     };
     use webview2_com::{
-        take_pwstr, CapturePreviewCompletedHandler, ContainsFullScreenElementChangedEventHandler,
+        take_pwstr, AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler,
+        ContainsFullScreenElementChangedEventHandler,
         CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, DOMContentLoadedEventHandler,
         DocumentTitleChangedEventHandler, DownloadStartingEventHandler,
@@ -224,6 +234,9 @@ mod win_host {
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+    };
     use windows::Win32::UI::Shell::SHCreateMemStream;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
@@ -306,6 +319,7 @@ mod win_host {
     }
 
     struct TabTokens {
+        accelerator: i64,
         title: i64,
         source: i64,
         nav_starting: i64,
@@ -382,6 +396,7 @@ mod win_host {
         next_gen: u64,
         next_op_id: u64,
         next_popup_id: Rc<Cell<u64>>,
+        next_download_id: Rc<Cell<u64>>,
         pending_tabs: HashMap<TabId, PendingTabRequest>,
         creating_tabs: HashMap<TabId, PendingTabRequest>,
         tabs: HashMap<TabId, LiveTab>,
@@ -420,6 +435,7 @@ mod win_host {
                 next_gen: 1,
                 next_op_id: 1,
                 next_popup_id: Rc::new(Cell::new(1)),
+                next_download_id: Rc::new(Cell::new(1)),
                 pending_tabs: HashMap::new(),
                 creating_tabs: HashMap::new(),
                 tabs: HashMap::new(),
@@ -587,7 +603,7 @@ mod win_host {
             );
         }
 
-        pub fn prepare_and_sleep_tab(&mut self, tab_id: TabId, preview_out_path: PathBuf) {
+        pub fn prepare_and_sleep_tab(&mut self, tab_id: TabId, preview_out_path: Option<PathBuf>) {
             if self.pending_tabs.remove(&tab_id).is_some() {
                 self.emit_event(WebViewEvent::TabSlept {
                     tab_id,
@@ -676,15 +692,18 @@ mod win_host {
                 }
             }
 
-            let preview_started = start_preview_capture(
-                &tab.webview,
-                tab_id,
-                preview_out_path,
-                self.event_tx.clone(),
-                Arc::clone(&self.wake_ui),
-                self.preview_tx.clone(),
-                Some(sleep_guard),
-            );
+            let preview_started = match preview_out_path {
+                Some(path) => start_preview_capture(
+                    &tab.webview,
+                    tab_id,
+                    path,
+                    self.event_tx.clone(),
+                    Arc::clone(&self.wake_ui),
+                    self.preview_tx.clone(),
+                    Some(sleep_guard),
+                ),
+                None => false,
+            };
             if !preview_started {
                 if let Some(op) = tab.sleep_op.as_mut() {
                     op.preview_done = true;
@@ -789,6 +808,27 @@ mod win_host {
             if let Some(tab) = self.tabs.get(&tab_id) {
                 unsafe {
                     let _ = tab.webview.OpenDevToolsWindow();
+                }
+            }
+        }
+
+        pub fn focus_tab(&mut self, tab_id: TabId) {
+            if let Some(tab) = self.tabs.get(&tab_id) {
+                unsafe {
+                    let _ = tab
+                        .controller
+                        .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
+            }
+        }
+
+        pub fn exit_fullscreen(&mut self, tab_id: TabId) {
+            if let Some(tab) = self.tabs.get(&tab_id) {
+                unsafe {
+                    let _ = tab.webview.ExecuteScript(
+                        w!("if(document.fullscreenElement&&document.exitFullscreen){document.exitFullscreen().catch(()=>{});}"),
+                        None,
+                    );
                 }
             }
         }
@@ -1048,6 +1088,7 @@ mod win_host {
                 req.parent_hwnd,
                 &env,
                 self.is_private,
+                &controller,
                 &webview,
                 &self.adblock_ctx,
                 &self.event_tx,
@@ -1056,6 +1097,7 @@ mod win_host {
                 &self.pending_popups,
                 &self.cancelled_popups,
                 &self.next_popup_id,
+                &self.next_download_id,
                 Rc::clone(&scroll_cell),
             );
 
@@ -1404,6 +1446,7 @@ mod win_host {
         parent_hwnd: isize,
         env: &ICoreWebView2Environment,
         is_private: bool,
+        controller: &ICoreWebView2Controller,
         webview: &ICoreWebView2,
         adblock_ctx: &SharedAdblockContext,
         event_tx: &Sender<WebViewEvent>,
@@ -1412,8 +1455,57 @@ mod win_host {
         pending_popups: &SharedPendingPopups,
         cancelled_popups: &SharedCancelledPopups,
         next_popup_id: &Rc<Cell<u64>>,
+        next_download_id: &Rc<Cell<u64>>,
         pending_scroll_restore: Rc<Cell<Option<f64>>>,
     ) -> TabTokens {
+        let mut accelerator_token = 0i64;
+        {
+            let tx = event_tx.clone();
+            let wake = Arc::clone(wake_ui);
+            let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND(0);
+                if unsafe { args.KeyEventKind(&mut kind) }.is_err() {
+                    return Ok(());
+                }
+                if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                {
+                    return Ok(());
+                }
+                let mut vk_raw = 0u32;
+                if unsafe { args.VirtualKey(&mut vk_raw) }.is_err() {
+                    return Ok(());
+                }
+                let vk = vk_raw as u16;
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+                if let Some(action) =
+                    crate::platform::window::shortcut_to_action(vk, ctrl, shift, alt)
+                {
+                    if crate::platform::window::should_intercept_webview_accelerator(action) {
+                        unsafe {
+                            let _ = args.SetHandled(true);
+                        }
+                        let _ = tx.send(WebViewEvent::AcceleratorKey {
+                            vk,
+                            ctrl,
+                            shift,
+                            alt,
+                        });
+                        wake();
+                    }
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = controller.add_AcceleratorKeyPressed(&handler, &mut accelerator_token);
+            }
+        }
+
         let pending_main_nav: PendingMainNav = Rc::new(RefCell::new(None));
 
         let mut nav_starting_token = 0i64;
@@ -1563,6 +1655,7 @@ mod win_host {
         let download_token = webview.cast::<ICoreWebView2_4>().ok().map(|wv4| {
             let tx = event_tx.clone();
             let wake = Arc::clone(wake_ui);
+            let dl_counter = Rc::clone(next_download_id);
             let mut token = 0i64;
             let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else {
@@ -1571,6 +1664,8 @@ mod win_host {
                 let Ok(op) = (unsafe { args.DownloadOperation() }) else {
                     return Ok(());
                 };
+                let download_id = dl_counter.get();
+                dl_counter.set(download_id.wrapping_add(1).max(1));
                 let mut uri_raw = PWSTR::null();
                 let url = if unsafe { op.Uri(&mut uri_raw) }.is_ok() {
                     take_pwstr(uri_raw)
@@ -1586,6 +1681,7 @@ mod win_host {
                 let filename = extract_download_filename(&dest_path, &url);
 
                 let _ = tx.send(WebViewEvent::DownloadState {
+                    download_id,
                     tab_id,
                     url: url.clone(),
                     filename: filename.clone(),
@@ -1620,6 +1716,7 @@ mod win_host {
                     };
                     let cur_filename = extract_download_filename(&cur_dest, &url);
                     let _ = tx_state.send(WebViewEvent::DownloadState {
+                        download_id,
                         tab_id,
                         url: url.clone(),
                         filename: cur_filename,
@@ -1863,6 +1960,7 @@ mod win_host {
         }
 
         TabTokens {
+            accelerator: accelerator_token,
             title: title_token,
             source: source_token,
             nav_starting: nav_starting_token,
@@ -1879,6 +1977,9 @@ mod win_host {
     fn teardown_live_tab(tab: LiveTab) {
         tab.active_sleep_op.store(0, Ordering::Release);
         unsafe {
+            let _ = tab
+                .controller
+                .remove_AcceleratorKeyPressed(tab.tokens.accelerator);
             let _ = tab.webview.remove_DocumentTitleChanged(tab.tokens.title);
             let _ = tab.webview.remove_SourceChanged(tab.tokens.source);
             let _ = tab
@@ -2537,7 +2638,7 @@ mod tests {
         assert_eq!(mgr.browser_process_id(), None);
 
         mgr.create_or_wake_tab(0, 42, "https://example.com".to_string(), Rect::new(0, 0, 800, 600), 120.0, 1.25);
-        mgr.prepare_and_sleep_tab(42, PathBuf::from("unused.jpg"));
+        mgr.prepare_and_sleep_tab(42, Some(PathBuf::from("unused.jpg")));
         match rx.try_recv().expect("expected TabSlept event") {
             WebViewEvent::TabSlept {
                 tab_id,
@@ -2551,8 +2652,20 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
 
+        // Private mode passes `None` preview path and still sleeps cleanly with zero disk capture.
+        mgr.create_or_wake_tab(0, 43, "https://example.org".to_string(), Rect::new(0, 0, 800, 600), 0.0, 1.0);
+        mgr.prepare_and_sleep_tab(43, None);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WebViewEvent::TabSlept {
+                tab_id: 43,
+                preview_path: None,
+                ..
+            })
+        ));
+
         // Sleeping an unknown tab also completes cleanly without hanging.
-        mgr.prepare_and_sleep_tab(999, PathBuf::from("unused.jpg"));
+        mgr.prepare_and_sleep_tab(999, Some(PathBuf::from("unused.jpg")));
         assert!(matches!(
             rx.try_recv(),
             Ok(WebViewEvent::TabSlept { tab_id: 999, .. })

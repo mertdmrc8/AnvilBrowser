@@ -1,3 +1,4 @@
+use crate::session::NavHistory;
 use crate::ui::layout::{scale_px, Rect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +138,66 @@ pub fn compute_url_edit_rect(url_box: Rect, dpi_scale: f32, is_private: bool) ->
     Rect::new(text_x, url_box.y + v_inset, text_w, edit_h)
 }
 
+/// Returns `true` when `AcceleratorKeyPressed` inside WebView2 should intercept `action`.
+///
+/// `Escape` is intentionally left unhandled inside WebView2 so HTML5 fullscreen exit,
+/// Unity Pointer Lock, and web dialogs receive it natively.
+pub(crate) fn should_intercept_webview_accelerator(action: BrowserAction) -> bool {
+    !matches!(action, BrowserAction::Escape)
+}
+
+/// Returns `true` when the main Win32 message loop should consume `Escape` instead of
+/// forwarding it to WebView2 (only when URL edit, user `F11` fullscreen, or a popup is active).
+pub(crate) fn should_consume_escape(
+    url_edit_active: bool,
+    user_fullscreen: bool,
+    popup_active: bool,
+) -> bool {
+    url_edit_active || user_fullscreen || popup_active
+}
+
+fn nav_urls_equivalent(a: &str, b: &str) -> bool {
+    let at = a.trim();
+    let bt = b.trim();
+    if at == bt {
+        return true;
+    }
+    match (url::Url::parse(at), url::Url::parse(bt)) {
+        (Ok(ua), Ok(ub)) => ua == ub,
+        _ => false,
+    }
+}
+
+/// Updates `history` for a `UrlChanged` notification, stepping Back/Forward instead of
+/// pushing a duplicate when a native WebView2 `GoBack`/`GoForward` navigation was pending.
+pub(crate) fn apply_pending_nav_direction(
+    history: &mut NavHistory,
+    new_url: &str,
+    pending_dir: Option<i8>,
+) {
+    match pending_dir {
+        Some(-1) if history.can_go_back() => {
+            if let Some(prev) = history.entries.get(history.index - 1) {
+                if nav_urls_equivalent(prev, new_url) {
+                    let _ = history.go_back();
+                    return;
+                }
+            }
+            history.push_url(new_url);
+        }
+        Some(1) if history.can_go_forward() => {
+            if let Some(next) = history.entries.get(history.index + 1) {
+                if nav_urls_equivalent(next, new_url) {
+                    let _ = history.go_forward();
+                    return;
+                }
+            }
+            history.push_url(new_url);
+        }
+        _ => history.push_url(new_url),
+    }
+}
+
 #[cfg(windows)]
 mod win_window {
     use std::cell::{Cell, RefCell};
@@ -180,17 +241,18 @@ mod win_window {
         GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW,
         IsChild, IsWindow, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
         RegisterClassExW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
-        SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA,
-        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
-        HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, MINMAXINFO, MSG,
-        NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WINDOWPLACEMENT,
-        WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
-        WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-        WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-        WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS, GWL_STYLE,
+        GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+        HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE,
+        MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SHOW_WINDOW_CMD, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+        SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
+        WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+        WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
+        WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
+        WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+        WS_SYSMENU, WS_THICKFRAME,
     };
     use windows_core::{w, HSTRING, PCWSTR};
 
@@ -211,7 +273,10 @@ mod win_window {
     use crate::ui::renderer::{ChromeRenderState, ChromeRenderer};
     use crate::url_input::{extract_domain, resolve_omnibox};
 
-    use super::{compute_url_edit_rect, shortcut_to_action, BrowserAction};
+    use super::{
+        apply_pending_nav_direction, compute_url_edit_rect, should_consume_escape,
+        should_intercept_webview_accelerator, shortcut_to_action, BrowserAction,
+    };
 
     const MAIN_CLASS_NAME: PCWSTR = w!("AnvilBrowserMainWindow");
     const URL_EDIT_SUBCLASS_ID: usize = 1;
@@ -372,13 +437,28 @@ mod win_window {
         active: bool,
     }
 
+    struct DownloadTrack {
+        tab_id: TabId,
+        db_row_id: Option<i64>,
+        in_progress: bool,
+    }
+
     /// Pending Win32 focus/visibility calls executed after releasing `RefMut<BrowserApp>`
     /// so synchronous `WM_SIZE` / `WM_SETFOCUS` / `WM_KILLFOCUS` never trigger borrow conflicts.
     enum DeferredWinOp {
         ShowAndFocusUrlEdit(Rect, String),
-        HideUrlEdit { focus_main: bool },
-        ApplyWindowPlacement(WINDOWPLACEMENT),
-        SetFullscreenBounds(RECT),
+        HideUrlEdit {
+            focus_webview: Option<TabId>,
+        },
+        ShowWindow(SHOW_WINDOW_CMD),
+        EnterFullscreen {
+            style: isize,
+            bounds: RECT,
+        },
+        ExitFullscreen {
+            style: Option<isize>,
+            placement: Option<WINDOWPLACEMENT>,
+        },
         DestroyMainWindow,
     }
 
@@ -413,8 +493,10 @@ mod win_window {
         user_fullscreen: bool,
         html_fullscreen: bool,
         saved_placement: Option<WINDOWPLACEMENT>,
+        saved_style: Option<isize>,
         ram_mb: u64,
-        download_rows: HashMap<(TabId, String), i64>,
+        pending_nav_dir: HashMap<TabId, i8>,
+        download_rows: HashMap<u64, DownloadTrack>,
         deferred_ops: Vec<DeferredWinOp>,
     }
 
@@ -423,6 +505,7 @@ mod win_window {
         url_edit: HWND,
         edit_style: Rc<EditStyle>,
         fullscreen_flag: Cell<bool>,
+        suppress_en_change: Cell<bool>,
         dpi_scale: Cell<f32>,
         app: RefCell<BrowserApp>,
     }
@@ -530,7 +613,9 @@ mod win_window {
                 user_fullscreen: false,
                 html_fullscreen: false,
                 saved_placement: None,
+                saved_style: None,
                 ram_mb,
+                pending_nav_dir: HashMap::new(),
                 download_rows: HashMap::new(),
                 deferred_ops: Vec::new(),
             };
@@ -546,13 +631,15 @@ mod win_window {
             theme_by_id(self.settings.theme)
         }
 
-        fn preview_path_for(&self, tab_id: TabId) -> PathBuf {
+        fn should_consume_escape(&self) -> bool {
+            should_consume_escape(self.url_edit_active, self.user_fullscreen, false)
+        }
+
+        fn preview_path_for(&self, tab_id: TabId) -> Option<PathBuf> {
             if self.is_private {
-                // `atomic_write_bytes` refuses directory targets, guaranteeing private mode
-                // never creates preview JPEG artifacts on disk.
-                self.paths.previews_dir()
+                None
             } else {
-                self.paths.previews_dir().join(format!("tab-{tab_id}.jpg"))
+                Some(self.paths.previews_dir().join(format!("tab-{tab_id}.jpg")))
             }
         }
 
@@ -604,8 +691,9 @@ mod win_window {
                     compute_url_edit_rect(self.layout.url_box, self.dpi_scale, self.is_private);
                 if edit_rect.is_empty() {
                     self.url_edit_active = false;
-                    self.deferred_ops
-                        .push(DeferredWinOp::HideUrlEdit { focus_main: false });
+                    self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
+                        focus_webview: None,
+                    });
                 } else {
                     unsafe {
                         let _ = SetWindowPos(
@@ -673,9 +761,23 @@ mod win_window {
                     .tab(tab_id)
                     .is_some_and(|t| t.lifecycle != TabLifecycleState::Sleeping)
                 {
-                    let out = self.preview_path_for(tab_id);
-                    self.webview.capture_preview_only(tab_id, out);
+                    if let Some(out) = self.preview_path_for(tab_id) {
+                        self.webview.capture_preview_only(tab_id, out);
+                    }
                 }
+            }
+        }
+
+        fn wake_tab_if_sleeping(&mut self, tab_id: TabId) -> bool {
+            let is_sleeping = self
+                .session
+                .tab(tab_id)
+                .is_some_and(|t| t.lifecycle == TabLifecycleState::Sleeping);
+            if is_sleeping {
+                self.ensure_visible_tabs_mounted();
+                true
+            } else {
+                false
             }
         }
 
@@ -860,14 +962,16 @@ mod win_window {
             self.invalidate();
         }
 
-        fn cancel_url_edit(&mut self, focus_main: bool) {
+        fn cancel_url_edit(&mut self, focus_webview: bool) {
             if !self.url_edit_active {
                 return;
             }
             self.url_edit_active = false;
             self.sync_url_display();
-            self.deferred_ops
-                .push(DeferredWinOp::HideUrlEdit { focus_main });
+            let focus_target = focus_webview.then(|| self.session.focused_tab_id());
+            self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
+                focus_webview: focus_target,
+            });
             self.invalidate();
         }
 
@@ -881,16 +985,20 @@ mod win_window {
 
             let target_url = resolve_omnibox(&raw, self.settings.search_engine);
             let tab_id = self.session.focused_tab_id();
+            self.pending_nav_dir.remove(&tab_id);
             let title = self
                 .session
                 .tab(tab_id)
                 .map(|t| t.title.clone())
                 .unwrap_or_default();
             self.session.record_navigation(tab_id, &target_url, title);
-            self.webview.navigate(tab_id, &target_url);
+            if !self.wake_tab_if_sleeping(tab_id) {
+                self.webview.navigate(tab_id, &target_url);
+            }
             self.sync_url_display();
-            self.deferred_ops
-                .push(DeferredWinOp::HideUrlEdit { focus_main: true });
+            self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
+                focus_webview: Some(tab_id),
+            });
             self.invalidate();
         }
 
@@ -919,7 +1027,8 @@ mod win_window {
             };
             self.sleep.cancel_grace(tab_id);
             self.webview.close_tab(tab_id);
-            self.download_rows.retain(|&(tid, _), _| tid != tab_id);
+            self.pending_nav_dir.remove(&tab_id);
+            self.download_rows.retain(|_, track| track.tab_id != tab_id);
             if let Some(path) = outcome.preview_to_delete {
                 let _ = std::fs::remove_file(path);
             }
@@ -1061,18 +1170,19 @@ mod win_window {
         fn go_back(&mut self) {
             let tab_id = self.session.focused_tab_id();
             if self.webview.go_back(tab_id) {
+                self.pending_nav_dir.insert(tab_id, -1);
                 return;
             }
-            let fallback = self
-                .session
-                .tab_mut(tab_id)
-                .and_then(|t| {
-                    let prev = t.history.go_back()?.to_string();
-                    t.url = prev.clone();
-                    Some(prev)
-                });
+            let fallback = self.session.tab_mut(tab_id).and_then(|t| {
+                let prev = t.history.go_back()?.to_string();
+                t.url = prev.clone();
+                Some(prev)
+            });
             if let Some(url) = fallback {
-                self.webview.navigate(tab_id, &url);
+                self.pending_nav_dir.remove(&tab_id);
+                if !self.wake_tab_if_sleeping(tab_id) {
+                    self.webview.navigate(tab_id, &url);
+                }
                 self.sync_url_display();
                 self.invalidate();
             }
@@ -1081,18 +1191,19 @@ mod win_window {
         fn go_forward(&mut self) {
             let tab_id = self.session.focused_tab_id();
             if self.webview.go_forward(tab_id) {
+                self.pending_nav_dir.insert(tab_id, 1);
                 return;
             }
-            let fallback = self
-                .session
-                .tab_mut(tab_id)
-                .and_then(|t| {
-                    let next = t.history.go_forward()?.to_string();
-                    t.url = next.clone();
-                    Some(next)
-                });
+            let fallback = self.session.tab_mut(tab_id).and_then(|t| {
+                let next = t.history.go_forward()?.to_string();
+                t.url = next.clone();
+                Some(next)
+            });
             if let Some(url) = fallback {
-                self.webview.navigate(tab_id, &url);
+                self.pending_nav_dir.remove(&tab_id);
+                if !self.wake_tab_if_sleeping(tab_id) {
+                    self.webview.navigate(tab_id, &url);
+                }
                 self.sync_url_display();
                 self.invalidate();
             }
@@ -1100,7 +1211,9 @@ mod win_window {
 
         fn reload_focused_tab(&mut self) {
             let tab_id = self.session.focused_tab_id();
-            self.webview.reload(tab_id);
+            if !self.wake_tab_if_sleeping(tab_id) {
+                self.webview.reload(tab_id);
+            }
         }
 
         fn adjust_zoom(&mut self, delta: Option<f64>) {
@@ -1160,17 +1273,25 @@ mod win_window {
                 if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_ok() {
                     self.saved_placement = Some(wp);
                 }
+                let orig_style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_STYLE) };
+                self.saved_style = Some(orig_style);
+                let fs_style = orig_style & !((WS_THICKFRAME.0 | WS_MAXIMIZE.0) as isize);
                 if self.url_edit_active {
                     self.url_edit_active = false;
-                    self.deferred_ops
-                        .push(DeferredWinOp::HideUrlEdit { focus_main: false });
+                    self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
+                        focus_webview: None,
+                    });
                 }
                 let mon_rect = monitor_full_rect(self.hwnd);
-                self.deferred_ops
-                    .push(DeferredWinOp::SetFullscreenBounds(mon_rect));
-            } else if let Some(wp) = self.saved_placement.take() {
-                self.deferred_ops
-                    .push(DeferredWinOp::ApplyWindowPlacement(wp));
+                self.deferred_ops.push(DeferredWinOp::EnterFullscreen {
+                    style: fs_style,
+                    bounds: mon_rect,
+                });
+            } else {
+                self.deferred_ops.push(DeferredWinOp::ExitFullscreen {
+                    style: self.saved_style.take(),
+                    placement: self.saved_placement.take(),
+                });
             }
             self.apply_dwm_attributes();
             self.sync_layout_and_views();
@@ -1218,9 +1339,14 @@ mod win_window {
                 BrowserAction::ToggleBookmark => self.toggle_bookmark(),
                 BrowserAction::OpenPrivateWindow => self.spawn_private_window(),
                 BrowserAction::ToggleFullscreen => {
-                    let next_user = !self.user_fullscreen;
-                    let html = self.html_fullscreen;
-                    self.set_fullscreen_state(next_user, html);
+                    if self.html_fullscreen {
+                        for tab_id in self.session.visible_tab_ids() {
+                            self.webview.exit_fullscreen(tab_id);
+                        }
+                        self.set_fullscreen_state(false, false);
+                    } else {
+                        self.set_fullscreen_state(!self.user_fullscreen, false);
+                    }
                 }
                 BrowserAction::OpenDevTools => {
                     let focused = self.session.focused_tab_id();
@@ -1337,6 +1463,7 @@ mod win_window {
             self.webview.poll_internal();
             let mut needs_paint = false;
             let mut pending_fs: Option<(TabId, bool)> = None;
+            let mut pending_actions: Vec<BrowserAction> = Vec::new();
             let mut new_tabs: Vec<String> = Vec::new();
             let now_ms = now_epoch_ms();
 
@@ -1375,18 +1502,21 @@ mod win_window {
                         needs_paint = true;
                     }
                     WebViewEvent::UrlChanged(tab_id, url) => {
-                        let cur_title = self
-                            .session
-                            .tab(tab_id)
-                            .map(|t| t.title.clone())
-                            .unwrap_or_default();
-                        self.session.record_navigation(tab_id, &url, cur_title);
+                        let pending_dir = self.pending_nav_dir.remove(&tab_id);
+                        if let Some(tab) = self.session.tab_mut(tab_id) {
+                            let trimmed = url.trim();
+                            if !trimmed.is_empty() {
+                                tab.url = trimmed.to_string();
+                                apply_pending_nav_direction(&mut tab.history, trimmed, pending_dir);
+                            }
+                        }
                         if tab_id == self.session.focused_tab_id() {
                             self.sync_url_display();
                         }
                         needs_paint = true;
                     }
                     WebViewEvent::NavigationCompleted(tab_id) => {
+                        self.pending_nav_dir.remove(&tab_id);
                         if !self.is_private {
                             if let (Some(ref db), Some(tab)) =
                                 (&self.db, self.session.tab(tab_id))
@@ -1414,6 +1544,18 @@ mod win_window {
                             pending_fs = Some((tab_id, entering));
                         }
                     }
+                    WebViewEvent::AcceleratorKey {
+                        vk,
+                        ctrl,
+                        shift,
+                        alt,
+                    } => {
+                        if let Some(action) = shortcut_to_action(vk, ctrl, shift, alt) {
+                            if should_intercept_webview_accelerator(action) {
+                                pending_actions.push(action);
+                            }
+                        }
+                    }
                     WebViewEvent::AdBlocked(tab_id) => {
                         if let Some(tab) = self.session.tab_mut(tab_id) {
                             tab.blocked_count = tab.blocked_count.saturating_add(1);
@@ -1426,23 +1568,22 @@ mod win_window {
                         new_tabs.push(url);
                     }
                     WebViewEvent::DownloadState {
+                        download_id,
                         tab_id,
                         url,
                         filename,
                         dest_path,
                         state,
                     } => {
-                        if let Some(tab) = self.session.tab_mut(tab_id) {
-                            tab.active_download = state == "in_progress";
-                        }
+                        let in_progress = state == "in_progress";
+                        let mut db_row_id = self
+                            .download_rows
+                            .get(&download_id)
+                            .and_then(|t| t.db_row_id);
                         if !self.is_private {
                             if let Some(ref db) = self.db {
-                                let key = (tab_id, dest_path.clone());
-                                if let Some(&row_id) = self.download_rows.get(&key) {
+                                if let Some(row_id) = db_row_id {
                                     let _ = db.update_download_status(row_id, &state);
-                                    if state != "in_progress" {
-                                        self.download_rows.remove(&key);
-                                    }
                                 } else if let Ok(row_id) = db.record_download(
                                     &url,
                                     &filename,
@@ -1450,11 +1591,28 @@ mod win_window {
                                     &state,
                                     now_ms as i64,
                                 ) {
-                                    if state == "in_progress" {
-                                        self.download_rows.insert(key, row_id);
-                                    }
+                                    db_row_id = Some(row_id);
                                 }
                             }
+                        }
+                        if in_progress {
+                            self.download_rows.insert(
+                                download_id,
+                                DownloadTrack {
+                                    tab_id,
+                                    db_row_id,
+                                    in_progress: true,
+                                },
+                            );
+                        } else {
+                            self.download_rows.remove(&download_id);
+                        }
+                        let any_active = self
+                            .download_rows
+                            .values()
+                            .any(|t| t.tab_id == tab_id && t.in_progress);
+                        if let Some(tab) = self.session.tab_mut(tab_id) {
+                            tab.active_download = any_active;
                         }
                         needs_paint = true;
                     }
@@ -1473,11 +1631,14 @@ mod win_window {
                         preview_path,
                         scroll_y,
                     } => {
-                        if let Some(tab) = self.session.tab_mut(tab_id) {
-                            tab.lifecycle = TabLifecycleState::Sleeping;
-                            tab.scroll_y = scroll_y;
-                            if let Some(path) = preview_path {
-                                tab.preview_path = Some(path.to_string_lossy().to_string());
+                        let is_visible = self.session.visible_tab_ids().contains(&tab_id);
+                        if !is_visible {
+                            if let Some(tab) = self.session.tab_mut(tab_id) {
+                                tab.lifecycle = TabLifecycleState::Sleeping;
+                                tab.scroll_y = scroll_y;
+                                if let Some(path) = preview_path {
+                                    tab.preview_path = Some(path.to_string_lossy().to_string());
+                                }
                             }
                         }
                         needs_paint = true;
@@ -1487,6 +1648,9 @@ mod win_window {
 
             if let Some((_, entering)) = pending_fs {
                 self.set_fullscreen_state(self.user_fullscreen, entering);
+            }
+            for action in pending_actions {
+                self.handle_action(action);
             }
             for url in new_tabs {
                 self.open_new_tab(url);
@@ -1650,17 +1814,17 @@ mod win_window {
                 HitTarget::SplitToggle => self.toggle_split_view(),
                 HitTarget::RamPill => self.on_ram_pill_clicked(self.layout.ram_btn),
                 HitTarget::Menu => self.on_menu_clicked(self.layout.menu_btn),
-                HitTarget::WinMin => unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
-                },
-                HitTarget::WinMax => unsafe {
-                    let cmd = if IsZoomed(self.hwnd).as_bool() {
+                HitTarget::WinMin => {
+                    self.deferred_ops.push(DeferredWinOp::ShowWindow(SW_MINIMIZE));
+                }
+                HitTarget::WinMax => {
+                    let cmd = if unsafe { IsZoomed(self.hwnd).as_bool() } {
                         SW_RESTORE
                     } else {
                         SW_MAXIMIZE
                     };
-                    let _ = ShowWindow(self.hwnd, cmd);
-                },
+                    self.deferred_ops.push(DeferredWinOp::ShowWindow(cmd));
+                }
                 HitTarget::WinClose => unsafe {
                     let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 },
@@ -1901,6 +2065,7 @@ mod win_window {
             url_edit,
             edit_style,
             fullscreen_flag: Cell::new(false),
+            suppress_en_change: Cell::new(false),
             dpi_scale: Cell::new(dpi_scale),
             app: RefCell::new(app),
         });
@@ -1947,6 +2112,19 @@ mod win_window {
             return false;
         };
 
+        if action == BrowserAction::Escape {
+            let consume = with_ctx(main_hwnd, |ctx| {
+                ctx.app
+                    .try_borrow()
+                    .map(|app| app.should_consume_escape())
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+            if !consume {
+                return false;
+            }
+        }
+
         let deferred = with_ctx(main_hwnd, |ctx| {
             let ops = if let Ok(mut app) = ctx.app.try_borrow_mut() {
                 app.handle_action(action);
@@ -1976,8 +2154,12 @@ mod win_window {
             match op {
                 DeferredWinOp::ShowAndFocusUrlEdit(rect, initial_text) => {
                     let wide = HSTRING::from(initial_text.as_str());
+                    let _ = with_ctx(hwnd, |ctx| ctx.suppress_en_change.set(true));
                     unsafe {
                         let _ = SetWindowTextW(url_edit, &wide);
+                    }
+                    let _ = with_ctx(hwnd, |ctx| ctx.suppress_en_change.set(false));
+                    unsafe {
                         let _ = SetWindowPos(
                             url_edit,
                             None,
@@ -1996,33 +2178,51 @@ mod win_window {
                         );
                     }
                 }
-                DeferredWinOp::HideUrlEdit { focus_main } => unsafe {
-                    let _ = ShowWindow(url_edit, SW_HIDE);
-                    if focus_main && IsWindow(Some(hwnd)).as_bool() {
-                        let _ = SetFocus(Some(hwnd));
+                DeferredWinOp::HideUrlEdit { focus_webview } => {
+                    unsafe {
+                        let _ = ShowWindow(url_edit, SW_HIDE);
+                        if focus_webview.is_some() && IsWindow(Some(hwnd)).as_bool() {
+                            let _ = SetFocus(Some(hwnd));
+                        }
                     }
+                    if let Some(tab_id) = focus_webview {
+                        let _ = with_ctx(hwnd, |ctx| {
+                            if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                                app.webview.focus_tab(tab_id);
+                            }
+                        });
+                    }
+                }
+                DeferredWinOp::ShowWindow(cmd) => unsafe {
+                    let _ = ShowWindow(hwnd, cmd);
                 },
-                DeferredWinOp::ApplyWindowPlacement(wp) => unsafe {
-                    let _ = SetWindowPlacement(hwnd, &wp);
+                DeferredWinOp::EnterFullscreen { style, bounds } => unsafe {
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
                     let _ = SetWindowPos(
                         hwnd,
                         None,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        bounds.left,
+                        bounds.top,
+                        bounds.right - bounds.left,
+                        bounds.bottom - bounds.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
                 },
-                DeferredWinOp::SetFullscreenBounds(rc) => unsafe {
+                DeferredWinOp::ExitFullscreen { style, placement } => unsafe {
+                    if let Some(orig_style) = style {
+                        SetWindowLongPtrW(hwnd, GWL_STYLE, orig_style);
+                    }
+                    if let Some(wp) = placement {
+                        let _ = SetWindowPlacement(hwnd, &wp);
+                    }
                     let _ = SetWindowPos(
                         hwnd,
                         None,
-                        rc.left,
-                        rc.top,
-                        rc.right - rc.left,
-                        rc.bottom - rc.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
                 },
                 DeferredWinOp::DestroyMainWindow => unsafe {
@@ -2199,16 +2399,22 @@ mod win_window {
                 let new_dpi = (wparam.0 & 0xFFFF) as f32;
                 let new_scale = (new_dpi / 96.0).clamp(1.0, 4.0);
                 let suggested = *(lparam.0 as *const RECT);
-                let _ = with_ctx(hwnd, |ctx| {
+                if let Some((main_hwnd, url_edit, ops)) = with_ctx(hwnd, |ctx| {
                     ctx.dpi_scale.set(new_scale);
-                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                    let ops = if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.dpi_scale = new_scale;
                         app.edit_style
                             .apply(app.url_edit, app.theme(), new_scale);
                         app.sync_layout_and_views();
                         app.invalidate();
-                    }
-                });
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
+                    };
+                    (ctx.main_hwnd, ctx.url_edit, ops)
+                }) {
+                    exec_deferred_ops(main_hwnd, url_edit, ops);
+                }
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -2244,13 +2450,17 @@ mod win_window {
                 let notify_code = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 if ctrl_id == URL_EDIT_CTRL_ID {
                     if notify_code == EN_CHANGE {
-                        let text = with_ctx(hwnd, |ctx| read_window_text(ctx.url_edit));
-                        if let Some(text) = text {
-                            let _ = with_ctx(hwnd, |ctx| {
-                                if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                                    app.on_url_text_changed(&text);
-                                }
-                            });
+                        let suppressed =
+                            with_ctx(hwnd, |ctx| ctx.suppress_en_change.get()).unwrap_or(false);
+                        if !suppressed {
+                            let text = with_ctx(hwnd, |ctx| read_window_text(ctx.url_edit));
+                            if let Some(text) = text {
+                                let _ = with_ctx(hwnd, |ctx| {
+                                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                                        app.on_url_text_changed(&text);
+                                    }
+                                });
+                            }
                         }
                     } else if notify_code == EN_KILLFOCUS {
                         if let Some((main_hwnd, url_edit, ops)) = with_ctx(hwnd, |ctx| {
@@ -2781,5 +2991,56 @@ mod tests {
             Rect::ZERO
         );
         assert_eq!(compute_url_edit_rect(url_box, f32::NAN, false), normal);
+    }
+
+    #[test]
+    fn escape_consumption_and_webview_accelerator_rules() {
+        // WebView2 intercepts browser shortcuts, never Escape.
+        assert!(should_intercept_webview_accelerator(BrowserAction::NewTab));
+        assert!(should_intercept_webview_accelerator(
+            BrowserAction::ToggleFullscreen
+        ));
+        assert!(should_intercept_webview_accelerator(
+            BrowserAction::FocusUrlBar
+        ));
+        assert!(should_intercept_webview_accelerator(
+            BrowserAction::GoBack
+        ));
+        assert!(!should_intercept_webview_accelerator(BrowserAction::Escape));
+
+        // Main loop consumes Escape only when URL edit, user F11 fullscreen, or a popup is active.
+        assert!(!should_consume_escape(false, false, false));
+        assert!(should_consume_escape(true, false, false));
+        assert!(should_consume_escape(false, true, false));
+        assert!(should_consume_escape(false, false, true));
+    }
+
+    #[test]
+    fn apply_pending_nav_direction_syncs_back_forward_without_duplicates() {
+        let mut hist = NavHistory::new("https://a.example/");
+        hist.push_url("https://b.example/");
+        hist.push_url("https://c.example/");
+        assert_eq!(hist.index, 2);
+
+        // Native Back matching previous entry (including trailing-slash equivalence) steps index.
+        apply_pending_nav_direction(&mut hist, "https://b.example", Some(-1));
+        assert_eq!(hist.index, 1);
+        assert_eq!(hist.entries.len(), 3);
+        assert!(hist.can_go_forward());
+
+        // Native Forward matching next entry steps forward cleanly.
+        apply_pending_nav_direction(&mut hist, "https://c.example/", Some(1));
+        assert_eq!(hist.index, 2);
+        assert_eq!(hist.entries.len(), 3);
+
+        // Back followed by a server redirect mismatch pushes instead of corrupting history.
+        apply_pending_nav_direction(&mut hist, "https://login.example/", Some(-1));
+        assert_eq!(hist.index, 3);
+        assert_eq!(hist.current(), "https://login.example/");
+
+        // Normal navigation (no pending direction) pushes directly.
+        apply_pending_nav_direction(&mut hist, "https://d.example/", None);
+        assert_eq!(hist.index, 4);
+        assert_eq!(hist.entries.len(), 5);
     }
 }
