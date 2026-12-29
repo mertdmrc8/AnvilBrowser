@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use url::Host;
+
 use crate::config::Settings;
-use crate::session::{BrowserSession, TabId, TabLifecycleState, TabState};
+use crate::session::{BrowserSession, TabId, TabLifecycleState, TabState, Workspace};
 use crate::url_input::extract_domain;
 
 /// Coordinates automatic, workspace-grace, and manual tab sleeping decisions
@@ -35,25 +37,33 @@ impl SleepCoordinator {
         self.grace_deadlines.remove(&tab_id);
     }
 
+    /// Cancels any pending workspace grace timers for tabs belonging to `ws`.
+    pub fn cancel_grace_for_workspace(&mut self, ws: &Workspace) {
+        for tab in &ws.tabs {
+            self.grace_deadlines.remove(&tab.id);
+        }
+    }
+
     /// Returns the number of tabs currently tracked with a pending workspace grace timer.
     pub fn pending_grace_count(&self) -> usize {
         self.grace_deadlines.len()
     }
 
     /// Returns `true` if `domain` matches any entry in `allowlist` either exactly or as a
-    /// `.`-delimited subdomain (case-insensitive, ignoring empty/dot-only entries).
+    /// `.`-delimited subdomain (case-insensitive, IDN/punycode-normalized, supporting single
+    /// leading `*.` wildcards, and ignoring empty or invalid host entries).
     pub fn domain_matches_allowlist(domain: &str, allowlist: &BTreeSet<String>) -> bool {
-        let normalized = normalize_domain_pattern(domain);
-        if normalized.is_empty() {
+        let Some(normalized) = normalize_host(domain) else {
             return false;
-        }
+        };
         allowlist.iter().any(|entry| {
-            let pattern = normalize_domain_pattern(entry);
-            !pattern.is_empty()
-                && (normalized == pattern
-                    || normalized
-                        .strip_suffix(&pattern)
-                        .is_some_and(|prefix| prefix.ends_with('.')))
+            let Some(pattern) = normalize_allowlist_pattern(entry) else {
+                return false;
+            };
+            normalized == pattern
+                || normalized
+                    .strip_suffix(&pattern)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
         })
     }
 
@@ -76,6 +86,12 @@ impl SleepCoordinator {
         now_ms: u64,
     ) -> Vec<TabId> {
         let visible = session.visible_tab_ids();
+        let active_ws_tabs: HashSet<TabId> = session
+            .active_workspace()
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect();
         let auto_sleep_ms = (settings.auto_sleep_minutes > 0)
             .then(|| u64::from(settings.auto_sleep_minutes).saturating_mul(60_000));
 
@@ -84,7 +100,10 @@ impl SleepCoordinator {
             let Some(tab) = session.tab(tab_id) else {
                 return false;
             };
-            if tab.lifecycle != TabLifecycleState::BackgroundLive || visible.contains(&tab_id) {
+            if tab.lifecycle != TabLifecycleState::BackgroundLive
+                || visible.contains(&tab_id)
+                || active_ws_tabs.contains(&tab_id)
+            {
                 return false;
             }
             if now_ms >= due_at {
@@ -114,12 +133,14 @@ impl SleepCoordinator {
     }
 
     /// Validates a manual user request ("Şimdi Uyut") to sleep `tab_id`, refusing visible,
-    /// already-sleeping, active, or nonexistent tabs and cancelling its grace timer if allowed.
+    /// active-download, already-sleeping, active, or nonexistent tabs and cancelling its grace
+    /// timer if allowed.
     pub fn sleep_tab_now(&mut self, session: &BrowserSession, tab_id: TabId) -> bool {
         let Some(tab) = session.tab(tab_id) else {
             return false;
         };
         if tab.lifecycle != TabLifecycleState::BackgroundLive
+            || tab.active_download
             || session.visible_tab_ids().contains(&tab_id)
         {
             return false;
@@ -154,9 +175,28 @@ impl SleepCoordinator {
     }
 }
 
-fn normalize_domain_pattern(raw: &str) -> String {
-    raw.trim_matches(|c: char| c.is_whitespace() || c == '.')
-        .to_ascii_lowercase()
+fn normalize_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    parse_normalized_host(trimmed)
+}
+
+fn normalize_allowlist_pattern(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let candidate = trimmed.strip_prefix("*.").unwrap_or(trimmed);
+    parse_normalized_host(candidate)
+}
+
+fn parse_normalized_host(candidate: &str) -> Option<String> {
+    if candidate.is_empty() || candidate.contains('*') || candidate.contains("..") {
+        return None;
+    }
+    let host = Host::parse(candidate).ok()?;
+    let normalized = host.to_string().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() || normalized.contains("..") {
+        None
+    } else {
+        Some(normalized)
+    }
 }
 
 #[cfg(test)]
@@ -352,8 +392,8 @@ mod tests {
         );
         assert_eq!(coord.pending_grace_count(), 0);
 
-        // Scheduling grace then returning to the workspace before expiry prunes its newly active/visible tab.
-        let ws1_active_tab = session.active_workspace().active_tab;
+        // Scheduling grace then returning to the workspace before expiry prunes all tabs in the
+        // now-active workspace from grace_deadlines.
         let back_candidates = session.switch_workspace(ws2_id, 110_000);
         coord.schedule_workspace_grace(back_candidates.clone(), 110_000, 45);
         assert_eq!(coord.pending_grace_count(), back_candidates.len());
@@ -361,13 +401,6 @@ mod tests {
         assert!(coord
             .evaluate_due_sleeps(&session, &settings, 120_000)
             .is_empty());
-        // The newly active/visible tab in ws1 was pruned from grace_deadlines.
-        assert_eq!(coord.pending_grace_count(), back_candidates.len() - 1);
-        for id in back_candidates {
-            if id != ws1_active_tab {
-                coord.cancel_grace(id);
-            }
-        }
         assert_eq!(coord.pending_grace_count(), 0);
     }
 
@@ -525,5 +558,167 @@ mod tests {
 
         // Already-sleeping tab is refused.
         assert!(!coord.sleep_tab_now(&session, bg_pinned_flow));
+    }
+
+    #[test]
+    fn regression_turkish_idn_domains_and_malformed_hosts_normalize_via_uts46() {
+        let mut settings = settings_with_minutes(10);
+        settings.never_sleep_domains.insert("müşteri.com".to_string());
+        settings
+            .never_sleep_domains
+            .insert("işbank.com.tr".to_string());
+
+        assert!(SleepCoordinator::domain_matches_allowlist(
+            "müşteri.com",
+            &settings.never_sleep_domains
+        ));
+        assert!(SleepCoordinator::domain_matches_allowlist(
+            "sub.müşteri.com",
+            &settings.never_sleep_domains
+        ));
+        assert!(SleepCoordinator::domain_matches_allowlist(
+            "işbank.com.tr",
+            &settings.never_sleep_domains
+        ));
+        assert!(SleepCoordinator::domain_matches_allowlist(
+            "sub.işBANK.com.tr",
+            &settings.never_sleep_domains
+        ));
+        let extracted_punycode = extract_domain("https://müşteri.com/app").unwrap();
+        assert!(extracted_punycode.starts_with("xn--"));
+        assert!(SleepCoordinator::domain_matches_allowlist(
+            &extracted_punycode,
+            &settings.never_sleep_domains
+        ));
+        assert!(!SleepCoordinator::domain_matches_allowlist(
+            "foo..labs.google",
+            &settings.never_sleep_domains
+        ));
+        assert!(!SleepCoordinator::domain_matches_allowlist(
+            "evil-müşteri.com",
+            &settings.never_sleep_domains
+        ));
+
+        let mut session = BrowserSession::new_default(1_000);
+        let idn_bg = session.active_workspace().active_tab;
+        session.record_navigation(idn_bg, "https://müşteri.com/app", "Müşteri");
+        let _active = session.open_tab("https://example.com", 1_100);
+        let visible = session.visible_tab_ids();
+
+        assert!(SleepCoordinator::is_tab_protected(
+            session.tab(idn_bg).unwrap(),
+            &visible,
+            &settings
+        ));
+    }
+
+    #[test]
+    fn regression_wildcard_allowlist_entries_handle_single_prefix_and_reject_bare_star() {
+        let mut wildcard_only = BTreeSet::new();
+        wildcard_only.insert("*".to_string());
+        wildcard_only.insert("*.".to_string());
+        wildcard_only.insert("*.*.labs.google".to_string());
+        wildcard_only.insert("*..labs.google".to_string());
+        assert!(!SleepCoordinator::domain_matches_allowlist(
+            "labs.google",
+            &wildcard_only
+        ));
+        assert!(!SleepCoordinator::domain_matches_allowlist(
+            "fx.labs.google",
+            &wildcard_only
+        ));
+
+        let mut allowlist = BTreeSet::new();
+        allowlist.insert("*.labs.google".to_string());
+        assert!(SleepCoordinator::domain_matches_allowlist(
+            "fx.labs.google",
+            &allowlist
+        ));
+        assert!(SleepCoordinator::domain_matches_allowlist(
+            "labs.google",
+            &allowlist
+        ));
+        assert!(!SleepCoordinator::domain_matches_allowlist(
+            "evil-labs.google",
+            &allowlist
+        ));
+    }
+
+    #[test]
+    fn regression_returning_to_workspace_prevents_stale_grace_sleep_on_inactive_tabs() {
+        let mut session = BrowserSession::new_default(1_000);
+        let ws1_id = session.active_workspace_id();
+        let ws2_id = session.workspaces()[1].id;
+
+        let ws1_tab_a = session.active_workspace().active_tab;
+        session.record_navigation(ws1_tab_a, "https://example.com/a", "A");
+        let ws1_tab_b = session.open_tab("https://example.com/b", 1_100);
+
+        let settings = settings_with_minutes(0);
+        let mut coord = SleepCoordinator::new();
+
+        // Leave ws1 at 10s -> both ws1_tab_a and ws1_tab_b get 45s grace (due at 55s).
+        let candidates = session.switch_workspace(ws2_id, 10_000);
+        coord.schedule_workspace_grace(candidates, 10_000, 45);
+        assert_eq!(coord.pending_grace_count(), 2);
+
+        // Return to ws1 at 20s and switch between tabs inside ws1 (leaving ws1_tab_a BackgroundLive).
+        let _ = session.switch_workspace(ws1_id, 20_000);
+        assert!(session.activate_tab(ws1_tab_b, 21_000));
+        assert_eq!(
+            session.tab(ws1_tab_a).unwrap().lifecycle,
+            TabLifecycleState::BackgroundLive
+        );
+
+        // At 56s (46s after initial leave), ws1_tab_a must NOT prematurely sleep and grace is pruned.
+        assert!(coord
+            .evaluate_due_sleeps(&session, &settings, 56_000)
+            .is_empty());
+        assert_eq!(coord.pending_grace_count(), 0);
+
+        // Explicit cancel_grace_for_workspace helper cancels grace for a workspace's tabs.
+        let candidates_again = session.switch_workspace(ws2_id, 60_000);
+        coord.schedule_workspace_grace(candidates_again, 60_000, 45);
+        assert_eq!(coord.pending_grace_count(), 2);
+        let ws1 = session
+            .workspaces()
+            .iter()
+            .find(|w| w.id == ws1_id)
+            .unwrap();
+        coord.cancel_grace_for_workspace(ws1);
+        assert_eq!(coord.pending_grace_count(), 0);
+
+        // Moving a grace-scheduled tab into the active workspace also prunes its stale grace deadline.
+        let ws2_tab = session.active_workspace().active_tab;
+        let ws2_candidates = session.switch_workspace(ws1_id, 70_000);
+        coord.schedule_workspace_grace(ws2_candidates, 70_000, 45);
+        assert_eq!(coord.pending_grace_count(), 1);
+        assert!(session.move_tab_to_workspace(ws2_tab, ws1_id, 75_000));
+        assert!(coord
+            .evaluate_due_sleeps(&session, &settings, 120_000)
+            .is_empty());
+        assert_eq!(coord.pending_grace_count(), 0);
+    }
+
+    #[test]
+    fn regression_sleep_tab_now_refuses_active_download_but_allows_pinned_or_allowlisted() {
+        let mut session = BrowserSession::new_default(1_000);
+        let bg_download = session.active_workspace().active_tab;
+        session.record_navigation(bg_download, "https://files.example.com/big.zip", "Zip");
+        session.tab_mut(bg_download).unwrap().active_download = true;
+
+        let bg_pinned = session.open_tab("https://labs.google/fx/tools/flow", 1_100);
+        session.tab_mut(bg_pinned).unwrap().pinned = true;
+
+        let _visible_active = session.open_tab("https://example.com", 1_200);
+
+        let mut coord = SleepCoordinator::new();
+        coord.schedule_workspace_grace([bg_download, bg_pinned], 1_300, 45);
+
+        assert!(!coord.sleep_tab_now(&session, bg_download));
+        assert_eq!(coord.pending_grace_count(), 2);
+
+        assert!(coord.sleep_tab_now(&session, bg_pinned));
+        assert_eq!(coord.pending_grace_count(), 1);
     }
 }
