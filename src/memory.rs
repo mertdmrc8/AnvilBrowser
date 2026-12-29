@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 const MIB: u64 = 1024 * 1024;
 
-/// Measures total working-set RAM (in rounded MiB) across `root_pids` and all
-/// descendant processes in the Windows process tree.
+/// Measures total private committed RAM (falling back to working set if unavailable) in rounded
+/// MiB across `root_pids` and all validated descendant processes in the Windows process tree.
 #[cfg(windows)]
 pub fn measure_browser_tree_ram_mb(root_pids: &[u32]) -> u64 {
     if root_pids.is_empty() {
@@ -12,15 +12,25 @@ pub fn measure_browser_tree_ram_mb(root_pids: &[u32]) -> u64 {
     let Some(edges) = snapshot_process_edges() else {
         return 0;
     };
-    let pids = collect_descendant_pids(root_pids, &edges);
-    if pids.is_empty() {
+    let candidates = collect_descendant_pids(root_pids, &edges);
+    if candidates.is_empty() {
         return 0;
     }
 
-    let mut total_bytes: u64 = 0;
-    for pid in pids {
-        total_bytes = total_bytes.saturating_add(process_working_set_bytes(pid));
+    let mut creation_times: HashMap<u32, u64> = HashMap::with_capacity(candidates.len());
+    let mut usage_bytes: HashMap<u32, u64> = HashMap::with_capacity(candidates.len());
+    for pid in candidates {
+        let info = query_process_info(pid);
+        if let Some(created) = info.creation_time {
+            creation_times.insert(pid, created);
+        }
+        usage_bytes.insert(pid, info.bytes);
     }
+
+    let validated = collect_descendant_pids_with_times(root_pids, &edges, &creation_times);
+    let total_bytes = validated
+        .into_iter()
+        .fold(0u64, |acc, pid| acc.saturating_add(usage_bytes.get(&pid).copied().unwrap_or(0)));
     bytes_to_mb_rounded(total_bytes)
 }
 
@@ -37,7 +47,19 @@ fn bytes_to_mb_rounded(total_bytes: u64) -> u64 {
 
 /// Walks `(pid, parent_pid)` edges starting from `root_pids` using cycle-safe,
 /// deduplicated BFS. PID `0` (System Idle Process) is always ignored.
+#[allow(dead_code)]
 pub(crate) fn collect_descendant_pids(root_pids: &[u32], edges: &[(u32, u32)]) -> Vec<u32> {
+    let empty_times = HashMap::new();
+    collect_descendant_pids_with_times(root_pids, edges, &empty_times)
+}
+
+/// Cycle-safe, deduplicated BFS over `(pid, parent_pid)` edges that skips `parent -> child`
+/// links when both creation times are known and `child_creation < parent_creation` (PID reuse).
+pub(crate) fn collect_descendant_pids_with_times(
+    root_pids: &[u32],
+    edges: &[(u32, u32)],
+    creation_times: &HashMap<u32, u64>,
+) -> Vec<u32> {
     let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
     for &(pid, parent_pid) in edges {
         if pid == 0 {
@@ -58,9 +80,18 @@ pub(crate) fn collect_descendant_pids(root_pids: &[u32], edges: &[(u32, u32)]) -
 
     while let Some(pid) = queue.pop_front() {
         result.push(pid);
+        let parent_time = creation_times.get(&pid).copied();
         if let Some(children) = children_by_parent.get(&pid) {
             for &child in children {
-                if child != 0 && visited.insert(child) {
+                if child == 0 {
+                    continue;
+                }
+                if let (Some(pt), Some(&ct)) = (parent_time, creation_times.get(&child)) {
+                    if ct < pt {
+                        continue;
+                    }
+                }
+                if visited.insert(child) {
                     queue.push_back(child);
                 }
             }
@@ -72,15 +103,22 @@ pub(crate) fn collect_descendant_pids(root_pids: &[u32], edges: &[(u32, u32)]) -
 
 #[cfg(windows)]
 mod win {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    use windows::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
     };
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    pub(super) struct ProcessInfo {
+        pub(super) bytes: u64,
+        pub(super) creation_time: Option<u64>,
+    }
 
     struct OwnedHandle(HANDLE);
 
@@ -126,31 +164,68 @@ mod win {
         Some(edges)
     }
 
-    pub(super) fn process_working_set_bytes(pid: u32) -> u64 {
-        let Ok(raw_handle) =
-            (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid) })
+    pub(super) fn query_process_info(pid: u32) -> ProcessInfo {
+        let Ok(raw_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
         else {
-            return 0;
+            return ProcessInfo {
+                bytes: 0,
+                creation_time: None,
+            };
         };
         let Some(handle) = OwnedHandle::new(raw_handle) else {
-            return 0;
+            return ProcessInfo {
+                bytes: 0,
+                creation_time: None,
+            };
         };
 
-        let mut counters = PROCESS_MEMORY_COUNTERS {
-            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        let creation_time = {
+            let mut created = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            if unsafe {
+                GetProcessTimes(handle.0, &mut created, &mut exit, &mut kernel, &mut user)
+            }
+            .is_ok()
+            {
+                Some(((created.dwHighDateTime as u64) << 32) | (created.dwLowDateTime as u64))
+            } else {
+                None
+            }
+        };
+
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
             ..Default::default()
         };
-        let ok = unsafe { K32GetProcessMemoryInfo(handle.0, &mut counters, counters.cb) };
-        if ok.as_bool() {
-            counters.WorkingSetSize as u64
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(
+                handle.0,
+                (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                counters.cb,
+            )
+        };
+        let bytes = if ok.as_bool() {
+            let private = counters.PrivateUsage as u64;
+            if private > 0 {
+                private
+            } else {
+                counters.WorkingSetSize as u64
+            }
         } else {
             0
+        };
+
+        ProcessInfo {
+            bytes,
+            creation_time,
         }
     }
 }
 
 #[cfg(windows)]
-use win::{process_working_set_bytes, snapshot_process_edges};
+use win::{query_process_info, snapshot_process_edges};
 
 #[cfg(test)]
 mod tests {
@@ -185,6 +260,21 @@ mod tests {
         let mut got = collect_descendant_pids(&[1, 1, 9, 0], &edges);
         got.sort_unstable();
         assert_eq!(got, vec![1, 2, 3, 4, 5, 9]);
+    }
+
+    #[test]
+    fn collect_descendant_pids_with_times_rejects_recycled_parent_pid_subtrees() {
+        let edges = vec![(2, 1), (3, 2), (4, 1), (5, 4)];
+        let mut times = HashMap::new();
+        times.insert(1, 100);
+        times.insert(2, 99); // Older than parent PID 1 -> recycled PID, skip subtree (2, 3)
+        times.insert(3, 150);
+        times.insert(4, 100); // Equal creation time -> allowed
+        // PID 5 creation time unavailable -> gracefully allowed
+
+        let mut got = collect_descendant_pids_with_times(&[1], &edges, &times);
+        got.sort_unstable();
+        assert_eq!(got, vec![1, 4, 5]);
     }
 
     #[test]
