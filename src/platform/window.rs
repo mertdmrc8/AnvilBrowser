@@ -597,6 +597,7 @@ mod win_window {
         adblock_refresh_tx: mpsc::Sender<Result<usize, String>>,
         adblock_refresh_rx: Receiver<Result<usize, String>>,
         update_state: UpdateUiState,
+        update_check_silent: bool,
         update_tx: mpsc::Sender<UpdateEvent>,
         update_rx: Receiver<UpdateEvent>,
         paused_domains_shared: Arc<RwLock<BTreeSet<String>>>,
@@ -738,6 +739,7 @@ mod win_window {
                 adblock_refresh_tx,
                 adblock_refresh_rx,
                 update_state: UpdateUiState::Idle,
+                update_check_silent: false,
                 update_tx,
                 update_rx,
                 paused_domains_shared,
@@ -1845,13 +1847,14 @@ mod win_window {
             });
         }
 
-        fn start_update_check(&mut self) {
+        fn start_update_check(&mut self, silent: bool) {
             if matches!(
                 self.update_state,
                 UpdateUiState::Checking | UpdateUiState::Downloading(_)
             ) {
                 return;
             }
+            self.update_check_silent = silent;
             self.update_state = UpdateUiState::Checking;
             self.refresh_settings_popover();
             updater::check_for_updates_async(self.update_tx.clone(), self.make_update_waker());
@@ -1864,11 +1867,14 @@ mod win_window {
             };
             if let Some(download_url) = info.download_url.clone() {
                 let is_setup = info.is_setup_installer;
+                let owner_hwnd = self.hwnd.0 as isize;
+                self.update_check_silent = false;
                 self.update_state = UpdateUiState::Downloading(info);
                 self.refresh_settings_popover();
                 updater::download_and_install_async(
                     download_url,
                     is_setup,
+                    owner_hwnd,
                     self.update_tx.clone(),
                     self.make_update_waker(),
                 );
@@ -1885,14 +1891,27 @@ mod win_window {
             while let Ok(ev) = self.update_rx.try_recv() {
                 match ev {
                     UpdateEvent::UpToDate => {
+                        self.update_check_silent = false;
                         self.update_state = UpdateUiState::UpToDate;
                         updated = true;
                     }
                     UpdateEvent::Available(info) => {
+                        self.update_check_silent = false;
                         self.update_state = UpdateUiState::Available(info);
                         updated = true;
                     }
-                    UpdateEvent::Error(err) | UpdateEvent::DownloadError(err) => {
+                    UpdateEvent::Error(err) => {
+                        if self.update_check_silent {
+                            self.update_state = UpdateUiState::Idle;
+                        } else {
+                            let short: String = err.chars().take(42).collect();
+                            self.update_state = UpdateUiState::Error(short);
+                        }
+                        self.update_check_silent = false;
+                        updated = true;
+                    }
+                    UpdateEvent::DownloadError(err) => {
+                        self.update_check_silent = false;
                         let short: String = err.chars().take(42).collect();
                         self.update_state = UpdateUiState::Error(short);
                         updated = true;
@@ -1905,6 +1924,7 @@ mod win_window {
                         return;
                     }
                     UpdateEvent::DownloadFinished(_path) => {
+                        self.update_check_silent = false;
                         self.update_state = UpdateUiState::InstalledPortable;
                         updated = true;
                     }
@@ -1988,7 +2008,7 @@ mod win_window {
                     });
                 }
                 PopupAction::RefreshAdblockLists => self.start_adblock_refresh_background(),
-                PopupAction::CheckForUpdates => self.start_update_check(),
+                PopupAction::CheckForUpdates => self.start_update_check(false),
                 PopupAction::InstallUpdate => self.start_update_install(),
                 PopupAction::SleepAllInactive => {
                     let due = self
@@ -3143,7 +3163,7 @@ mod win_window {
         if !is_private {
             let _ = with_ctx(hwnd, |ctx| {
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                    app.start_update_check();
+                    app.start_update_check(true);
                 }
             });
         }
