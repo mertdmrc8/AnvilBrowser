@@ -153,7 +153,7 @@ impl Settings {
         if path.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "settings destination path is a directory",
+                "destination path is a directory",
             ));
         }
 
@@ -246,7 +246,7 @@ fn replace_file_atomically(tmp_path: &Path, dest_path: &Path) -> std::io::Result
         let _ = std::fs::remove_file(tmp_path);
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "settings destination path is a directory",
+            "destination path is a directory",
         ));
     }
 
@@ -284,7 +284,7 @@ fn replace_file_atomically(tmp_path: &Path, dest_path: &Path) -> std::io::Result
         let _ = std::fs::remove_file(tmp_path);
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "settings destination path is a directory",
+            "destination path is a directory",
         ));
     }
     if let Err(err) = std::fs::rename(tmp_path, dest_path) {

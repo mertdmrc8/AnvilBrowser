@@ -16,6 +16,9 @@ const MAX_CLOSED_TABS: usize = 25;
 const MIN_SPLIT_RATIO: f32 = 0.30;
 const MAX_SPLIT_RATIO: f32 = 0.70;
 const DEFAULT_SPLIT_RATIO: f32 = 0.50;
+const MIN_ZOOM_FACTOR: f64 = 0.25;
+const MAX_ZOOM_FACTOR: f64 = 5.0;
+const DEFAULT_ZOOM_FACTOR: f64 = 1.0;
 const DEFAULT_WORKSPACE_FALLBACK_NAME: &str = "Yeni Alan";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,12 +43,7 @@ pub struct NavHistory {
 
 impl NavHistory {
     pub fn new(initial_url: impl Into<String>) -> Self {
-        let initial = initial_url.into();
-        let entry = if initial.is_empty() {
-            DEFAULT_NEW_TAB_URL.to_string()
-        } else {
-            initial
-        };
+        let entry = sanitize_browser_url(&initial_url.into());
         Self {
             entries: vec![entry],
             index: 0,
@@ -53,10 +51,11 @@ impl NavHistory {
     }
 
     pub fn push_url(&mut self, url: impl Into<String>) {
-        let url = url.into();
-        if url.is_empty() {
+        let raw = url.into();
+        if raw.trim().is_empty() {
             return;
         }
+        let url = sanitize_browser_url(&raw);
         if self.entries.is_empty() {
             self.entries.push(url);
             self.index = 0;
@@ -76,15 +75,19 @@ impl NavHistory {
     }
 
     pub fn can_go_back(&self) -> bool {
-        !self.entries.is_empty() && self.index > 0
+        !self.entries.is_empty() && self.index.min(self.entries.len() - 1) > 0
     }
 
     pub fn can_go_forward(&self) -> bool {
-        !self.entries.is_empty() && self.index + 1 < self.entries.len()
+        !self.entries.is_empty() && self.index.saturating_add(1) < self.entries.len()
     }
 
     pub fn go_back(&mut self) -> Option<&str> {
-        if !self.can_go_back() {
+        if self.entries.is_empty() {
+            return None;
+        }
+        self.index = self.index.min(self.entries.len() - 1);
+        if self.index == 0 {
             return None;
         }
         self.index -= 1;
@@ -109,14 +112,12 @@ impl NavHistory {
 
     fn sanitize(&mut self, fallback_url: &str) {
         if self.entries.is_empty() {
-            let url = if fallback_url.is_empty() {
-                DEFAULT_NEW_TAB_URL
-            } else {
-                fallback_url
-            };
-            self.entries.push(url.to_string());
+            self.entries.push(sanitize_browser_url(fallback_url));
             self.index = 0;
             return;
+        }
+        for entry in &mut self.entries {
+            *entry = sanitize_browser_url(entry);
         }
         if self.entries.len() > MAX_NAV_HISTORY {
             let excess = self.entries.len() - MAX_NAV_HISTORY;
@@ -348,12 +349,13 @@ impl BrowserSession {
             .iter()
             .position(|ws| ws.id == record.workspace_id)
             .unwrap_or_else(|| self.active_workspace_index());
-        let is_active_ws = self.workspaces[target_ws_idx].id == self.active_workspace;
-        let lifecycle = if is_active_ws {
-            TabLifecycleState::Active
-        } else {
-            TabLifecycleState::Sleeping
-        };
+        let target_ws_id = self.workspaces[target_ws_idx].id;
+
+        if target_ws_id != self.active_workspace {
+            let old_idx = self.active_workspace_index();
+            let _ = demote_workspace_tabs_on_switch(&mut self.workspaces[old_idx], now_ms);
+            self.active_workspace = target_ws_id;
+        }
 
         let tab_id = self.alloc_tab_id();
         let tab = build_tab(
@@ -361,12 +363,13 @@ impl BrowserSession {
             record.url,
             Some(record.title),
             record.pinned,
-            lifecycle,
+            TabLifecycleState::Active,
             now_ms,
         );
 
         let ws = &mut self.workspaces[target_ws_idx];
-        place_opened_tab_in_workspace(ws, tab, is_active_ws, now_ms);
+        place_opened_tab_in_workspace(ws, tab, true, now_ms);
+        activate_visible_tabs(ws, now_ms);
         Some(tab_id)
     }
 
@@ -400,13 +403,13 @@ impl BrowserSession {
                 };
                 ws.split = Some(split);
                 ws.active_tab = tab_id;
-                demote_if_active(ws, replaced);
+                demote_if_active(ws, replaced, now_ms);
             }
         } else {
             let prev = ws.active_tab;
             ws.active_tab = tab_id;
             if prev != tab_id {
-                demote_if_active(ws, prev);
+                demote_if_active(ws, prev, now_ms);
             }
         }
 
@@ -446,7 +449,7 @@ impl BrowserSession {
             ws.split = None;
             ws.active_tab = focused_id;
             promote_tab_active(ws, focused_id, now_ms);
-            demote_if_active(ws, other_id);
+            demote_if_active(ws, other_id, now_ms);
             return false;
         }
 
@@ -509,7 +512,7 @@ impl BrowserSession {
             split.focused = SplitPane::Right;
             ws.split = Some(split);
             ws.active_tab = tab_id;
-            demote_if_active(ws, replaced);
+            demote_if_active(ws, replaced, now_ms);
             promote_tab_active(ws, tab_id, now_ms);
             return true;
         }
@@ -565,20 +568,8 @@ impl BrowserSession {
         };
 
         let old_idx = self.active_workspace_index();
-        let mut live_candidates = Vec::new();
-        for tab in &mut self.workspaces[old_idx].tabs {
-            match tab.lifecycle {
-                TabLifecycleState::Active => {
-                    tab.lifecycle = TabLifecycleState::BackgroundLive;
-                    tab.last_active_epoch_ms = now_ms;
-                    live_candidates.push(tab.id);
-                }
-                TabLifecycleState::BackgroundLive => {
-                    live_candidates.push(tab.id);
-                }
-                TabLifecycleState::Sleeping => {}
-            }
-        }
+        let live_candidates =
+            demote_workspace_tabs_on_switch(&mut self.workspaces[old_idx], now_ms);
 
         self.active_workspace = ws_id;
         activate_visible_tabs(&mut self.workspaces[new_idx], now_ms);
@@ -657,6 +648,7 @@ impl BrowserSession {
         // The moved tab is not immediately focused in the destination workspace.
         if tab.lifecycle == TabLifecycleState::Active {
             tab.lifecycle = TabLifecycleState::BackgroundLive;
+            tab.last_active_epoch_ms = now_ms;
         }
         self.workspaces[dst_idx].tabs.push(tab);
         true
@@ -670,7 +662,10 @@ impl BrowserSession {
             ));
         }
 
-        let json = serde_json::to_string_pretty(self)
+        let mut sanitized = self.clone();
+        sanitized.sanitize_for_save();
+
+        let json = serde_json::to_string_pretty(&sanitized)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
 
         atomic_write_bytes(path, json.as_bytes())
@@ -688,15 +683,29 @@ impl BrowserSession {
     }
 
     fn alloc_tab_id(&mut self) -> TabId {
-        let id = self.next_tab_id.max(1);
-        self.next_tab_id = id + 1;
-        id
+        let mut candidate = self.next_tab_id.max(1);
+        if self.tab(candidate).is_some() {
+            candidate = 1;
+            while self.tab(candidate).is_some() {
+                candidate = candidate.checked_add(1).expect("tab ID space exhausted");
+            }
+        }
+        self.next_tab_id = candidate.checked_add(1).unwrap_or(1);
+        candidate
     }
 
     fn alloc_workspace_id(&mut self) -> WorkspaceId {
-        let id = self.next_workspace_id.max(1);
-        self.next_workspace_id = id + 1;
-        id
+        let mut candidate = self.next_workspace_id.max(1);
+        if self.workspaces.iter().any(|w| w.id == candidate) {
+            candidate = 1;
+            while self.workspaces.iter().any(|w| w.id == candidate) {
+                candidate = candidate
+                    .checked_add(1)
+                    .expect("workspace ID space exhausted");
+            }
+        }
+        self.next_workspace_id = candidate.checked_add(1).unwrap_or(1);
+        candidate
     }
 
     fn spawn_replacement_tab(
@@ -777,6 +786,18 @@ impl BrowserSession {
         }
     }
 
+    fn sanitize_for_save(&mut self) {
+        for ws in &mut self.workspaces {
+            for tab in &mut ws.tabs {
+                sanitize_tab_metrics(tab);
+            }
+            ws.split = ws.split.map(|mut split| {
+                split.ratio = sanitize_split_ratio(split.ratio);
+                split
+            });
+        }
+    }
+
     fn sanitize_cold_start(&mut self, now_ms: u64) {
         self.closed_tabs.clear();
         if self.workspaces.is_empty() {
@@ -784,26 +805,40 @@ impl BrowserSession {
             return;
         }
 
-        let mut max_ws_id: WorkspaceId = self
+        let mut reserved_ws_ids: HashSet<WorkspaceId> = self
             .workspaces
             .iter()
             .map(|w| w.id)
-            .max()
-            .unwrap_or(0);
-        let mut max_tab_id: TabId = self
+            .filter(|&id| id != 0)
+            .collect();
+        let mut reserved_tab_ids: HashSet<TabId> = self
             .workspaces
             .iter()
             .flat_map(|w| w.tabs.iter().map(|t| t.id))
+            .filter(|&id| id != 0)
+            .collect();
+
+        let mut ws_cursor = reserved_ws_ids
+            .iter()
+            .copied()
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .checked_add(1)
+            .unwrap_or(1);
+        let mut tab_cursor = reserved_tab_ids
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .unwrap_or(1);
 
         let mut seen_ws_ids = HashSet::new();
         let mut seen_tab_ids = HashSet::new();
 
         for ws in &mut self.workspaces {
             if ws.id == 0 || !seen_ws_ids.insert(ws.id) {
-                max_ws_id += 1;
-                ws.id = max_ws_id;
+                ws.id = next_unused_id(&mut ws_cursor, &mut reserved_ws_ids);
                 seen_ws_ids.insert(ws.id);
             }
 
@@ -817,27 +852,17 @@ impl BrowserSession {
 
             for tab in &mut ws.tabs {
                 if tab.id == 0 || !seen_tab_ids.insert(tab.id) {
-                    max_tab_id += 1;
-                    tab.id = max_tab_id;
+                    tab.id = next_unused_id(&mut tab_cursor, &mut reserved_tab_ids);
                     seen_tab_ids.insert(tab.id);
                 }
-                tab.url = normalize_url(std::mem::take(&mut tab.url));
-                tab.title = resolve_title(&tab.url, &tab.title);
-                tab.history.sanitize(&tab.url);
-                if !tab.zoom_factor.is_finite() || tab.zoom_factor <= 0.0 {
-                    tab.zoom_factor = 1.0;
-                }
-                if !tab.scroll_y.is_finite() || tab.scroll_y < 0.0 {
-                    tab.scroll_y = 0.0;
-                }
+                sanitize_tab_metrics(tab);
                 tab.playing_audio = false;
                 tab.active_download = false;
                 tab.lifecycle = TabLifecycleState::Sleeping;
             }
 
             if ws.tabs.is_empty() {
-                max_tab_id += 1;
-                let repl_id = max_tab_id;
+                let repl_id = next_unused_id(&mut tab_cursor, &mut reserved_tab_ids);
                 seen_tab_ids.insert(repl_id);
                 ws.tabs.push(build_tab(
                     repl_id,
@@ -855,11 +880,7 @@ impl BrowserSession {
                 if split.left == split.right || !left_exists || !right_exists {
                     None
                 } else {
-                    split.ratio = if split.ratio.is_finite() {
-                        split.ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
-                    } else {
-                        DEFAULT_SPLIT_RATIO
-                    };
+                    split.ratio = sanitize_split_ratio(split.ratio);
                     Some(split)
                 }
             });
@@ -875,16 +896,83 @@ impl BrowserSession {
             self.active_workspace = self.workspaces[0].id;
         }
 
-        self.next_ws_id_sync(max_ws_id);
-        self.next_tab_id = self.next_tab_id.max(max_tab_id + 1).max(1);
+        let max_ws_id = self.workspaces.iter().map(|w| w.id).max().unwrap_or(0);
+        self.next_workspace_id = match max_ws_id.checked_add(1) {
+            Some(next) => self.next_workspace_id.max(next).max(1),
+            None => ws_cursor,
+        };
+
+        let max_tab_id = self
+            .workspaces
+            .iter()
+            .flat_map(|w| w.tabs.iter().map(|t| t.id))
+            .max()
+            .unwrap_or(0);
+        self.next_tab_id = match max_tab_id.checked_add(1) {
+            Some(next) => self.next_tab_id.max(next).max(1),
+            None => tab_cursor,
+        };
 
         let active_idx = self.active_workspace_index();
         activate_visible_tabs(&mut self.workspaces[active_idx], now_ms);
     }
+}
 
-    fn next_ws_id_sync(&mut self, max_ws_id: WorkspaceId) {
-        self.next_workspace_id = self.next_workspace_id.max(max_ws_id + 1).max(1);
+fn next_unused_id(candidate: &mut u64, used: &mut HashSet<u64>) -> u64 {
+    let mut id = (*candidate).max(1);
+    if used.contains(&id) {
+        id = 1;
+        while used.contains(&id) {
+            id = id.checked_add(1).expect("u64 ID space exhausted");
+        }
     }
+    used.insert(id);
+    *candidate = id.checked_add(1).unwrap_or(1);
+    id
+}
+
+fn sanitize_tab_metrics(tab: &mut TabState) {
+    tab.url = normalize_url(std::mem::take(&mut tab.url));
+    tab.title = resolve_title(&tab.url, &tab.title);
+    tab.history.sanitize(&tab.url);
+    tab.zoom_factor = sanitize_zoom_factor(tab.zoom_factor);
+    if !tab.scroll_y.is_finite() || tab.scroll_y < 0.0 {
+        tab.scroll_y = 0.0;
+    }
+}
+
+fn sanitize_zoom_factor(zoom: f64) -> f64 {
+    if !zoom.is_finite() || zoom <= 0.0 {
+        DEFAULT_ZOOM_FACTOR
+    } else {
+        zoom.clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR)
+    }
+}
+
+fn sanitize_split_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+    } else {
+        DEFAULT_SPLIT_RATIO
+    }
+}
+
+fn demote_workspace_tabs_on_switch(ws: &mut Workspace, now_ms: u64) -> Vec<TabId> {
+    let mut live_candidates = Vec::new();
+    for tab in &mut ws.tabs {
+        match tab.lifecycle {
+            TabLifecycleState::Active => {
+                tab.lifecycle = TabLifecycleState::BackgroundLive;
+                tab.last_active_epoch_ms = now_ms;
+                live_candidates.push(tab.id);
+            }
+            TabLifecycleState::BackgroundLive => {
+                live_candidates.push(tab.id);
+            }
+            TabLifecycleState::Sleeping => {}
+        }
+    }
+    live_candidates
 }
 
 fn visible_tab_ids_for(ws: &Workspace) -> Vec<TabId> {
@@ -918,11 +1006,11 @@ fn place_opened_tab_in_workspace(
         };
         ws.split = Some(split);
         ws.active_tab = tab_id;
-        demote_if_active(ws, replaced);
+        demote_if_active(ws, replaced, now_ms);
     } else {
         let prev = ws.active_tab;
         ws.active_tab = tab_id;
-        demote_if_active(ws, prev);
+        demote_if_active(ws, prev, now_ms);
     }
 
     if is_active_ws {
@@ -977,10 +1065,11 @@ fn promote_tab_active(ws: &mut Workspace, tab_id: TabId, now_ms: u64) {
     }
 }
 
-fn demote_if_active(ws: &mut Workspace, tab_id: TabId) {
+fn demote_if_active(ws: &mut Workspace, tab_id: TabId, now_ms: u64) {
     if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
         if tab.lifecycle == TabLifecycleState::Active {
             tab.lifecycle = TabLifecycleState::BackgroundLive;
+            tab.last_active_epoch_ms = now_ms;
         }
     }
 }
@@ -1016,12 +1105,23 @@ fn build_tab(
 }
 
 fn normalize_url(raw: String) -> String {
+    sanitize_browser_url(&raw)
+}
+
+fn sanitize_browser_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        DEFAULT_NEW_TAB_URL.to_string()
-    } else {
-        trimmed.to_string()
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_NEW_TAB_URL) {
+        return DEFAULT_NEW_TAB_URL.to_string();
     }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        match parsed.scheme() {
+            "http" | "https" if parsed.host_str().is_some() => {
+                return trimmed.to_string();
+            }
+            _ => {}
+        }
+    }
+    DEFAULT_NEW_TAB_URL.to_string()
 }
 
 fn resolve_title(url: &str, raw_title: &str) -> String {
@@ -1036,9 +1136,14 @@ fn resolve_title(url: &str, raw_title: &str) -> String {
 }
 
 fn make_workspace_badge(name: &str) -> String {
-    match name.trim().chars().next() {
-        Some(ch) => ch.to_uppercase().collect(),
-        None => "W".to_string(),
+    let trimmed = name.trim();
+    let Some(first) = trimmed.chars().next() else {
+        return "W".to_string();
+    };
+    if first == 'i' || trimmed.starts_with("I\u{0307}") {
+        "İ".to_string()
+    } else {
+        first.to_uppercase().collect()
     }
 }
 
@@ -1467,6 +1572,244 @@ mod tests {
         let mut s2 = sanitized;
         let new_tab = s2.open_tab("https://fresh.example", 9_100);
         assert!(new_tab > 11);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_u64_max_ids_do_not_overflow_or_collide() {
+        let dir = temp_dir("u64_max");
+        let path = dir.join("u64_max_session.json");
+        let max_u64 = u64::MAX;
+
+        // Corrupt JSON containing u64::MAX workspace & tab IDs, duplicate u64::MAX IDs,
+        // and next_*_id = u64::MAX.
+        let json = format!(
+            "{{\
+                \"workspaces\":[\
+                    {{\"id\":{max_u64},\"name\":\"Bir\",\"badge\":\"B\",\"tabs\":[{{\"id\":{max_u64},\"url\":\"https://a.example\",\"title\":\"A\",\"history\":{{\"entries\":[\"https://a.example\"],\"index\":0}},\"pinned\":false,\"playing_audio\":false,\"active_download\":false,\"blocked_count\":0,\"scroll_y\":0.0,\"zoom_factor\":1.0,\"preview_path\":null,\"lifecycle\":\"Active\",\"last_active_epoch_ms\":1}}],\"active_tab\":{max_u64},\"split\":null}},\
+                    {{\"id\":{max_u64},\"name\":\"İki\",\"badge\":\"İ\",\"tabs\":[{{\"id\":{max_u64},\"url\":\"https://b.example\",\"title\":\"B\",\"history\":{{\"entries\":[\"https://b.example\"],\"index\":0}},\"pinned\":false,\"playing_audio\":false,\"active_download\":false,\"blocked_count\":0,\"scroll_y\":0.0,\"zoom_factor\":1.0,\"preview_path\":null,\"lifecycle\":\"Active\",\"last_active_epoch_ms\":1}}],\"active_tab\":{max_u64},\"split\":null}}\
+                ],\
+                \"active_workspace\":{max_u64},\
+                \"next_tab_id\":{max_u64},\
+                \"next_workspace_id\":{max_u64}\
+            }}"
+        );
+        std::fs::write(&path, json).unwrap();
+
+        let mut session = BrowserSession::load_cold_start(&path, 1_000).unwrap();
+        assert_eq!(session.workspaces().len(), 2);
+        assert_ne!(session.workspaces()[0].id, session.workspaces()[1].id);
+        let t1 = session.workspaces()[0].tabs[0].id;
+        let t2 = session.workspaces()[1].tabs[0].id;
+        assert_ne!(t1, t2);
+        assert!(t1 >= 1 && t2 >= 1);
+
+        // Subsequent allocations must not panic or collide with existing IDs.
+        let t3 = session.open_tab("https://c.example", 2_000);
+        assert_ne!(t3, t1);
+        assert_ne!(t3, t2);
+        let ws3 = session.add_workspace("Üç", 2_100);
+        assert_ne!(ws3, session.workspaces()[0].id);
+        assert_ne!(ws3, session.workspaces()[1].id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_nav_history_oob_and_usize_max_cursor() {
+        let mut hist_max = NavHistory {
+            entries: vec!["https://only.example".to_string()],
+            index: usize::MAX,
+        };
+        assert!(!hist_max.can_go_forward());
+        assert!(!hist_max.can_go_back());
+        assert_eq!(hist_max.go_forward(), None);
+        assert_eq!(hist_max.go_back(), None);
+        assert_eq!(hist_max.current(), "https://only.example");
+
+        let mut hist_oob = NavHistory {
+            entries: vec![
+                "https://first.example".to_string(),
+                "https://second.example".to_string(),
+            ],
+            index: 999,
+        };
+        assert!(!hist_oob.can_go_forward());
+        assert!(hist_oob.can_go_back());
+        assert_eq!(hist_oob.go_back(), Some("https://first.example"));
+        assert_eq!(hist_oob.index, 0);
+        assert!(hist_oob.can_go_forward());
+        assert_eq!(hist_oob.go_forward(), Some("https://second.example"));
+    }
+
+    #[test]
+    fn regression_last_active_epoch_updates_on_demote_and_move() {
+        let mut session = BrowserSession::new_default(1_000);
+        let ws_genel = session.workspaces()[0].id;
+        let ws_video = session.workspaces()[1].id;
+        let t1 = session.active_workspace().active_tab;
+
+        // Switching to a newly opened tab at t=50_000 updates t1's last_active_epoch_ms on demote.
+        let t2 = session.open_tab("https://two.example", 50_000);
+        assert_eq!(
+            session.tab(t1).unwrap().lifecycle,
+            TabLifecycleState::BackgroundLive
+        );
+        assert_eq!(session.tab(t1).unwrap().last_active_epoch_ms, 50_000);
+
+        // Activating t1 at 60_000 and then activating t2 at 90_000 updates t1's timestamp to 90_000.
+        assert!(session.activate_tab(t1, 60_000));
+        assert!(session.activate_tab(t2, 90_000));
+        assert_eq!(session.tab(t1).unwrap().last_active_epoch_ms, 90_000);
+
+        // Moving active tab t2 to another workspace at 120_000 demotes it with timestamp 120_000.
+        assert!(session.move_tab_to_workspace(t2, ws_video, 120_000));
+        assert_eq!(
+            session.tab(t2).unwrap().lifecycle,
+            TabLifecycleState::BackgroundLive
+        );
+        assert_eq!(session.tab(t2).unwrap().last_active_epoch_ms, 120_000);
+
+        // Switching workspace back updates active tab timestamps cleanly.
+        let _ = session.switch_workspace(ws_video, 130_000);
+        assert_eq!(session.active_workspace_id(), ws_video);
+        let _ = session.switch_workspace(ws_genel, 140_000);
+        assert_eq!(session.active_workspace_id(), ws_genel);
+    }
+
+    #[test]
+    fn regression_turkish_lowercase_i_and_nfd_badge() {
+        let mut session = BrowserSession::new_default(1_000);
+        let ws_is = session.add_workspace("iş", 1_100);
+        let ws_izleme = session.add_workspace("izleme", 1_110);
+        let ws_nfd = session.add_workspace("i\u{0307}şlem", 1_120);
+        let ws_isik = session.add_workspace("Işık", 1_130);
+
+        assert_eq!(
+            session.workspaces().iter().find(|w| w.id == ws_is).unwrap().badge,
+            "İ"
+        );
+        assert_eq!(
+            session
+                .workspaces()
+                .iter()
+                .find(|w| w.id == ws_izleme)
+                .unwrap()
+                .badge,
+            "İ"
+        );
+        assert_eq!(
+            session
+                .workspaces()
+                .iter()
+                .find(|w| w.id == ws_nfd)
+                .unwrap()
+                .badge,
+            "İ"
+        );
+        assert_eq!(
+            session
+                .workspaces()
+                .iter()
+                .find(|w| w.id == ws_isik)
+                .unwrap()
+                .badge,
+            "I"
+        );
+    }
+
+    #[test]
+    fn regression_reopen_closed_tab_switches_to_original_workspace() {
+        let mut session = BrowserSession::new_default(1_000);
+        let ws_genel = session.workspaces()[0].id;
+        let ws_video = session.workspaces()[1].id;
+
+        let closed_target = session.open_tab("https://labs.google/fx", 1_100);
+        session.record_navigation(closed_target, "https://labs.google/fx", "Google Flow");
+        assert!(session.close_tab(closed_target, 1_200).is_some());
+
+        // Switch to Video / Flow, then reopen closed tab from Genel at t=5_000.
+        let _ = session.switch_workspace(ws_video, 2_000);
+        let video_active = session.active_workspace().active_tab;
+        assert_eq!(
+            session.tab(video_active).unwrap().lifecycle,
+            TabLifecycleState::Active
+        );
+
+        let reopened = session
+            .reopen_closed_tab(5_000)
+            .expect("should reopen closed tab in Genel");
+        assert_eq!(session.active_workspace_id(), ws_genel);
+        assert_eq!(session.focused_tab_id(), reopened);
+        assert_eq!(
+            session.tab(reopened).unwrap().lifecycle,
+            TabLifecycleState::Active
+        );
+        assert_eq!(session.tab(reopened).unwrap().url, "https://labs.google/fx");
+        assert_eq!(
+            session.tab(video_active).unwrap().lifecycle,
+            TabLifecycleState::BackgroundLive
+        );
+        assert_eq!(
+            session.tab(video_active).unwrap().last_active_epoch_ms,
+            5_000
+        );
+    }
+
+    #[test]
+    fn regression_zoom_clamp_safe_schemes_and_non_finite_save_guard() {
+        let dir = temp_dir("sanitize_save");
+        let path = dir.join("sanitized.json");
+
+        let mut session = BrowserSession::new_default(1_000);
+        let t1 = session.active_workspace().active_tab;
+        assert!(session.toggle_split_view(1_100));
+
+        // Inject extreme zoom, non-finite scroll/zoom/ratio, and unsafe schemes directly into history.
+        {
+            let tab = session.tab_mut(t1).unwrap();
+            tab.zoom_factor = f64::NAN;
+            tab.scroll_y = f64::INFINITY;
+            tab.history.entries = vec![
+                "https://safe.example".to_string(),
+                "javascript:alert(1)".to_string(),
+                "file:///C:/Windows/System32/cmd.exe".to_string(),
+                "data:text/html,<h1>x</h1>".to_string(),
+                "vbscript:msgbox(1)".to_string(),
+            ];
+            tab.history.index = 2;
+        }
+        session.active_workspace_mut().split.as_mut().unwrap().ratio = f32::NAN;
+
+        // Unsafe navigation falls back to about:blank.
+        session.record_navigation(t1, "javascript:alert(document.cookie)", "XSS");
+        assert_eq!(session.tab(t1).unwrap().url, DEFAULT_NEW_TAB_URL);
+
+        // Saving with non-finite floats must produce valid JSON that loads cleanly.
+        session.save(&path).unwrap();
+        let restored = BrowserSession::load_cold_start(&path, 2_000).unwrap();
+        let restored_t1 = restored.tab(t1).unwrap();
+        assert_eq!(restored_t1.zoom_factor, 1.0);
+        assert_eq!(restored_t1.scroll_y, 0.0);
+        assert!((restored.active_workspace().split.unwrap().ratio - 0.5).abs() < 1e-6);
+        assert!(restored_t1
+            .history
+            .entries
+            .iter()
+            .all(|e| e == "https://safe.example" || e == DEFAULT_NEW_TAB_URL));
+
+        // Verify zoom clamping bounds 0.25..=5.0 on cold start.
+        let zoom_path = dir.join("zoom.json");
+        let mut s_low = BrowserSession::new_default(1_000);
+        let z_low = s_low.active_workspace().active_tab;
+        let z_high = s_low.open_tab("https://zoom.example", 1_100);
+        s_low.tab_mut(z_low).unwrap().zoom_factor = 0.05;
+        s_low.tab_mut(z_high).unwrap().zoom_factor = 20.0;
+        s_low.save(&zoom_path).unwrap();
+        let s_loaded = BrowserSession::load_cold_start(&zoom_path, 2_000).unwrap();
+        assert!((s_loaded.tab(z_low).unwrap().zoom_factor - 0.25).abs() < 1e-9);
+        assert!((s_loaded.tab(z_high).unwrap().zoom_factor - 5.0).abs() < 1e-9);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
