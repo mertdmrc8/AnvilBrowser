@@ -3175,9 +3175,15 @@ fn draw_single_region(
             selected,
         } => {
             let tok = crate::theme::theme_by_id(*theme_id);
-            let tile_bg = if hovered { hover_bg } else { input_bg };
+            let tile_bg = if *selected {
+                accent_soft
+            } else if hovered {
+                hover_bg
+            } else {
+                input_bg
+            };
             let border = if *selected {
-                (theme.accent, 1.5 * dpi)
+                (theme.accent, 1.8 * dpi)
             } else if hovered {
                 (accent_border, 1.0)
             } else {
@@ -3185,49 +3191,125 @@ fn draw_single_region(
             };
             draw_rounded_rect(pm, r, ctrl_r, Some(tile_bg), Some(border));
 
-            let sw_pad = scale_px(9, dpi);
-            let sw_h = scale_px(13, dpi);
-            let sw_w = scale_px(24, dpi);
-            let sw_gap = scale_px(3, dpi);
-            let sw_fb = if tok.is_dark { Color::hex(0x000000) } else { Color::hex(0xFFFFFF) };
+            // Mini-browser preview swatch rendered with this theme's real tokens.
+            let pad_x = scale_px(8, dpi);
+            let pv_w = scale_px(48, dpi);
+            let pv_h = scale_px(32, dpi).min((r.h - scale_px(12, dpi)).max(16));
+            let pv_x = r.x + pad_x;
+            let pv_y = r.y + (r.h - pv_h) / 2;
+            let pv = Rect::new(pv_x, pv_y, pv_w, pv_h);
+            let sw_fb = if tok.is_dark {
+                Color::hex(0x000000)
+            } else {
+                Color::hex(0xFFFFFF)
+            };
             let t_bg = tok.bg.opaque_over(sw_fb);
-            let swatches = [
-                t_bg,
-                tok.surface.opaque_over(t_bg),
-                tok.accent,
-                tok.fg,
-            ];
-            for (si, sw_c) in swatches.into_iter().enumerate() {
-                let sr = Rect::new(
-                    r.x + sw_pad + si as i32 * (sw_w + sw_gap),
-                    r.y + scale_px(8, dpi),
-                    sw_w,
-                    sw_h,
+            let t_surf = tok.surface.opaque_over(t_bg);
+            let t_border = tok.border.opaque_over(t_bg);
+            let t_input = tok.input_bg.opaque_over(t_surf);
+            let t_muted = tok.muted_fg.opaque_over(t_bg);
+            let t_muted_soft =
+                Color::rgba(t_muted.r, t_muted.g, t_muted.b, 0x55).opaque_over(t_bg);
+
+            draw_rounded_rect(pm, pv, 5.0 * dpi, Some(t_bg), Some((t_border, 1.0)));
+
+            // Mini left rail + top bar strip.
+            let bar_h = scale_px(9, dpi).max(6).min(pv.h - 4);
+            let rail_w = scale_px(12, dpi).max(8).min(pv.w / 3);
+            let bar_r = Rect::new(pv.x + 1, pv.y + 1, (pv.w - 2).max(1), bar_h);
+            fill_rect(pm, bar_r, t_surf);
+            fill_rect(pm, Rect::new(pv.x + 1, bar_r.bottom(), (pv.w - 2).max(1), 1), t_border);
+
+            let rail_r = Rect::new(
+                pv.x + 1,
+                bar_r.bottom() + 1,
+                rail_w,
+                (pv.bottom() - 1 - (bar_r.bottom() + 1)).max(1),
+            );
+            fill_rect(pm, rail_r, t_surf);
+            fill_rect(pm, Rect::new(rail_r.right(), rail_r.y, 1, rail_r.h), t_border);
+
+            // Mini URL pill + accent pill dot inside top bar.
+            let url_h = scale_px(4, dpi).max(3);
+            let url_w = (pv.w - scale_px(16, dpi)).max(10);
+            let url_r = Rect::new(
+                pv.x + scale_px(4, dpi),
+                bar_r.y + (bar_r.h - url_h) / 2,
+                url_w,
+                url_h,
+            );
+            draw_rounded_rect(pm, url_r, url_h as f32 * 0.5, Some(t_input), Some((t_border, 0.5)));
+            let dot_sz = scale_px(5, dpi).max(4);
+            let dot_r = Rect::new(
+                pv.right() - scale_px(4, dpi) - dot_sz,
+                bar_r.y + (bar_r.h - dot_sz) / 2,
+                dot_sz,
+                dot_sz,
+            );
+            draw_rounded_rect(pm, dot_r, dot_sz as f32 * 0.5, Some(tok.accent), None);
+
+            // Mini active tab indicator on left rail.
+            let ind_h = scale_px(7, dpi).max(4).min(rail_r.h.max(4));
+            draw_rounded_rect(
+                pm,
+                Rect::new(rail_r.x + 2, rail_r.y + scale_px(4, dpi), 2, ind_h),
+                1.0,
+                Some(tok.accent),
+                None,
+            );
+            draw_rounded_rect(
+                pm,
+                Rect::new(rail_r.x + 5, rail_r.y + scale_px(5, dpi), (rail_r.w - 7).max(2), scale_px(4, dpi).max(3)),
+                1.5,
+                Some(tok.accent_soft.opaque_over(t_surf)),
+                None,
+            );
+
+            // Subtle content lines inside mini viewport.
+            let cx = rail_r.right() + scale_px(4, dpi);
+            let cw = (pv.right() - scale_px(5, dpi) - cx).max(6);
+            let l1_y = rail_r.y + scale_px(6, dpi);
+            if l1_y + 3 < pv.bottom() {
+                draw_rounded_rect(pm, Rect::new(cx, l1_y, cw, 2), 1.0, Some(t_muted_soft), None);
+            }
+            let l2_y = l1_y + scale_px(5, dpi);
+            if l2_y + 3 < pv.bottom() {
+                draw_rounded_rect(
+                    pm,
+                    Rect::new(cx, l2_y, (cw * 2 / 3).max(4), 2),
+                    1.0,
+                    Some(tok.accent),
+                    None,
                 );
-                draw_rounded_rect(pm, sr, 3.0 * dpi, Some(sw_c), Some((pop_border, 0.75)));
             }
 
+            // Re-stroke frame outline on top so inner strips stay crisp inside rounded corners.
+            draw_rounded_rect(pm, pv, 5.0 * dpi, None, Some((t_border, 1.0)));
+
+            let check_space = if *selected { scale_px(22, dpi) } else { 0 };
             if *selected {
+                let badge_sz = scale_px(16, dpi).max(12);
+                let bx = r.right() - scale_px(8, dpi) - badge_sz;
+                let by = r.y + (r.h - badge_sz) / 2;
+                let br = Rect::new(bx, by, badge_sz, badge_sz);
+                draw_rounded_rect(pm, br, badge_sz as f32 * 0.5, Some(theme.accent), None);
                 draw_checkmark(
                     pm,
-                    r.right() - scale_px(16, dpi),
-                    r.y + scale_px(14, dpi),
-                    scale_px(10, dpi) as f32,
-                    theme.accent,
+                    bx + badge_sz / 2,
+                    by + badge_sz / 2,
+                    badge_sz as f32 * 0.56,
+                    theme.accent_fg(),
                 );
             }
 
-            let name_r = Rect::new(
-                r.x + sw_pad,
-                r.y + scale_px(25, dpi),
-                (r.w - 2 * sw_pad).max(1),
-                scale_px(17, dpi),
-            );
+            let name_x = pv.right() + scale_px(9, dpi);
+            let name_w = (r.right() - scale_px(8, dpi) - check_space - name_x).max(1);
+            let name_r = Rect::new(name_x, r.y, name_w, r.h);
             renderer.draw_text_line(
                 pm,
                 label,
                 name_r,
-                10.2 * dpi,
+                10.6 * dpi,
                 if *selected { theme.fg } else { theme.muted_fg },
                 false,
                 *selected,
@@ -3617,7 +3699,7 @@ mod win_popups {
     use std::rc::Rc;
     use std::sync::mpsc::Sender;
     use std::sync::Arc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
@@ -3634,17 +3716,18 @@ mod win_popups {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Controls::WM_MOUSELEAVE;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_SHIFT,
+        GetKeyState, SetActiveWindow, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+        VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowTextLengthW,
         GetWindowTextW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW,
-        SendMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-        SetWindowTextW, ShowWindow, CS_DROPSHADOW, GWLP_USERDATA, HTTRANSPARENT, HWND_TOP,
-        IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_COMMAND,
-        WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+        SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, SetWindowTextW, ShowWindow, CS_DROPSHADOW, GWLP_USERDATA, HTTRANSPARENT,
+        HWND_TOP, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
+        WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
         WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_TIMER,
         WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
@@ -3810,6 +3893,8 @@ mod win_popups {
         scroll_offset: i32,
         max_scroll: i32,
         tracking_leave: bool,
+        opened_at: Option<Instant>,
+        reasserted_focus: bool,
         bgra: Vec<u8>,
         anim: PopupRevealAnim,
         action_tx: Sender<PopupAction>,
@@ -4108,6 +4193,8 @@ mod win_popups {
                 scroll_offset: 0,
                 max_scroll: 0,
                 tracking_leave: false,
+                opened_at: None,
+                reasserted_focus: false,
                 bgra: Vec::new(),
                 anim: PopupRevealAnim::inactive(),
                 action_tx: action_tx.clone(),
@@ -4354,6 +4441,8 @@ mod win_popups {
                 st.hovered_idx = None;
                 st.scroll_offset = 0;
                 st.max_scroll = max_scroll;
+                st.opened_at = if is_auto { None } else { Some(Instant::now()) };
+                st.reasserted_focus = false;
                 st.bgra = bgra;
                 if !was_visible {
                     st.anim.begin(target, slide_y);
@@ -4386,6 +4475,12 @@ mod win_popups {
                         target.h,
                         flags,
                     );
+                }
+            }
+            if !is_auto {
+                unsafe {
+                    let _ = SetForegroundWindow(self.popover_hwnd);
+                    let _ = SetActiveWindow(self.popover_hwnd);
                 }
             }
             unsafe {
@@ -4496,6 +4591,8 @@ mod win_popups {
                 st.kind = None;
                 st.data = None;
                 st.hovered_idx = None;
+                st.opened_at = None;
+                st.reasserted_focus = false;
                 st.anim.cancel();
             });
             *self.popover_kind.borrow_mut() = None;
@@ -4881,24 +4978,36 @@ mod win_popups {
             WM_ACTIVATE => {
                 let state = (wparam.0 & 0xFFFF) as u32;
                 if state == WA_INACTIVE {
-                    let should_hide = with_state::<PopoverState, _>(hwnd, |st| {
+                    let (should_hide, reassert_focus) = with_state::<PopoverState, _>(hwnd, |st| {
                         let is_auto = matches!(st.kind, Some(PopupKind::Autocomplete));
                         if !is_auto && st.open_flag.get() {
+                            if st
+                                .opened_at
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(160))
+                            {
+                                let do_reassert = !st.reasserted_focus;
+                                st.reasserted_focus = true;
+                                return (false, do_reassert);
+                            }
                             if let Some(prev_kind) = st.kind.take() {
                                 *st.last_deactivated.borrow_mut() =
                                     Some((prev_kind, Instant::now()));
                             }
                             st.data = None;
                             st.hovered_idx = None;
+                            st.opened_at = None;
+                            st.reasserted_focus = false;
                             st.anim.cancel();
                             st.open_flag.set(false);
-                            true
+                            (true, false)
                         } else {
-                            false
+                            (false, false)
                         }
                     })
-                    .unwrap_or(false);
-                    if should_hide {
+                    .unwrap_or((false, false));
+                    if reassert_focus {
+                        let _ = SetForegroundWindow(hwnd);
+                    } else if should_hide {
                         stop_reveal_timer(hwnd);
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }

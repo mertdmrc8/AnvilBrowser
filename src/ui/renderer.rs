@@ -595,12 +595,16 @@ fn compute_chrome_surfaces(
     }
     let (bar_base, rail_base) = match theme.id {
         ThemeId::LiquidGlass => (
-            Color::rgba(15, 22, 36, 224).opaque_over(base_bg),
-            Color::rgba(12, 18, 30, 230).opaque_over(base_bg),
+            Color::rgba(16, 19, 25, 228).opaque_over(base_bg),
+            Color::rgba(12, 14, 19, 232).opaque_over(base_bg),
         ),
         ThemeId::AuroraGlass => (
-            Color::rgba(20, 17, 38, 224).opaque_over(base_bg),
-            Color::rgba(16, 13, 32, 230).opaque_over(base_bg),
+            Color::rgba(9, 23, 28, 226).opaque_over(base_bg),
+            Color::rgba(7, 18, 22, 232).opaque_over(base_bg),
+        ),
+        ThemeId::FrostedGlass => (
+            Color::rgba(244, 247, 251, 228).opaque_over(base_bg),
+            Color::rgba(236, 241, 247, 235).opaque_over(base_bg),
         ),
         _ => (
             surface_eff,
@@ -830,7 +834,7 @@ fn draw_top_bar(
             top.x as f32 + top.w as f32 * 0.16,
             top.y as f32 - 4.0,
             glow_r,
-            scale_alpha(pal.ambient_glow, 0.90),
+            scale_alpha(pal.ambient_glow, 0.55),
         );
         fill_radial_glow(
             pm,
@@ -838,7 +842,7 @@ fn draw_top_bar(
             top.x as f32 + top.w as f32 * 0.58,
             top.y as f32 - 6.0,
             glow_r * 0.85,
-            scale_alpha(pal.secondary_glow, 0.85),
+            scale_alpha(pal.secondary_glow, 0.45),
         );
         if !layout.is_top_tabs {
             draw_hline_clipped(
@@ -1214,7 +1218,7 @@ fn draw_top_tab_strip(
             strip.x as f32 + strip.w as f32 * 0.14,
             strip.y as f32 - 2.0,
             glow_r,
-            scale_alpha(pal.ambient_glow, 0.92),
+            scale_alpha(pal.ambient_glow, 0.58),
         );
         fill_radial_glow(
             pm,
@@ -1222,7 +1226,7 @@ fn draw_top_tab_strip(
             strip.x as f32 + strip.w as f32 * 0.52,
             strip.y as f32 - 6.0,
             glow_r * 0.80,
-            scale_alpha(pal.secondary_glow, 0.82),
+            scale_alpha(pal.secondary_glow, 0.42),
         );
         draw_hline_clipped(
             pm,
@@ -1862,7 +1866,7 @@ fn draw_left_rail(
             rail.x as f32 + rail.w as f32 * 0.35,
             rail.y as f32 + 28.0,
             top_glow_r,
-            scale_alpha(pal.ambient_glow, 0.80),
+            scale_alpha(pal.ambient_glow, 0.48),
         );
         fill_radial_glow(
             pm,
@@ -1870,7 +1874,7 @@ fn draw_left_rail(
             rail.x as f32 + rail.w as f32 * 0.55,
             rail.bottom() as f32 - 36.0,
             top_glow_r * 0.85,
-            scale_alpha(pal.secondary_glow, 0.72),
+            scale_alpha(pal.secondary_glow, 0.38),
         );
     } else {
         fill_rect(pm, rail, pal.surface_eff);
