@@ -373,6 +373,10 @@ impl BrowserSession {
         })
     }
 
+    pub fn can_reopen_closed_tab(&self) -> bool {
+        !self.closed_tabs.is_empty()
+    }
+
     pub fn reopen_closed_tab(&mut self, now_ms: u64) -> Option<TabId> {
         let record = self.closed_tabs.pop()?;
         let target_ws_idx = self
@@ -650,6 +654,35 @@ impl BrowserSession {
         split.focused = pane;
         ws.split = Some(split);
         ws.active_tab = split.tab_for_pane(pane);
+    }
+
+    pub fn swap_split_panes(&mut self) -> bool {
+        let ws = self.active_workspace_mut();
+        let Some(mut split) = ws.split else {
+            return false;
+        };
+        std::mem::swap(&mut split.left, &mut split.right);
+        split.focused = match split.focused {
+            SplitPane::Left => SplitPane::Right,
+            SplitPane::Right => SplitPane::Left,
+        };
+        ws.split = Some(split);
+        true
+    }
+
+    pub fn close_split_pane(&mut self, pane: SplitPane, now_ms: u64) -> bool {
+        let ws = self.active_workspace_mut();
+        let Some(split) = ws.split.take() else {
+            return false;
+        };
+        let (closed_id, keep_id) = match pane {
+            SplitPane::Left => (split.left, split.right),
+            SplitPane::Right => (split.right, split.left),
+        };
+        ws.active_tab = keep_id;
+        demote_if_active(ws, closed_id, now_ms);
+        promote_tab_active(ws, keep_id, now_ms);
+        true
     }
 
     /// Switches active workspace and returns IDs of previously live tabs in the old workspace
@@ -2081,5 +2114,28 @@ mod tests {
         assert_eq!(reopened_tab.tls_valid, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave4a_split_swap_close_and_can_reopen_closed_tab() {
+        let mut s = BrowserSession::new_default(100);
+        assert!(!s.can_reopen_closed_tab());
+        let t1 = s.focused_tab_id();
+        let t2 = s.open_tab("https://two.example/", 110);
+        assert!(s.open_tab_in_split(t1, 120));
+        let sp0 = s.active_workspace().split.expect("split active");
+        assert_eq!((sp0.left, sp0.right), (t2, t1));
+
+        assert!(s.swap_split_panes());
+        let sp1 = s.active_workspace().split.expect("split swapped");
+        assert_eq!((sp1.left, sp1.right), (t1, t2));
+
+        assert!(s.close_split_pane(SplitPane::Left, 130));
+        assert!(s.active_workspace().split.is_none());
+        assert_eq!(s.focused_tab_id(), t2);
+
+        s.close_tab(t2, 140);
+        assert!(s.can_reopen_closed_tab());
+        assert!(s.reopen_closed_tab(150).is_some());
     }
 }

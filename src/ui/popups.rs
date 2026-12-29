@@ -95,7 +95,17 @@ pub enum PopupKind {
     LibraryDrawer(LibraryTab),
     Autocomplete,
     TabContextMenu(TabId),
+    CommandPalette,
     FindBar,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandEntry {
+    pub icon: IconId,
+    pub title: String,
+    pub subtitle: String,
+    pub badge: Option<String>,
+    pub action: PopupAction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,14 +126,23 @@ pub enum PopupAction {
     InstallUpdate,
     SleepAllInactive,
     TogglePinTab(TabId),
+    ToggleMuteTab(TabId),
+    ReloadTab(TabId),
+    CopyTabUrl(TabId),
+    BookmarkTab(TabId),
     SleepTabNow(TabId),
     OpenTabInSplit(TabId),
     MoveTabWorkspace(TabId, WorkspaceId),
     DuplicateTab(TabId),
+    CloseTabsToRight(TabId),
+    CloseOtherTabs(TabId),
+    ReopenClosedTab,
     CloseTab(TabId),
     Navigate(String),
     SwitchToTab(TabId),
     OpenLibrary(LibraryTab),
+    OpenCommandPalette,
+    CommandPaletteQuery(String),
     OpenSettings,
     SetSettingsCategory(SettingsCategory),
     SetHomepage(String),
@@ -158,6 +177,7 @@ pub enum PopupAction {
     ToggleBookmark,
     RemoveBookmark(String),
     FindQuery { query: String, forward: bool },
+    FindToggleCase,
     CloseFindBar,
     SetAutoSleepMinutes(u32),
     SetSearchEngine(SearchEngine),
@@ -206,9 +226,16 @@ pub struct PopoverData {
     pub settings: Settings,
     pub target_tab_id: Option<TabId>,
     pub target_tab_pinned: bool,
+    pub target_muted: bool,
     pub target_tab_can_sleep: bool,
     pub target_tab_is_visible: bool,
     pub target_tab_can_split: bool,
+    pub target_has_right_tabs: bool,
+    pub target_has_other_tabs: bool,
+    pub can_reopen_closed: bool,
+    pub target_is_focused: bool,
+    pub command_palette_items: Vec<CommandEntry>,
+    pub command_palette_query: String,
     pub active_workspace_id: WorkspaceId,
     pub workspaces: Vec<(WorkspaceId, String, String)>,
     pub bookmarks: Vec<Bookmark>,
@@ -491,35 +518,55 @@ pub fn compute_anchored_popup_rect(
 
 pub fn find_bar_size(dpi_scale: f32) -> (i32, i32) {
     let dpi = safe_dpi(dpi_scale);
-    (scale_px(312, dpi), scale_px(40, dpi))
+    (scale_px(396, dpi), scale_px(40, dpi))
 }
 
-pub fn compute_find_bar_edit_rect(bar_w: i32, bar_h: i32, dpi_scale: f32) -> Rect {
+pub fn compute_find_bar_controls(
+    bar_w: i32,
+    bar_h: i32,
+    dpi_scale: f32,
+) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
     let dpi = safe_dpi(dpi_scale);
     let pad = scale_px(8, dpi);
     let btn_sz = scale_px(24, dpi);
     let btn_gap = scale_px(3, dpi);
-    let buttons_w = btn_sz * 3 + btn_gap * 2;
-    let right_limit = bar_w - pad - buttons_w - scale_px(6, dpi);
-    let w = (right_limit - pad).max(40);
-    let h = (bar_h - scale_px(12, dpi)).max(18);
-    Rect::new(pad, (bar_h - h) / 2, w, h)
-}
-
-pub fn compute_find_bar_buttons(bar_w: i32, bar_h: i32, dpi_scale: f32) -> (Rect, Rect, Rect) {
-    let dpi = safe_dpi(dpi_scale);
-    let pad = scale_px(8, dpi);
-    let btn_sz = scale_px(24, dpi);
-    let btn_gap = scale_px(3, dpi);
+    let case_w = scale_px(28, dpi);
+    let counter_w = scale_px(44, dpi);
     let y = (bar_h - btn_sz) / 2;
     let close_x = bar_w - pad - btn_sz;
     let next_x = close_x - btn_gap - btn_sz;
     let prev_x = next_x - btn_gap - btn_sz;
+    let case_x = prev_x - btn_gap - case_w;
+    let counter_x = case_x - btn_gap - counter_w;
+    let edit_right = counter_x - scale_px(6, dpi);
+    let edit_w = (edit_right - pad).max(48);
+    let edit_h = (bar_h - scale_px(12, dpi)).max(18);
     (
+        Rect::new(pad, (bar_h - edit_h) / 2, edit_w, edit_h),
+        Rect::new(counter_x, y, counter_w, btn_sz),
+        Rect::new(case_x, y, case_w, btn_sz),
         Rect::new(prev_x, y, btn_sz, btn_sz),
         Rect::new(next_x, y, btn_sz, btn_sz),
         Rect::new(close_x, y, btn_sz, btn_sz),
     )
+}
+
+pub fn compute_find_bar_edit_rect(bar_w: i32, bar_h: i32, dpi_scale: f32) -> Rect {
+    compute_find_bar_controls(bar_w, bar_h, dpi_scale).0
+}
+
+pub fn compute_find_bar_buttons(bar_w: i32, bar_h: i32, dpi_scale: f32) -> (Rect, Rect, Rect) {
+    let (_, _, _, prev_r, next_r, close_r) = compute_find_bar_controls(bar_w, bar_h, dpi_scale);
+    (prev_r, next_r, close_r)
+}
+
+pub fn compute_palette_edit_rect(width: i32, dpi_scale: f32) -> Rect {
+    let dpi = safe_dpi(dpi_scale);
+    let pad = scale_px(12, dpi);
+    let icon_gap = scale_px(24, dpi);
+    let x = pad + icon_gap;
+    let w = (width - pad - x).max(60);
+    Rect::new(x, scale_px(14, dpi), w, scale_px(26, dpi))
 }
 
 pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f32) -> (i32, i32) {
@@ -529,8 +576,8 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
         PopupKind::ShieldMenu => (s(276), s(212)),
         PopupKind::RamMenu => (s(272), s(188)),
         PopupKind::MainMenu => {
-            let rows = if data.is_private { 6 } else { 7 };
-            (s(256), s(16 + rows * 32 + 18))
+            let rows = if data.is_private { 8 } else { 9 };
+            (s(264), s(16 + rows * 32 + 27))
         }
         PopupKind::SettingsDrawer(_) => (s(SETTINGS_W_LOGICAL), s(SETTINGS_H_LOGICAL)),
         PopupKind::PasswordsPopover => {
@@ -543,11 +590,15 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
             let h = (66 + body_h + 14).min(460);
             (s(320), s(h))
         }
-        PopupKind::LibraryDrawer(_) => (s(364), s(386)),
+        PopupKind::LibraryDrawer(_) => (s(364), s(418)),
         PopupKind::Autocomplete => {
             let count = data.autocomplete_items.len().min(MAX_AUTOCOMPLETE_ITEMS);
             let h = if count == 0 { 0 } else { 12 + count * 38 };
             (s(380), s(h as i32))
+        }
+        PopupKind::CommandPalette => {
+            let visible = data.command_palette_items.len().clamp(1, 9) as i32;
+            (s(540), s(58 + visible * 42 + 12))
         }
         PopupKind::TabContextMenu(_) => {
             let other_ws = data
@@ -560,7 +611,7 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
             } else {
                 0
             };
-            (s(236), s(16 + 3 * 30 + ws_section + 10 + 2 * 30 + 8))
+            (s(252), s(16 + 8 * 30 + ws_section + 20 + 4 * 30 + 8))
         }
         PopupKind::FindBar => find_bar_size(dpi),
     }
@@ -806,6 +857,17 @@ fn build_popover_regions_with_scroll(
             push_row(
                 &mut regions,
                 &mut y,
+                IconId::Bolt,
+                "Komut Paleti",
+                "Ctrl+K",
+                PopupAction::OpenCommandPalette,
+            );
+
+            push_divider(&mut regions, &mut y);
+
+            push_row(
+                &mut regions,
+                &mut y,
                 IconId::Pin,
                 "Yer İmleri",
                 "",
@@ -816,7 +878,7 @@ fn build_popover_regions_with_scroll(
                 &mut y,
                 IconId::Reload,
                 "Geçmiş",
-                "",
+                "Ctrl+H",
                 PopupAction::OpenLibrary(LibraryTab::History),
             );
             push_row(
@@ -824,8 +886,16 @@ fn build_popover_regions_with_scroll(
                 &mut y,
                 IconId::Download,
                 "İndirmeler",
-                "",
+                "Ctrl+J",
                 PopupAction::OpenLibrary(LibraryTab::Downloads),
+            );
+            push_row(
+                &mut regions,
+                &mut y,
+                IconId::Key,
+                "Şifre Kasası",
+                "",
+                PopupAction::Navigate(crate::config::PASSWORDS_PAGE_URL.to_string()),
             );
 
             push_divider(&mut regions, &mut y);
@@ -869,7 +939,7 @@ fn build_popover_regions_with_scroll(
                 &mut y,
                 IconId::Settings,
                 "Ayarlar",
-                "",
+                "Ctrl+,",
                 PopupAction::OpenSettings,
             );
         }
@@ -879,9 +949,12 @@ fn build_popover_regions_with_scroll(
             let rail_w = s(SETTINGS_RAIL_W_LOGICAL).min(width / 2);
             let h_pad = s(16);
 
+            let full_btn_w = s(176);
+            let close_sz = s(28);
+            let full_btn_x = width - s(12) - close_sz - s(8) - full_btn_w;
             regions.push(HitRegion {
                 clip: None,
-                rect: Rect::new(h_pad, s(8), width - h_pad - s(46), hdr_h - s(16)),
+                rect: Rect::new(h_pad, s(8), (full_btn_x - h_pad - s(8)).max(40), hdr_h - s(16)),
                 action: None,
                 kind: RegionKind::StaticLabel {
                     text: "Ayarlar".to_string(),
@@ -892,7 +965,17 @@ fn build_popover_regions_with_scroll(
                     align: TextAlign::Left,
                 },
             });
-            let close_sz = s(28);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(full_btn_x, (hdr_h - s(26)) / 2, full_btn_w, s(26)),
+                action: Some(PopupAction::Navigate(crate::config::SETTINGS_PAGE_URL.to_string())),
+                kind: RegionKind::PillButton {
+                    label: "Tüm Ayarları Aç (Tam Sayfa)".to_string(),
+                    active: false,
+                    primary: false,
+                    disabled: false,
+                },
+            });
             regions.push(HitRegion {
                 clip: None,
                 rect: Rect::new(width - s(12) - close_sz, (hdr_h - close_sz) / 2, close_sz, close_sz),
@@ -2097,6 +2180,8 @@ fn build_popover_regions_with_scroll(
                 y += s(26);
             }
 
+            let footer_h = s(34);
+            let list_bottom = height - footer_h - s(6);
             let row_h = s(40);
             match active_tab {
                 LibraryTab::Bookmarks => {
@@ -2116,7 +2201,7 @@ fn build_popover_regions_with_scroll(
                         });
                     } else {
                         for bm in data.bookmarks.iter().take(MAX_LIBRARY_ITEMS) {
-                            if y + row_h > height - s(6) {
+                            if y + row_h > list_bottom {
                                 break;
                             }
                             let rm_sz = s(22);
@@ -2170,7 +2255,7 @@ fn build_popover_regions_with_scroll(
                         });
                     } else {
                         for item in data.history.iter().take(MAX_LIBRARY_ITEMS) {
-                            if y + row_h > height - s(6) {
+                            if y + row_h > list_bottom {
                                 break;
                             }
                             let subtitle =
@@ -2212,7 +2297,7 @@ fn build_popover_regions_with_scroll(
                         });
                     } else {
                         for dl in data.downloads.iter().take(MAX_LIBRARY_ITEMS) {
-                            if y + row_h > height - s(6) {
+                            if y + row_h > list_bottom {
                                 break;
                             }
                             let status_tr = match dl.status.as_str() {
@@ -2237,6 +2322,22 @@ fn build_popover_regions_with_scroll(
                     }
                 }
             }
+            let (full_label, full_url) = match active_tab {
+                LibraryTab::Bookmarks => ("Anasayfa & Yer İmlerini Aç", crate::config::HOME_PAGE_URL),
+                LibraryTab::History => ("Tüm Geçmişi Aç", crate::config::HISTORY_PAGE_URL),
+                LibraryTab::Downloads => ("Tüm İndirmeleri Aç", crate::config::DOWNLOADS_PAGE_URL),
+            };
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, height - footer_h - s(4), inner_w, s(28)),
+                action: Some(PopupAction::Navigate(full_url.to_string())),
+                kind: RegionKind::PillButton {
+                    label: full_label.to_string(),
+                    active: false,
+                    primary: false,
+                    disabled: false,
+                },
+            });
         }
 
         PopupKind::Autocomplete => {
@@ -2273,60 +2374,190 @@ fn build_popover_regions_with_scroll(
             }
         }
 
+        PopupKind::CommandPalette => {
+            let hdr_h = s(52);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(s(10), s(10), width - s(20), s(34)),
+                action: None,
+                kind: RegionKind::InfoBox {
+                    text: String::new(),
+                    mono: false,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(s(14), s(15), s(20), s(24)),
+                action: None,
+                kind: RegionKind::IconButton { icon: IconId::Bolt },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(0, hdr_h, width, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            let list_clip = Rect::new(0, hdr_h + 1, width, (height - hdr_h - 1).max(1));
+            content_clip = Some(list_clip);
+            let mut y = hdr_h + s(6);
+            let row_h = s(42);
+            if data.command_palette_items.is_empty() {
+                regions.push(HitRegion {
+                    clip: Some(list_clip),
+                    rect: Rect::new(pad, y + s(4), inner_w, s(32)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: "Eşleşen komut veya sekme bulunamadı.".to_string(),
+                        font_logical: 11,
+                        bold: false,
+                        mono: false,
+                        muted: true,
+                        align: TextAlign::Center,
+                    },
+                });
+            } else {
+                let mut list_regions = Vec::with_capacity(data.command_palette_items.len());
+                for item in &data.command_palette_items {
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(s(6), y, width - s(12), row_h),
+                        action: Some(item.action.clone()),
+                        kind: RegionKind::ListRow {
+                            icon: item.icon,
+                            title: item.title.clone(),
+                            subtitle: item.subtitle.clone(),
+                            badge: item.badge.clone(),
+                        },
+                    });
+                    y += row_h;
+                }
+                let total_h = (y + s(6)) - list_clip.y;
+                let calc_max = (total_h - list_clip.h).max(0);
+                let clamped = scroll_offset.clamp(0, calc_max);
+                for r in &mut list_regions {
+                    r.rect.y -= clamped;
+                }
+                regions.extend(list_regions);
+                max_scroll = calc_max;
+            }
+        }
+
         PopupKind::TabContextMenu(tab_id) => {
             let tid = *tab_id;
             let mut y = s(8);
             let row_h = s(30);
+            let push_ctx = |regions: &mut Vec<HitRegion>,
+                            y: &mut i32,
+                            icon: IconId,
+                            label: &str,
+                            shortcut: &str,
+                            action: Option<PopupAction>,
+                            danger: bool| {
+                let disabled = action.is_none();
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(s(6), *y, width - s(12), row_h),
+                    action,
+                    kind: RegionKind::MenuRow {
+                        icon,
+                        label: label.to_string(),
+                        shortcut: shortcut.to_string(),
+                        disabled,
+                        danger,
+                    },
+                });
+                *y += row_h;
+            };
+
+            let mute_label = if data.target_muted {
+                "Sesi Aç"
+            } else {
+                "Sustur"
+            };
+            push_ctx(
+                &mut regions,
+                &mut y,
+                if data.target_muted {
+                    IconId::Audio
+                } else {
+                    IconId::Mute
+                },
+                mute_label,
+                if data.target_is_focused { "Ctrl+M" } else { "" },
+                Some(PopupAction::ToggleMuteTab(tid)),
+                false,
+            );
+            push_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Reload,
+                "Yenile",
+                if data.target_is_focused { "Ctrl+R" } else { "" },
+                Some(PopupAction::ReloadTab(tid)),
+                false,
+            );
+            push_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Globe,
+                "URL Kopyala",
+                "",
+                Some(PopupAction::CopyTabUrl(tid)),
+                false,
+            );
+            push_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Plus,
+                "Yer İmine Ekle",
+                if data.target_is_focused { "Ctrl+D" } else { "" },
+                (!data.is_private).then_some(PopupAction::BookmarkTab(tid)),
+                false,
+            );
+            push_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Split,
+                "Çoğalt",
+                "",
+                Some(PopupAction::DuplicateTab(tid)),
+                false,
+            );
+
             let pin_label = if data.target_tab_pinned {
                 "Korumayı Kaldır"
             } else {
                 "Sabitle"
             };
-            regions.push(HitRegion {
-                clip: None,
-                rect: Rect::new(s(6), y, width - s(12), row_h),
-                action: Some(PopupAction::TogglePinTab(tid)),
-                kind: RegionKind::MenuRow {
-                    icon: IconId::Pin,
-                    label: pin_label.to_string(),
-                    shortcut: String::new(),
-                    disabled: false,
-                    danger: false,
-                },
-            });
-            y += row_h;
-
-            regions.push(HitRegion {
-                clip: None,
-                rect: Rect::new(s(6), y, width - s(12), row_h),
-                action: data
-                    .target_tab_can_sleep
+            push_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Pin,
+                pin_label,
+                "",
+                Some(PopupAction::TogglePinTab(tid)),
+                false,
+            );
+            push_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Sleep,
+                "Şimdi Uyut",
+                "",
+                data.target_tab_can_sleep
                     .then_some(PopupAction::SleepTabNow(tid)),
-                kind: RegionKind::MenuRow {
-                    icon: IconId::Sleep,
-                    label: "Şimdi Uyut".to_string(),
-                    shortcut: String::new(),
-                    disabled: !data.target_tab_can_sleep,
-                    danger: false,
-                },
-            });
-            y += row_h;
-
-            regions.push(HitRegion {
-                clip: None,
-                rect: Rect::new(s(6), y, width - s(12), row_h),
-                action: data
-                    .target_tab_can_split
+                false,
+            );
+            push_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Split,
+                "Yan Yana Aç",
+                "",
+                data.target_tab_can_split
                     .then_some(PopupAction::OpenTabInSplit(tid)),
-                kind: RegionKind::MenuRow {
-                    icon: IconId::Split,
-                    label: "Yan Yana Aç".to_string(),
-                    shortcut: String::new(),
-                    disabled: !data.target_tab_can_split,
-                    danger: false,
-                },
-            });
-            y += row_h;
+                false,
+            );
 
             let others: Vec<&(WorkspaceId, String, String)> = data
                 .workspaces
@@ -2335,14 +2566,14 @@ fn build_popover_regions_with_scroll(
                 .collect();
             if !others.is_empty() {
                 regions.push(HitRegion {
-                clip: None,
+                    clip: None,
                     rect: Rect::new(pad, y + s(4), inner_w, 1),
                     action: None,
                     kind: RegionKind::Divider,
                 });
                 y += s(10);
                 regions.push(HitRegion {
-                clip: None,
+                    clip: None,
                     rect: Rect::new(pad, y, inner_w, s(16)),
                     action: None,
                     kind: RegionKind::StaticLabel {
@@ -2357,7 +2588,7 @@ fn build_popover_regions_with_scroll(
                 y += s(18);
                 for (ws_id, ws_name, ws_badge) in others {
                     regions.push(HitRegion {
-                clip: None,
+                        clip: None,
                         rect: Rect::new(s(6), y, width - s(12), s(28)),
                         action: Some(PopupAction::MoveTabWorkspace(tid, *ws_id)),
                         kind: RegionKind::WorkspaceMoveRow {
@@ -2377,32 +2608,54 @@ fn build_popover_regions_with_scroll(
             });
             y += s(10);
 
-            regions.push(HitRegion {
-                clip: None,
-                rect: Rect::new(s(6), y, width - s(12), row_h),
-                action: Some(PopupAction::DuplicateTab(tid)),
-                kind: RegionKind::MenuRow {
-                    icon: IconId::Plus,
-                    label: "Çoğalt".to_string(),
-                    shortcut: String::new(),
-                    disabled: false,
-                    danger: false,
-                },
-            });
-            y += row_h;
+            push_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Close,
+                "Sağdakileri Kapat",
+                "",
+                data.target_has_right_tabs
+                    .then_some(PopupAction::CloseTabsToRight(tid)),
+                false,
+            );
+            push_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Close,
+                "Diğerlerini Kapat",
+                "",
+                data.target_has_other_tabs
+                    .then_some(PopupAction::CloseOtherTabs(tid)),
+                false,
+            );
+            push_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Reload,
+                "Kapatılanı Geri Aç",
+                "Ctrl+Shift+T",
+                data.can_reopen_closed
+                    .then_some(PopupAction::ReopenClosedTab),
+                false,
+            );
 
             regions.push(HitRegion {
                 clip: None,
-                rect: Rect::new(s(6), y, width - s(12), row_h),
-                action: Some(PopupAction::CloseTab(tid)),
-                kind: RegionKind::MenuRow {
-                    icon: IconId::Close,
-                    label: "Kapat".to_string(),
-                    shortcut: "Ctrl+W".to_string(),
-                    disabled: false,
-                    danger: true,
-                },
+                rect: Rect::new(pad, y + s(4), inner_w, 1),
+                action: None,
+                kind: RegionKind::Divider,
             });
+            y += s(10);
+
+            push_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Close,
+                "Kapat",
+                if data.target_is_focused { "Ctrl+W" } else { "" },
+                Some(PopupAction::CloseTab(tid)),
+                true,
+            );
         }
 
         PopupKind::FindBar => {}
@@ -2758,9 +3011,9 @@ pub fn render_hover_preview_card(
     out
 }
 
-/// Renders an interactive popover surface into an opaque top-down BGRA buffer (scrolled).
+/// Renders an interactive popover surface into an opaque top-down BGRA buffer (scrolled + keyboard selection).
 #[allow(clippy::too_many_arguments)]
-pub fn render_popover_bgra_scrolled(
+pub fn render_popover_bgra_scrolled_sel(
     kind: &PopupKind,
     data: &PopoverData,
     theme: &ThemeTokens,
@@ -2768,6 +3021,7 @@ pub fn render_popover_bgra_scrolled(
     width: u32,
     height: u32,
     hovered_idx: Option<usize>,
+    selected_idx: Option<usize>,
     scroll_offset: i32,
 ) -> Vec<u8> {
     if width == 0 || height == 0 {
@@ -2827,6 +3081,7 @@ pub fn render_popover_bgra_scrolled(
 
         for (idx, reg) in regions.iter().enumerate() {
             let hovered = hovered_idx == Some(idx) && reg.action.is_some();
+            let selected = selected_idx == Some(idx) && reg.action.is_some();
             let r = reg.rect;
             let eff_clip = reg.clip.unwrap_or(full);
             let visible_box = intersect_rect(r, eff_clip);
@@ -2860,6 +3115,7 @@ pub fn render_popover_bgra_scrolled(
                         r,
                         eff_clip,
                         hovered,
+                        selected,
                         dpi,
                         ctrl_r,
                         theme,
@@ -2889,6 +3145,7 @@ pub fn render_popover_bgra_scrolled(
                 r,
                 eff_clip,
                 hovered,
+                selected,
                 dpi,
                 ctrl_r,
                 theme,
@@ -2938,6 +3195,31 @@ pub fn render_popover_bgra_scrolled(
     out
 }
 
+/// Renders an interactive popover surface into an opaque top-down BGRA buffer (scrolled).
+#[allow(clippy::too_many_arguments)]
+pub fn render_popover_bgra_scrolled(
+    kind: &PopupKind,
+    data: &PopoverData,
+    theme: &ThemeTokens,
+    dpi_scale: f32,
+    width: u32,
+    height: u32,
+    hovered_idx: Option<usize>,
+    scroll_offset: i32,
+) -> Vec<u8> {
+    render_popover_bgra_scrolled_sel(
+        kind,
+        data,
+        theme,
+        dpi_scale,
+        width,
+        height,
+        hovered_idx,
+        None,
+        scroll_offset,
+    )
+}
+
 /// Renders an interactive popover surface into an opaque top-down BGRA buffer.
 pub fn render_popover_bgra(
     kind: &PopupKind,
@@ -2959,6 +3241,7 @@ fn draw_single_region(
     r: Rect,
     eff_clip: Rect,
     hovered: bool,
+    selected: bool,
     dpi: f32,
     ctrl_r: f32,
     theme: &ThemeTokens,
@@ -2970,6 +3253,18 @@ fn draw_single_region(
     accent_border: Color,
     danger_red: Color,
 ) {
+    if selected {
+        let sel_r = match kind {
+            RegionKind::MenuRow { .. }
+            | RegionKind::ListRow { .. }
+            | RegionKind::AutocompleteRow { .. }
+            | RegionKind::WorkspaceMoveRow { .. }
+            | RegionKind::IconButton { .. } => 6.0 * dpi,
+            RegionKind::TogglePill { .. } | RegionKind::Chip { .. } => r.h as f32 * 0.5,
+            _ => ctrl_r,
+        };
+        draw_rounded_rect(pm, r, sel_r, Some(accent_soft), Some((accent_border, 1.0)));
+    }
     match kind {
         RegionKind::Divider => {
             fill_rect(pm, intersect_rect(r, eff_clip), pop_border);
@@ -3345,7 +3640,7 @@ fn draw_single_region(
             disabled,
             danger,
         } => {
-            if hovered && !*disabled {
+            if hovered && !selected && !*disabled {
                 draw_rounded_rect(pm, r, 6.0 * dpi, Some(hover_bg), None);
             }
             let icon_sz = scale_px(14, dpi).max(10) as u32;
@@ -3400,7 +3695,7 @@ fn draw_single_region(
             subtitle,
             badge,
         } => {
-            if hovered {
+            if hovered && !selected {
                 draw_rounded_rect(pm, r, 6.0 * dpi, Some(hover_bg), None);
             }
             let icon_sz = scale_px(14, dpi).max(10) as u32;
@@ -3427,7 +3722,7 @@ fn draw_single_region(
             url,
             badge,
         } => {
-            if hovered {
+            if hovered && !selected {
                 draw_rounded_rect(pm, r, 6.0 * dpi, Some(hover_bg), None);
             }
             let icon_sz = scale_px(13, dpi).max(10) as u32;
@@ -3450,13 +3745,17 @@ fn draw_single_region(
     }
 }
 
-/// Renders the Find-in-Page popup background and prev/next/close SVG icon buttons.
-pub fn render_find_bar_bgra(
+/// Renders the Find-in-Page popup background, match counter, case-sensitivity pill (`Aa`),
+/// and prev/next/close SVG icon buttons.
+#[allow(clippy::too_many_arguments)]
+pub fn render_find_bar_bgra_ex(
     theme: &ThemeTokens,
     dpi_scale: f32,
     width: u32,
     height: u32,
     hovered_btn: Option<usize>,
+    case_sensitive: bool,
+    match_text: &str,
 ) -> Vec<u8> {
     if width == 0 || height == 0 {
         return Vec::new();
@@ -3481,12 +3780,15 @@ pub fn render_find_bar_bgra(
     let pop_border = theme.pop_border.opaque_over(pop_bg);
     let input_bg = theme.input_bg.opaque_over(pop_bg);
     let hover_bg = theme.hover.opaque_over(pop_bg);
+    let accent_soft = theme.accent_soft.opaque_over(pop_bg);
+    let accent_border = theme.accent_border.opaque_over(pop_bg);
 
     let full = Rect::new(0, 0, width as i32, height as i32);
     let mut pm = pixmap.as_mut();
     draw_popover_glass_frame(&mut pm, full, 8.0 * dpi, theme, pop_bg, pop_border);
 
-    let edit_r = compute_find_bar_edit_rect(width as i32, height as i32, dpi);
+    let (edit_r, counter_r, case_r, prev_r, next_r, close_r) =
+        compute_find_bar_controls(width as i32, height as i32, dpi);
     let edit_outer = Rect::new(
         edit_r.x - scale_px(3, dpi),
         edit_r.y - scale_px(2, dpi),
@@ -3501,10 +3803,49 @@ pub fn render_find_bar_bgra(
         Some((pop_border, 1.0)),
     );
 
-    let (prev_r, next_r, close_r) = compute_find_bar_buttons(width as i32, height as i32, dpi);
     let icon_sz = scale_px(13, dpi).max(10) as u32;
     POPUP_RENDERER.with(|cell| {
         let mut renderer = cell.borrow_mut();
+
+        if !match_text.is_empty() {
+            let fg = if match_text == "0/0" {
+                Color::hex(0xEF4444)
+            } else {
+                theme.muted_fg
+            };
+            renderer.draw_text_line(
+                &mut pm,
+                match_text,
+                counter_r,
+                9.5 * dpi,
+                fg,
+                true,
+                false,
+                TextAlign::Center,
+                counter_r,
+            );
+        }
+
+        let (case_bg, case_border, case_fg) = if case_sensitive {
+            (accent_soft, Some((accent_border, 1.0)), theme.fg)
+        } else if hovered_btn == Some(3) {
+            (hover_bg, Some((pop_border, 1.0)), theme.fg)
+        } else {
+            (input_bg, Some((pop_border, 0.8)), theme.muted_fg)
+        };
+        draw_rounded_rect(&mut pm, case_r, 5.0 * dpi, Some(case_bg), case_border);
+        renderer.draw_text_line(
+            &mut pm,
+            "Aa",
+            case_r,
+            10.0 * dpi,
+            case_fg,
+            false,
+            case_sensitive,
+            TextAlign::Center,
+            case_r,
+        );
+
         for (idx, (rect, icon)) in [
             (prev_r, IconId::Back),
             (next_r, IconId::Forward),
@@ -3530,6 +3871,17 @@ pub fn render_find_bar_bgra(
     let mut out = vec![0u8; byte_len];
     copy_rgba_to_bgra(pixmap.data(), &mut out);
     out
+}
+
+/// Renders the Find-in-Page popup background and prev/next/close SVG icon buttons.
+pub fn render_find_bar_bgra(
+    theme: &ThemeTokens,
+    dpi_scale: f32,
+    width: u32,
+    height: u32,
+    hovered_btn: Option<usize>,
+) -> Vec<u8> {
+    render_find_bar_bgra_ex(theme, dpi_scale, width, height, hovered_btn, false, "")
 }
 
 fn draw_checkmark(pm: &mut tiny_skia::PixmapMut<'_>, cx: i32, cy: i32, size: f32, color: Color) {
@@ -3717,7 +4069,7 @@ mod win_popups {
     use windows::Win32::UI::Controls::WM_MOUSELEAVE;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, SetActiveWindow, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-        VK_SHIFT,
+        VK_CONTROL, VK_MENU, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -3738,12 +4090,13 @@ mod win_popups {
     use crate::ui::layout::{scale_px, Rect};
 
     use super::{
-        build_popover_regions_with_scroll, compute_anchored_popup_rect, compute_find_bar_buttons,
-        compute_find_bar_edit_rect, compute_hover_preview_rect_at, compute_tooltip_rect,
-        find_bar_size, hit_test_popover_scrolled, hit_test_region_index_scrolled,
-        popover_preferred_size, render_find_bar_bgra, render_hover_preview_card,
-        render_popover_bgra_scrolled, render_tooltip_bgra, tooltip_preferred_size,
-        HoverPreviewData, PopoverData, PopupAction, PopupKind, DWM_BORDER_COLOR_ATTR,
+        build_popover_regions_with_scroll, compute_anchored_popup_rect, compute_find_bar_controls,
+        compute_find_bar_edit_rect, compute_hover_preview_rect_at, compute_palette_edit_rect,
+        compute_tooltip_rect, find_bar_size, hit_test_popover_scrolled,
+        hit_test_region_index_scrolled, popover_preferred_size, render_find_bar_bgra_ex,
+        render_hover_preview_card, render_popover_bgra_scrolled_sel, render_tooltip_bgra,
+        tooltip_preferred_size, HoverPreviewData, PopoverData, PopupAction, PopupKind,
+        DWM_BORDER_COLOR_ATTR,
     };
 
     const HOVER_CLASS_NAME: PCWSTR = w!("AnvilBrowserHoverPreview");
@@ -3751,6 +4104,8 @@ mod win_popups {
     const FIND_CLASS_NAME: PCWSTR = w!("AnvilBrowserFindBar");
     const FIND_EDIT_CTRL_ID: usize = 2001;
     const FIND_EDIT_SUBCLASS_ID: usize = 2;
+    const PALETTE_EDIT_CTRL_ID: usize = 2002;
+    const PALETTE_EDIT_SUBCLASS_ID: usize = 3;
     const TIMER_ID_POPUP_ANIM: usize = 10;
     const POPUP_ANIM_FRAME_MS: u32 = 16;
     const POPUP_ANIM_DURATION_MS: u64 = 135;
@@ -3869,10 +4224,63 @@ mod win_popups {
         }
     }
 
+    const EM_GETSEL: u32 = 0x00B0;
     const EM_SETSEL: u32 = 0x00B1;
+    const EM_REPLACESEL: u32 = 0x00C2;
     const EN_CHANGE: u32 = 0x0300;
     const ES_AUTOHSCROLL: u32 = 0x0080;
     const ES_LEFT: u32 = 0x0000;
+
+    fn delete_prev_word_in_edit(hwnd: HWND) {
+        let mut start: u32 = 0;
+        let mut end: u32 = 0;
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                EM_GETSEL,
+                Some(WPARAM(&mut start as *mut u32 as usize)),
+                Some(LPARAM(&mut end as *mut u32 as isize)),
+            );
+        }
+        let text = read_hwnd_text(hwnd);
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let s_idx = (start as usize).min(units.len());
+        let e_idx = (end as usize).min(units.len());
+        let del_from = if s_idx != e_idx {
+            s_idx.min(e_idx)
+        } else {
+            let mut i = s_idx;
+            let is_ws = |u: u16| char::from_u32(u as u32).is_some_and(char::is_whitespace);
+            let is_sep = |u: u16| {
+                char::from_u32(u as u32)
+                    .is_some_and(|c| !c.is_alphanumeric() && c != '_' && !c.is_whitespace())
+            };
+            while i > 0 && is_ws(units[i - 1]) {
+                i -= 1;
+            }
+            if i > 0 && is_sep(units[i - 1]) {
+                while i > 0 && is_sep(units[i - 1]) {
+                    i -= 1;
+                }
+            } else {
+                while i > 0 && !is_ws(units[i - 1]) && !is_sep(units[i - 1]) {
+                    i -= 1;
+                }
+            }
+            i
+        };
+        let del_to = s_idx.max(e_idx);
+        let empty = HSTRING::from("");
+        unsafe {
+            let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(del_from)), Some(LPARAM(del_to as isize)));
+            let _ = SendMessageW(
+                hwnd,
+                EM_REPLACESEL,
+                Some(WPARAM(1)),
+                Some(LPARAM(empty.as_ptr() as isize)),
+            );
+        }
+    }
 
     struct HoverState {
         bgra: Vec<u8>,
@@ -3883,6 +4291,9 @@ mod win_popups {
 
     struct PopoverState {
         owner_hwnd: HWND,
+        palette_edit_hwnd: HWND,
+        palette_edit_style: FindEditStyle,
+        palette_suppress_en_change: bool,
         kind: Option<PopupKind>,
         data: Option<PopoverData>,
         anchor_rect: Rect,
@@ -3891,8 +4302,10 @@ mod win_popups {
         width: u32,
         height: u32,
         hovered_idx: Option<usize>,
+        selected_idx: Option<usize>,
         scroll_offset: i32,
         max_scroll: i32,
+        wheel_accum: i32,
         tracking_leave: bool,
         opened_at: Option<Instant>,
         reasserted_focus: bool,
@@ -4031,12 +4444,28 @@ mod win_popups {
         width: u32,
         height: u32,
         hovered_btn: Option<usize>,
+        case_sensitive: bool,
+        match_current: usize,
+        match_total: usize,
+        last_query_nonempty: bool,
         tracking_leave: bool,
         suppress_en_change: bool,
         bgra: Vec<u8>,
         anim: PopupRevealAnim,
         action_tx: Sender<PopupAction>,
         wake_ui: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl FindBarState {
+        fn match_text(&self) -> String {
+            if !self.last_query_nonempty {
+                String::new()
+            } else if self.match_total == 0 {
+                "0/0".to_string()
+            } else {
+                format!("{}/{}", self.match_current.min(self.match_total), self.match_total)
+            }
+        }
     }
 
     pub struct PopupHost {
@@ -4054,6 +4483,7 @@ mod win_popups {
     impl PopupHost {
         pub fn new(
             owner_hwnd: isize,
+            initial_theme: ThemeId,
             action_tx: Sender<PopupAction>,
             wake_ui: Arc<dyn Fn() + Send + Sync>,
         ) -> Result<Self, String> {
@@ -4131,6 +4561,45 @@ mod win_popups {
                 format!("CreateWindowExW find bar failed: {e}")
             })?;
 
+            let palette_edit = unsafe {
+                CreateWindowExW(
+                    windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD
+                        | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                            ES_LEFT | ES_AUTOHSCROLL,
+                        ),
+                    36,
+                    14,
+                    480,
+                    26,
+                    Some(popover_hwnd),
+                    Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                        PALETTE_EDIT_CTRL_ID as *mut _,
+                    )),
+                    Some(hinst),
+                    None,
+                )
+            }
+            .map_err(|e| {
+                unsafe {
+                    let _ = DestroyWindow(hover_hwnd);
+                    let _ = DestroyWindow(popover_hwnd);
+                    let _ = DestroyWindow(find_hwnd);
+                }
+                format!("CreateWindowExW palette EDIT failed: {e}")
+            })?;
+
+            let _ = unsafe {
+                SetWindowSubclass(
+                    palette_edit,
+                    Some(palette_edit_subclass_proc),
+                    PALETTE_EDIT_SUBCLASS_ID,
+                    popover_hwnd.0 as usize,
+                )
+            };
+
             let find_edit = unsafe {
                 CreateWindowExW(
                     windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
@@ -4184,16 +4653,21 @@ mod win_popups {
             }));
             let popover_state = Box::new(RefCell::new(PopoverState {
                 owner_hwnd: owner,
+                palette_edit_hwnd: palette_edit,
+                palette_edit_style: FindEditStyle::new(),
+                palette_suppress_en_change: false,
                 kind: None,
                 data: None,
                 anchor_rect: Rect::ZERO,
-                theme_id: ThemeId::OledCarbon,
+                theme_id: initial_theme,
                 dpi_scale: 1.0,
                 width: 0,
                 height: 0,
                 hovered_idx: None,
+                selected_idx: None,
                 scroll_offset: 0,
                 max_scroll: 0,
+                wheel_accum: 0,
                 tracking_leave: false,
                 opened_at: None,
                 reasserted_focus: false,
@@ -4207,11 +4681,15 @@ mod win_popups {
             let find_state = Box::new(RefCell::new(FindBarState {
                 edit_hwnd: find_edit,
                 edit_style: FindEditStyle::new(),
-                theme_id: ThemeId::OledCarbon,
+                theme_id: initial_theme,
                 dpi_scale: 1.0,
                 width: 0,
                 height: 0,
                 hovered_btn: None,
+                case_sensitive: false,
+                match_current: 0,
+                match_total: 0,
+                last_query_nonempty: false,
                 tracking_leave: false,
                 suppress_en_change: false,
                 bgra: Vec::new(),
@@ -4233,9 +4711,10 @@ mod win_popups {
                 let _ = SetLayeredWindowAttributes(find_hwnd, COLORREF(0), 255, LWA_ALPHA);
             }
 
-            apply_popup_dwm(hover_hwnd, theme_by_id(ThemeId::OledCarbon));
-            apply_popup_dwm(popover_hwnd, theme_by_id(ThemeId::OledCarbon));
-            apply_popup_dwm(find_hwnd, theme_by_id(ThemeId::OledCarbon));
+            let init_tok = theme_by_id(initial_theme);
+            apply_popup_dwm(hover_hwnd, init_tok);
+            apply_popup_dwm(popover_hwnd, init_tok);
+            apply_popup_dwm(find_hwnd, init_tok);
 
             Ok(Self {
                 hover_hwnd,
@@ -4415,6 +4894,7 @@ mod win_popups {
                 return;
             }
             let is_auto = matches!(kind, PopupKind::Autocomplete);
+            let is_palette = matches!(kind, PopupKind::CommandPalette);
             let (pref_w, pref_h) = if is_auto {
                 let (_, h) = popover_preferred_size(&kind, &data, dpi_scale);
                 (screen_rect.w.max(scale_px(280, dpi_scale)), h)
@@ -4427,12 +4907,24 @@ mod win_popups {
             let h = target.h.max(1) as u32;
             let (_, max_scroll, _) =
                 build_popover_regions_with_scroll(&kind, &data, w as i32, h as i32, dpi_scale, 0);
-            let bgra = render_popover_bgra_scrolled(&kind, &data, theme, dpi_scale, w, h, None, 0);
+            let init_sel = None;
+            let bgra = render_popover_bgra_scrolled_sel(
+                &kind,
+                &data,
+                theme,
+                dpi_scale,
+                w,
+                h,
+                None,
+                init_sel,
+                0,
+            );
 
             let was_visible = self.popover_open_flag.get();
             let slide_y = scale_px(7, dpi_scale);
 
-            with_state::<PopoverState, _>(self.popover_hwnd, |st| {
+            let palette_edit = with_state::<PopoverState, _>(self.popover_hwnd, |st| {
+                let kind_changed = st.kind.as_ref() != Some(&kind);
                 st.kind = Some(kind.clone());
                 st.data = Some(data);
                 st.anchor_rect = screen_rect;
@@ -4441,16 +4933,29 @@ mod win_popups {
                 st.width = w;
                 st.height = h;
                 st.hovered_idx = None;
+                st.selected_idx = init_sel;
                 st.scroll_offset = 0;
                 st.max_scroll = max_scroll;
+                st.wheel_accum = 0;
                 st.opened_at = if is_auto { None } else { Some(Instant::now()) };
                 st.reasserted_focus = false;
                 st.bgra = bgra;
+                if is_palette {
+                    st.palette_edit_style.apply(st.palette_edit_hwnd, theme, dpi_scale);
+                    if kind_changed || !was_visible {
+                        st.palette_suppress_en_change = true;
+                        unsafe {
+                            let _ = SetWindowTextW(st.palette_edit_hwnd, &HSTRING::from(""));
+                        }
+                        st.palette_suppress_en_change = false;
+                    }
+                }
                 if !was_visible {
                     st.anim.begin(target, slide_y);
                 } else {
                     st.anim.cancel();
                 }
+                st.palette_edit_hwnd
             });
             *self.popover_kind.borrow_mut() = Some(kind);
             *self.last_deactivated.borrow_mut() = None;
@@ -4479,10 +4984,33 @@ mod win_popups {
                     );
                 }
             }
+            if let Some(pe) = palette_edit {
+                unsafe {
+                    if is_palette {
+                        let er = compute_palette_edit_rect(w as i32, dpi_scale);
+                        let _ = SetWindowPos(
+                            pe,
+                            None,
+                            er.x,
+                            er.y,
+                            er.w,
+                            er.h,
+                            SWP_NOZORDER | SWP_SHOWWINDOW,
+                        );
+                    } else {
+                        let _ = ShowWindow(pe, SW_HIDE);
+                    }
+                }
+            }
             if !is_auto && unsafe { IsWindow(Some(self.popover_hwnd)).as_bool() } {
                 unsafe {
                     let _ = SetForegroundWindow(self.popover_hwnd);
                     let _ = SetActiveWindow(self.popover_hwnd);
+                    if is_palette {
+                        if let Some(pe) = palette_edit {
+                            let _ = SetFocus(Some(pe));
+                        }
+                    }
                 }
             }
             unsafe {
@@ -4508,6 +5036,7 @@ mod win_popups {
                     }
                 }
                 let is_auto = matches!(kind, PopupKind::Autocomplete);
+                let is_palette = matches!(kind, PopupKind::CommandPalette);
                 let (pref_w, pref_h) = if is_auto {
                     let (_, h) = popover_preferred_size(kind, &data, dpi_scale);
                     (st.anchor_rect.w.max(scale_px(280, dpi_scale)), h)
@@ -4519,7 +5048,7 @@ mod win_popups {
                 let w = target.w.max(1) as u32;
                 let h = target.h.max(1) as u32;
                 let resized = w != st.width || h != st.height;
-                let (_, max_scroll, _) = build_popover_regions_with_scroll(
+                let (regions, max_scroll, _) = build_popover_regions_with_scroll(
                     kind,
                     &data,
                     w as i32,
@@ -4528,7 +5057,19 @@ mod win_popups {
                     st.scroll_offset,
                 );
                 let scroll_offset = st.scroll_offset.clamp(0, max_scroll);
-                let bgra = render_popover_bgra_scrolled(
+                if st
+                    .selected_idx
+                    .is_some_and(|i| regions.get(i).and_then(|r| r.action.as_ref()).is_none())
+                {
+                    st.selected_idx = None;
+                }
+                if is_palette {
+                    st.palette_edit_style.apply(st.palette_edit_hwnd, theme, dpi_scale);
+                    if st.selected_idx.is_none() {
+                        st.selected_idx = regions.iter().position(|r| r.action.is_some());
+                    }
+                }
+                let bgra = render_popover_bgra_scrolled_sel(
                     kind,
                     &data,
                     theme,
@@ -4536,6 +5077,7 @@ mod win_popups {
                     w,
                     h,
                     st.hovered_idx,
+                    st.selected_idx,
                     scroll_offset,
                 );
                 st.data = Some(data);
@@ -4549,10 +5091,10 @@ mod win_popups {
                 if resized && st.anim.active {
                     st.anim.target_rect = target;
                 }
-                Some((resized, target, st.anim.active))
+                Some((resized, target, st.anim.active, is_palette, st.palette_edit_hwnd))
             })
             .flatten();
-            if let Some((resized, target, anim_active)) = updated {
+            if let Some((resized, target, anim_active, is_palette, pe)) = updated {
                 apply_popup_dwm(self.popover_hwnd, theme);
                 unsafe {
                     if !anim_active {
@@ -4574,6 +5116,18 @@ mod win_popups {
                             SWP_NOZORDER | SWP_NOACTIVATE,
                         );
                     }
+                    if is_palette {
+                        let er = compute_palette_edit_rect(target.w, dpi_scale);
+                        let _ = SetWindowPos(
+                            pe,
+                            None,
+                            er.x,
+                            er.y,
+                            er.w,
+                            er.h,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
                     let _ = InvalidateRect(Some(self.popover_hwnd), None, false);
                 }
             }
@@ -4584,21 +5138,239 @@ mod win_popups {
                 return;
             }
             stop_reveal_timer(self.popover_hwnd);
+            with_state::<PopoverState, _>(self.popover_hwnd, |st| {
+                st.kind = None;
+                st.data = None;
+                st.hovered_idx = None;
+                st.selected_idx = None;
+                st.wheel_accum = 0;
+                st.opened_at = None;
+                st.reasserted_focus = false;
+                st.anim.cancel();
+                st.palette_suppress_en_change = true;
+                unsafe {
+                    let _ = SetWindowTextW(st.palette_edit_hwnd, &HSTRING::from(""));
+                    let _ = ShowWindow(st.palette_edit_hwnd, SW_HIDE);
+                }
+                st.palette_suppress_en_change = false;
+            });
             if unsafe { IsWindow(Some(self.popover_hwnd)).as_bool() } {
                 unsafe {
                     let _ = ShowWindow(self.popover_hwnd, SW_HIDE);
                 }
             }
-            with_state::<PopoverState, _>(self.popover_hwnd, |st| {
-                st.kind = None;
-                st.data = None;
-                st.hovered_idx = None;
-                st.opened_at = None;
-                st.reasserted_focus = false;
-                st.anim.cancel();
-            });
             *self.popover_kind.borrow_mut() = None;
             self.popover_open_flag.set(false);
+        }
+
+        pub fn move_autocomplete_selection(&self, delta: isize) {
+            if self.destroyed.get() || !self.popover_open_flag.get() {
+                return;
+            }
+            let dirty = with_state::<PopoverState, _>(self.popover_hwnd, |st| {
+                if !matches!(st.kind, Some(PopupKind::Autocomplete)) {
+                    return false;
+                }
+                move_state_selection(st, delta)
+            })
+            .unwrap_or(false);
+            if dirty {
+                unsafe {
+                    let _ = InvalidateRect(Some(self.popover_hwnd), None, false);
+                }
+            }
+        }
+
+        pub fn take_selected_autocomplete_action(&self) -> Option<PopupAction> {
+            if self.destroyed.get() || !self.popover_open_flag.get() {
+                return None;
+            }
+            with_state::<PopoverState, _>(self.popover_hwnd, |st| {
+                if !matches!(st.kind, Some(PopupKind::Autocomplete)) {
+                    return None;
+                }
+                let sel = st.selected_idx?;
+                let (kind, data) = (st.kind.as_ref()?, st.data.as_ref()?);
+                let (regions, _, _) = build_popover_regions_with_scroll(
+                    kind,
+                    data,
+                    st.width as i32,
+                    st.height as i32,
+                    st.dpi_scale,
+                    st.scroll_offset,
+                );
+                regions.get(sel).and_then(|r| r.action.clone())
+            })
+            .flatten()
+        }
+
+        pub fn update_find_match_count(&self, current: usize, total: usize) {
+            if self.destroyed.get() || !self.find_visible_flag.get() {
+                return;
+            }
+            let dirty = with_state::<FindBarState, _>(self.find_hwnd, |st| {
+                st.match_current = current;
+                st.match_total = total;
+                let text = st.match_text();
+                st.bgra = render_find_bar_bgra_ex(
+                    theme_by_id(st.theme_id),
+                    st.dpi_scale,
+                    st.width,
+                    st.height,
+                    st.hovered_btn,
+                    st.case_sensitive,
+                    &text,
+                );
+                true
+            })
+            .unwrap_or(false);
+            if dirty {
+                unsafe {
+                    let _ = InvalidateRect(Some(self.find_hwnd), None, false);
+                }
+            }
+        }
+
+        pub fn find_case_sensitive(&self) -> bool {
+            with_state::<FindBarState, _>(self.find_hwnd, |st| st.case_sensitive).unwrap_or(false)
+        }
+
+        pub fn find_query_text(&self) -> String {
+            with_state::<FindBarState, _>(self.find_hwnd, |st| read_hwnd_text(st.edit_hwnd))
+                .unwrap_or_default()
+        }
+
+        pub fn toggle_find_case_sensitive(&self) -> (String, bool) {
+            let result = with_state::<FindBarState, _>(self.find_hwnd, |st| {
+                st.case_sensitive = !st.case_sensitive;
+                let q = read_hwnd_text(st.edit_hwnd);
+                st.last_query_nonempty = !q.is_empty();
+                let text = st.match_text();
+                st.bgra = render_find_bar_bgra_ex(
+                    theme_by_id(st.theme_id),
+                    st.dpi_scale,
+                    st.width,
+                    st.height,
+                    st.hovered_btn,
+                    st.case_sensitive,
+                    &text,
+                );
+                (q, st.case_sensitive)
+            })
+            .unwrap_or_default();
+            unsafe {
+                let _ = InvalidateRect(Some(self.find_hwnd), None, false);
+            }
+            result
+        }
+
+        pub fn reposition_if_open(
+            &self,
+            settings_anchor: Rect,
+            palette_anchor: Rect,
+            find_viewport: Rect,
+            theme: &ThemeTokens,
+            dpi_scale: f32,
+        ) {
+            if self.destroyed.get() {
+                return;
+            }
+            if self.popover_open_flag.get() {
+                let repo = with_state::<PopoverState, _>(self.popover_hwnd, |st| {
+                    let kind = st.kind.as_ref()?;
+                    let new_anchor = match kind {
+                        PopupKind::SettingsDrawer(_) if !settings_anchor.is_empty() => {
+                            settings_anchor
+                        }
+                        PopupKind::CommandPalette if !palette_anchor.is_empty() => palette_anchor,
+                        _ => return None,
+                    };
+                    let data = st.data.as_ref()?;
+                    st.anchor_rect = new_anchor;
+                    let (pref_w, pref_h) = popover_preferred_size(kind, data, dpi_scale);
+                    let mon = monitor_work_bounds(new_anchor);
+                    let target = compute_anchored_popup_rect(new_anchor, pref_w, pref_h, mon);
+                    st.anim.cancel();
+                    Some((target, matches!(kind, PopupKind::CommandPalette), st.palette_edit_hwnd))
+                })
+                .flatten();
+                if let Some((target, is_palette, pe)) = repo {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            self.popover_hwnd,
+                            Some(HWND_TOP),
+                            target.x,
+                            target.y,
+                            target.w,
+                            target.h,
+                            SWP_NOACTIVATE,
+                        );
+                        if is_palette {
+                            let er = compute_palette_edit_rect(target.w, dpi_scale);
+                            let _ = SetWindowPos(
+                                pe,
+                                None,
+                                er.x,
+                                er.y,
+                                er.w,
+                                er.h,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                }
+            }
+            if self.find_visible_flag.get() && !find_viewport.is_empty() {
+                let (bw, bh) = find_bar_size(dpi_scale);
+                let mon = monitor_work_bounds(find_viewport);
+                let pref_x = find_viewport.right() - bw - scale_px(12, dpi_scale);
+                let pref_y = find_viewport.y + scale_px(10, dpi_scale);
+                let max_x = (mon.right() - bw).max(mon.x);
+                let max_y = (mon.bottom() - bh).max(mon.y);
+                let x = pref_x.clamp(mon.x, max_x);
+                let y = pref_y.clamp(mon.y, max_y);
+                let edit_r = compute_find_bar_edit_rect(bw, bh, dpi_scale);
+                let edit_hwnd = with_state::<FindBarState, _>(self.find_hwnd, |st| {
+                    st.anim.cancel();
+                    st.dpi_scale = dpi_scale;
+                    st.width = bw as u32;
+                    st.height = bh as u32;
+                    let text = st.match_text();
+                    st.bgra = render_find_bar_bgra_ex(
+                        theme,
+                        dpi_scale,
+                        bw as u32,
+                        bh as u32,
+                        st.hovered_btn,
+                        st.case_sensitive,
+                        &text,
+                    );
+                    st.edit_hwnd
+                });
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.find_hwnd,
+                        Some(HWND_TOP),
+                        x,
+                        y,
+                        bw,
+                        bh,
+                        SWP_NOACTIVATE,
+                    );
+                    if let Some(eh) = edit_hwnd {
+                        let _ = SetWindowPos(
+                            eh,
+                            None,
+                            edit_r.x,
+                            edit_r.y,
+                            edit_r.w,
+                            edit_r.h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    let _ = InvalidateRect(Some(self.find_hwnd), None, false);
+                }
+            }
         }
 
         pub fn current_popover_kind(&self) -> Option<PopupKind> {
@@ -4628,7 +5400,6 @@ mod win_popups {
             let max_y = (mon.bottom() - bh).max(mon.y);
             let x = pref_x.clamp(mon.x, max_x);
             let y = pref_y.clamp(mon.y, max_y);
-            let bgra = render_find_bar_bgra(theme, dpi_scale, bw as u32, bh as u32, None);
             let edit_r = compute_find_bar_edit_rect(bw, bh, dpi_scale);
 
             let was_visible = self.find_visible_flag.get();
@@ -4641,7 +5412,16 @@ mod win_popups {
                 st.width = bw as u32;
                 st.height = bh as u32;
                 st.hovered_btn = None;
-                st.bgra = bgra;
+                let text = st.match_text();
+                st.bgra = render_find_bar_bgra_ex(
+                    theme,
+                    dpi_scale,
+                    bw as u32,
+                    bh as u32,
+                    None,
+                    st.case_sensitive,
+                    &text,
+                );
                 st.edit_style.apply(st.edit_hwnd, theme, dpi_scale);
                 if !was_visible {
                     st.anim.begin(target, slide_y);
@@ -4705,7 +5485,16 @@ mod win_popups {
                 }
                 st.theme_id = theme.id;
                 st.dpi_scale = dpi_scale;
-                st.bgra = render_find_bar_bgra(theme, dpi_scale, st.width, st.height, st.hovered_btn);
+                let text = st.match_text();
+                st.bgra = render_find_bar_bgra_ex(
+                    theme,
+                    dpi_scale,
+                    st.width,
+                    st.height,
+                    st.hovered_btn,
+                    st.case_sensitive,
+                    &text,
+                );
                 st.edit_style.apply(st.edit_hwnd, theme, dpi_scale);
             });
             apply_popup_dwm(self.find_hwnd, theme);
@@ -4721,6 +5510,9 @@ mod win_popups {
             stop_reveal_timer(self.find_hwnd);
             with_state::<FindBarState, _>(self.find_hwnd, |st| {
                 st.anim.cancel();
+                st.match_current = 0;
+                st.match_total = 0;
+                st.last_query_nonempty = false;
                 st.suppress_en_change = true;
                 unsafe {
                     let _ = SetWindowTextW(st.edit_hwnd, &HSTRING::from(""));
@@ -4775,6 +5567,9 @@ mod win_popups {
             self.popover_open_flag.set(false);
             self.hover_visible_flag.set(false);
             self.find_visible_flag.set(false);
+            with_state::<PopoverState, _>(self.popover_hwnd, |st| {
+                st.palette_edit_style.destroy(st.palette_edit_hwnd);
+            });
             with_state::<FindBarState, _>(self.find_hwnd, |st| {
                 st.edit_style.destroy(st.edit_hwnd);
             });
@@ -4959,6 +5754,96 @@ mod win_popups {
         }
     }
 
+    fn move_state_selection(st: &mut PopoverState, delta: isize) -> bool {
+        let (Some(ref kind), Some(ref data)) = (&st.kind, &st.data) else {
+            return false;
+        };
+        let (regions, max_scroll, content_clip) = build_popover_regions_with_scroll(
+            kind,
+            data,
+            st.width as i32,
+            st.height as i32,
+            st.dpi_scale,
+            st.scroll_offset,
+        );
+        let interactive: Vec<usize> = regions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| r.action.as_ref().map(|_| i))
+            .collect();
+        if interactive.is_empty() {
+            return false;
+        }
+        let next_pos = match st
+            .selected_idx
+            .and_then(|sel| interactive.iter().position(|&i| i == sel))
+        {
+            Some(cur) => {
+                let len = interactive.len() as isize;
+                (cur as isize + delta).rem_euclid(len) as usize
+            }
+            None if delta >= 0 => 0,
+            None => interactive.len() - 1,
+        };
+        let next_idx = interactive[next_pos];
+        st.selected_idx = Some(next_idx);
+        st.max_scroll = max_scroll;
+        if let Some(clip) = content_clip {
+            if let Some(reg) = regions.get(next_idx) {
+                if reg.clip.is_some() {
+                    if reg.rect.y < clip.y {
+                        st.scroll_offset =
+                            (st.scroll_offset - (clip.y - reg.rect.y)).clamp(0, max_scroll);
+                    } else if reg.rect.bottom() > clip.bottom() {
+                        st.scroll_offset = (st.scroll_offset + (reg.rect.bottom() - clip.bottom()))
+                            .clamp(0, max_scroll);
+                    }
+                }
+            }
+        }
+        let theme = theme_by_id(st.theme_id);
+        st.bgra = render_popover_bgra_scrolled_sel(
+            kind,
+            data,
+            theme,
+            st.dpi_scale,
+            st.width,
+            st.height,
+            st.hovered_idx,
+            st.selected_idx,
+            st.scroll_offset,
+        );
+        true
+    }
+
+    fn trigger_selected_popover_state(st: &PopoverState, fallback_first: bool) -> bool {
+        let (Some(ref kind), Some(ref data)) = (&st.kind, &st.data) else {
+            return false;
+        };
+        let (regions, _, _) = build_popover_regions_with_scroll(
+            kind,
+            data,
+            st.width as i32,
+            st.height as i32,
+            st.dpi_scale,
+            st.scroll_offset,
+        );
+        let idx = st.selected_idx.or_else(|| {
+            if fallback_first {
+                regions.iter().position(|r| r.action.is_some())
+            } else {
+                None
+            }
+        });
+        if let Some(action) = idx.and_then(|i| regions.get(i)).and_then(|r| r.action.clone()) {
+            let _ = st.action_tx.send(action);
+            (st.wake_ui)();
+            true
+        } else {
+            false
+        }
+    }
+
     unsafe extern "system" fn popover_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -5004,10 +5889,16 @@ mod win_popups {
                             }
                             st.data = None;
                             st.hovered_idx = None;
+                            st.selected_idx = None;
+                            st.wheel_accum = 0;
                             st.opened_at = None;
                             st.reasserted_focus = false;
                             st.anim.cancel();
                             st.open_flag.set(false);
+                            st.palette_suppress_en_change = true;
+                            let _ = SetWindowTextW(st.palette_edit_hwnd, &HSTRING::from(""));
+                            let _ = ShowWindow(st.palette_edit_hwnd, SW_HIDE);
+                            st.palette_suppress_en_change = false;
                             (true, false)
                         } else {
                             (false, false)
@@ -5041,6 +5932,39 @@ mod win_popups {
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_CTLCOLOREDIT => {
+                let hdc = HDC(wparam.0 as *mut _);
+                if let Some(brush_raw) = with_state::<PopoverState, _>(hwnd, |st| {
+                    if lparam.0 == st.palette_edit_hwnd.0 as isize {
+                        SetBkColor(hdc, COLORREF(st.palette_edit_style.bg_color.get()));
+                        SetTextColor(hdc, COLORREF(st.palette_edit_style.fg_color.get()));
+                        st.palette_edit_style.brush.get()
+                    } else {
+                        0
+                    }
+                }) {
+                    if brush_raw != 0 {
+                        return LRESULT(brush_raw);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_COMMAND => {
+                let ctrl_id = wparam.0 & 0xFFFF;
+                let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                if ctrl_id == PALETTE_EDIT_CTRL_ID && notify == EN_CHANGE {
+                    let _ = with_state::<PopoverState, _>(hwnd, |st| {
+                        if !st.palette_suppress_en_change
+                            && matches!(st.kind, Some(PopupKind::CommandPalette))
+                        {
+                            let query = read_hwnd_text(st.palette_edit_hwnd);
+                            let _ = st.action_tx.send(PopupAction::CommandPaletteQuery(query));
+                            (st.wake_ui)();
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
@@ -5081,7 +6005,7 @@ mod win_popups {
                     if next != st.hovered_idx {
                         st.hovered_idx = next;
                         let theme = theme_by_id(st.theme_id);
-                        st.bgra = render_popover_bgra_scrolled(
+                        st.bgra = render_popover_bgra_scrolled_sel(
                             kind,
                             data,
                             theme,
@@ -5089,6 +6013,7 @@ mod win_popups {
                             st.width,
                             st.height,
                             next,
+                            st.selected_idx,
                             st.scroll_offset,
                         );
                         true
@@ -5111,17 +6036,24 @@ mod win_popups {
                     let (Some(ref kind), Some(ref data)) = (&st.kind, &st.data) else {
                         return false;
                     };
-                    let step = scale_px(40, st.dpi_scale).max(16);
-                    let scroll_delta = -((delta as i64 * step as i64) / 120) as i32;
+                    let step = scale_px(40, st.dpi_scale).max(16) as i64;
+                    st.wheel_accum = st.wheel_accum.saturating_add(delta);
+                    let scroll_delta = -((st.wheel_accum as i64 * step) / 120) as i32;
+                    if scroll_delta == 0 {
+                        return false;
+                    }
+                    let consumed = ((scroll_delta as i64 * 120) / step) as i32;
+                    st.wheel_accum = st.wheel_accum.saturating_add(consumed);
                     let next_scroll = (st.scroll_offset.saturating_add(scroll_delta))
                         .clamp(0, st.max_scroll);
                     if next_scroll == st.scroll_offset {
+                        st.wheel_accum = 0;
                         return false;
                     }
                     st.scroll_offset = next_scroll;
                     st.hovered_idx = None;
                     let theme = theme_by_id(st.theme_id);
-                    st.bgra = render_popover_bgra_scrolled(
+                    st.bgra = render_popover_bgra_scrolled_sel(
                         kind,
                         data,
                         theme,
@@ -5129,6 +6061,7 @@ mod win_popups {
                         st.width,
                         st.height,
                         None,
+                        st.selected_idx,
                         next_scroll,
                     );
                     true
@@ -5145,7 +6078,7 @@ mod win_popups {
                     if st.hovered_idx.take().is_some() {
                         if let (Some(ref kind), Some(ref data)) = (&st.kind, &st.data) {
                             let theme = theme_by_id(st.theme_id);
-                            st.bgra = render_popover_bgra_scrolled(
+                            st.bgra = render_popover_bgra_scrolled_sel(
                                 kind,
                                 data,
                                 theme,
@@ -5153,6 +6086,7 @@ mod win_popups {
                                 st.width,
                                 st.height,
                                 None,
+                                st.selected_idx,
                                 st.scroll_offset,
                             );
                             return true;
@@ -5190,16 +6124,23 @@ mod win_popups {
                 LRESULT(0)
             }
             WM_KEYDOWN => {
-                if wparam.0 as u16 == 0x1B {
+                let vk = wparam.0 as u16;
+                if vk == 0x1B {
                     let should_hide = with_state::<PopoverState, _>(hwnd, |st| {
                         let was_open = st.open_flag.get();
                         st.kind = None;
                         st.data = None;
                         st.hovered_idx = None;
+                        st.selected_idx = None;
+                        st.wheel_accum = 0;
                         st.opened_at = None;
                         st.reasserted_focus = false;
                         st.anim.cancel();
                         st.open_flag.set(false);
+                        st.palette_suppress_en_change = true;
+                        let _ = SetWindowTextW(st.palette_edit_hwnd, &HSTRING::from(""));
+                        let _ = ShowWindow(st.palette_edit_hwnd, SW_HIDE);
+                        st.palette_suppress_en_change = false;
                         let _ = st.action_tx.send(PopupAction::Dismiss);
                         (st.wake_ui)();
                         was_open
@@ -5210,6 +6151,32 @@ mod win_popups {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
                     return LRESULT(0);
+                }
+                if vk == 0x28 || vk == 0x26 || vk == 0x09 {
+                    let delta = if vk == 0x26
+                        || (vk == 0x09 && GetKeyState(VK_SHIFT.0 as i32) < 0)
+                    {
+                        -1
+                    } else {
+                        1
+                    };
+                    let dirty = with_state::<PopoverState, _>(hwnd, |st| {
+                        move_state_selection(st, delta)
+                    })
+                    .unwrap_or(false);
+                    if dirty {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return LRESULT(0);
+                }
+                if vk == 0x0D || vk == 0x20 {
+                    let triggered = with_state::<PopoverState, _>(hwnd, |st| {
+                        trigger_selected_popover_state(st, false)
+                    })
+                    .unwrap_or(false);
+                    if triggered {
+                        return LRESULT(0);
+                    }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -5225,7 +6192,11 @@ mod win_popups {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<PopoverState>;
                 if !ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    drop(Box::from_raw(ptr));
+                    let boxed = Box::from_raw(ptr);
+                    if let Ok(st) = boxed.try_borrow() {
+                        st.palette_edit_style.destroy(st.palette_edit_hwnd);
+                    }
+                    drop(boxed);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -5271,16 +6242,37 @@ mod win_popups {
                 let ctrl_id = wparam.0 & 0xFFFF;
                 let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 if ctrl_id == FIND_EDIT_CTRL_ID && notify == EN_CHANGE {
-                    let _ = with_state::<FindBarState, _>(hwnd, |st| {
+                    let dirty = with_state::<FindBarState, _>(hwnd, |st| {
                         if !st.suppress_en_change {
                             let query = read_hwnd_text(st.edit_hwnd);
+                            st.last_query_nonempty = !query.is_empty();
+                            if query.is_empty() {
+                                st.match_current = 0;
+                                st.match_total = 0;
+                            }
+                            let text = st.match_text();
+                            st.bgra = render_find_bar_bgra_ex(
+                                theme_by_id(st.theme_id),
+                                st.dpi_scale,
+                                st.width,
+                                st.height,
+                                st.hovered_btn,
+                                st.case_sensitive,
+                                &text,
+                            );
                             let _ = st.action_tx.send(PopupAction::FindQuery {
                                 query,
                                 forward: true,
                             });
                             (st.wake_ui)();
+                            return true;
                         }
-                    });
+                        false
+                    })
+                    .unwrap_or(false);
+                    if dirty {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                 }
                 LRESULT(0)
             }
@@ -5299,25 +6291,30 @@ mod win_popups {
                             st.tracking_leave = true;
                         }
                     }
-                    let (prev_r, next_r, close_r) =
-                        compute_find_bar_buttons(st.width as i32, st.height as i32, st.dpi_scale);
+                    let (_, _, case_r, prev_r, next_r, close_r) =
+                        compute_find_bar_controls(st.width as i32, st.height as i32, st.dpi_scale);
                     let next = if prev_r.contains(x, y) {
                         Some(0)
                     } else if next_r.contains(x, y) {
                         Some(1)
                     } else if close_r.contains(x, y) {
                         Some(2)
+                    } else if case_r.contains(x, y) {
+                        Some(3)
                     } else {
                         None
                     };
                     if next != st.hovered_btn {
                         st.hovered_btn = next;
-                        st.bgra = render_find_bar_bgra(
+                        let text = st.match_text();
+                        st.bgra = render_find_bar_bgra_ex(
                             theme_by_id(st.theme_id),
                             st.dpi_scale,
                             st.width,
                             st.height,
                             next,
+                            st.case_sensitive,
+                            &text,
                         );
                         true
                     } else {
@@ -5334,12 +6331,15 @@ mod win_popups {
                 let dirty = with_state::<FindBarState, _>(hwnd, |st| {
                     st.tracking_leave = false;
                     if st.hovered_btn.take().is_some() {
-                        st.bgra = render_find_bar_bgra(
+                        let text = st.match_text();
+                        st.bgra = render_find_bar_bgra_ex(
                             theme_by_id(st.theme_id),
                             st.dpi_scale,
                             st.width,
                             st.height,
                             None,
+                            st.case_sensitive,
+                            &text,
                         );
                         return true;
                     }
@@ -5378,9 +6378,13 @@ mod win_popups {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let _ = with_state::<FindBarState, _>(hwnd, |st| {
-                    let (prev_r, next_r, close_r) =
-                        compute_find_bar_buttons(st.width as i32, st.height as i32, st.dpi_scale);
-                    if prev_r.contains(x, y) {
+                    let (_, _, case_r, prev_r, next_r, close_r) =
+                        compute_find_bar_controls(st.width as i32, st.height as i32, st.dpi_scale);
+                    if case_r.contains(x, y) {
+                        let _ = st.action_tx.send(PopupAction::FindToggleCase);
+                        (st.wake_ui)();
+                        let _ = SetFocus(Some(st.edit_hwnd));
+                    } else if prev_r.contains(x, y) {
                         let query = read_hwnd_text(st.edit_hwnd);
                         let _ = st.action_tx.send(PopupAction::FindQuery {
                             query,
@@ -5427,6 +6431,74 @@ mod win_popups {
         }
     }
 
+    unsafe extern "system" fn palette_edit_subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        uid_subclass: usize,
+        dw_ref_data: usize,
+    ) -> LRESULT {
+        let pop_hwnd = HWND(dw_ref_data as *mut _);
+        match msg {
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                if vk == 0x26 || vk == 0x28 || vk == 0x09 {
+                    let delta = if vk == 0x26 || (vk == 0x09 && shift) {
+                        -1
+                    } else {
+                        1
+                    };
+                    let dirty = with_state::<PopoverState, _>(pop_hwnd, |st| {
+                        move_state_selection(st, delta)
+                    })
+                    .unwrap_or(false);
+                    if dirty {
+                        let _ = InvalidateRect(Some(pop_hwnd), None, false);
+                    }
+                    return LRESULT(0);
+                }
+                if vk == 0x0D {
+                    let _ = with_state::<PopoverState, _>(pop_hwnd, |st| {
+                        trigger_selected_popover_state(st, true);
+                    });
+                    return LRESULT(0);
+                }
+                if vk == 0x1B {
+                    let _ = with_state::<PopoverState, _>(pop_hwnd, |st| {
+                        let _ = st.action_tx.send(PopupAction::Dismiss);
+                        (st.wake_ui)();
+                    });
+                    return LRESULT(0);
+                }
+                if vk == 0x41 && ctrl && !alt && !shift {
+                    let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                    return LRESULT(0);
+                }
+                if vk == 0x08 && ctrl && !alt && !shift {
+                    delete_prev_word_in_edit(hwnd);
+                    return LRESULT(0);
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            WM_CHAR => {
+                let ch = wparam.0 as u32;
+                if ch == 0x0D || ch == 0x0A || ch == 0x1B || ch == 0x01 || ch == 0x7F {
+                    return LRESULT(0);
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(palette_edit_subclass_proc), uid_subclass);
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+        }
+    }
+
     unsafe extern "system" fn find_edit_subclass_proc(
         hwnd: HWND,
         msg: u32,
@@ -5439,8 +6511,10 @@ mod win_popups {
         match msg {
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                 if vk == 0x0D {
-                    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                     let _ = with_state::<FindBarState, _>(find_hwnd, |st| {
                         let query = read_hwnd_text(hwnd);
                         let _ = st.action_tx.send(PopupAction::FindQuery {
@@ -5458,11 +6532,19 @@ mod win_popups {
                     });
                     return LRESULT(0);
                 }
+                if vk == 0x41 && ctrl && !alt && !shift {
+                    let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                    return LRESULT(0);
+                }
+                if vk == 0x08 && ctrl && !alt && !shift {
+                    delete_prev_word_in_edit(hwnd);
+                    return LRESULT(0);
+                }
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }
             WM_CHAR => {
                 let ch = wparam.0 as u32;
-                if ch == 0x0D || ch == 0x0A || ch == 0x1B {
+                if ch == 0x0D || ch == 0x0A || ch == 0x1B || ch == 0x01 || ch == 0x7F {
                     return LRESULT(0);
                 }
                 DefSubclassProc(hwnd, msg, wparam, lparam)
@@ -5528,9 +6610,31 @@ mod tests {
             settings: Settings::default(),
             target_tab_id: Some(7),
             target_tab_pinned: false,
+            target_muted: false,
             target_tab_can_sleep: true,
             target_tab_is_visible: false,
             target_tab_can_split: true,
+            target_has_right_tabs: true,
+            target_has_other_tabs: true,
+            can_reopen_closed: true,
+            target_is_focused: true,
+            command_palette_items: vec![
+                CommandEntry {
+                    icon: IconId::Plus,
+                    title: "Yeni Sekme".to_string(),
+                    subtitle: "Yeni sekme aç".to_string(),
+                    badge: Some("Ctrl+T".to_string()),
+                    action: PopupAction::Navigate(crate::config::HOME_PAGE_URL.to_string()),
+                },
+                CommandEntry {
+                    icon: IconId::Settings,
+                    title: "Ayarlar".to_string(),
+                    subtitle: "anvil://settings".to_string(),
+                    badge: Some("Ctrl+,".to_string()),
+                    action: PopupAction::Navigate(crate::config::SETTINGS_PAGE_URL.to_string()),
+                },
+            ],
+            command_palette_query: String::new(),
             active_workspace_id: 1,
             workspaces: vec![
                 (1, "Genel".to_string(), "GN".to_string()),
@@ -5851,13 +6955,66 @@ mod tests {
         assert!(ram_actions.contains(&PopupAction::SleepAllInactive));
 
         let ctx_actions = collect_actions_for(&PopupKind::TabContextMenu(7), &data, 1.0);
+        assert!(ctx_actions.contains(&PopupAction::ToggleMuteTab(7)));
+        assert!(ctx_actions.contains(&PopupAction::ReloadTab(7)));
+        assert!(ctx_actions.contains(&PopupAction::CopyTabUrl(7)));
+        assert!(ctx_actions.contains(&PopupAction::BookmarkTab(7)));
         assert!(ctx_actions.contains(&PopupAction::TogglePinTab(7)));
         assert!(ctx_actions.contains(&PopupAction::SleepTabNow(7)));
         assert!(ctx_actions.contains(&PopupAction::OpenTabInSplit(7)));
         assert!(ctx_actions.contains(&PopupAction::MoveTabWorkspace(7, 2)));
         assert!(ctx_actions.contains(&PopupAction::MoveTabWorkspace(7, 3)));
         assert!(ctx_actions.contains(&PopupAction::DuplicateTab(7)));
+        assert!(ctx_actions.contains(&PopupAction::CloseTabsToRight(7)));
+        assert!(ctx_actions.contains(&PopupAction::CloseOtherTabs(7)));
+        assert!(ctx_actions.contains(&PopupAction::ReopenClosedTab));
         assert!(ctx_actions.contains(&PopupAction::CloseTab(7)));
+
+        let mut unfocused_ctx = data.clone();
+        unfocused_ctx.target_is_focused = false;
+        let (unfoc_regs, _, _) = build_popover_regions_with_scroll(
+            &PopupKind::TabContextMenu(7),
+            &unfocused_ctx,
+            252,
+            520,
+            1.0,
+            0,
+        );
+        assert!(unfoc_regs.iter().any(|r| matches!(
+            &r.kind,
+            RegionKind::MenuRow { label, shortcut, .. } if label == "Kapat" && shortcut.is_empty()
+        )));
+
+        let palette_actions = collect_actions_for(&PopupKind::CommandPalette, &data, 1.0);
+        assert!(palette_actions.contains(&PopupAction::Navigate(crate::config::SETTINGS_PAGE_URL.to_string())));
+
+        let (pw, ph) = popover_preferred_size(&PopupKind::CommandPalette, &data, 1.0);
+        let pbuf = render_popover_bgra_scrolled_sel(
+            &PopupKind::CommandPalette,
+            &data,
+            theme_by_id(ThemeId::LiquidGlass),
+            1.0,
+            pw as u32,
+            ph as u32,
+            None,
+            Some(3),
+            0,
+        );
+        assert_eq!(pbuf.len(), (pw * ph * 4) as usize);
+        assert!(pbuf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+
+        let (fw, fh) = find_bar_size(1.0);
+        let fbuf = render_find_bar_bgra_ex(
+            theme_by_id(ThemeId::LiquidGlass),
+            1.0,
+            fw as u32,
+            fh as u32,
+            Some(3),
+            true,
+            "2/14",
+        );
+        assert_eq!(fbuf.len(), (fw * fh * 4) as usize);
+        assert!(fbuf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
 
         let mut priv_data = data.clone();
         priv_data.is_private = true;
