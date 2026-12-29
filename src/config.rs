@@ -193,7 +193,7 @@ impl Default for Settings {
         let mut never_sleep_domains = BTreeSet::new();
         never_sleep_domains.insert("labs.google".to_string());
         Self {
-            theme: ThemeId::OledCarbon,
+            theme: ThemeId::LiquidGlass,
             search_engine: SearchEngine::Google,
             auto_sleep_minutes: 10,
             workspace_grace_seconds: 45,
@@ -486,7 +486,7 @@ mod tests {
     #[test]
     fn settings_defaults_match_spec() {
         let s = Settings::default();
-        assert_eq!(s.theme, ThemeId::OledCarbon);
+        assert_eq!(s.theme, ThemeId::LiquidGlass);
         assert_eq!(s.search_engine, SearchEngine::Google);
         assert_eq!(s.auto_sleep_minutes, 10);
         assert_eq!(s.workspace_grace_seconds, 45);
@@ -660,7 +660,7 @@ mod tests {
         std::fs::write(&partial, r#"{"auto_sleep_minutes": 30}"#).unwrap();
         let loaded = Settings::load(&partial);
         assert_eq!(loaded.auto_sleep_minutes, 30);
-        assert_eq!(loaded.theme, ThemeId::OledCarbon);
+        assert_eq!(loaded.theme, ThemeId::LiquidGlass);
         assert_eq!(loaded.workspace_grace_seconds, 45);
         assert!(loaded.adblock_enabled);
         assert!(loaded.never_sleep_domains.contains("labs.google"));

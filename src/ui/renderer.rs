@@ -464,6 +464,8 @@ impl ChromeRenderer {
         let accent_soft_eff = theme.accent_soft.opaque_over(surface_eff);
         let accent_border_eff = theme.accent_border.opaque_over(surface_eff);
         let input_bg_eff = theme.input_bg.opaque_over(base_bg);
+        let (bar_bg_top, bar_bg_bot, rail_bg_top, rail_bg_bot) =
+            compute_chrome_surfaces(theme, base_bg, surface_eff);
 
         let palette = ChromePalette {
             base_bg,
@@ -474,6 +476,17 @@ impl ChromeRenderer {
             accent_soft_eff,
             accent_border_eff,
             input_bg_eff,
+            bar_bg_top,
+            bar_bg_bot,
+            rail_bg_top,
+            rail_bg_bot,
+            specular_top: theme.specular_top(),
+            ambient_glow: theme.ambient_glow(),
+            secondary_glow: theme.secondary_glow(),
+            is_glass: theme.uses_mica,
+            is_dark: theme.is_dark,
+            accent: theme.accent,
+            accent_fg: theme.accent_fg(),
         };
 
         draw_canvas_frame(&mut pm, state, &palette, dpi);
@@ -555,6 +568,94 @@ struct ChromePalette {
     accent_soft_eff: Color,
     accent_border_eff: Color,
     input_bg_eff: Color,
+    bar_bg_top: Color,
+    bar_bg_bot: Color,
+    rail_bg_top: Color,
+    rail_bg_bot: Color,
+    specular_top: Color,
+    ambient_glow: Color,
+    secondary_glow: Color,
+    is_glass: bool,
+    is_dark: bool,
+    accent: Color,
+    accent_fg: Color,
+}
+
+fn compute_chrome_surfaces(
+    theme: &ThemeTokens,
+    base_bg: Color,
+    surface_eff: Color,
+) -> (Color, Color, Color, Color) {
+    use crate::theme::ThemeId;
+    if !theme.uses_mica {
+        return (surface_eff, surface_eff, surface_eff, surface_eff);
+    }
+    let (bar_base, rail_base) = match theme.id {
+        ThemeId::LiquidGlass => (
+            Color::rgba(15, 22, 36, 224).opaque_over(base_bg),
+            Color::rgba(12, 18, 30, 230).opaque_over(base_bg),
+        ),
+        ThemeId::AuroraGlass => (
+            Color::rgba(20, 17, 38, 224).opaque_over(base_bg),
+            Color::rgba(16, 13, 32, 230).opaque_over(base_bg),
+        ),
+        _ => (
+            surface_eff,
+            mix_color(base_bg, surface_eff, 0.85),
+        ),
+    };
+    let white = Color::hex(0xFFFFFF);
+    let black = Color::hex(0x000000);
+    if theme.is_dark {
+        (
+            mix_color(bar_base, white, 0.055),
+            mix_color(bar_base, black, 0.14),
+            mix_color(rail_base, white, 0.045),
+            mix_color(rail_base, black, 0.16),
+        )
+    } else {
+        (
+            mix_color(bar_base, white, 0.25),
+            mix_color(bar_base, black, 0.04),
+            mix_color(rail_base, white, 0.20),
+            mix_color(rail_base, black, 0.05),
+        )
+    }
+}
+
+fn mix_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let ch = |x: u8, y: u8| -> u8 {
+        (x as f32 * inv + y as f32 * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color::rgba(ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b), 0xFF)
+}
+
+fn scale_alpha(c: Color, factor: f32) -> Color {
+    let a = ((c.a as f32 * factor).round()).clamp(0.0, 255.0) as u8;
+    Color::rgba(c.r, c.g, c.b, a)
+}
+
+fn pill_sheen(base: Color, pal: &ChromePalette, lift: f32) -> (Color, Color) {
+    if !pal.is_glass {
+        return (base, base);
+    }
+    let white = Color::hex(0xFFFFFF);
+    let black = Color::hex(0x000000);
+    if pal.is_dark {
+        (
+            mix_color(base, white, lift),
+            mix_color(base, black, lift * 0.65),
+        )
+    } else {
+        (
+            mix_color(base, white, lift * 2.2),
+            mix_color(base, black, lift * 0.25),
+        )
+    }
 }
 
 fn is_split_active(layout: &ChromeLayout) -> bool {
@@ -696,7 +797,38 @@ fn draw_top_bar(
     let icon_sz = scale_px(15, dpi).max(1) as u32;
     let ctrl_r = theme.ctrl_radius * dpi;
 
-    fill_rect(pm, top, pal.surface_eff);
+    if pal.is_glass {
+        fill_rect_linear_v(pm, top, pal.bar_bg_top, pal.bar_bg_bot);
+        let glow_r = (top.w as f32 * 0.42).max(160.0);
+        fill_radial_glow(
+            pm,
+            top,
+            top.x as f32 + top.w as f32 * 0.16,
+            top.y as f32 - 4.0,
+            glow_r,
+            scale_alpha(pal.ambient_glow, 0.90),
+        );
+        fill_radial_glow(
+            pm,
+            top,
+            top.x as f32 + top.w as f32 * 0.58,
+            top.y as f32 - 6.0,
+            glow_r * 0.85,
+            scale_alpha(pal.secondary_glow, 0.85),
+        );
+        if !layout.is_top_tabs {
+            draw_hline_clipped(
+                pm,
+                top.x,
+                top.right(),
+                top.y,
+                scale_alpha(pal.specular_top, 0.55),
+                top,
+            );
+        }
+    } else {
+        fill_rect(pm, top, pal.surface_eff);
+    }
     let sep = Rect::new(top.x, top.bottom() - 1, top.w, 1);
     fill_rect(pm, sep, pal.border_eff);
 
@@ -797,7 +929,12 @@ fn draw_top_bar(
             } else {
                 (pal.input_bg_eff, pal.border_eff, theme.muted_fg)
             };
-            draw_rounded_rect(pm, ws_rect, ctrl_r, Some(fill), Some((border, 1.0)));
+            let (fill_top, fill_bot) = pill_sheen(fill, pal, if is_active { 0.09 } else { 0.05 });
+            let spec = scale_alpha(
+                pal.specular_top,
+                if is_active { 1.0 } else if is_hovered { 0.78 } else { 0.45 },
+            );
+            draw_glass_pill(pm, ws_rect, ctrl_r, fill_top, fill_bot, spec, border, 1.0);
             let ws_name = state
                 .workspaces
                 .iter()
@@ -831,16 +968,26 @@ fn draw_top_bar(
     if !layout.ram_btn.is_empty() {
         let hovered = state.hovered_target == HitTarget::RamPill;
         let fill = if hovered {
-            Some(pal.hover_eff)
+            pal.hover_eff
         } else {
-            Some(pal.input_bg_eff)
+            pal.input_bg_eff
         };
-        draw_rounded_rect(
+        let (fill_top, fill_bot) = pill_sheen(fill, pal, if hovered { 0.08 } else { 0.05 });
+        let border = if hovered {
+            pal.accent_border_eff
+        } else {
+            pal.border_eff
+        };
+        let spec = scale_alpha(pal.specular_top, if hovered { 0.95 } else { 0.65 });
+        draw_glass_pill(
             pm,
             layout.ram_btn,
             ctrl_r,
-            fill,
-            Some((pal.border_eff, 1.0)),
+            fill_top,
+            fill_bot,
+            spec,
+            border,
+            1.0,
         );
         let ram_label = format!("{} MB", state.ram_mb);
         let fg = if hovered { theme.fg } else { theme.muted_fg };
@@ -975,11 +1122,7 @@ fn draw_passwords_button(
             badge_w.min(rect.w),
             badge_h.min(rect.h),
         );
-        let badge_fg = if theme.is_dark {
-            Color::hex(0x0B0F17)
-        } else {
-            Color::hex(0xFFFFFF)
-        };
+        let badge_fg = pal.accent_fg;
         draw_rounded_rect(pm, badge, badge.h as f32 * 0.5, Some(theme.accent), None);
         text.draw_line(
             pm,
@@ -1008,7 +1151,36 @@ fn draw_top_tab_strip(
     let strip = layout.top_tab_strip;
     let ctrl_r = theme.ctrl_radius * dpi;
 
-    fill_rect(pm, strip, pal.base_bg);
+    if pal.is_glass {
+        fill_rect_linear_v(pm, strip, pal.bar_bg_top, pal.bar_bg_bot);
+        let glow_r = (strip.w as f32 * 0.40).max(160.0);
+        fill_radial_glow(
+            pm,
+            strip,
+            strip.x as f32 + strip.w as f32 * 0.14,
+            strip.y as f32 - 2.0,
+            glow_r,
+            scale_alpha(pal.ambient_glow, 0.92),
+        );
+        fill_radial_glow(
+            pm,
+            strip,
+            strip.x as f32 + strip.w as f32 * 0.52,
+            strip.y as f32 - 6.0,
+            glow_r * 0.80,
+            scale_alpha(pal.secondary_glow, 0.82),
+        );
+        draw_hline_clipped(
+            pm,
+            strip.x,
+            strip.right(),
+            strip.y,
+            scale_alpha(pal.specular_top, 0.58),
+            strip,
+        );
+    } else {
+        fill_rect(pm, strip, pal.base_bg);
+    }
     let sep = Rect::new(strip.x, strip.bottom() - 1, strip.w, 1);
     fill_rect(pm, sep, pal.border_eff);
 
@@ -1051,12 +1223,21 @@ fn draw_top_tab_strip(
                 } else {
                     pal.border_eff
                 };
-                draw_rounded_rect_clipped(
+                let active_base = if pal.is_glass {
+                    pal.tab_active_eff
+                } else {
+                    pal.surface_eff
+                };
+                let (fill_top, fill_bot) = pill_sheen(active_base, pal, 0.09);
+                draw_glass_pill_clipped(
                     pm,
                     unclipped_tab,
                     ctrl_r,
-                    Some(pal.surface_eff),
-                    Some((border, 1.0)),
+                    fill_top,
+                    fill_bot,
+                    pal.specular_top,
+                    border,
+                    1.0,
                     clip,
                 );
                 let bar_h = scale_px(2, dpi).max(2);
@@ -1069,6 +1250,22 @@ fn draw_top_tab_strip(
                         bar_w,
                         bar_h,
                     );
+                    if pal.is_glass && is_primary_active {
+                        let glow_bar = Rect::new(
+                            accent_bar.x - 1,
+                            accent_bar.y,
+                            accent_bar.w + 2,
+                            accent_bar.h + scale_px(2, dpi).max(2),
+                        );
+                        draw_rounded_rect_clipped(
+                            pm,
+                            glow_bar,
+                            glow_bar.h as f32 * 0.5,
+                            Some(scale_alpha(pal.accent, 0.28)),
+                            None,
+                            clip,
+                        );
+                    }
                     draw_rounded_rect_clipped(
                         pm,
                         accent_bar,
@@ -1079,14 +1276,30 @@ fn draw_top_tab_strip(
                     );
                 }
             } else if is_hovered {
-                draw_rounded_rect_clipped(
-                    pm,
-                    unclipped_tab,
-                    ctrl_r,
-                    Some(pal.hover_eff),
-                    None,
-                    clip,
-                );
+                let (fill_top, fill_bot) = pill_sheen(pal.hover_eff, pal, 0.06);
+                let spec = scale_alpha(pal.specular_top, 0.72);
+                if pal.is_glass {
+                    draw_glass_pill_clipped(
+                        pm,
+                        unclipped_tab,
+                        ctrl_r,
+                        fill_top,
+                        fill_bot,
+                        spec,
+                        pal.border_eff,
+                        1.0,
+                        clip,
+                    );
+                } else {
+                    draw_rounded_rect_clipped(
+                        pm,
+                        unclipped_tab,
+                        ctrl_r,
+                        Some(pal.hover_eff),
+                        None,
+                        clip,
+                    );
+                }
             }
 
             let is_home_tab = tab.is_some_and(|t| t.url.eq_ignore_ascii_case(HOME_PAGE_URL));
@@ -1290,14 +1503,49 @@ fn draw_url_box(
     let rect = state.layout.url_box;
     let theme = state.theme;
     let radius = theme.url_radius * dpi;
-    let stroke = if state.url_edit_active {
-        (theme.accent, (1.5 * dpi).max(1.0))
-    } else if state.hovered_target == HitTarget::UrlBox {
-        (pal.accent_border_eff, 1.0)
+    let (fill_top, fill_bot) = pill_sheen(pal.input_bg_eff, pal, 0.045);
+
+    if state.url_edit_active {
+        // Luminous 2-ring accent glass focus halo (outer soft glow + inner crisp 1.5px accent border).
+        let halo_pad = scale_px(2, dpi).max(1);
+        let halo_rect = Rect::new(
+            rect.x - halo_pad,
+            rect.y - halo_pad,
+            rect.w + halo_pad * 2,
+            rect.h + halo_pad * 2,
+        );
+        let halo_stroke = (
+            scale_alpha(theme.accent, if pal.is_glass { 0.34 } else { 0.26 }),
+            (2.5 * dpi).max(2.0),
+        );
+        draw_rounded_rect_clipped(
+            pm,
+            halo_rect,
+            radius + halo_pad as f32,
+            None,
+            Some(halo_stroke),
+            state.layout.top_bar,
+        );
+        draw_glass_pill(
+            pm,
+            rect,
+            radius,
+            fill_top,
+            fill_bot,
+            scale_alpha(pal.specular_top, 0.88),
+            theme.accent,
+            (1.5 * dpi).max(1.0),
+        );
     } else {
-        (pal.border_eff, 1.0)
-    };
-    draw_rounded_rect(pm, rect, radius, Some(pal.input_bg_eff), Some(stroke));
+        let hovered = state.hovered_target == HitTarget::UrlBox;
+        let border = if hovered {
+            pal.accent_border_eff
+        } else {
+            pal.border_eff
+        };
+        let spec = scale_alpha(pal.specular_top, if hovered { 0.92 } else { 0.72 });
+        draw_glass_pill(pm, rect, radius, fill_top, fill_bot, spec, border, 1.0);
+    }
 
     let pad_x = scale_px(9, dpi);
     let icon_sz = scale_px(13, dpi).max(1) as u32;
@@ -1327,12 +1575,16 @@ fn draw_url_box(
         );
         let badge_bg = PRIVATE_BADGE_BG.opaque_over(pal.input_bg_eff);
         let badge_border = PRIVATE_BADGE_BORDER.opaque_over(pal.input_bg_eff);
-        draw_rounded_rect(
+        let (bt, bb) = pill_sheen(badge_bg, pal, 0.08);
+        draw_glass_pill(
             pm,
             badge_rect,
             badge_h as f32 * 0.5,
-            Some(badge_bg),
-            Some((badge_border, 1.0)),
+            bt,
+            bb,
+            scale_alpha(pal.specular_top, 0.75),
+            badge_border,
+            1.0,
         );
         text.draw_line(
             pm,
@@ -1401,12 +1653,36 @@ fn draw_shield_pill(
             theme.muted_fg,
         )
     };
-    draw_rounded_rect(
+    let (fill_top, fill_bot) = pill_sheen(
+        fill,
+        pal,
+        if active {
+            0.09
+        } else if hovered {
+            0.07
+        } else {
+            0.045
+        },
+    );
+    let spec = scale_alpha(
+        pal.specular_top,
+        if active {
+            1.0
+        } else if hovered {
+            0.80
+        } else {
+            0.60
+        },
+    );
+    draw_glass_pill(
         pm,
         rect,
         theme.ctrl_radius * dpi,
-        Some(fill),
-        Some((border, 1.0)),
+        fill_top,
+        fill_bot,
+        spec,
+        border,
+        1.0,
     );
 
     let icon_sz = scale_px(13, dpi).max(1) as u32;
@@ -1451,7 +1727,28 @@ fn draw_left_rail(
     let rail = layout.left_rail;
     let ctrl_r = theme.ctrl_radius * dpi;
 
-    fill_rect(pm, rail, pal.surface_eff);
+    if pal.is_glass {
+        fill_rect_linear_v(pm, rail, pal.rail_bg_top, pal.rail_bg_bot);
+        let top_glow_r = (rail.w as f32 * 2.2).max(140.0);
+        fill_radial_glow(
+            pm,
+            rail,
+            rail.x as f32 + rail.w as f32 * 0.35,
+            rail.y as f32 + 28.0,
+            top_glow_r,
+            scale_alpha(pal.ambient_glow, 0.80),
+        );
+        fill_radial_glow(
+            pm,
+            rail,
+            rail.x as f32 + rail.w as f32 * 0.55,
+            rail.bottom() as f32 - 36.0,
+            top_glow_r * 0.85,
+            scale_alpha(pal.secondary_glow, 0.72),
+        );
+    } else {
+        fill_rect(pm, rail, pal.surface_eff);
+    }
     let sep = Rect::new(rail.right() - 1, rail.y, 1, rail.h);
     fill_rect(pm, sep, pal.border_eff);
 
@@ -1491,14 +1788,29 @@ fn draw_left_rail(
                 } else {
                     pal.border_eff
                 };
-                draw_rounded_rect_clipped(
-                    pm,
-                    unclipped_tab,
-                    ctrl_r,
-                    Some(pal.tab_active_eff),
-                    Some((border, 1.0)),
-                    clip,
-                );
+                if pal.is_glass {
+                    let (fill_top, fill_bot) = pill_sheen(pal.tab_active_eff, pal, 0.095);
+                    draw_glass_pill_clipped(
+                        pm,
+                        unclipped_tab,
+                        ctrl_r,
+                        fill_top,
+                        fill_bot,
+                        pal.specular_top,
+                        border,
+                        1.0,
+                        clip,
+                    );
+                } else {
+                    draw_rounded_rect_clipped(
+                        pm,
+                        unclipped_tab,
+                        ctrl_r,
+                        Some(pal.tab_active_eff),
+                        Some((border, 1.0)),
+                        clip,
+                    );
+                }
                 let bar_h = (unclipped_tab.h - scale_px(10, dpi))
                     .max(4)
                     .min(unclipped_tab.h);
@@ -1508,6 +1820,22 @@ fn draw_left_rail(
                     bar_w.min(unclipped_tab.w),
                     bar_h,
                 );
+                if pal.is_glass && is_primary_active {
+                    let glow_bar = Rect::new(
+                        accent_bar.x,
+                        accent_bar.y - 1,
+                        accent_bar.w + scale_px(2, dpi).max(2),
+                        accent_bar.h + 2,
+                    );
+                    draw_rounded_rect_clipped(
+                        pm,
+                        glow_bar,
+                        glow_bar.w as f32 * 0.5,
+                        Some(scale_alpha(pal.accent, 0.28)),
+                        None,
+                        clip,
+                    );
+                }
                 draw_rounded_rect_clipped(
                     pm,
                     accent_bar,
@@ -1517,14 +1845,29 @@ fn draw_left_rail(
                     clip,
                 );
             } else if is_hovered {
-                draw_rounded_rect_clipped(
-                    pm,
-                    unclipped_tab,
-                    ctrl_r,
-                    Some(pal.hover_eff),
-                    None,
-                    clip,
-                );
+                if pal.is_glass {
+                    let (fill_top, fill_bot) = pill_sheen(pal.hover_eff, pal, 0.06);
+                    draw_glass_pill_clipped(
+                        pm,
+                        unclipped_tab,
+                        ctrl_r,
+                        fill_top,
+                        fill_bot,
+                        scale_alpha(pal.specular_top, 0.72),
+                        pal.border_eff,
+                        1.0,
+                        clip,
+                    );
+                } else {
+                    draw_rounded_rect_clipped(
+                        pm,
+                        unclipped_tab,
+                        ctrl_r,
+                        Some(pal.hover_eff),
+                        None,
+                        clip,
+                    );
+                }
             }
 
             let is_home_tab = tab.is_some_and(|t| t.url.eq_ignore_ascii_case(HOME_PAGE_URL));
@@ -1741,7 +2084,28 @@ fn draw_left_rail(
                 theme.muted_fg,
             )
         };
-        draw_rounded_rect(pm, ws_rect, ctrl_r, Some(fill), Some((border, 1.0)));
+        let (fill_top, fill_bot) = pill_sheen(
+            fill,
+            pal,
+            if is_active {
+                0.095
+            } else if is_hovered {
+                0.06
+            } else {
+                0.04
+            },
+        );
+        let spec = scale_alpha(
+            pal.specular_top,
+            if is_active {
+                1.0
+            } else if is_hovered {
+                0.78
+            } else {
+                0.45
+            },
+        );
+        draw_glass_pill(pm, ws_rect, ctrl_r, fill_top, fill_bot, spec, border, 1.0);
 
         let ws_name = state
             .workspaces
@@ -1787,9 +2151,24 @@ fn draw_left_rail(
     if !layout.settings_btn.is_empty() {
         let srect = layout.settings_btn;
         let hovered = state.hovered_target == HitTarget::Settings;
-        if hovered {
+    if hovered {
+        if pal.is_glass {
+            let (ft, fb) = pill_sheen(pal.hover_eff, pal, 0.065);
+            draw_glass_pill_clipped(
+                pm,
+                srect,
+                ctrl_r,
+                ft,
+                fb,
+                scale_alpha(pal.specular_top, 0.72),
+                pal.border_eff,
+                1.0,
+                rail,
+            );
+        } else {
             draw_rounded_rect(pm, srect, ctrl_r, Some(pal.hover_eff), None);
         }
+    }
         let tint = if hovered { theme.fg } else { theme.muted_fg };
         let icon_sz = scale_px(15, dpi).max(1) as u32;
         if state.sidebar_expanded && srect.w >= scale_px(90, dpi) {
@@ -1838,15 +2217,33 @@ fn draw_icon_button(
         return;
     }
     if active {
-        draw_rounded_rect(
+        let (fill_top, fill_bot) = pill_sheen(pal.accent_soft_eff, pal, 0.09);
+        draw_glass_pill(
             pm,
             rect,
             radius,
-            Some(pal.accent_soft_eff),
-            Some((pal.accent_border_eff, 1.0)),
+            fill_top,
+            fill_bot,
+            pal.specular_top,
+            pal.accent_border_eff,
+            1.0,
         );
     } else if hovered {
-        draw_rounded_rect(pm, rect, radius, Some(pal.hover_eff), None);
+        if pal.is_glass {
+            let (fill_top, fill_bot) = pill_sheen(pal.hover_eff, pal, 0.065);
+            draw_glass_pill(
+                pm,
+                rect,
+                radius,
+                fill_top,
+                fill_bot,
+                scale_alpha(pal.specular_top, 0.78),
+                pal.border_eff,
+                1.0,
+            );
+        } else {
+            draw_rounded_rect(pm, rect, radius, Some(pal.hover_eff), None);
+        }
     }
     let tint = if active {
         theme.accent
@@ -1997,6 +2394,266 @@ fn unclipped_col_rect(clipped: Rect, clip: Rect, full_w: i32, full_h: i32) -> Re
         clipped.x
     };
     Rect::new(x, clipped.y, full_w, full_h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_glass_pill(
+    pixmap: &mut tiny_skia::PixmapMut<'_>,
+    rect: Rect,
+    radius: f32,
+    fill_top: Color,
+    fill_bot: Color,
+    specular_top: Color,
+    border: Color,
+    stroke_w: f32,
+) {
+    if rect.is_empty() {
+        return;
+    }
+    let pm_rect = Rect::new(0, 0, pixmap.width() as i32, pixmap.height() as i32);
+    let clip = intersect_rect(rect, pm_rect);
+    if clip.is_empty() {
+        return;
+    }
+    fill_rounded_rect_linear_v(pixmap, rect, radius, fill_top, fill_bot);
+    draw_specular_top_edge(pixmap, rect, radius, specular_top, clip);
+    if border.a > 0 {
+        draw_rounded_rect(pixmap, rect, radius, None, Some((border, stroke_w)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_glass_pill_clipped(
+    pixmap: &mut tiny_skia::PixmapMut<'_>,
+    rect: Rect,
+    radius: f32,
+    fill_top: Color,
+    fill_bot: Color,
+    specular_top: Color,
+    border: Color,
+    stroke_w: f32,
+    clip: Rect,
+) {
+    if rect.is_empty() || clip.is_empty() {
+        return;
+    }
+    if rect.x >= clip.x
+        && rect.y >= clip.y
+        && rect.right() <= clip.right()
+        && rect.bottom() <= clip.bottom()
+    {
+        draw_glass_pill(pixmap, rect, radius, fill_top, fill_bot, specular_top, border, stroke_w);
+        return;
+    }
+    let pm_rect = Rect::new(0, 0, pixmap.width() as i32, pixmap.height() as i32);
+    let visible = intersect_rect(intersect_rect(rect, clip), pm_rect);
+    if visible.is_empty() {
+        return;
+    }
+    let Some(mut tmp) = tiny_skia::Pixmap::new(rect.w as u32, rect.h as u32) else {
+        return;
+    };
+    let pm_w = pixmap.width() as usize;
+    let tmp_w = rect.w as usize;
+    let row_bytes = visible.w as usize * 4;
+    let tx = (visible.x - rect.x) as usize;
+    {
+        let src_pm = pixmap.data_mut();
+        let dst_tmp = tmp.data_mut();
+        for y in visible.y..visible.bottom() {
+            let ty = (y - rect.y) as usize;
+            let src_off = (y as usize * pm_w + visible.x as usize) * 4;
+            let dst_off = (ty * tmp_w + tx) * 4;
+            dst_tmp[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&src_pm[src_off..src_off + row_bytes]);
+        }
+    }
+    draw_glass_pill(
+        &mut tmp.as_mut(),
+        Rect::new(0, 0, rect.w, rect.h),
+        radius,
+        fill_top,
+        fill_bot,
+        specular_top,
+        border,
+        stroke_w,
+    );
+    let src_tmp = tmp.data();
+    let dst_pm = pixmap.data_mut();
+    for y in visible.y..visible.bottom() {
+        let ty = (y - rect.y) as usize;
+        let src_off = (ty * tmp_w + tx) * 4;
+        let dst_off = (y as usize * pm_w + visible.x as usize) * 4;
+        dst_pm[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&src_tmp[src_off..src_off + row_bytes]);
+    }
+}
+
+fn fill_rounded_rect_linear_v(
+    pixmap: &mut tiny_skia::PixmapMut<'_>,
+    rect: Rect,
+    radius: f32,
+    top_color: Color,
+    bot_color: Color,
+) {
+    if rect.is_empty() || (top_color.a == 0 && bot_color.a == 0) {
+        return;
+    }
+    if top_color == bot_color {
+        draw_rounded_rect(pixmap, rect, radius, Some(top_color), None);
+        return;
+    }
+    let Some(path) =
+        build_rounded_rect_path(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, radius)
+    else {
+        return;
+    };
+    let Some(shader) = tiny_skia::LinearGradient::new(
+        tiny_skia::Point::from_xy(rect.x as f32, rect.y as f32),
+        tiny_skia::Point::from_xy(rect.x as f32, rect.bottom() as f32),
+        vec![
+            tiny_skia::GradientStop::new(0.0, to_skia_color(top_color)),
+            tiny_skia::GradientStop::new(1.0, to_skia_color(bot_color)),
+        ],
+        tiny_skia::SpreadMode::Pad,
+        tiny_skia::Transform::identity(),
+    ) else {
+        draw_rounded_rect(pixmap, rect, radius, Some(top_color), None);
+        return;
+    };
+    let paint = tiny_skia::Paint {
+        shader,
+        anti_alias: true,
+        ..tiny_skia::Paint::default()
+    };
+    pixmap.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
+fn fill_rect_linear_v(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    rect: Rect,
+    top_color: Color,
+    bot_color: Color,
+) {
+    if rect.is_empty() || (top_color.a == 0 && bot_color.a == 0) {
+        return;
+    }
+    if top_color == bot_color {
+        fill_rect(pm, rect, top_color);
+        return;
+    }
+    let Some(skia_rect) =
+        tiny_skia::Rect::from_xywh(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32)
+    else {
+        return;
+    };
+    let Some(shader) = tiny_skia::LinearGradient::new(
+        tiny_skia::Point::from_xy(rect.x as f32, rect.y as f32),
+        tiny_skia::Point::from_xy(rect.x as f32, rect.bottom() as f32),
+        vec![
+            tiny_skia::GradientStop::new(0.0, to_skia_color(top_color)),
+            tiny_skia::GradientStop::new(1.0, to_skia_color(bot_color)),
+        ],
+        tiny_skia::SpreadMode::Pad,
+        tiny_skia::Transform::identity(),
+    ) else {
+        fill_rect(pm, rect, top_color);
+        return;
+    };
+    let paint = tiny_skia::Paint {
+        shader,
+        anti_alias: false,
+        ..tiny_skia::Paint::default()
+    };
+    pm.fill_rect(skia_rect, &paint, tiny_skia::Transform::identity(), None);
+}
+
+fn fill_radial_glow(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    clip_rect: Rect,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    inner_color: Color,
+) {
+    if clip_rect.is_empty() || inner_color.a == 0 || !radius.is_finite() || radius <= 1.0 {
+        return;
+    }
+    let Some(skia_rect) = tiny_skia::Rect::from_xywh(
+        clip_rect.x as f32,
+        clip_rect.y as f32,
+        clip_rect.w as f32,
+        clip_rect.h as f32,
+    ) else {
+        return;
+    };
+    let transparent = Color::rgba(inner_color.r, inner_color.g, inner_color.b, 0);
+    let Some(shader) = tiny_skia::RadialGradient::new(
+        tiny_skia::Point::from_xy(cx, cy),
+        0.0,
+        tiny_skia::Point::from_xy(cx, cy),
+        radius,
+        vec![
+            tiny_skia::GradientStop::new(0.0, to_skia_color(inner_color)),
+            tiny_skia::GradientStop::new(1.0, to_skia_color(transparent)),
+        ],
+        tiny_skia::SpreadMode::Pad,
+        tiny_skia::Transform::identity(),
+    ) else {
+        return;
+    };
+    let paint = tiny_skia::Paint {
+        shader,
+        anti_alias: false,
+        ..tiny_skia::Paint::default()
+    };
+    pm.fill_rect(skia_rect, &paint, tiny_skia::Transform::identity(), None);
+}
+
+fn draw_specular_top_edge(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    rect: Rect,
+    radius: f32,
+    color: Color,
+    clip: Rect,
+) {
+    if rect.w < 4 || rect.h < 3 || color.a == 0 {
+        return;
+    }
+    let r_clamped = if radius.is_finite() {
+        radius.clamp(0.0, rect.w.min(rect.h) as f32 * 0.5)
+    } else {
+        0.0
+    };
+    let inset = (r_clamped * 0.65).ceil() as i32;
+    let x1 = rect.x + inset.max(1);
+    let x2 = rect.right() - inset.max(1);
+    let y = rect.y + 1;
+    draw_hline_clipped(pm, x1, x2, y, color, clip);
+}
+
+fn draw_hline_clipped(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    x1: i32,
+    x2: i32,
+    y: i32,
+    color: Color,
+    clip: Rect,
+) {
+    if x2 <= x1 || color.a == 0 {
+        return;
+    }
+    let line = intersect_rect(Rect::new(x1, y, x2 - x1, 1), clip);
+    if line.is_empty() {
+        return;
+    }
+    fill_rect(pm, line, color);
 }
 
 fn draw_rounded_rect_clipped(
@@ -3088,5 +3745,49 @@ mod tests {
             renderer.render_to_bgra(900, 600, &scroll_state).len(),
             900 * 600 * 4
         );
+    }
+
+    #[test]
+    fn liquid_glass_and_aurora_glass_render_sheen_glow_and_url_focus_halo() {
+        let mut renderer = ChromeRenderer::new();
+        let tab_ids = [1u64, 2, 3];
+        let ws_ids = [1u64, 2, 3];
+        let layout = compute_layout(1280, 720, 1.0, false, false, None, &tab_ids, 0, &ws_ids);
+
+        for tid in [ThemeId::LiquidGlass, ThemeId::AuroraGlass] {
+            let theme = theme_by_id(tid);
+            assert!(theme.uses_mica);
+            let mut rest = ChromeRenderState::sample(theme, &layout);
+            rest.url_edit_active = false;
+            let rest_buf = renderer.render_to_bgra(1280, 720, &rest).to_vec();
+
+            // Left rail vertical gradient + radial ambient glow means top & bottom empty rail rows differ.
+            let sample_x = (layout.left_rail.x + 12) as usize;
+            let top_y = (layout.left_rail.y + 4) as usize;
+            let bot_y = (layout.tab_list_clip.bottom() - 8) as usize;
+            let px = |buf: &[u8], x: usize, y: usize| {
+                let o = (y * 1280 + x) * 4;
+                [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]
+            };
+            assert_ne!(
+                px(&rest_buf, sample_x, top_y),
+                px(&rest_buf, sample_x, bot_y),
+                "{} left rail must show glass sheen / ambient glow modulation",
+                theme.name
+            );
+
+            // Focused URL box draws a 2-ring outer halo outside `url_box` inside `top_bar`.
+            let mut focused = ChromeRenderState::sample(theme, &layout);
+            focused.url_edit_active = true;
+            let focused_buf = renderer.render_to_bgra(1280, 720, &focused);
+            let halo_x = (layout.url_box.x + layout.url_box.w / 2) as usize;
+            let halo_y = (layout.url_box.y - 2) as usize;
+            assert_ne!(
+                px(&rest_buf, halo_x, halo_y),
+                px(focused_buf, halo_x, halo_y),
+                "{} url_edit_active must paint outer luminous accent halo",
+                theme.name
+            );
+        }
     }
 }

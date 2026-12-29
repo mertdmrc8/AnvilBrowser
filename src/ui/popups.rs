@@ -339,7 +339,8 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
         }
         PopupKind::SettingsDrawer => {
             let mut h = 34; // header
-            h += 15 + 4 * 40 + 3 * 4 + 7; // 8 themes 2x4 grid
+            let theme_rows = all_themes().len().div_ceil(2) as i32;
+            h += 15 + theme_rows * 36 + (theme_rows - 1).max(0) * 4 + 7; // 10 themes 2x5 grid
             h += 15 + 24 + 7; // search engine
             h += 15 + 24 + 7; // auto sleep
             let chip_rows = data
@@ -690,7 +691,7 @@ fn build_popover_regions(
             });
             y += s(26);
 
-            // Section 1: 8 themes in a 2x4 grid.
+            // Section 1: all themes in a compact 2-column grid (2x5 for 10 themes).
             regions.push(HitRegion {
                 rect: Rect::new(pad, y, inner_w, s(14)),
                 action: None,
@@ -706,7 +707,7 @@ fn build_popover_regions(
             y += s(15);
             let gap = s(4);
             let tile_w = (inner_w - gap) / 2;
-            let tile_h = s(40);
+            let tile_h = s(36);
             for (idx, theme_tok) in all_themes().iter().enumerate() {
                 let col = (idx % 2) as i32;
                 let row = (idx / 2) as i32;
@@ -722,7 +723,8 @@ fn build_popover_regions(
                     },
                 });
             }
-            y += 4 * tile_h + 3 * gap + s(7);
+            let theme_rows = all_themes().len().div_ceil(2) as i32;
+            y += theme_rows * tile_h + (theme_rows - 1).max(0) * gap + s(7);
 
             // Section 2: Search engine chips.
             regions.push(HitRegion {
@@ -1747,9 +1749,9 @@ pub fn render_popover_bgra(
 
                     let name_r = Rect::new(
                         r.x + sw_pad,
-                        r.y + scale_px(19, dpi),
+                        r.y + scale_px(18, dpi),
                         (r.w - 2 * sw_pad).max(1),
-                        scale_px(16, dpi),
+                        scale_px(15, dpi),
                     );
                     renderer.draw_text_line(
                         &mut pm,
