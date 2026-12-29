@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+
+use crate::adblock_engine::AdblockService;
 use crate::session::NavHistory;
 use crate::ui::layout::{scale_px, Rect};
 
@@ -198,6 +201,45 @@ pub(crate) fn apply_pending_nav_direction(
     }
 }
 
+/// Toggles adblock pause for `page_url`/`clicked_domain` using the same subdomain/`www.`
+/// matching semantics as [`AdblockService::is_page_paused`].
+///
+/// When `page_url` is currently paused, every matching entry is removed so toggling on
+/// `www.example.com` cleanly unpauses `example.com`. When enabling pause, strips a single
+/// leading `www.` prefix if the remainder still contains a dot.
+pub(crate) fn toggle_adblock_paused_domain(
+    paused: &mut BTreeSet<String>,
+    page_url: &str,
+    clicked_domain: &str,
+) {
+    let normalized_clicked = clicked_domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let effective_url = if !page_url.trim().is_empty() {
+        page_url.to_string()
+    } else if !normalized_clicked.is_empty() {
+        format!("https://{normalized_clicked}/")
+    } else {
+        return;
+    };
+
+    if AdblockService::is_page_paused(&effective_url, paused) {
+        paused.retain(|entry| {
+            let mut single = BTreeSet::new();
+            single.insert(entry.clone());
+            !AdblockService::is_page_paused(&effective_url, &single)
+        });
+    } else if !normalized_clicked.is_empty() {
+        let canonical = normalized_clicked
+            .strip_prefix("www.")
+            .filter(|rest| rest.contains('.'))
+            .unwrap_or(&normalized_clicked)
+            .to_string();
+        paused.insert(canonical);
+    }
+}
+
 #[cfg(windows)]
 mod win_window {
     use std::cell::{Cell, RefCell};
@@ -247,13 +289,13 @@ mod win_window {
         HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE,
         MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SHOW_WINDOW_CMD, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
-        SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
-        WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-        WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
-        WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
-        WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-        WS_SYSMENU, WS_THICKFRAME,
+        SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_APP,
+        WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
+        WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY,
+        WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN,
+        WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
     use windows_core::{w, HSTRING, PCWSTR};
 
@@ -265,21 +307,23 @@ mod win_window {
     use crate::session::{
         BrowserSession, TabId, TabLifecycleState, DEFAULT_NEW_TAB_URL,
     };
-    use crate::storage::{AutocompleteKind, BrowserDb};
+    use crate::storage::{fold_tr_unicode, AutocompleteKind, BrowserDb};
     use crate::theme::{theme_by_id, Color, ThemeId, ThemeTokens};
     use crate::ui::layout::{
         compute_layout, hit_test, scale_px, split_ratio_from_x, ChromeLayout, HitTarget, Rect,
         TAB_ROW_HEIGHT_LOGICAL,
     };
     use crate::ui::popups::{
-        AutocompleteEntry, HoverPreviewData, PopoverData, PopupAction, PopupHost, PopupKind,
+        AutocompleteEntry, HoverPreviewData, LibraryTab, PopoverData, PopupAction, PopupHost,
+        PopupKind,
     };
     use crate::ui::renderer::{ChromeRenderState, ChromeRenderer};
     use crate::url_input::{extract_domain, resolve_omnibox};
 
     use super::{
         apply_pending_nav_direction, compute_url_edit_rect, should_consume_escape,
-        should_intercept_webview_accelerator, shortcut_to_action, BrowserAction,
+        should_intercept_webview_accelerator, shortcut_to_action, toggle_adblock_paused_domain,
+        BrowserAction,
     };
 
     const MAIN_CLASS_NAME: PCWSTR = w!("AnvilBrowserMainWindow");
@@ -1462,7 +1506,12 @@ mod win_window {
         // Task 10 (`PopupHost`) wiring & action dispatch
         // ------------------------------------------------------------------
 
-        fn build_popover_data(&self, target_tab: Option<TabId>, autocomplete: Vec<AutocompleteEntry>) -> PopoverData {
+        fn build_popover_data(
+            &self,
+            target_tab: Option<TabId>,
+            autocomplete: Vec<AutocompleteEntry>,
+            include_library: bool,
+        ) -> PopoverData {
             let focused_id = self.session.focused_tab_id();
             let focused_tab = self.session.tab(focused_id);
             let current_url = focused_tab.map(|t| t.url.clone()).unwrap_or_default();
@@ -1487,6 +1536,7 @@ mod win_window {
             }
 
             let is_bookmarked = !self.is_private
+                && autocomplete.is_empty()
                 && !current_url.is_empty()
                 && self
                     .db
@@ -1523,7 +1573,7 @@ mod win_window {
                 .map(|w| (w.id, w.name.clone(), w.badge.clone()))
                 .collect();
 
-            let (bookmarks, history, downloads) = if self.is_private {
+            let (bookmarks, history, downloads) = if !include_library || self.is_private {
                 (Vec::new(), Vec::new(), Vec::new())
             } else if let Some(ref db) = self.db {
                 (
@@ -1643,7 +1693,7 @@ mod win_window {
             }
             self.adblock_refreshing = true;
             self.adblock_refresh_status = Some("Filtre listeleri indiriliyor...".to_string());
-            let data = self.build_popover_data(None, Vec::new());
+            let data = self.build_popover_data(None, Vec::new(), false);
             self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                 only_kind: Some(PopupKind::SettingsDrawer),
                 data,
@@ -1694,7 +1744,7 @@ mod win_window {
                 updated = true;
             }
             if updated {
-                let data = self.build_popover_data(None, Vec::new());
+                let data = self.build_popover_data(None, Vec::new(), false);
                 self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                     only_kind: Some(PopupKind::SettingsDrawer),
                     data,
@@ -1718,7 +1768,11 @@ mod win_window {
             match action {
                 PopupAction::SelectTheme(theme_id) => {
                     self.set_theme(theme_id);
-                    let data = self.build_popover_data(None, Vec::new());
+                    let include_lib = matches!(
+                        self.last_popover_kind,
+                        Some(PopupKind::LibraryDrawer(_))
+                    );
+                    let data = self.build_popover_data(None, Vec::new(), include_lib);
                     self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                         only_kind: None,
                         data,
@@ -1731,19 +1785,24 @@ mod win_window {
                     });
                 }
                 PopupAction::ToggleAdblockSite(domain) => {
-                    if self.settings.adblock_paused_domains.contains(&domain) {
-                        self.settings.adblock_paused_domains.remove(&domain);
-                    } else {
-                        self.settings.adblock_paused_domains.insert(domain);
-                    }
+                    let focused = self.session.focused_tab_id();
+                    let page_url = self
+                        .session
+                        .tab(focused)
+                        .map(|t| t.url.clone())
+                        .unwrap_or_default();
+                    toggle_adblock_paused_domain(
+                        &mut self.settings.adblock_paused_domains,
+                        &page_url,
+                        &domain,
+                    );
                     if let Ok(mut guard) = self.paused_domains_shared.write() {
                         *guard = self.settings.adblock_paused_domains.clone();
                     }
                     self.save_settings_if_normal();
-                    let focused = self.session.focused_tab_id();
                     self.webview.reload(focused);
                     self.invalidate();
-                    let data = self.build_popover_data(None, Vec::new());
+                    let data = self.build_popover_data(None, Vec::new(), false);
                     self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                         only_kind: Some(PopupKind::ShieldMenu),
                         data,
@@ -1759,7 +1818,7 @@ mod win_window {
                     let focused = self.session.focused_tab_id();
                     self.webview.reload(focused);
                     self.invalidate();
-                    let data = self.build_popover_data(None, Vec::new());
+                    let data = self.build_popover_data(None, Vec::new(), false);
                     self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                         only_kind: Some(PopupKind::ShieldMenu),
                         data,
@@ -1778,7 +1837,7 @@ mod win_window {
                     }
                     self.refresh_ram_mb();
                     self.invalidate();
-                    let data = self.build_popover_data(None, Vec::new());
+                    let data = self.build_popover_data(None, Vec::new(), false);
                     self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                         only_kind: Some(PopupKind::RamMenu),
                         data,
@@ -1902,7 +1961,7 @@ mod win_window {
                         Rect::new(self.client_w - 40, 32, 32, 28)
                     };
                     let screen_rect = client_rect_to_screen(self.hwnd, anchor);
-                    let data = self.build_popover_data(None, Vec::new());
+                    let data = self.build_popover_data(None, Vec::new(), true);
                     self.last_popover_kind = Some(kind.clone());
                     self.deferred_ops.push(DeferredWinOp::ShowPopover {
                         kind,
@@ -1919,7 +1978,7 @@ mod win_window {
                         self.layout.menu_btn
                     };
                     let screen_rect = client_rect_to_screen(self.hwnd, anchor);
-                    let data = self.build_popover_data(None, Vec::new());
+                    let data = self.build_popover_data(None, Vec::new(), false);
                     self.last_popover_kind = Some(PopupKind::SettingsDrawer);
                     self.deferred_ops.push(DeferredWinOp::ShowPopover {
                         kind: PopupKind::SettingsDrawer,
@@ -1951,9 +2010,9 @@ mod win_window {
                             let _ = db.remove_bookmark(&url);
                         }
                     }
-                    let data = self.build_popover_data(None, Vec::new());
+                    let data = self.build_popover_data(None, Vec::new(), true);
                     self.deferred_ops.push(DeferredWinOp::RefreshPopover {
-                        only_kind: None,
+                        only_kind: Some(PopupKind::LibraryDrawer(LibraryTab::Bookmarks)),
                         data,
                         theme_id: self.settings.theme,
                         dpi_scale: self.dpi_scale,
@@ -1967,7 +2026,7 @@ mod win_window {
                 PopupAction::SetAutoSleepMinutes(mins) => {
                     self.settings.auto_sleep_minutes = mins;
                     self.save_settings_if_normal();
-                    let data = self.build_popover_data(None, Vec::new());
+                    let data = self.build_popover_data(None, Vec::new(), false);
                     self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                         only_kind: Some(PopupKind::SettingsDrawer),
                         data,
@@ -1978,7 +2037,7 @@ mod win_window {
                 PopupAction::SetSearchEngine(engine) => {
                     self.settings.search_engine = engine;
                     self.save_settings_if_normal();
-                    let data = self.build_popover_data(None, Vec::new());
+                    let data = self.build_popover_data(None, Vec::new(), false);
                     self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                         only_kind: Some(PopupKind::SettingsDrawer),
                         data,
@@ -1991,7 +2050,7 @@ mod win_window {
                         self.settings.never_sleep_domains.insert(domain);
                         self.save_settings_if_normal();
                     }
-                    let data = self.build_popover_data(None, Vec::new());
+                    let data = self.build_popover_data(None, Vec::new(), false);
                     self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                         only_kind: Some(PopupKind::SettingsDrawer),
                         data,
@@ -2004,7 +2063,7 @@ mod win_window {
                         self.settings.never_sleep_domains.remove(&domain);
                         self.save_settings_if_normal();
                     }
-                    let data = self.build_popover_data(None, Vec::new());
+                    let data = self.build_popover_data(None, Vec::new(), false);
                     self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                         only_kind: Some(PopupKind::SettingsDrawer),
                         data,
@@ -2053,7 +2112,7 @@ mod win_window {
         }
 
         pub(crate) fn on_shield_clicked(&mut self, anchor: Rect) {
-            let data = self.build_popover_data(None, Vec::new());
+            let data = self.build_popover_data(None, Vec::new(), false);
             let screen_rect = client_rect_to_screen(self.hwnd, anchor);
             self.last_popover_kind = Some(PopupKind::ShieldMenu);
             self.deferred_ops.push(DeferredWinOp::TogglePopover {
@@ -2067,7 +2126,7 @@ mod win_window {
 
         pub(crate) fn on_ram_pill_clicked(&mut self, anchor: Rect) {
             self.refresh_ram_mb();
-            let data = self.build_popover_data(None, Vec::new());
+            let data = self.build_popover_data(None, Vec::new(), false);
             let screen_rect = client_rect_to_screen(self.hwnd, anchor);
             self.last_popover_kind = Some(PopupKind::RamMenu);
             self.deferred_ops.push(DeferredWinOp::TogglePopover {
@@ -2080,7 +2139,7 @@ mod win_window {
         }
 
         pub(crate) fn on_menu_clicked(&mut self, anchor: Rect) {
-            let data = self.build_popover_data(None, Vec::new());
+            let data = self.build_popover_data(None, Vec::new(), false);
             let screen_rect = client_rect_to_screen(self.hwnd, anchor);
             self.last_popover_kind = Some(PopupKind::MainMenu);
             self.deferred_ops.push(DeferredWinOp::TogglePopover {
@@ -2093,7 +2152,7 @@ mod win_window {
         }
 
         pub(crate) fn on_settings_clicked(&mut self, anchor: Rect) {
-            let data = self.build_popover_data(None, Vec::new());
+            let data = self.build_popover_data(None, Vec::new(), false);
             let screen_rect = client_rect_to_screen(self.hwnd, anchor);
             self.last_popover_kind = Some(PopupKind::SettingsDrawer);
             self.deferred_ops.push(DeferredWinOp::TogglePopover {
@@ -2110,7 +2169,7 @@ mod win_window {
             self.deferred_ops
                 .push(DeferredWinOp::CancelHoverTimerAndHide);
             let anchor = client_rect_to_screen(self.hwnd, Rect::new(client_x, client_y, 1, 1));
-            let data = self.build_popover_data(Some(tab_id), Vec::new());
+            let data = self.build_popover_data(Some(tab_id), Vec::new(), false);
             let kind = PopupKind::TabContextMenu(tab_id);
             self.last_popover_kind = Some(kind.clone());
             self.deferred_ops.push(DeferredWinOp::ShowPopover {
@@ -2152,7 +2211,7 @@ mod win_window {
                 }
                 return;
             }
-            let q = fold_simple_tr(trimmed);
+            let q = fold_tr_unicode(trimmed);
             let mut items: Vec<AutocompleteEntry> = Vec::new();
             let mut seen_urls = std::collections::HashSet::new();
 
@@ -2165,8 +2224,8 @@ mod win_window {
                     if tab.url == DEFAULT_NEW_TAB_URL {
                         continue;
                     }
-                    if (fold_simple_tr(&tab.title).contains(&q)
-                        || fold_simple_tr(&tab.url).contains(&q))
+                    if (fold_tr_unicode(&tab.title).contains(&q)
+                        || fold_tr_unicode(&tab.url).contains(&q))
                         && seen_urls.insert(tab.url.clone())
                     {
                         items.push(AutocompleteEntry {
@@ -2213,7 +2272,7 @@ mod win_window {
             }
 
             let screen_rect = client_rect_to_screen(self.hwnd, self.layout.url_box);
-            let data = self.build_popover_data(None, items);
+            let data = self.build_popover_data(None, items, false);
             self.last_popover_kind = Some(PopupKind::Autocomplete);
             self.deferred_ops.push(DeferredWinOp::ShowPopover {
                 kind: PopupKind::Autocomplete,
@@ -2656,6 +2715,10 @@ mod win_window {
             if let HitTarget::Tab(tab_id) | HitTarget::TabClose(tab_id) =
                 hit_test(&self.layout, x, y)
             {
+                self.pending_hover = None;
+                self.hovered_preview_tab = None;
+                self.deferred_ops
+                    .push(DeferredWinOp::CancelHoverTimerAndHide);
                 self.close_tab_by_id(tab_id);
             }
         }
@@ -2909,7 +2972,15 @@ mod win_window {
             return false;
         }
         let target = msg.hwnd;
-        if target != main_hwnd && !unsafe { IsChild(main_hwnd, target).as_bool() } {
+        let is_owned_target = target == main_hwnd
+            || unsafe { IsChild(main_hwnd, target).as_bool() }
+            || with_ctx(main_hwnd, |ctx| {
+                let raw = target.0 as isize;
+                raw == ctx.popup_host.popover_hwnd_raw()
+                    || raw == ctx.popup_host.find_hwnd_raw()
+            })
+            .unwrap_or(false);
+        if !is_owned_target {
             return false;
         }
 
@@ -3554,14 +3625,47 @@ mod win_window {
                 });
                 LRESULT(0)
             }
+            WM_ACTIVATEAPP => {
+                if wparam.0 == 0 {
+                    let _ = KillTimer(Some(hwnd), TIMER_ID_HOVER_PREVIEW);
+                    let hide_auto = with_ctx(hwnd, |ctx| {
+                        let was_auto = if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                            app.pending_hover = None;
+                            app.hovered_preview_tab = None;
+                            if matches!(app.last_popover_kind, Some(PopupKind::Autocomplete)) {
+                                app.last_popover_kind = None;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        ctx.popup_host.hide_hover_preview();
+                        was_auto
+                    })
+                    .unwrap_or(false);
+                    if hide_auto {
+                        let _ = with_ctx(hwnd, |ctx| {
+                            ctx.popup_host.hide_popover();
+                        });
+                    }
+                }
+                LRESULT(0)
+            }
             WM_MBUTTONDOWN => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let _ = with_ctx(hwnd, |ctx| {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.on_middle_button_down(x, y);
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
                     }
-                });
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
@@ -3757,22 +3861,6 @@ mod win_window {
         let mut pt = POINT { x: r.x, y: r.y };
         let _ = unsafe { ClientToScreen(hwnd, &mut pt) };
         Rect::new(pt.x, pt.y, r.w, r.h)
-    }
-
-    fn fold_simple_tr(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        for ch in s.chars() {
-            match ch {
-                'İ' => out.push('i'),
-                'I' => out.push('ı'),
-                other => {
-                    for lc in other.to_lowercase() {
-                        out.push(lc);
-                    }
-                }
-            }
-        }
-        out
     }
 
     fn now_epoch_ms() -> u64 {
@@ -4054,5 +4142,30 @@ mod tests {
         apply_pending_nav_direction(&mut hist, "https://d.example/", None);
         assert_eq!(hist.index, 4);
         assert_eq!(hist.entries.len(), 5);
+    }
+
+    #[test]
+    fn toggle_adblock_paused_domain_handles_www_and_subdomains() {
+        let mut paused = BTreeSet::new();
+        // Pausing on www.example.com inserts canonical example.com.
+        toggle_adblock_paused_domain(&mut paused, "https://www.example.com/news", "www.example.com");
+        assert!(paused.contains("example.com"));
+        assert!(!paused.contains("www.example.com"));
+
+        // Toggling again from www.example.com unpauses cleanly.
+        toggle_adblock_paused_domain(&mut paused, "https://www.example.com/news", "www.example.com");
+        assert!(paused.is_empty());
+
+        // Pausing root example.com then toggling on sub.example.com removes matching entry.
+        paused.insert("example.com".to_string());
+        paused.insert("other.org".to_string());
+        toggle_adblock_paused_domain(&mut paused, "https://sub.example.com/", "sub.example.com");
+        assert!(!paused.contains("example.com"));
+        assert!(paused.contains("other.org"));
+
+        // Single-label remainder after www. is preserved as www.com.
+        paused.clear();
+        toggle_adblock_paused_domain(&mut paused, "https://www.com/", "www.com");
+        assert!(paused.contains("www.com"));
     }
 }

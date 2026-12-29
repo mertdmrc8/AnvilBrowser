@@ -846,10 +846,11 @@ fn build_popover_regions(
                     let dy = y + row * (d_h + s(4));
                     regions.push(HitRegion {
                         rect: Rect::new(dx, dy, d_w, d_h),
-                        action: Some(PopupAction::RemoveNeverSleepDomain((*dom).clone())),
+                        action: (!data.is_private)
+                            .then(|| PopupAction::RemoveNeverSleepDomain((*dom).clone())),
                         kind: RegionKind::Chip {
                             label: (*dom).clone(),
-                            removable: true,
+                            removable: !data.is_private,
                         },
                     });
                 }
@@ -1939,6 +1940,14 @@ fn draw_checkmark(pm: &mut tiny_skia::PixmapMut<'_>, cx: i32, cy: i32, size: f32
     );
 }
 
+type PreviewCacheKey = (PathBuf, u64, u128, u32, u32);
+const MAX_PREVIEW_CACHE_ENTRIES: usize = 16;
+
+thread_local! {
+    static PREVIEW_CACHE: RefCell<Vec<(PreviewCacheKey, tiny_skia::Pixmap)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
 fn load_preview_pixmap(path: &Path, dst_w: u32, dst_h: u32) -> Option<tiny_skia::Pixmap> {
     if dst_w == 0 || dst_h == 0 {
         return None;
@@ -1947,9 +1956,37 @@ fn load_preview_pixmap(path: &Path, dst_w: u32, dst_h: u32) -> Option<tiny_skia:
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PREVIEW_FILE_BYTES {
         return None;
     }
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let cache_key: PreviewCacheKey = (path.to_path_buf(), meta.len(), modified_ns, dst_w, dst_h);
+
+    if let Some(cached) = PREVIEW_CACHE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(k, _)| k == &cache_key)
+            .map(|(_, pm)| pm.clone())
+    }) {
+        return Some(cached);
+    }
+
     let bytes = std::fs::read(path).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
-    let resized = img.resize_to_fill(dst_w, dst_h, FilterType::Triangle).to_rgba8();
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(1920);
+    limits.max_image_height = Some(1080);
+    limits.max_alloc = Some(16 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+
+    let resized = img
+        .resize_to_fill(dst_w, dst_h, FilterType::Triangle)
+        .to_rgba8();
     let mut pm = tiny_skia::Pixmap::new(dst_w, dst_h)?;
     let dst = pm.data_mut();
     for (s, d) in resized
@@ -1964,6 +2001,14 @@ fn load_preview_pixmap(path: &Path, dst_w: u32, dst_h: u32) -> Option<tiny_skia:
         d[2] = s[2];
         d[3] = 255;
     }
+
+    PREVIEW_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.len() >= MAX_PREVIEW_CACHE_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push((cache_key, pm.clone()));
+    });
     Some(pm)
 }
 
@@ -2003,6 +2048,7 @@ fn draw_rounded_pixmap(
         return;
     };
     let paint = tiny_skia::Paint {
+        anti_alias: true,
         shader: tiny_skia::Pattern::new(
             src_pm.as_ref(),
             tiny_skia::SpreadMode::Pad,
@@ -2056,11 +2102,11 @@ mod win_popups {
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowTextLengthW,
         GetWindowTextW, IsWindow, IsWindowVisible, LoadCursorW, RegisterClassExW, SendMessageW,
         SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CS_DROPSHADOW, GWLP_USERDATA,
-        HTTRANSPARENT, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT,
-        WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
-        WM_NCHITTEST, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+        HTTRANSPARENT, HWND_TOP, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_COMMAND,
+        WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+        WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     };
     use windows_core::{w, HSTRING, PCWSTR};
 
@@ -2197,6 +2243,23 @@ mod win_popups {
                         let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(0)), Some(LPARAM(0)));
                     }
                 }
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(old_font as *mut _));
+                }
+            }
+            let old_brush = self.brush.replace(0);
+            if old_brush != 0 {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(old_brush as *mut _));
+                }
+            }
+        }
+    }
+
+    impl Drop for FindEditStyle {
+        fn drop(&mut self) {
+            let old_font = self.font.replace(0);
+            if old_font != 0 {
                 unsafe {
                     let _ = DeleteObject(HGDIOBJ(old_font as *mut _));
                 }
@@ -2523,14 +2586,14 @@ mod win_popups {
 
             apply_popup_dwm(self.popover_hwnd, theme.is_dark);
             let flags = if is_auto {
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW
+                SWP_NOACTIVATE | SWP_SHOWWINDOW
             } else {
-                SWP_NOZORDER | SWP_SHOWWINDOW
+                SWP_SHOWWINDOW
             };
             unsafe {
                 let _ = SetWindowPos(
                     self.popover_hwnd,
-                    None,
+                    Some(HWND_TOP),
                     target.x,
                     target.y,
                     target.w,
@@ -2663,12 +2726,12 @@ mod win_popups {
             unsafe {
                 let _ = SetWindowPos(
                     self.find_hwnd,
-                    None,
+                    Some(HWND_TOP),
                     x,
                     y,
                     bw,
                     bh,
-                    SWP_NOZORDER | SWP_SHOWWINDOW,
+                    SWP_SHOWWINDOW,
                 );
                 let _ = ShowWindow(self.find_hwnd, SW_SHOW);
                 if let Some(eh) = edit_hwnd {
@@ -2744,6 +2807,14 @@ mod win_popups {
 
         pub fn find_visible_flag(&self) -> Rc<Cell<bool>> {
             Rc::clone(&self.find_visible_flag)
+        }
+
+        pub fn popover_hwnd_raw(&self) -> isize {
+            self.popover_hwnd.0 as isize
+        }
+
+        pub fn find_hwnd_raw(&self) -> isize {
+            self.find_hwnd.0 as isize
         }
 
         pub fn hide_all(&self) {
@@ -3071,6 +3142,26 @@ mod win_popups {
                 });
                 LRESULT(0)
             }
+            WM_KEYDOWN => {
+                if wparam.0 as u16 == 0x1B {
+                    let should_hide = with_state::<PopoverState, _>(hwnd, |st| {
+                        let was_open = st.open_flag.get();
+                        st.kind = None;
+                        st.data = None;
+                        st.hovered_idx = None;
+                        st.open_flag.set(false);
+                        let _ = st.action_tx.send(PopupAction::Dismiss);
+                        (st.wake_ui)();
+                        was_open
+                    })
+                    .unwrap_or(false);
+                    if should_hide {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_NCDESTROY => {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<PopoverState>;
                 if !ptr.is_null() {
@@ -3201,6 +3292,29 @@ mod win_popups {
                 }
                 LRESULT(0)
             }
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                if vk == 0x1B {
+                    let _ = with_state::<FindBarState, _>(hwnd, |st| {
+                        let _ = st.action_tx.send(PopupAction::CloseFindBar);
+                        (st.wake_ui)();
+                    });
+                    return LRESULT(0);
+                }
+                if vk == 0x0D {
+                    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    let _ = with_state::<FindBarState, _>(hwnd, |st| {
+                        let query = read_hwnd_text(st.edit_hwnd);
+                        let _ = st.action_tx.send(PopupAction::FindQuery {
+                            query,
+                            forward: !shift,
+                        });
+                        (st.wake_ui)();
+                    });
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_LBUTTONDOWN => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -3214,6 +3328,7 @@ mod win_popups {
                             forward: false,
                         });
                         (st.wake_ui)();
+                        let _ = SetFocus(Some(st.edit_hwnd));
                     } else if next_r.contains(x, y) {
                         let query = read_hwnd_text(st.edit_hwnd);
                         let _ = st.action_tx.send(PopupAction::FindQuery {
@@ -3221,6 +3336,7 @@ mod win_popups {
                             forward: true,
                         });
                         (st.wake_ui)();
+                        let _ = SetFocus(Some(st.edit_hwnd));
                     } else if close_r.contains(x, y) {
                         let _ = st.action_tx.send(PopupAction::CloseFindBar);
                         (st.wake_ui)();
@@ -3232,7 +3348,11 @@ mod win_popups {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<FindBarState>;
                 if !ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    drop(Box::from_raw(ptr));
+                    let boxed = Box::from_raw(ptr);
+                    if let Ok(st) = boxed.try_borrow() {
+                        st.edit_style.destroy(st.edit_hwnd);
+                    }
+                    drop(boxed);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -3568,6 +3688,20 @@ mod tests {
         let priv_menu = collect_actions_for(&PopupKind::MainMenu, &priv_data, 1.0);
         assert!(!priv_menu.contains(&PopupAction::ToggleBookmark));
         assert!(priv_menu.contains(&PopupAction::OpenSettings));
+
+        let priv_settings = collect_actions_for(&PopupKind::SettingsDrawer, &priv_data, 1.0);
+        assert!(
+            !priv_settings
+                .iter()
+                .any(|a| matches!(a, PopupAction::AddNeverSleepDomain(_))),
+            "private mode SettingsDrawer must not emit AddNeverSleepDomain"
+        );
+        assert!(
+            !priv_settings
+                .iter()
+                .any(|a| matches!(a, PopupAction::RemoveNeverSleepDomain(_))),
+            "private mode SettingsDrawer must not emit RemoveNeverSleepDomain"
+        );
 
         let lib_actions =
             collect_actions_for(&PopupKind::LibraryDrawer(LibraryTab::Bookmarks), &data, 1.0);

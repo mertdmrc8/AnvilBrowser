@@ -326,7 +326,7 @@ fn clamp_limit(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX)
 }
 
-fn fold_tr_unicode(s: &str) -> String {
+pub(crate) fn fold_tr_unicode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_was_i = false;
     for ch in s.chars() {
