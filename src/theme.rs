@@ -1,0 +1,365 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub const fn hex(rgb: u32) -> Self {
+        Self::rgba(
+            ((rgb >> 16) & 0xFF) as u8,
+            ((rgb >> 8) & 0xFF) as u8,
+            (rgb & 0xFF) as u8,
+            0xFF,
+        )
+    }
+
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub fn opaque_over(self, bg: Color) -> Color {
+        if self.a == 0xFF {
+            return self;
+        }
+        let alpha = self.a as f32 / 255.0;
+        let inv = 1.0 - alpha;
+        let blend = |fg_ch: u8, bg_ch: u8| -> u8 {
+            (fg_ch as f32 * alpha + bg_ch as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Color {
+            r: blend(self.r, bg.r),
+            g: blend(self.g, bg.g),
+            b: blend(self.b, bg.b),
+            a: 0xFF,
+        }
+    }
+
+    pub fn to_hex_rgb(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ThemeId {
+    #[default]
+    OledCarbon,
+    MidnightShield,
+    FrostedGlass,
+    StudioCanvas,
+    IndigoEmber,
+    GraphiteAmber,
+    NordicTeal,
+    SwissMono,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThemeTokens {
+    pub id: ThemeId,
+    pub name: &'static str,
+    pub is_dark: bool,
+    pub uses_mica: bool,
+    pub bg: Color,
+    pub surface: Color,
+    pub fg: Color,
+    pub muted_fg: Color,
+    pub border: Color,
+    pub input_bg: Color,
+    pub hover: Color,
+    pub tab_active: Color,
+    pub accent: Color,
+    pub accent_soft: Color,
+    pub accent_border: Color,
+    pub pop_bg: Color,
+    pub pop_border: Color,
+    pub url_radius: f32,
+    pub ctrl_radius: f32,
+    pub canvas_radius: f32,
+}
+
+const ALL_THEMES: [ThemeTokens; 8] = [
+    ThemeTokens {
+        id: ThemeId::OledCarbon,
+        name: "OLED Karbon & Zümrüt",
+        is_dark: true,
+        uses_mica: false,
+        bg: Color::hex(0x020617),
+        surface: Color::hex(0x0A0F1D),
+        fg: Color::hex(0xF8FAFC),
+        muted_fg: Color::hex(0x94A3B8),
+        border: Color::hex(0x1E293B),
+        input_bg: Color::hex(0x0E1425),
+        hover: Color::hex(0x111A2E),
+        tab_active: Color::hex(0x151E32),
+        accent: Color::hex(0x22C55E),
+        accent_soft: Color::rgba(0x22, 0xC5, 0x5E, 0x26),
+        accent_border: Color::rgba(0x22, 0xC5, 0x5E, 0x66),
+        pop_bg: Color::hex(0x0C1222),
+        pop_border: Color::hex(0x1E293B),
+        url_radius: 8.0,
+        ctrl_radius: 8.0,
+        canvas_radius: 8.0,
+    },
+    ThemeTokens {
+        id: ThemeId::MidnightShield,
+        name: "Gece Kalkanı (Midnight Navy)",
+        is_dark: true,
+        uses_mica: false,
+        bg: Color::hex(0x0F172A),
+        surface: Color::hex(0x131D33),
+        fg: Color::hex(0xF8FAFC),
+        muted_fg: Color::hex(0x94A3B8),
+        border: Color::hex(0x24324B),
+        input_bg: Color::hex(0x0B1222),
+        hover: Color::hex(0x1A2742),
+        tab_active: Color::hex(0x1E293B),
+        accent: Color::hex(0x38BDF8),
+        accent_soft: Color::rgba(0x38, 0xBD, 0xF8, 0x26),
+        accent_border: Color::rgba(0x38, 0xBD, 0xF8, 0x66),
+        pop_bg: Color::hex(0x111B30),
+        pop_border: Color::hex(0x24324B),
+        url_radius: 8.0,
+        ctrl_radius: 8.0,
+        canvas_radius: 8.0,
+    },
+    ThemeTokens {
+        id: ThemeId::FrostedGlass,
+        name: "Buzlu Cam (Mica Glass)",
+        is_dark: true,
+        uses_mica: true,
+        bg: Color::rgba(0x11, 0x18, 0x27, 0xCC),
+        surface: Color::rgba(0x18, 0x1F, 0x30, 0xAD),
+        fg: Color::hex(0xF8FAFC),
+        muted_fg: Color::hex(0xCBD5E1),
+        border: Color::rgba(0xFF, 0xFF, 0xFF, 0x24),
+        input_bg: Color::rgba(0x0F, 0x17, 0x2A, 0x8C),
+        hover: Color::rgba(0xFF, 0xFF, 0xFF, 0x1A),
+        tab_active: Color::rgba(0xA7, 0x8B, 0xFA, 0x2E),
+        accent: Color::hex(0xA78BFA),
+        accent_soft: Color::rgba(0xA7, 0x8B, 0xFA, 0x2B),
+        accent_border: Color::rgba(0xA7, 0x8B, 0xFA, 0x70),
+        pop_bg: Color::rgba(0x14, 0x1B, 0x2B, 0xE8),
+        pop_border: Color::rgba(0xFF, 0xFF, 0xFF, 0x2A),
+        url_radius: 10.0,
+        ctrl_radius: 9.0,
+        canvas_radius: 10.0,
+    },
+    ThemeTokens {
+        id: ThemeId::StudioCanvas,
+        name: "Stüdyo Kömürü & Mor",
+        is_dark: true,
+        uses_mica: false,
+        bg: Color::hex(0x1C1917),
+        surface: Color::hex(0x211E1C),
+        fg: Color::hex(0xFAFAF9),
+        muted_fg: Color::hex(0xA8A29E),
+        border: Color::hex(0x332F2C),
+        input_bg: Color::hex(0x171513),
+        hover: Color::hex(0x282422),
+        tab_active: Color::hex(0x2B2624),
+        accent: Color::hex(0xA78BFA),
+        accent_soft: Color::rgba(0xA7, 0x8B, 0xFA, 0x26),
+        accent_border: Color::rgba(0xA7, 0x8B, 0xFA, 0x66),
+        pop_bg: Color::hex(0x201D1B),
+        pop_border: Color::hex(0x383330),
+        url_radius: 9.0,
+        ctrl_radius: 8.0,
+        canvas_radius: 8.0,
+    },
+    ThemeTokens {
+        id: ThemeId::IndigoEmber,
+        name: "Gece İndigo & Kor",
+        is_dark: true,
+        uses_mica: false,
+        bg: Color::hex(0x0F0F23),
+        surface: Color::hex(0x15152C),
+        fg: Color::hex(0xF8FAFC),
+        muted_fg: Color::hex(0xA5B4FC),
+        border: Color::hex(0x282850),
+        input_bg: Color::hex(0x0B0B1B),
+        hover: Color::hex(0x1D1D3D),
+        tab_active: Color::hex(0x232347),
+        accent: Color::hex(0xFB923C),
+        accent_soft: Color::rgba(0xFB, 0x92, 0x3C, 0x26),
+        accent_border: Color::rgba(0xFB, 0x92, 0x3C, 0x66),
+        pop_bg: Color::hex(0x14142B),
+        pop_border: Color::hex(0x2D2D59),
+        url_radius: 8.0,
+        ctrl_radius: 8.0,
+        canvas_radius: 8.0,
+    },
+    ThemeTokens {
+        id: ThemeId::GraphiteAmber,
+        name: "Sıcak Grafit & Kehribar",
+        is_dark: true,
+        uses_mica: false,
+        bg: Color::hex(0x141312),
+        surface: Color::hex(0x191816),
+        fg: Color::hex(0xF5F2EC),
+        muted_fg: Color::hex(0xA8A29E),
+        border: Color::hex(0x2E2B27),
+        input_bg: Color::hex(0x22201D),
+        hover: Color::hex(0x24221F),
+        tab_active: Color::hex(0x282521),
+        accent: Color::hex(0xFBBF24),
+        accent_soft: Color::rgba(0xFB, 0xBF, 0x24, 0x24),
+        accent_border: Color::rgba(0xFB, 0xBF, 0x24, 0x66),
+        pop_bg: Color::hex(0x1B1917),
+        pop_border: Color::hex(0x34302B),
+        url_radius: 999.0,
+        ctrl_radius: 10.0,
+        canvas_radius: 8.0,
+    },
+    ThemeTokens {
+        id: ThemeId::NordicTeal,
+        name: "İskandinav Ferahlık",
+        is_dark: false,
+        uses_mica: false,
+        bg: Color::hex(0xF0FDFA),
+        surface: Color::hex(0xF7FEFC),
+        fg: Color::hex(0x134E4A),
+        muted_fg: Color::hex(0x475569),
+        border: Color::hex(0x99F6E4),
+        input_bg: Color::hex(0xFFFFFF),
+        hover: Color::hex(0xE6F7F4),
+        tab_active: Color::hex(0xFFFFFF),
+        accent: Color::hex(0x0D9488),
+        accent_soft: Color::rgba(0x0D, 0x94, 0x88, 0x1A),
+        accent_border: Color::rgba(0x0D, 0x94, 0x88, 0x59),
+        pop_bg: Color::hex(0xFFFFFF),
+        pop_border: Color::hex(0x99F6E4),
+        url_radius: 9.0,
+        ctrl_radius: 8.0,
+        canvas_radius: 8.0,
+    },
+    ThemeTokens {
+        id: ThemeId::SwissMono,
+        name: "İsviçre Monokrom & Altın",
+        is_dark: false,
+        uses_mica: false,
+        bg: Color::hex(0xFFFFFF),
+        surface: Color::hex(0xFAFAFA),
+        fg: Color::hex(0x171717),
+        muted_fg: Color::hex(0x525252),
+        border: Color::hex(0xE5E5E5),
+        input_bg: Color::hex(0xFFFFFF),
+        hover: Color::hex(0xF2F2F2),
+        tab_active: Color::hex(0xFFFFFF),
+        accent: Color::hex(0xA16207),
+        accent_soft: Color::rgba(0xA1, 0x62, 0x07, 0x1A),
+        accent_border: Color::rgba(0xA1, 0x62, 0x07, 0x59),
+        pop_bg: Color::hex(0xFFFFFF),
+        pop_border: Color::hex(0xD4D4D4),
+        url_radius: 5.0,
+        ctrl_radius: 5.0,
+        canvas_radius: 5.0,
+    },
+];
+
+pub fn all_themes() -> &'static [ThemeTokens] {
+    &ALL_THEMES
+}
+
+pub fn theme_by_id(id: ThemeId) -> &'static ThemeTokens {
+    let idx = match id {
+        ThemeId::OledCarbon => 0,
+        ThemeId::MidnightShield => 1,
+        ThemeId::FrostedGlass => 2,
+        ThemeId::StudioCanvas => 3,
+        ThemeId::IndigoEmber => 4,
+        ThemeId::GraphiteAmber => 5,
+        ThemeId::NordicTeal => 6,
+        ThemeId::SwissMono => 7,
+    };
+    &ALL_THEMES[idx]
+}
+
+fn srgb_channel_to_linear(channel: u8) -> f32 {
+    let c = channel as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(color: Color) -> f32 {
+    let r = srgb_channel_to_linear(color.r);
+    let g = srgb_channel_to_linear(color.g);
+    let b = srgb_channel_to_linear(color.b);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+pub fn contrast_ratio(fg: Color, bg: Color) -> f32 {
+    let eff_fg = fg.opaque_over(bg);
+    let l1 = relative_luminance(eff_fg);
+    let l2 = relative_luminance(bg);
+    let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn all_eight_themes_exist_with_unique_ids_and_default_is_oled() {
+        let themes = all_themes();
+        assert_eq!(themes.len(), 8);
+        let unique_ids: HashSet<ThemeId> = themes.iter().map(|t| t.id).collect();
+        assert_eq!(unique_ids.len(), 8);
+        assert_eq!(ThemeId::default(), ThemeId::OledCarbon);
+        assert_eq!(theme_by_id(ThemeId::OledCarbon).accent, Color::hex(0x22C55E));
+        assert_eq!(theme_by_id(ThemeId::SwissMono).ctrl_radius, 5.0);
+        assert!(theme_by_id(ThemeId::FrostedGlass).uses_mica);
+    }
+
+    #[test]
+    fn every_theme_meets_wcag_aa_text_contrast() {
+        for t in all_themes() {
+            let fg_on_surface = contrast_ratio(t.fg, t.surface.opaque_over(t.bg));
+            let fg_on_input = contrast_ratio(t.fg, t.input_bg.opaque_over(t.bg));
+            let muted_on_surface = contrast_ratio(t.muted_fg, t.surface.opaque_over(t.bg));
+            assert!(
+                fg_on_surface >= 4.5,
+                "{} fg/surface contrast {:.2} < 4.5",
+                t.name,
+                fg_on_surface
+            );
+            assert!(
+                fg_on_input >= 4.5,
+                "{} fg/input contrast {:.2} < 4.5",
+                t.name,
+                fg_on_input
+            );
+            assert!(
+                muted_on_surface >= 4.5,
+                "{} muted/surface contrast {:.2} < 4.5",
+                t.name,
+                muted_on_surface
+            );
+        }
+    }
+
+    #[test]
+    fn color_helpers_and_theme_id_lookup_and_serde_work() {
+        assert_eq!(Color::hex(0x22C55E).to_hex_rgb(), "#22C55E");
+        let blended = Color::rgba(0xFF, 0xFF, 0xFF, 0x80).opaque_over(Color::hex(0x000000));
+        assert_eq!(blended.a, 0xFF);
+        assert!((blended.r as i16 - 128).abs() <= 1);
+        for t in all_themes() {
+            assert_eq!(theme_by_id(t.id), t);
+            let json = serde_json::to_string(&t.id).unwrap();
+            let roundtrip: ThemeId = serde_json::from_str(&json).unwrap();
+            assert_eq!(roundtrip, t.id);
+        }
+    }
+}
