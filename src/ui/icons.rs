@@ -1,0 +1,251 @@
+use std::collections::HashMap;
+
+use crate::theme::Color;
+
+pub const MAX_ICON_CACHE_ENTRIES: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IconId {
+    Sidebar,
+    Back,
+    Forward,
+    Reload,
+    Lock,
+    Shield,
+    Split,
+    Plus,
+    Close,
+    Settings,
+    Menu,
+    Globe,
+    Audio,
+    Pin,
+    Sleep,
+    WinMin,
+    WinMax,
+    WinClose,
+}
+
+impl IconId {
+    pub const ALL: [IconId; 18] = [
+        IconId::Sidebar,
+        IconId::Back,
+        IconId::Forward,
+        IconId::Reload,
+        IconId::Lock,
+        IconId::Shield,
+        IconId::Split,
+        IconId::Plus,
+        IconId::Close,
+        IconId::Settings,
+        IconId::Menu,
+        IconId::Globe,
+        IconId::Audio,
+        IconId::Pin,
+        IconId::Sleep,
+        IconId::WinMin,
+        IconId::WinMax,
+        IconId::WinClose,
+    ];
+
+    pub fn svg_source(self) -> &'static str {
+        match self {
+            IconId::Sidebar => include_str!("../../assets/icons/sidebar.svg"),
+            IconId::Back => include_str!("../../assets/icons/back.svg"),
+            IconId::Forward => include_str!("../../assets/icons/forward.svg"),
+            IconId::Reload => include_str!("../../assets/icons/reload.svg"),
+            IconId::Lock => include_str!("../../assets/icons/lock.svg"),
+            IconId::Shield => include_str!("../../assets/icons/shield.svg"),
+            IconId::Split => include_str!("../../assets/icons/split.svg"),
+            IconId::Plus => include_str!("../../assets/icons/plus.svg"),
+            IconId::Close => include_str!("../../assets/icons/close.svg"),
+            IconId::Settings => include_str!("../../assets/icons/settings.svg"),
+            IconId::Menu => include_str!("../../assets/icons/menu.svg"),
+            IconId::Globe => include_str!("../../assets/icons/globe.svg"),
+            IconId::Audio => include_str!("../../assets/icons/audio.svg"),
+            IconId::Pin => include_str!("../../assets/icons/pin.svg"),
+            IconId::Sleep => include_str!("../../assets/icons/sleep.svg"),
+            IconId::WinMin => include_str!("../../assets/icons/win_min.svg"),
+            IconId::WinMax => include_str!("../../assets/icons/win_max.svg"),
+            IconId::WinClose => include_str!("../../assets/icons/win_close.svg"),
+        }
+    }
+}
+
+pub struct IconCache {
+    cache: HashMap<(IconId, u32, Color), tiny_skia::Pixmap>,
+}
+
+impl Default for IconCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IconCache {
+    pub fn new() -> Self {
+        Self {
+            cache: HashMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cache.is_empty()
+    }
+
+    /// Returns a cached premultiplied-RGBA pixmap for `(id, clamped size_px, tint)`.
+    ///
+    /// `size_px` is clamped to `1..=256`. When the cache reaches [`MAX_ICON_CACHE_ENTRIES`],
+    /// it clears before inserting so repeated theme or DPI switches cannot leak memory.
+    pub fn get_pixmap(
+        &mut self,
+        id: IconId,
+        size_px: u32,
+        tint: Color,
+    ) -> Option<&tiny_skia::Pixmap> {
+        let size = size_px.clamp(1, 256);
+        let key = (id, size, tint);
+        if !self.cache.contains_key(&key) {
+            if self.cache.len() >= MAX_ICON_CACHE_ENTRIES {
+                self.cache.clear();
+            }
+            let pixmap = rasterize_svg_icon(id.svg_source(), size, tint)?;
+            self.cache.insert(key, pixmap);
+        }
+        self.cache.get(&key)
+    }
+}
+
+fn rasterize_svg_icon(svg_src: &str, size: u32, tint: Color) -> Option<tiny_skia::Pixmap> {
+    let tinted_svg = svg_src.replace("currentColor", &tint.to_hex_rgb());
+    let opt = resvg::usvg::Options::default();
+    let resolvers = resvg::usvg::Resolvers::default();
+    let tree = resvg::usvg::Tree::from_str(&tinted_svg, &opt, &resolvers).ok()?;
+
+    let svg_size = tree.size();
+    let svg_w = svg_size.width();
+    let svg_h = svg_size.height();
+    if !svg_w.is_finite() || !svg_h.is_finite() || svg_w <= 0.0 || svg_h <= 0.0 {
+        return None;
+    }
+
+    let mut pixmap = tiny_skia::Pixmap::new(size, size)?;
+    let target = size as f32;
+    let scale = (target / svg_w).min(target / svg_h);
+    let tx = (target - svg_w * scale) * 0.5;
+    let ty = (target - svg_h * scale) * 0.5;
+    let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty);
+
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    if tint.a < 0xFF {
+        let alpha = tint.a as u32;
+        for px in pixmap.data_mut().as_chunks_mut::<4>().0 {
+            px[0] = ((px[0] as u32 * alpha + 127) / 255) as u8;
+            px[1] = ((px[1] as u32 * alpha + 127) / 255) as u8;
+            px[2] = ((px[2] as u32 * alpha + 127) / 255) as u8;
+            px[3] = ((px[3] as u32 * alpha + 127) / 255) as u8;
+        }
+    }
+
+    Some(pixmap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svg_assets_have_no_emojis_and_use_1_8_stroke() {
+        assert_eq!(IconId::ALL.len(), 18);
+        for id in IconId::ALL {
+            let src = id.svg_source();
+            assert!(
+                src.is_ascii(),
+                "{id:?} SVG must be pure ASCII (zero emojis)"
+            );
+            assert!(
+                src.contains("viewBox=\"0 0 24 24\""),
+                "{id:?} SVG missing viewBox"
+            );
+            assert!(
+                src.contains("stroke=\"currentColor\""),
+                "{id:?} SVG missing currentColor stroke"
+            );
+            assert!(
+                src.contains("stroke-width=\"1.8\""),
+                "{id:?} SVG missing 1.8 stroke width"
+            );
+        }
+    }
+
+    #[test]
+    fn every_svg_icon_rasterizes_with_nonzero_pixels() {
+        let mut cache = IconCache::new();
+        let emerald = Color::hex(0x22C55E);
+
+        for id in IconId::ALL {
+            for size in [16u32, 24, 32] {
+                let pm = cache
+                    .get_pixmap(id, size, emerald)
+                    .unwrap_or_else(|| panic!("{id:?} failed to rasterize at {size}px"));
+                assert_eq!(pm.width(), size);
+                assert_eq!(pm.height(), size);
+
+                let mut lit_pixels = 0usize;
+                let mut tinted_ok = false;
+                for px in pm.pixels() {
+                    if px.alpha() > 0 {
+                        lit_pixels += 1;
+                        assert!(px.red() <= px.alpha());
+                        assert!(px.green() <= px.alpha());
+                        assert!(px.blue() <= px.alpha());
+                        if px.alpha() >= 64 && px.green() > px.red() && px.green() > px.blue() {
+                            tinted_ok = true;
+                        }
+                    }
+                }
+                assert!(lit_pixels > 0, "{id:?} rasterized empty at {size}px");
+                assert!(tinted_ok, "{id:?} did not apply emerald tint at {size}px");
+            }
+        }
+
+        // Cache hit preserves exact count and returns valid pixmap.
+        let count_before_hit = cache.len();
+        assert!(cache.get_pixmap(IconId::Shield, 24, emerald).is_some());
+        assert_eq!(cache.len(), count_before_hit);
+
+        // Translucent tint must respect alpha and keep premultiplied invariant.
+        let translucent = Color::rgba(0xFF, 0xFF, 0xFF, 0x80);
+        let pm_alpha = cache.get_pixmap(IconId::Shield, 24, translucent).unwrap();
+        let max_alpha = pm_alpha.pixels().iter().map(|p| p.alpha()).max().unwrap_or(0);
+        assert!(max_alpha > 0 && max_alpha <= 0x80, "max_alpha={max_alpha}");
+        for px in pm_alpha.pixels() {
+            assert!(px.red() <= px.alpha());
+            assert!(px.green() <= px.alpha());
+            assert!(px.blue() <= px.alpha());
+        }
+
+        // Clamping checks for 0 and huge sizes.
+        let pm_zero = cache.get_pixmap(IconId::Plus, 0, emerald).unwrap();
+        assert_eq!((pm_zero.width(), pm_zero.height()), (1, 1));
+        let pm_huge = cache.get_pixmap(IconId::Plus, 9999, emerald).unwrap();
+        assert_eq!((pm_huge.width(), pm_huge.height()), (256, 256));
+
+        // Cache cap eviction check (> 512 unique keys).
+        for i in 0..(MAX_ICON_CACHE_ENTRIES + 40) {
+            let tint = Color::rgba((i & 0xFF) as u8, ((i >> 8) & 0xFF) as u8, 0x80, 0xFF);
+            let _ = cache.get_pixmap(IconId::Globe, 16, tint);
+        }
+        assert!(
+            cache.len() <= MAX_ICON_CACHE_ENTRIES,
+            "cache exceeded cap: {} > {}",
+            cache.len(),
+            MAX_ICON_CACHE_ENTRIES
+        );
+    }
+}
