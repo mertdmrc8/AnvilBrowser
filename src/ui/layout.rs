@@ -308,6 +308,9 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
 pub fn split_ratio_from_x(layout: &ChromeLayout, x: i32) -> Option<f32> {
     let divider = layout.split_divider?;
     let secondary = layout.secondary_webview?;
+    if divider.is_empty() {
+        return None;
+    }
     let avail_w = layout.primary_webview.w.saturating_add(secondary.w);
     if avail_w <= 0 {
         return None;
@@ -479,27 +482,37 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32) -> TopBarItems {
 
     let mut pad = scale_px(6, dpi_scale);
     let mut gap = scale_px(4, dpi_scale);
+    let mut url_margin = scale_px(8, dpi_scale);
+    let min_url_reserve = scale_px(110, dpi_scale);
+    let fallback_url_min = scale_px(60, dpi_scale);
 
-    // If all desired buttons exceed available width, compact widths/gaps first before dropping any.
-    if required_top_bar_width(&slots, pad, gap) > w {
+    // Phase 1: Check if all 11 buttons + generous URL box fit at full size.
+    // Phase 2: If tight, use compact spacing and shed secondary convenience pills (priority >= 4)
+    // before collapsing `url_box` below `min_url_reserve` (`110` logical px).
+    if required_top_bar_width(&slots, pad, gap) + 2 * url_margin + min_url_reserve > w {
         pad = scale_px(4, dpi_scale).min(w / 8);
         gap = scale_px(2, dpi_scale).min(w / 16);
-        let desired_sum: i32 = slots.iter().map(|s| s.width).sum();
-        let overhead = required_top_bar_width(&slots, pad, gap) - desired_sum;
-        let avail_for_btns = w - overhead;
-        if avail_for_btns > 0 && desired_sum > 0 {
-            let factor = (avail_for_btns as f32 / desired_sum as f32).clamp(0.68, 1.0);
-            for s in &mut slots {
-                s.width = ((s.width as f32 * factor).floor() as i32).max(1);
+        url_margin = scale_px(4, dpi_scale).min(w / 16);
+
+        while required_top_bar_width(&slots, pad, gap) + 2 * url_margin + min_url_reserve > w {
+            if let Some(victim) = slots
+                .iter_mut()
+                .filter(|s| s.active && s.priority >= 4)
+                .max_by_key(|s| s.priority)
+            {
+                victim.active = false;
+            } else {
+                break;
             }
         }
     }
 
-    // If still too narrow, deactivate lowest-priority items until active items fit strictly within w.
+    // Phase 3: If core buttons (`priority < 4`) still exceed `w` (ultra-narrow windows),
+    // shed remaining non-close controls in reverse priority, keeping `WinClose` always active.
     while required_top_bar_width(&slots, pad, gap) > w {
         if let Some(victim) = slots
             .iter_mut()
-            .filter(|s| s.active)
+            .filter(|s| s.active && s.priority > 0)
             .max_by_key(|s| s.priority)
         {
             victim.active = false;
@@ -508,11 +521,20 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32) -> TopBarItems {
         }
     }
 
+    // Keep `WinClose` reachable at any non-empty window width (`w >= 1`).
+    if let Some(close_slot) = slots
+        .iter_mut()
+        .find(|s| matches!(s.kind, TopSlotKind::WinClose) && s.active)
+    {
+        close_slot.width = close_slot.width.min(w).max(1);
+    }
+
     let btn_h = scale_px(26, dpi_scale).min(top_bar.h);
     let btn_y = top_bar.y + (top_bar.h - btn_h) / 2;
 
     let mut left_x = top_bar.x + pad;
-    let mut right_x = top_bar.right() - pad;
+    // Flush `WinClose` at `top_bar.right()` (no dead right-edge strip, preserving Fitts's law).
+    let mut right_x = top_bar.right();
     let mut left_count = 0usize;
     let mut right_count = 0usize;
 
@@ -561,11 +583,9 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32) -> TopBarItems {
     } else {
         top_bar.right()
     };
-    let url_margin = scale_px(8, dpi_scale);
     let remaining = right_start - left_end;
     let avail = (remaining - 2 * url_margin).max(0);
-    let min_url_w = scale_px(24, dpi_scale);
-    if avail >= min_url_w {
+    if avail >= fallback_url_min {
         let max_url_w = scale_px(URL_MAX_WIDTH_LOGICAL, dpi_scale);
         let url_w = avail.min(max_url_w);
         let url_x = left_end + url_margin + (avail - url_w) / 2;
@@ -597,7 +617,7 @@ fn required_top_bar_width(slots: &[TopSlot], pad: i32, gap: i32) -> i32 {
         total += pad as i64 + left_w + (left_n - 1) * (gap as i64);
     }
     if right_n > 0 {
-        total += pad as i64 + right_w + (right_n - 1) * (gap as i64);
+        total += right_w + (right_n - 1) * (gap as i64);
     }
     if left_n > 0 && right_n > 0 {
         total += gap as i64;
@@ -653,6 +673,8 @@ fn layout_left_rail(
 
     let ws_gap = scale_px(4, dpi_scale);
     let settings_h = scale_px(30, dpi_scale);
+    let row_h = scale_px(TAB_ROW_HEIGHT_LOGICAL, dpi_scale);
+    let row_gap = scale_px(TAB_ROW_GAP_LOGICAL, dpi_scale);
     let mut cursor_bottom = avail_bottom;
 
     if cursor_bottom - avail_top >= settings_h {
@@ -660,14 +682,24 @@ fn layout_left_rail(
         cursor_bottom = out.settings_btn.y - ws_gap;
     }
 
-    if !workspace_ids.is_empty() && cursor_bottom > avail_top {
+    let avail_above_settings = (cursor_bottom - avail_top).max(0);
+    // Cap workspace area when tabs are present so workspaces never starve `tab_list_clip`.
+    let max_ws_budget = if !tab_ids.is_empty() && avail_above_settings >= row_h * 2 {
+        (avail_above_settings * 2) / 5
+    } else if !tab_ids.is_empty() && avail_above_settings > row_h + ws_gap {
+        avail_above_settings - row_h - ws_gap
+    } else {
+        avail_above_settings
+    };
+
+    if !workspace_ids.is_empty() && max_ws_budget > 0 {
         if sidebar_expanded {
             let min_pill_w = scale_px(50, dpi_scale).max(1);
             let cols = ((content_w + ws_gap) / (min_pill_w + ws_gap)).clamp(1, 3) as usize;
             let pill_w = ((content_w - ((cols as i32) - 1) * ws_gap) / (cols as i32)).max(1);
             let ws_h = scale_px(26, dpi_scale);
             let total_rows = workspace_ids.len().div_ceil(cols);
-            let max_rows = max_fitting_rows(cursor_bottom - avail_top, ws_h, ws_gap);
+            let max_rows = max_fitting_rows(max_ws_budget, ws_h, ws_gap);
             let rows_to_place = total_rows.min(max_rows);
             if rows_to_place > 0 {
                 let block_h = (rows_to_place as i32) * ws_h + ((rows_to_place as i32) - 1) * ws_gap;
@@ -685,14 +717,10 @@ fn layout_left_rail(
                         .push((wid, Rect::new(rx, ry, pill_w, ws_h)));
                 }
                 cursor_bottom = block_top - ws_gap;
-            } else {
-                for &wid in workspace_ids {
-                    out.workspace_rects.push((wid, Rect::ZERO));
-                }
             }
         } else {
             let ws_h = scale_px(28, dpi_scale);
-            let max_items = max_fitting_rows(cursor_bottom - avail_top, ws_h, ws_gap);
+            let max_items = max_fitting_rows(max_ws_budget, ws_h, ws_gap);
             let count = workspace_ids.len().min(max_items);
             if count > 0 {
                 let block_h = (count as i32) * ws_h + ((count as i32) - 1) * ws_gap;
@@ -707,11 +735,14 @@ fn layout_left_rail(
                         .push((wid, Rect::new(content_x, ry, content_w, ws_h)));
                 }
                 cursor_bottom = block_top - ws_gap;
-            } else {
-                for &wid in workspace_ids {
-                    out.workspace_rects.push((wid, Rect::ZERO));
-                }
             }
+        }
+    }
+
+    // Maintain 1:1 length consistency with `workspace_ids` even when zero workspaces fit.
+    if out.workspace_rects.len() < workspace_ids.len() {
+        for &wid in &workspace_ids[out.workspace_rects.len()..] {
+            out.workspace_rects.push((wid, Rect::ZERO));
         }
     }
 
@@ -722,14 +753,16 @@ fn layout_left_rail(
         Rect::ZERO
     };
 
-    let row_h = scale_px(TAB_ROW_HEIGHT_LOGICAL, dpi_scale);
-    let row_gap = scale_px(TAB_ROW_GAP_LOGICAL, dpi_scale);
     let stride = (row_h as i64) + (row_gap as i64);
     let new_tab_h = scale_px(NEW_TAB_HEIGHT_LOGICAL, dpi_scale);
     let total_content_h = (tab_ids.len() as i64) * stride + (new_tab_h as i64);
-    out.max_tab_scroll = (total_content_h - (out.tab_list_clip.h as i64))
-        .max(0)
-        .min(i32::MAX as i64) as i32;
+    out.max_tab_scroll = if out.tab_list_clip.is_empty() {
+        0
+    } else {
+        (total_content_h - (out.tab_list_clip.h as i64))
+            .max(0)
+            .min(i32::MAX as i64) as i32
+    };
     let scroll = tab_scroll_offset.clamp(0, out.max_tab_scroll) as i64;
 
     let close_size = scale_px(18, dpi_scale);
@@ -1259,5 +1292,89 @@ mod tests {
         // First 3 on row 0, next 2 on row 1 (lower y).
         assert_eq!(layout.workspace_rects[0].1.y, layout.workspace_rects[2].1.y);
         assert!(layout.workspace_rects[3].1.y > layout.workspace_rects[0].1.y);
+    }
+
+    #[test]
+    fn regression_url_box_preserved_on_narrow_and_hidpi_snapped_windows() {
+        let tabs = [1, 2];
+        let workspaces = [1, 2];
+
+        let snapped_15 = compute_layout(500, 320, 1.5, true, false, None, &tabs, 0, &workspaces);
+        assert_layout_invariants(&snapped_15);
+        assert!(
+            !snapped_15.url_box.is_empty(),
+            "url_box must remain visible at 500x320 @ 1.5 DPI"
+        );
+        assert!(snapped_15.url_box.w >= scale_px(60, 1.5));
+
+        let snapped_20 = compute_layout(800, 720, 2.0, true, false, None, &tabs, 0, &workspaces);
+        assert_layout_invariants(&snapped_20);
+        assert!(
+            !snapped_20.url_box.is_empty(),
+            "url_box must remain visible at 800x720 @ 2.0 DPI"
+        );
+        assert!(snapped_20.url_box.w >= scale_px(110, 2.0));
+    }
+
+    #[test]
+    fn regression_win_close_flush_right_and_reachable_at_narrow_width() {
+        let normal = compute_layout(1280, 720, 1.0, false, false, None, &[1], 0, &[1]);
+        assert_layout_invariants(&normal);
+        assert_eq!(normal.win_close_btn.right(), normal.top_bar.right());
+        assert_eq!(
+            hit_test(&normal, normal.top_bar.right() - 1, 0),
+            HitTarget::WinClose
+        );
+
+        let ultra_narrow = compute_layout(20, 320, 1.0, false, false, None, &[1], 0, &[1]);
+        assert_layout_invariants(&ultra_narrow);
+        assert!(!ultra_narrow.win_close_btn.is_empty());
+        assert_eq!(ultra_narrow.win_close_btn.right(), 20);
+        assert_eq!(ultra_narrow.win_close_btn.w, 20);
+        assert_eq!(hit_test(&ultra_narrow, 10, 10), HitTarget::WinClose);
+    }
+
+    #[test]
+    fn regression_workspace_rects_maintain_one_to_one_length_when_tight() {
+        let workspaces: Vec<WorkspaceId> = (1..=10).collect();
+        let l = compute_layout(1280, 80, 1.0, false, false, None, &[1, 2], 0, &workspaces);
+        assert_layout_invariants(&l);
+        assert!(!l.left_rail.is_empty());
+        assert_eq!(l.workspace_rects.len(), workspaces.len());
+        assert_eq!(l.max_tab_scroll, 0);
+    }
+
+    #[test]
+    fn regression_workspaces_never_starve_tab_list_clip_when_tabs_present() {
+        let workspaces: Vec<WorkspaceId> = (1..=10).collect();
+        let tabs: Vec<TabId> = (1..=3).collect();
+        let l = compute_layout(1280, 200, 1.0, true, false, None, &tabs, 0, &workspaces);
+        assert_layout_invariants(&l);
+        assert!(
+            !l.tab_list_clip.is_empty(),
+            "tab_list_clip must not be starved by workspaces"
+        );
+        assert!(!l.tab_rects[0].1.is_empty());
+
+        // Guard empty divider in split_ratio_from_x.
+        let zero_split = compute_layout(50, 300, 1.0, true, false, Some(0.5), &tabs, 0, &[1]);
+        assert_layout_invariants(&zero_split);
+        if zero_split.split_divider.is_some_and(|d| d.is_empty()) {
+            assert_eq!(split_ratio_from_x(&zero_split, 25), None);
+        }
+    }
+
+    #[test]
+    fn regression_sweep_widths_across_dpi_scales_cleanly() {
+        let tabs = [1, 2, 3];
+        let workspaces = [1, 2, 3];
+        for dpi in [1.0_f32, 1.5, 2.0, 3.0, 4.0] {
+            for w in (1..=2000).step_by(17) {
+                let l = compute_layout(w, 720, dpi, true, false, Some(0.5), &tabs, 0, &workspaces);
+                assert_layout_invariants(&l);
+                assert_eq!(l.win_close_btn.right(), l.top_bar.right());
+                assert!(!l.win_close_btn.is_empty());
+            }
+        }
     }
 }
