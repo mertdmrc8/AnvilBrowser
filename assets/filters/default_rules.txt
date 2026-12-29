@@ -312,7 +312,7 @@ youtube.com###player-ads
 youtube.com###masthead-ad
 youtube.com##.ytp-ad-overlay-container
 youtube.com##.ytp-ad-message-container
-youtube.com##.video-ads.ytp-ad-module
+youtube.com##.ytp-ad-image-overlay
 
 ! === Turkish News Cosmetic Ad-Slot Hiding ===
 hurriyet.com.tr##.adv-zone
