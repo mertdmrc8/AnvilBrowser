@@ -1,3 +1,4 @@
+pub mod adblock_engine;
 pub mod config;
 pub mod lifecycle;
 pub mod session;
