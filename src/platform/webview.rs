@@ -43,7 +43,11 @@ pub enum WebViewEvent {
         state: String,
     },
     PreviewCaptured(TabId, PathBuf),
-    FaviconCaptured(TabId, Vec<u8>),
+    FaviconCaptured {
+        tab_id: TabId,
+        source_url: String,
+        png_bytes: Vec<u8>,
+    },
     WebMessage(TabId, String),
     ScrollCaptured(TabId, f64),
     TabSlept {
@@ -197,7 +201,7 @@ fn urls_equivalent(a: &str, b: &str) -> bool {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn is_http_or_https_url(url: &str) -> bool {
     let trimmed = url.trim();
     trimmed
@@ -206,6 +210,15 @@ fn is_http_or_https_url(url: &str) -> bool {
         || trimmed
             .get(..8)
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+#[cfg(any(windows, test))]
+fn update_home_flag_on_nav_starting(uri: &str, pending_home_load: bool) -> (bool, bool) {
+    if uri.trim().eq_ignore_ascii_case("about:blank") && pending_home_load {
+        (true, false)
+    } else {
+        (false, false)
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -287,9 +300,9 @@ mod win_host {
 
     use super::{
         build_cosmetic_inject_js, build_find_js, classify_document_request,
-        is_allowed_home_message_source, is_http_or_https_url, is_oauth_or_popup_request,
+        is_allowed_home_message_source, is_oauth_or_popup_request,
         is_safe_popup_or_tab_uri, map_resource_context, resize_preview_jpeg,
-        should_navigate_on_wake, WebViewEvent,
+        should_navigate_on_wake, update_home_flag_on_nav_starting, WebViewEvent,
     };
 
     const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -378,6 +391,7 @@ mod win_host {
         webview: ICoreWebView2,
         tokens: TabTokens,
         is_home_page: Rc<Cell<bool>>,
+        pending_home_load: Rc<Cell<bool>>,
         pending_scroll_restore: Rc<Cell<Option<f64>>>,
         active_sleep_op: Arc<AtomicU64>,
         sleep_op: Option<SleepOp>,
@@ -575,6 +589,7 @@ mod win_host {
                 let will_navigate = should_navigate_on_wake(&current_url, &url);
                 if will_navigate {
                     tab.is_home_page.set(false);
+                    tab.pending_home_load.set(false);
                     tab.pending_scroll_restore.set(safe_scroll);
                     navigate_webview(&tab.webview, &url);
                 }
@@ -814,6 +829,7 @@ mod win_host {
                 tab.active_sleep_op.store(0, Ordering::Release);
                 tab.sleep_op = None;
                 tab.is_home_page.set(false);
+                tab.pending_home_load.set(false);
                 tab.pending_scroll_restore.set(None);
                 navigate_webview(&tab.webview, url);
             } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
@@ -834,6 +850,7 @@ mod win_host {
                 tab.active_sleep_op.store(0, Ordering::Release);
                 tab.sleep_op = None;
                 tab.is_home_page.set(true);
+                tab.pending_home_load.set(true);
                 tab.pending_scroll_restore.set(None);
                 navigate_webview_html(&tab.webview, html);
             } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
@@ -1226,6 +1243,7 @@ mod win_host {
                 (req.scroll_y.is_finite() && req.scroll_y > 0.0).then_some(req.scroll_y);
             let scroll_cell = Rc::new(Cell::new(pending_scroll_restore));
             let is_home_cell = Rc::new(Cell::new(false));
+            let pending_home_cell = Rc::new(Cell::new(false));
 
             apply_autofill_to_webview(&webview, self.password_autosave, self.general_autofill);
 
@@ -1247,6 +1265,7 @@ mod win_host {
                 &self.next_download_id,
                 Rc::clone(&scroll_cell),
                 Rc::clone(&is_home_cell),
+                Rc::clone(&pending_home_cell),
             );
 
             apply_bounds(&controller, req.bounds);
@@ -1260,6 +1279,7 @@ mod win_host {
                     webview,
                     tokens,
                     is_home_page: is_home_cell,
+                    pending_home_load: pending_home_cell,
                     pending_scroll_restore: scroll_cell,
                     active_sleep_op: Arc::new(AtomicU64::new(0)),
                     sleep_op: None,
@@ -1271,6 +1291,7 @@ mod win_host {
             if let Some(html) = req.pending_html {
                 if let Some(tab) = self.tabs.get(&tab_id) {
                     tab.is_home_page.set(true);
+                    tab.pending_home_load.set(true);
                     tab.pending_scroll_restore.set(None);
                     navigate_webview_html(&tab.webview, &html);
                 }
@@ -1636,6 +1657,7 @@ mod win_host {
         next_download_id: &Rc<Cell<u64>>,
         pending_scroll_restore: Rc<Cell<Option<f64>>>,
         is_home_page: Rc<Cell<bool>>,
+        pending_home_load: Rc<Cell<bool>>,
     ) -> TabTokens {
         let mut accelerator_token = 0i64;
         {
@@ -1705,14 +1727,16 @@ mod win_host {
         {
             let pending_nav = Rc::clone(&pending_main_nav);
             let is_home_for_nav = Rc::clone(&is_home_page);
+            let pending_home_for_nav = Rc::clone(&pending_home_load);
             let handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
                     let mut uri_raw = PWSTR::null();
                     if unsafe { args.Uri(&mut uri_raw) }.is_ok() {
                         let uri = take_pwstr(uri_raw);
-                        if is_http_or_https_url(&uri) {
-                            is_home_for_nav.set(false);
-                        }
+                        let (next_is_home, next_pending) =
+                            update_home_flag_on_nav_starting(&uri, pending_home_for_nav.get());
+                        is_home_for_nav.set(next_is_home);
+                        pending_home_for_nav.set(next_pending);
                         *pending_nav.borrow_mut() = Some(uri);
                     }
                 }
@@ -1992,6 +2016,8 @@ mod win_host {
                     if !is_allowed_home_message_source(true, &arg_source) {
                         return Ok(());
                     }
+                } else {
+                    return Ok(());
                 }
                 let mut msg_raw = PWSTR::null();
                 if unsafe { args.TryGetWebMessageAsString(&mut msg_raw) }.is_ok() {
@@ -2019,6 +2045,7 @@ mod win_host {
                 let Ok(wv15_inner) = wv.cast::<ICoreWebView2_15>() else {
                     return Ok(());
                 };
+                let source_url = read_webview_source(&wv);
                 let tx_done = tx.clone();
                 let wake_done = Arc::clone(&wake);
                 let get_handler = GetFaviconCompletedHandler::create(Box::new(move |hr, stream| {
@@ -2027,7 +2054,11 @@ mod win_host {
                             if let Ok(bytes) = read_istream_bytes_capped(&stream, MAX_FAVICON_BYTES)
                             {
                                 if !bytes.is_empty() {
-                                    let _ = tx_done.send(WebViewEvent::FaviconCaptured(tab_id, bytes));
+                                    let _ = tx_done.send(WebViewEvent::FaviconCaptured {
+                                        tab_id,
+                                        source_url: source_url.clone(),
+                                        png_bytes: bytes,
+                                    });
                                     wake_done();
                                 }
                             }
@@ -2970,6 +3001,39 @@ mod tests {
         assert!(!is_http_or_https_url("about:blank"));
         assert!(!is_http_or_https_url("anvil://home"));
         assert!(!is_http_or_https_url(""));
+
+        // Internal NavigateToString about:blank consumes pending_home_load and stays home.
+        assert_eq!(
+            update_home_flag_on_nav_starting("about:blank", true),
+            (true, false)
+        );
+        assert_eq!(
+            update_home_flag_on_nav_starting("ABOUT:BLANK", true),
+            (true, false)
+        );
+        // External/unsolicited about:blank and all other schemes reset is_home_page.
+        assert_eq!(
+            update_home_flag_on_nav_starting("about:blank", false),
+            (false, false)
+        );
+        for other in [
+            "https://example.com/",
+            "http://localhost:8080/",
+            "data:text/html,<script>x</script>",
+            "file:///C:/evil.html",
+            "blob:https://example.com/123",
+        ] {
+            assert_eq!(
+                update_home_flag_on_nav_starting(other, true),
+                (false, false),
+                "uri={other}"
+            );
+            assert_eq!(
+                update_home_flag_on_nav_starting(other, false),
+                (false, false),
+                "uri={other}"
+            );
+        }
     }
 
     #[cfg(windows)]

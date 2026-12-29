@@ -156,7 +156,7 @@ pub fn render_home_html(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none';">
 <title>AnvilBrowser — Anasayfa</title>
 <style>
 :root{{--bg:{bg_css};--bg-base:{bg_base};--surface:{surface_css};--fg:{fg_css};--muted:{muted_fg_css};--border:{border_css};--input-bg:{input_bg_css};--hover:{hover_css};--accent:{accent_css};--accent-soft:{accent_soft_css};--accent-border:{accent_border_css};--spec-top:{spec_top_css};--glow-a:{glow_a_css};--glow-b:{glow_b_css};--sheen:{sheen_top};--shadow:{card_shadow};--shadow-hover:{card_shadow_hover};--orb-op:{orb_opacity};--url-r:{url_radius}px;--ctrl-r:{ctrl_radius}px;}}
@@ -278,7 +278,7 @@ button,input,select{{font:inherit;color:inherit;}}
           <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
         </svg>
       </span>
-      <input class="search-input" id="searchInput" type="text" placeholder="{esc_engine} ile ara veya URL yaz..." autofocus>
+      <input class="search-input" id="searchInput" type="text" placeholder="{esc_engine} ile ara veya URL yaz...">
     </form>
     {private_hint}
   </section>
@@ -802,6 +802,8 @@ mod tests {
         for theme in all_themes() {
             let html = render_home_html(theme, "DuckDuckGo", &cards, &groups, false);
             assert!(html.contains("<!DOCTYPE html>"));
+            assert!(html.contains("form-action 'none'; base-uri 'none';"));
+            assert!(!html.contains("autofocus"));
             assert!(html.contains(&color_to_css(theme.bg)));
             assert!(html.contains(&color_to_css(theme.surface)));
             assert!(html.contains(&color_to_css(theme.fg)));

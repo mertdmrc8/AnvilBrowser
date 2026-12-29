@@ -408,11 +408,9 @@ impl BrowserDb {
         let mut updated = 0usize;
 
         for cred in creds {
-            let host = if !cred.host.trim().is_empty() {
-                cred.host.trim().to_ascii_lowercase()
-            } else if let Some(norm) = passwords::normalize_credential_host(&cred.url) {
-                norm
-            } else {
+            let Some(host) = passwords::normalize_credential_host(&cred.url)
+                .or_else(|| passwords::normalize_credential_host(&cred.host))
+            else {
                 continue;
             };
             if cred.url.trim().is_empty() || cred.password.is_empty() {
@@ -469,7 +467,14 @@ impl BrowserDb {
              ORDER BY updated_at DESC, id DESC",
         )?;
         let rows = stmt.query_map(params![host], map_saved_password_row)?;
-        rows.collect()
+        let mut out = Vec::new();
+        for row in rows {
+            let rec = row?;
+            if credential_matches_page_url(&rec.url, page_url) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
     }
 
     pub fn list_passwords(&self, limit: usize) -> Result<Vec<SavedPasswordRecord>, rusqlite::Error> {
@@ -503,6 +508,46 @@ impl BrowserDb {
     pub fn clear_passwords(&self) -> Result<usize, rusqlite::Error> {
         self.conn.execute("DELETE FROM saved_passwords", [])
     }
+}
+
+fn parse_http_url(raw: &str) -> Option<url::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = if trimmed.contains("://") {
+        url::Url::parse(trimmed).ok()?
+    } else {
+        url::Url::parse(&format!("https://{trimmed}")).ok()?
+    };
+    matches!(parsed.scheme(), "http" | "https").then_some(parsed)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.trim_end_matches('.').to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "[::1]"
+    )
+}
+
+fn credential_matches_page_url(stored_url: &str, page_url: &str) -> bool {
+    let (Some(stored), Some(page)) = (parse_http_url(stored_url), parse_http_url(page_url)) else {
+        return false;
+    };
+    // Prevent HTTPS -> HTTP credential downgrade.
+    if stored.scheme() == "https" && page.scheme() == "http" {
+        return false;
+    }
+    // Enforce port isolation for loopback development hosts when ports differ.
+    if let (Some(sh), Some(ph)) = (stored.host_str(), page.host_str()) {
+        if is_loopback_host(sh)
+            && is_loopback_host(ph)
+            && stored.port_or_known_default() != page.port_or_known_default()
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn map_saved_password_row(row: &rusqlite::Row<'_>) -> Result<SavedPasswordRecord, rusqlite::Error> {
@@ -939,5 +984,103 @@ mod tests {
         let cleared = db.clear_passwords().unwrap();
         assert_eq!(cleared, 2);
         assert_eq!(db.count_passwords().unwrap(), 0);
+    }
+
+    #[test]
+    fn saved_passwords_normalize_host_block_downgrade_and_isolate_loopback_ports() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        let creds = vec![
+            // Forged raw host must be ignored in favor of normalized URL host.
+            ImportedCredential {
+                site_name: "Real".to_string(),
+                url: "https://WWW.RealSite.Example/login".to_string(),
+                host: "evil.example".to_string(),
+                username: "u1".to_string(),
+                password: "pw1".to_string(),
+                note: String::new(),
+            },
+            // HTTP-saved credential may upgrade to HTTPS.
+            ImportedCredential {
+                site_name: "Legacy".to_string(),
+                url: "http://legacy.example/login".to_string(),
+                host: String::new(),
+                username: "u2".to_string(),
+                password: "pw2".to_string(),
+                note: String::new(),
+            },
+            // Loopback ports must remain isolated.
+            ImportedCredential {
+                site_name: "Local3000".to_string(),
+                url: "http://localhost:3000/login".to_string(),
+                host: "localhost".to_string(),
+                username: "dev3000".to_string(),
+                password: "pw3000".to_string(),
+                note: String::new(),
+            },
+            ImportedCredential {
+                site_name: "LocalIPv6".to_string(),
+                url: "http://[::1]:8080/login".to_string(),
+                host: "[::1]".to_string(),
+                username: "dev6".to_string(),
+                password: "pw6".to_string(),
+                note: String::new(),
+            },
+        ];
+        assert_eq!(db.import_credentials(&creds, 1000).unwrap(), (4, 0));
+
+        // Forged host does not match; normalized URL host does.
+        assert!(db
+            .find_passwords_for_url("https://evil.example/")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.find_passwords_for_url("https://realsite.example/account")
+                .unwrap()
+                .len(),
+            1
+        );
+        // HTTPS -> HTTP downgrade is blocked.
+        assert!(db
+            .find_passwords_for_url("http://realsite.example/account")
+            .unwrap()
+            .is_empty());
+        // HTTP -> HTTPS upgrade is permitted.
+        assert_eq!(
+            db.find_passwords_for_url("https://legacy.example/login")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.find_passwords_for_url("http://legacy.example/login")
+                .unwrap()
+                .len(),
+            1
+        );
+        // Loopback port isolation works for localhost and IPv6 loopback.
+        assert_eq!(
+            db.find_passwords_for_url("http://localhost:3000/dashboard")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(db
+            .find_passwords_for_url("http://localhost:8080/dashboard")
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .find_passwords_for_url("http://localhost/dashboard")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.find_passwords_for_url("http://[::1]:8080/settings")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(db
+            .find_passwords_for_url("http://[::1]:9000/settings")
+            .unwrap()
+            .is_empty());
     }
 }

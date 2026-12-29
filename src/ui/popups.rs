@@ -218,6 +218,7 @@ pub struct PopoverData {
     pub matching_passwords: Vec<PasswordSummary>,
     pub saved_passwords: Vec<PasswordSummary>,
     pub saved_password_count: usize,
+    pub confirm_clear_passwords: bool,
     pub password_import_status: Option<String>,
     pub privacy_status: Option<String>,
 }
@@ -1324,7 +1325,9 @@ fn build_popover_regions_with_scroll(
                     );
                     y += s(8);
 
-                    let clear_w = s(128);
+                    let can_clear = !data.is_private && data.saved_password_count > 0;
+                    let clear_armed = can_clear && data.confirm_clear_passwords;
+                    let clear_w = if clear_armed { s(176) } else { s(128) };
                     pane_regions.push(HitRegion {
                         clip: Some(pane_clip),
                         rect: Rect::new(px, y, pw - clear_w - s(8), s(26)),
@@ -1338,15 +1341,18 @@ fn build_popover_regions_with_scroll(
                             align: TextAlign::Left,
                         },
                     });
-                    let can_clear = !data.is_private && data.saved_password_count > 0;
                     pane_regions.push(HitRegion {
                         clip: Some(pane_clip),
                         rect: Rect::new(px + pw - clear_w, y, clear_w, s(26)),
                         action: can_clear.then_some(PopupAction::ClearAllPasswords),
                         kind: RegionKind::PillButton {
-                            label: "Tüm Şifreleri Sil".to_string(),
-                            active: false,
-                            primary: false,
+                            label: if clear_armed {
+                                "Emin misiniz? Tekrar Tıkla".to_string()
+                            } else {
+                                "Tüm Şifreleri Sil".to_string()
+                            },
+                            active: clear_armed,
+                            primary: clear_armed,
                             disabled: !can_clear,
                         },
                     });
@@ -3056,7 +3062,7 @@ fn draw_single_region(
                 tr.x + scale_px(3, dpi)
             };
             let knob_r = Rect::new(knob_x, tr.y + (th - knob_d) / 2, knob_d, knob_d);
-            let knob_color = if *on { Color::hex(0xFFFFFF) } else { theme.muted_fg };
+            let knob_color = if *on { theme.accent_fg() } else { theme.muted_fg };
             draw_rounded_rect(pm, knob_r, knob_d as f32 * 0.5, Some(knob_color), None);
         }
         RegionKind::PasswordCard { site_name, username } => {
@@ -3099,7 +3105,7 @@ fn draw_single_region(
                 r.x + scale_px(3, dpi)
             };
             let knob_r = Rect::new(knob_x, r.y + (r.h - knob_d) / 2, knob_d, knob_d);
-            let knob_color = if *on { Color::hex(0xFFFFFF) } else { theme.muted_fg };
+            let knob_color = if *on { theme.accent_fg() } else { theme.muted_fg };
             draw_rounded_rect(pm, knob_r, knob_d as f32 * 0.5, Some(knob_color), None);
         }
         RegionKind::PillButton {
@@ -3752,6 +3758,7 @@ mod win_popups {
     fn apply_reveal_step(hwnd: HWND, step: Option<(u8, Rect, bool)>) {
         let Some((alpha, rect, finished)) = step else {
             unsafe {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
                 let _ = KillTimer(Some(hwnd), TIMER_ID_POPUP_ANIM);
             }
             return;
@@ -3970,8 +3977,8 @@ mod win_popups {
             let owner = HWND(owner_hwnd as *mut _);
 
             register_popup_class(HOVER_CLASS_NAME, hinst, hover_wnd_proc, false);
-            register_popup_class(POPOVER_CLASS_NAME, hinst, popover_wnd_proc, true);
-            register_popup_class(FIND_CLASS_NAME, hinst, find_wnd_proc, true);
+            register_popup_class(POPOVER_CLASS_NAME, hinst, popover_wnd_proc, false);
+            register_popup_class(FIND_CLASS_NAME, hinst, find_wnd_proc, false);
 
             let hover_hwnd = unsafe {
                 CreateWindowExW(
@@ -5442,6 +5449,7 @@ mod tests {
                 username: "ali@example.com".to_string(),
             }],
             saved_password_count: 1,
+            confirm_clear_passwords: false,
             password_import_status: None,
             privacy_status: None,
         }
@@ -5638,6 +5646,34 @@ mod tests {
         assert!(pw_actions.contains(&PopupAction::ToggleGeneralAutofill));
         assert!(pw_actions.contains(&PopupAction::DeleteSavedPassword(101)));
         assert!(pw_actions.contains(&PopupAction::ClearAllPasswords));
+
+        // Armed two-step confirmation swaps label to confirmation prompt.
+        let (unarmed_regions, _, _) = build_popover_regions_with_scroll(
+            &PopupKind::SettingsDrawer(SettingsCategory::Passwords),
+            &data,
+            640,
+            560,
+            1.0,
+            0,
+        );
+        assert!(unarmed_regions.iter().any(|r| matches!(
+            &r.kind,
+            RegionKind::PillButton { label, primary: false, .. } if label == "Tüm Şifreleri Sil"
+        )));
+        let mut armed_data = data.clone();
+        armed_data.confirm_clear_passwords = true;
+        let (armed_regions, _, _) = build_popover_regions_with_scroll(
+            &PopupKind::SettingsDrawer(SettingsCategory::Passwords),
+            &armed_data,
+            640,
+            560,
+            1.0,
+            0,
+        );
+        assert!(armed_regions.iter().any(|r| matches!(
+            &r.kind,
+            RegionKind::PillButton { label, primary: true, active: true, .. } if label == "Emin misiniz? Tekrar Tıkla"
+        )));
 
         // Performance category
         let perf_actions = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Performance), &data, 1.0);

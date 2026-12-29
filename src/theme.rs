@@ -334,9 +334,9 @@ const ALL_THEMES: [ThemeTokens; 10] = [
         input_bg: Color::hex(0xFFFFFF),
         hover: Color::hex(0xE6F7F4),
         tab_active: Color::hex(0xFFFFFF),
-        accent: Color::hex(0x0D9488),
-        accent_soft: Color::rgba(0x0D, 0x94, 0x88, 0x1A),
-        accent_border: Color::rgba(0x0D, 0x94, 0x88, 0x59),
+        accent: Color::hex(0x0F766E),
+        accent_soft: Color::rgba(0x0F, 0x76, 0x6E, 0x1A),
+        accent_border: Color::rgba(0x0F, 0x76, 0x6E, 0x59),
         pop_bg: Color::hex(0xFFFFFF),
         pop_border: Color::hex(0x99F6E4),
         url_radius: 9.0,
@@ -495,6 +495,19 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn every_theme_meets_wcag_aa_accent_fg_contrast() {
+        for t in all_themes() {
+            let ratio = contrast_ratio(t.accent_fg(), t.accent);
+            assert!(
+                ratio >= 4.5,
+                "{} accent_fg/accent contrast {:.2} < 4.5",
+                t.name,
+                ratio
+            );
         }
     }
 

@@ -100,10 +100,7 @@ pub fn parse_google_chrome_csv(content: &str) -> Result<Vec<ImportedCredential>,
     let headers: Vec<String> = header_row
         .iter()
         .map(|h| {
-            h.strip_prefix('\u{feff}')
-                .unwrap_or(h)
-                .trim()
-                .to_lowercase()
+            crate::storage::fold_tr_unicode(h.strip_prefix('\u{feff}').unwrap_or(h).trim())
         })
         .collect();
 
@@ -127,7 +124,7 @@ pub fn parse_google_chrome_csv(content: &str) -> Result<Vec<ImportedCredential>,
     let name_col = find_column(
         &headers,
         "name",
-        &["title", "site", "site_name", "başlık", "ad"],
+        &["title", "site", "site_name", "başlık", "başlik", "baslik", "ad"],
     );
     let user_col = find_column(
         &headers,
@@ -139,6 +136,7 @@ pub fn parse_google_chrome_csv(content: &str) -> Result<Vec<ImportedCredential>,
             "kullanıcı",
             "kullanıcı adı",
             "kullanici",
+            "kullanici adi",
             "kullanici_adi",
         ],
     );
@@ -493,7 +491,7 @@ pub fn build_autofill_js(username: &str, password: &str) -> String {
         .replace("</", "<\\/");
 
     format!(
-        r#"(function(){{var u={user_json};var p={pass_json};var setter=(Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')||{{}}).set;function vis(el){{if(!el||el.disabled||el.readOnly)return false;var st=window.getComputedStyle(el);if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity)===0)return false;var r=el.getBoundingClientRect();return r.width>0&&r.height>0;}}function setVal(el,val){{if(!el)return;if(setter){{setter.call(el,val);}}else{{el.value=val;}}el.dispatchEvent(new Event('input',{{bubbles:true}}));el.dispatchEvent(new Event('change',{{bubbles:true}}));el.dispatchEvent(new Event('blur',{{bubbles:true}}));}}var userSel='input[type="email"],input[type="text"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="user" i],input[name*="email" i],input[name*="login" i]';var pwList=Array.prototype.filter.call(document.querySelectorAll('input[type="password"]'),vis);var activeForm=document.activeElement&&document.activeElement.form?document.activeElement.form:null;var pw=null;if(activeForm){{pw=pwList.find(function(el){{return el.form===activeForm;}})||null;}}if(!pw&&pwList.length>0){{pw=pwList[0];}}if(pw){{var scope=pw.form||document;var cands=Array.prototype.filter.call(scope.querySelectorAll(userSel),vis);var userEl=null;for(var i=cands.length-1;i>=0;i--){{var c=cands[i];if(c===pw)continue;if(c.compareDocumentPosition(pw)&Node.DOCUMENT_POSITION_FOLLOWING){{userEl=c;break;}}}}if(!userEl&&pw.form){{userEl=cands.find(function(c){{return c!==pw;}})||null;}}if(userEl&&u.length>0){{setVal(userEl,u);}}if(p.length>0){{setVal(pw,p);pw.focus();}}return;}}if(u.length>0){{var step1=Array.prototype.filter.call(document.querySelectorAll('input[type="email"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="email" i],input[name*="user" i],input[name*="login" i],input[type="text"]'),function(el){{return vis(el)&&el.getAttribute('role')!=='combobox'&&el.name!=='q';}});if(step1.length>0){{setVal(step1[0],u);step1[0].focus();}}}}}})();"#
+        r#"(function(){{try{{var u={user_json};var p={pass_json};var setter=(Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')||{{}}).set;function vis(el){{if(!el||el.disabled||el.readOnly)return false;var st=window.getComputedStyle(el);if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity)===0)return false;var r=el.getBoundingClientRect();return r.width>0&&r.height>0;}}function isSearch(el){{if(!el)return true;var t=(el.type||'').toLowerCase();if(t==='search')return true;if((el.getAttribute('role')||'').toLowerCase()==='combobox')return true;if((el.name||'').toLowerCase()==='q')return true;var ph=(el.placeholder||'').toLowerCase();var al=(el.getAttribute('aria-label')||'').toLowerCase();return ph.indexOf('search')!==-1||ph.indexOf('ara')!==-1||al.indexOf('search')!==-1||al.indexOf('ara')!==-1;}}function collectInputs(root){{var out=[];if(!root||!root.querySelectorAll)return out;var nodes=root.querySelectorAll('*');for(var i=0;i<nodes.length;i++){{var el=nodes[i];if(el.tagName==='INPUT')out.push(el);if(el.shadowRoot){{var sub=collectInputs(el.shadowRoot);for(var j=0;j<sub.length;j++)out.push(sub[j]);}}}}return out;}}function setVal(el,val){{if(!el)return;if(setter){{setter.call(el,val);}}else{{el.value=val;}}el.dispatchEvent(new Event('input',{{bubbles:true}}));el.dispatchEvent(new Event('change',{{bubbles:true}}));el.dispatchEvent(new Event('blur',{{bubbles:true}}));}}var userSel='input[type="email"],input[type="text"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="user" i],input[name*="email" i],input[name*="login" i]';var allInputs=collectInputs(document);var pwList=allInputs.filter(function(el){{return el.matches('input[type="password"]')&&vis(el);}});var activeForm=document.activeElement&&document.activeElement.form?document.activeElement.form:null;var pw=null;if(activeForm){{pw=pwList.find(function(el){{return el.form===activeForm;}})||null;}}if(!pw&&pwList.length>0){{pw=pwList[0];}}if(pw){{var scope=pw.form||document;var cands=collectInputs(scope).filter(function(el){{return el.matches(userSel)&&vis(el)&&!isSearch(el);}});var userEl=null;for(var i=cands.length-1;i>=0;i--){{var c=cands[i];if(c===pw)continue;if(c.compareDocumentPosition(pw)&Node.DOCUMENT_POSITION_FOLLOWING){{userEl=c;break;}}}}if(!userEl&&pw.form){{userEl=cands.find(function(c){{return c!==pw;}})||null;}}if(userEl&&u.length>0){{setVal(userEl,u);}}if(p.length>0){{setVal(pw,p);pw.focus();}}return;}}if(u.length>0){{var step1=allInputs.filter(function(el){{return el.matches('input[type="email"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="email" i],input[name*="user" i],input[name*="login" i],input[type="text"]')&&vis(el)&&!isSearch(el);}});if(step1.length>0){{setVal(step1[0],u);step1[0].focus();}}}}}}catch(_){{}}}})();"#
     )
 }
 
@@ -756,6 +754,15 @@ mod tests {
         assert_eq!(alias_parsed[0].password, "parola123");
         assert_eq!(alias_parsed[0].note, "test");
 
+        let upper_tr = "BAŞLIK,URL,KULLANICI ADI,ŞİFRE,NOTLAR\nİyzico,https://www.iyzico.com/,ayse,gizli123,tr header";
+        let upper_parsed = parse_google_chrome_csv(upper_tr).unwrap();
+        assert_eq!(upper_parsed.len(), 1);
+        assert_eq!(upper_parsed[0].site_name, "İyzico");
+        assert_eq!(upper_parsed[0].host, "iyzico.com");
+        assert_eq!(upper_parsed[0].username, "ayse");
+        assert_eq!(upper_parsed[0].password, "gizli123");
+        assert_eq!(upper_parsed[0].note, "tr header");
+
         // Exact Chrome column wins over alias when both exist.
         let mixed = "origin,url,pass,password\nhttps://wrong.example,https://right.example,wrong,right\n";
         let mixed_parsed = parse_google_chrome_csv(mixed).unwrap();
@@ -819,6 +826,15 @@ mod tests {
         assert!(js.contains("dispatchEvent(new Event('change'"));
         assert!(js.contains("dispatchEvent(new Event('blur'"));
         assert!(!js.contains(".submit("));
+        assert!(js.contains("try{"));
+        assert!(js.contains("catch(_){}"));
+        assert!(js.contains("shadowRoot"));
+        assert!(js.contains("collectInputs"));
+        assert!(js.contains("isSearch"));
+        assert!(js.contains("t==='search'"));
+        assert!(js.contains("combobox"));
+        assert!(js.contains("aria-label"));
+        assert!(js.contains("ph.indexOf('ara')"));
         assert!(js.contains("input[type=\"password\"]"));
         assert!(js.contains("input[type=\"email\"]"));
     }

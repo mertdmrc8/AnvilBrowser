@@ -213,6 +213,56 @@ pub(crate) fn apply_pending_nav_direction(
     }
 }
 
+pub(crate) fn step_history_if_about_blank_home(
+    history: &mut NavHistory,
+    url: &str,
+    pending_dir: Option<i8>,
+) -> bool {
+    if !url.trim().eq_ignore_ascii_case("about:blank") {
+        return false;
+    }
+    let Some(dir) = pending_dir else {
+        return false;
+    };
+    if target_history_is_home(history, dir) {
+        if dir < 0 {
+            let _ = history.go_back();
+        } else {
+            let _ = history.go_forward();
+        }
+        return true;
+    }
+    false
+}
+
+pub(crate) fn target_history_is_home(history: &NavHistory, dir: i8) -> bool {
+    if dir < 0 {
+        history.can_go_back()
+            && history
+                .entries
+                .get(history.index - 1)
+                .is_some_and(|u| u == crate::config::HOME_PAGE_URL)
+    } else if dir > 0 {
+        history.can_go_forward()
+            && history
+                .entries
+                .get(history.index + 1)
+                .is_some_and(|u| u == crate::config::HOME_PAGE_URL)
+    } else {
+        false
+    }
+}
+
+pub(crate) fn favicon_source_matches_tab(source_url: &str, tab_url: &str) -> bool {
+    match (
+        crate::url_input::extract_domain(source_url),
+        crate::url_input::extract_domain(tab_url),
+    ) {
+        (Some(src_dom), Some(tab_dom)) => src_dom == tab_dom,
+        _ => false,
+    }
+}
+
 /// Toggles adblock pause for `page_url`/`clicked_domain` using the same subdomain/`www.`
 /// matching semantics as [`AdblockService::is_page_paused`].
 ///
@@ -257,12 +307,13 @@ mod win_window {
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeSet, HashMap, HashSet};
     use std::mem::size_of;
+    use std::io::Read as _;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver};
     use std::sync::{Arc, RwLock};
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use windows::Win32::Foundation::{
         COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, S_FALSE, S_OK, WPARAM,
@@ -313,7 +364,9 @@ mod win_window {
     use windows_core::{w, HSTRING, PCWSTR};
 
     use crate::adblock_engine::AdblockService;
-    use crate::config::{atomic_write_bytes, AppPaths, Settings, StartupBehavior, HOME_PAGE_URL};
+    use crate::config::{
+        atomic_write_bytes, AppPaths, Settings, StartupBehavior, TabBarPosition, HOME_PAGE_URL,
+    };
     use crate::home_page::{self, HomeBookmarkCard, HomeBridgeMessage};
     use crate::lifecycle::SleepCoordinator;
     use crate::memory::measure_browser_tree_ram_mb;
@@ -338,8 +391,9 @@ mod win_window {
     use crate::url_input::{extract_domain, resolve_omnibox};
 
     use super::{
-        apply_pending_nav_direction, compute_url_edit_rect, should_consume_escape,
-        should_intercept_webview_accelerator, shortcut_to_action, split_pane_for_tab,
+        apply_pending_nav_direction, compute_url_edit_rect, favicon_source_matches_tab,
+        should_consume_escape, should_intercept_webview_accelerator, shortcut_to_action,
+        split_pane_for_tab, step_history_if_about_blank_home, target_history_is_home,
         toggle_adblock_paused_domain, BrowserAction,
     };
 
@@ -369,7 +423,7 @@ mod win_window {
     const DWM_BORDER_COLOR_ATTR: i32 = 34;
     const DWM_COLOR_NONE: u32 = 0xFFFF_FFFE;
     const MAX_CSV_IMPORT_BYTES: u64 = 20 * 1024 * 1024;
-    const MAX_FAVICON_CACHE_BYTES: usize = 256 * 1024;
+    const MAX_FAVICON_CACHE_BYTES: usize = 1024 * 1024;
     const MAX_HOME_FAVICON_BYTES: usize = 32 * 1024;
     const ES_AUTOHSCROLL: u32 = 0x0080;
     const ES_LEFT: u32 = 0x0000;
@@ -542,7 +596,11 @@ mod win_window {
     /// Pending Win32 focus/visibility calls executed after releasing `RefMut<BrowserApp>`
     /// so synchronous `WM_SIZE` / `WM_SETFOCUS` / `WM_KILLFOCUS` never trigger borrow conflicts.
     enum DeferredWinOp {
-        ShowAndFocusUrlEdit(Rect, Option<String>),
+        ShowAndFocusUrlEdit {
+            rect: Rect,
+            initial_text: Option<String>,
+            select_all: bool,
+        },
         HideUrlEdit {
             focus_webview: Option<TabId>,
         },
@@ -646,6 +704,7 @@ mod win_window {
         tab_favicons: HashMap<TabId, tiny_skia::Pixmap>,
         cached_password_match_count: usize,
         password_import_status: Option<String>,
+        confirm_clear_passwords_until: Option<Instant>,
         privacy_status: Option<String>,
         renderer: ChromeRenderer,
         layout: ChromeLayout,
@@ -663,6 +722,7 @@ mod win_window {
         tab_drag: Option<TabDragState>,
         user_fullscreen: bool,
         html_fullscreen: bool,
+        was_maximized: bool,
         saved_placement: Option<WINDOWPLACEMENT>,
         saved_style: Option<isize>,
         ram_mb: u64,
@@ -681,6 +741,7 @@ mod win_window {
         popup_host: PopupHost,
         fullscreen_flag: Cell<bool>,
         suppress_en_change: Cell<bool>,
+        pending_url_submit: RefCell<Option<String>>,
         dpi_scale: Cell<f32>,
         app: RefCell<BrowserApp>,
     }
@@ -842,6 +903,7 @@ mod win_window {
                 tab_favicons: HashMap::new(),
                 cached_password_match_count: 0,
                 password_import_status: None,
+                confirm_clear_passwords_until: None,
                 privacy_status: None,
                 renderer: ChromeRenderer::new(),
                 layout,
@@ -859,6 +921,7 @@ mod win_window {
                 tab_drag: None,
                 user_fullscreen: false,
                 html_fullscreen: false,
+                was_maximized: false,
                 saved_placement: None,
                 saved_style: None,
                 ram_mb,
@@ -970,23 +1033,28 @@ mod win_window {
         }
 
         fn load_tab_favicon_from_cache(&mut self, tab_id: TabId, url: &str) {
-            if url == HOME_PAGE_URL || url == "about:blank" {
+            if self.is_private || url == HOME_PAGE_URL || url == "about:blank" {
                 self.tab_favicons.remove(&tab_id);
                 return;
             }
             let Some(host) = extract_domain(url) else {
+                self.tab_favicons.remove(&tab_id);
                 return;
             };
             let path = favicon_cache_path(&self.paths.favicons_dir(), &host);
             let Ok(bytes) = std::fs::read(&path) else {
+                self.tab_favicons.remove(&tab_id);
                 return;
             };
             if bytes.is_empty() || bytes.len() > MAX_FAVICON_CACHE_BYTES {
+                self.tab_favicons.remove(&tab_id);
                 return;
             }
             let icon_px = scale_px(16, self.dpi_scale).max(12) as u32;
             if let Some(pm) = decode_favicon_pixmap(&bytes, icon_px) {
                 self.tab_favicons.insert(tab_id, pm);
+            } else {
+                self.tab_favicons.remove(&tab_id);
             }
         }
 
@@ -1328,11 +1396,10 @@ mod win_window {
                 };
 
             let ws = self.session.active_workspace();
-            let render_sidebar_expanded = if self.motion.sidebar_progress.is_active() {
-                self.motion.sidebar_progress.value() > 0.15
-            } else {
-                self.settings.sidebar_expanded
-            };
+            let sidebar_w = self.motion.sidebar_width_logical();
+            let render_sidebar_expanded = sidebar_w >= 130;
+            let mut motion_snap = self.motion.snapshot(self.url_edit_active);
+            motion_snap.sidebar_label_alpha = ((sidebar_w - 130) as f32 / 60.0).clamp(0.0, 1.0);
             let state = ChromeRenderState {
                 theme: self.theme(),
                 layout: &self.layout,
@@ -1354,7 +1421,7 @@ mod win_window {
                 hovered_target: self.hovered_target,
                 sidebar_expanded: render_sidebar_expanded,
                 is_private: self.is_private,
-                motion: self.motion.snapshot(self.url_edit_active),
+                motion: motion_snap,
             };
 
             let bgra = self.renderer.render_to_bgra(w, h, &state);
@@ -1416,7 +1483,8 @@ mod win_window {
         fn apply_dwm_attributes(&self) {
             let theme = self.theme();
             let dark_mode: i32 = i32::from(theme.is_dark);
-            let corners: i32 = if self.is_fullscreen() {
+            let no_frame = self.is_fullscreen() || unsafe { IsZoomed(self.hwnd).as_bool() };
+            let corners: i32 = if no_frame {
                 DWMWCP_DONOTROUND.0
             } else {
                 DWMWCP_ROUND.0
@@ -1426,7 +1494,7 @@ mod win_window {
             } else {
                 DWMSBT_AUTO.0
             };
-            let border_color: u32 = if self.is_fullscreen() {
+            let border_color: u32 = if no_frame {
                 DWM_COLOR_NONE
             } else {
                 let fallback = if theme.is_dark {
@@ -1442,7 +1510,7 @@ mod win_window {
                 cxLeftWidth: 0,
                 cxRightWidth: 0,
                 cyTopHeight: 0,
-                cyBottomHeight: if self.is_fullscreen() { 0 } else { 1 },
+                cyBottomHeight: if no_frame { 0 } else { 1 },
             };
             unsafe {
                 let _ = DwmSetWindowAttribute(
@@ -1474,6 +1542,14 @@ mod win_window {
         }
 
         fn focus_url_bar(&mut self) {
+            self.focus_url_bar_with_options(false, None);
+        }
+
+        fn focus_url_bar_with_options(
+            &mut self,
+            select_all_if_active: bool,
+            force_text: Option<String>,
+        ) {
             if self.is_fullscreen() {
                 return;
             }
@@ -1482,9 +1558,34 @@ mod win_window {
             if edit_rect.is_empty() {
                 return;
             }
+            if select_all_if_active && self.find_visible_flag.get() {
+                self.deferred_ops.push(DeferredWinOp::HideFindBar {
+                    focus_webview: None,
+                });
+            }
+            if let Some(txt) = force_text {
+                self.url_edit_active = true;
+                if self.motion.url_focus_alpha.value() < 0.05 {
+                    self.motion.url_focus_alpha.snap(0.08);
+                }
+                self.motion
+                    .url_focus_alpha
+                    .set_target(1.0, ChromeMotionState::URL_FOCUS_DURATION_SECS);
+                self.ensure_anim_timer();
+                self.deferred_ops.push(DeferredWinOp::ShowAndFocusUrlEdit {
+                    rect: edit_rect,
+                    initial_text: Some(txt),
+                    select_all: true,
+                });
+                self.invalidate();
+                return;
+            }
             if self.url_edit_active {
-                self.deferred_ops
-                    .push(DeferredWinOp::ShowAndFocusUrlEdit(edit_rect, None));
+                self.deferred_ops.push(DeferredWinOp::ShowAndFocusUrlEdit {
+                    rect: edit_rect,
+                    initial_text: None,
+                    select_all: select_all_if_active,
+                });
                 return;
             }
             let focused_id = self.session.focused_tab_id();
@@ -1507,10 +1608,11 @@ mod win_window {
                 .url_focus_alpha
                 .set_target(1.0, ChromeMotionState::URL_FOCUS_DURATION_SECS);
             self.ensure_anim_timer();
-            self.deferred_ops.push(DeferredWinOp::ShowAndFocusUrlEdit(
-                edit_rect,
-                Some(initial_text),
-            ));
+            self.deferred_ops.push(DeferredWinOp::ShowAndFocusUrlEdit {
+                rect: edit_rect,
+                initial_text: Some(initial_text),
+                select_all: true,
+            });
             self.invalidate();
         }
 
@@ -1535,11 +1637,18 @@ mod win_window {
             self.invalidate();
         }
 
-        fn submit_url_edit(&mut self) {
-            if !self.url_edit_active && !unsafe { IsWindowVisible(self.url_edit).as_bool() } {
-                return;
-            }
-            let raw = read_window_text(self.url_edit);
+        fn submit_url_edit_with_text(&mut self, pending_text: Option<String>) {
+            let raw = match pending_text {
+                Some(text) => text,
+                None => {
+                    if !self.url_edit_active
+                        && !unsafe { IsWindowVisible(self.url_edit).as_bool() }
+                    {
+                        return;
+                    }
+                    read_window_text(self.url_edit)
+                }
+            };
             if raw.trim().is_empty() {
                 self.cancel_url_edit(true);
                 return;
@@ -1725,15 +1834,19 @@ mod win_window {
         fn toggle_sidebar(&mut self) {
             self.settings.sidebar_expanded = !self.settings.sidebar_expanded;
             self.save_settings_if_normal();
-            self.motion.sidebar_progress.set_target(
-                if self.settings.sidebar_expanded {
-                    1.0
-                } else {
-                    0.0
-                },
-                ChromeMotionState::SIDEBAR_DURATION_SECS,
-            );
-            self.ensure_anim_timer();
+            let target = if self.settings.sidebar_expanded {
+                1.0
+            } else {
+                0.0
+            };
+            if self.settings.tab_bar_position == TabBarPosition::Top {
+                self.motion.sidebar_progress.snap(target);
+            } else {
+                self.motion
+                    .sidebar_progress
+                    .set_target(target, ChromeMotionState::SIDEBAR_DURATION_SECS);
+                self.ensure_anim_timer();
+            }
             self.sync_layout_and_views();
             self.invalidate();
         }
@@ -1755,8 +1868,43 @@ mod win_window {
             self.invalidate();
         }
 
+        fn navigate_history_home(&mut self, tab_id: TabId, dir: i8) -> bool {
+            let is_home = self
+                .session
+                .tab(tab_id)
+                .is_some_and(|t| target_history_is_home(&t.history, dir));
+            if !is_home {
+                return false;
+            }
+            if let Some(tab) = self.session.tab_mut(tab_id) {
+                let stepped = if dir < 0 {
+                    tab.history.go_back()
+                } else {
+                    tab.history.go_forward()
+                };
+                if stepped.is_some() {
+                    tab.url = HOME_PAGE_URL.to_string();
+                    tab.title = "Yeni Sekme".to_string();
+                }
+            }
+            self.pending_nav_dir.remove(&tab_id);
+            self.loaded_home_tabs.insert(tab_id);
+            self.tab_favicons.remove(&tab_id);
+            if !self.wake_tab_if_sleeping(tab_id) {
+                let html = self.render_current_home_html();
+                self.webview.navigate_to_html(tab_id, &html);
+            }
+            self.sync_url_display();
+            self.refresh_password_match_cache();
+            self.invalidate();
+            true
+        }
+
         fn go_back(&mut self) {
             let tab_id = self.session.focused_tab_id();
+            if self.navigate_history_home(tab_id, -1) {
+                return;
+            }
             if self.webview.go_back(tab_id) {
                 self.pending_nav_dir.insert(tab_id, -1);
                 return;
@@ -1764,20 +1912,38 @@ mod win_window {
             let fallback = self.session.tab_mut(tab_id).and_then(|t| {
                 let prev = t.history.go_back()?.to_string();
                 t.url = prev.clone();
+                if prev == HOME_PAGE_URL {
+                    t.title = "Yeni Sekme".to_string();
+                }
                 Some(prev)
             });
             if let Some(url) = fallback {
                 self.pending_nav_dir.remove(&tab_id);
-                if !self.wake_tab_if_sleeping(tab_id) {
-                    self.webview.navigate(tab_id, &url);
+                if url == HOME_PAGE_URL {
+                    self.loaded_home_tabs.insert(tab_id);
+                    self.tab_favicons.remove(&tab_id);
+                    if !self.wake_tab_if_sleeping(tab_id) {
+                        let html = self.render_current_home_html();
+                        self.webview.navigate_to_html(tab_id, &html);
+                    }
+                } else {
+                    self.loaded_home_tabs.remove(&tab_id);
+                    self.load_tab_favicon_from_cache(tab_id, &url);
+                    if !self.wake_tab_if_sleeping(tab_id) {
+                        self.webview.navigate(tab_id, &url);
+                    }
                 }
                 self.sync_url_display();
+                self.refresh_password_match_cache();
                 self.invalidate();
             }
         }
 
         fn go_forward(&mut self) {
             let tab_id = self.session.focused_tab_id();
+            if self.navigate_history_home(tab_id, 1) {
+                return;
+            }
             if self.webview.go_forward(tab_id) {
                 self.pending_nav_dir.insert(tab_id, 1);
                 return;
@@ -1785,21 +1951,48 @@ mod win_window {
             let fallback = self.session.tab_mut(tab_id).and_then(|t| {
                 let next = t.history.go_forward()?.to_string();
                 t.url = next.clone();
+                if next == HOME_PAGE_URL {
+                    t.title = "Yeni Sekme".to_string();
+                }
                 Some(next)
             });
             if let Some(url) = fallback {
                 self.pending_nav_dir.remove(&tab_id);
-                if !self.wake_tab_if_sleeping(tab_id) {
-                    self.webview.navigate(tab_id, &url);
+                if url == HOME_PAGE_URL {
+                    self.loaded_home_tabs.insert(tab_id);
+                    self.tab_favicons.remove(&tab_id);
+                    if !self.wake_tab_if_sleeping(tab_id) {
+                        let html = self.render_current_home_html();
+                        self.webview.navigate_to_html(tab_id, &html);
+                    }
+                } else {
+                    self.loaded_home_tabs.remove(&tab_id);
+                    self.load_tab_favicon_from_cache(tab_id, &url);
+                    if !self.wake_tab_if_sleeping(tab_id) {
+                        self.webview.navigate(tab_id, &url);
+                    }
                 }
                 self.sync_url_display();
+                self.refresh_password_match_cache();
                 self.invalidate();
             }
         }
 
         fn reload_focused_tab(&mut self) {
             let tab_id = self.session.focused_tab_id();
-            if !self.wake_tab_if_sleeping(tab_id) {
+            if self.wake_tab_if_sleeping(tab_id) {
+                return;
+            }
+            let is_home = self
+                .session
+                .tab(tab_id)
+                .is_some_and(|t| t.url == HOME_PAGE_URL);
+            if is_home {
+                self.loaded_home_tabs.insert(tab_id);
+                self.tab_favicons.remove(&tab_id);
+                let html = self.render_current_home_html();
+                self.webview.navigate_to_html(tab_id, &html);
+            } else {
                 self.webview.reload(tab_id);
             }
         }
@@ -1911,7 +2104,9 @@ mod win_window {
                     let focus = url == HOME_PAGE_URL || url == "about:blank";
                     self.open_new_tab(url);
                     if focus {
-                        self.focus_url_bar();
+                        self.focus_url_bar_with_options(true, Some(String::new()));
+                    } else if self.url_edit_active {
+                        self.cancel_url_edit(true);
                     }
                 }
                 BrowserAction::CloseTab => {
@@ -1922,7 +2117,7 @@ mod win_window {
                 BrowserAction::NextTab => self.cycle_tab(1),
                 BrowserAction::PrevTab => self.cycle_tab(-1),
                 BrowserAction::JumpToTab(idx) => self.jump_to_tab(idx),
-                BrowserAction::FocusUrlBar => self.focus_url_bar(),
+                BrowserAction::FocusUrlBar => self.focus_url_bar_with_options(true, None),
                 BrowserAction::ToggleSidebar => self.toggle_sidebar(),
                 BrowserAction::ToggleSplitView => self.toggle_split_view(),
                 BrowserAction::OpenFindBar => self.on_find_bar_requested(),
@@ -2115,6 +2310,7 @@ mod win_window {
                 matching_passwords,
                 saved_passwords,
                 saved_password_count,
+                confirm_clear_passwords: self.is_clear_passwords_armed(),
                 password_import_status: self.password_import_status.clone(),
                 privacy_status: self.privacy_status.clone(),
             }
@@ -2668,6 +2864,9 @@ mod win_window {
                     });
                 }
                 PopupAction::SetSettingsCategory(cat) => {
+                    if cat != SettingsCategory::Passwords {
+                        self.confirm_clear_passwords_until = None;
+                    }
                     let screen_rect = self.settings_anchor_screen_rect();
                     let kind = PopupKind::SettingsDrawer(cat);
                     let data = self.build_popover_data(None, Vec::new(), false);
@@ -2746,11 +2945,15 @@ mod win_window {
                 PopupAction::SetSidebarExpanded(expanded) => {
                     self.settings.sidebar_expanded = expanded;
                     self.save_settings_if_normal();
-                    self.motion.sidebar_progress.set_target(
-                        if expanded { 1.0 } else { 0.0 },
-                        ChromeMotionState::SIDEBAR_DURATION_SECS,
-                    );
-                    self.ensure_anim_timer();
+                    let target = if expanded { 1.0 } else { 0.0 };
+                    if self.settings.tab_bar_position == TabBarPosition::Top {
+                        self.motion.sidebar_progress.snap(target);
+                    } else {
+                        self.motion
+                            .sidebar_progress
+                            .set_target(target, ChromeMotionState::SIDEBAR_DURATION_SECS);
+                        self.ensure_anim_timer();
+                    }
                     self.sync_layout_and_views();
                     self.invalidate();
                     self.refresh_settings_popover();
@@ -2831,6 +3034,7 @@ mod win_window {
                     }
                 }
                 PopupAction::DeleteSavedPassword(id) => {
+                    self.confirm_clear_passwords_until = None;
                     if !self.is_private {
                         if let Some(ref db) = self.db {
                             let _ = db.delete_password(id);
@@ -2842,20 +3046,26 @@ mod win_window {
                 }
                 PopupAction::ClearAllPasswords => {
                     if !self.is_private {
-                        if let Some(ref db) = self.db {
-                            match db.clear_passwords() {
-                                Ok(n) => {
-                                    self.password_import_status =
-                                        Some(format!("{n} kayıtlı şifre silindi."));
-                                }
-                                Err(err) => {
-                                    self.password_import_status =
-                                        Some(format!("Silme hatası: {err}"));
+                        if self.is_clear_passwords_armed() {
+                            self.confirm_clear_passwords_until = None;
+                            if let Some(ref db) = self.db {
+                                match db.clear_passwords() {
+                                    Ok(n) => {
+                                        self.password_import_status =
+                                            Some(format!("{n} kayıtlı şifre silindi."));
+                                    }
+                                    Err(err) => {
+                                        self.password_import_status =
+                                            Some(format!("Silme hatası: {err}"));
+                                    }
                                 }
                             }
+                            self.refresh_password_match_cache();
+                            self.invalidate();
+                        } else {
+                            self.confirm_clear_passwords_until =
+                                Some(Instant::now() + Duration::from_secs(5));
                         }
-                        self.refresh_password_match_cache();
-                        self.invalidate();
                     }
                     self.refresh_settings_popover();
                 }
@@ -2874,8 +3084,9 @@ mod win_window {
                             .and_then(|rows| rows.into_iter().find(|r| r.id == id))
                         {
                             if let Ok(mut plain) = passwords::decrypt_password(&rec.password_blob) {
-                                let js = passwords::build_autofill_js(&rec.username, &plain);
+                                let mut js = passwords::build_autofill_js(&rec.username, &plain);
                                 self.webview.execute_script(focused, &js);
+                                zeroize_string(&mut js);
                                 zeroize_string(&mut plain);
                             }
                         }
@@ -2898,7 +3109,7 @@ mod win_window {
                             .and_then(|rows| rows.into_iter().find(|r| r.id == id))
                         {
                             if let Ok(mut plain) = passwords::decrypt_password(&rec.password_blob) {
-                                let _ = copy_text_to_clipboard(self.hwnd, &plain);
+                                let _ = copy_text_to_clipboard_sensitive(self.hwnd, &plain);
                                 zeroize_string(&mut plain);
                             }
                         }
@@ -3322,10 +3533,16 @@ mod win_window {
             });
         }
 
+        fn is_clear_passwords_armed(&self) -> bool {
+            self.confirm_clear_passwords_until
+                .is_some_and(|until| Instant::now() < until)
+        }
+
         pub(crate) fn dismiss_popups(&mut self) {
             self.pending_hover = None;
             self.hovered_preview_tab = None;
             self.hovered_tooltip_target = HitTarget::None;
+            self.confirm_clear_passwords_until = None;
             self.last_popover_kind = None;
             self.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
             self.deferred_ops.push(DeferredWinOp::HideAllPopups);
@@ -3392,15 +3609,32 @@ mod win_window {
                     WebViewEvent::UrlChanged(tab_id, url) => {
                         let pending_dir = self.pending_nav_dir.remove(&tab_id);
                         let mut changed_url = None;
+                        let mut rerender_home = false;
                         if let Some(tab) = self.session.tab_mut(tab_id) {
                             let trimmed = url.trim();
-                            if !trimmed.is_empty() && trimmed != "about:blank" {
+                            if step_history_if_about_blank_home(
+                                &mut tab.history,
+                                trimmed,
+                                pending_dir,
+                            ) {
+                                tab.url = HOME_PAGE_URL.to_string();
+                                tab.title = "Yeni Sekme".to_string();
+                                changed_url = Some(HOME_PAGE_URL.to_string());
+                                rerender_home = true;
+                            } else if !trimmed.is_empty()
+                                && !trimmed.eq_ignore_ascii_case("about:blank")
+                            {
                                 tab.url = trimmed.to_string();
                                 apply_pending_nav_direction(&mut tab.history, trimmed, pending_dir);
                                 changed_url = Some(trimmed.to_string());
                             }
                         }
-                        if let Some(ref u) = changed_url {
+                        if rerender_home {
+                            self.loaded_home_tabs.insert(tab_id);
+                            self.tab_favicons.remove(&tab_id);
+                            let html = self.render_current_home_html();
+                            self.webview.navigate_to_html(tab_id, &html);
+                        } else if let Some(ref u) = changed_url {
                             if u != HOME_PAGE_URL {
                                 self.loaded_home_tabs.remove(&tab_id);
                             }
@@ -3518,11 +3752,18 @@ mod win_window {
                             tab.preview_path = Some(path.to_string_lossy().to_string());
                         }
                     }
-                    WebViewEvent::FaviconCaptured(tab_id, png_bytes) => {
+                    WebViewEvent::FaviconCaptured {
+                        tab_id,
+                        source_url,
+                        png_bytes,
+                    } => {
                         if !png_bytes.is_empty() && png_bytes.len() <= MAX_FAVICON_CACHE_BYTES {
                             let tab_url = self.session.tab(tab_id).map(|t| t.url.clone());
                             if let Some(url) = tab_url {
-                                if url != HOME_PAGE_URL && url != "about:blank" {
+                                if url != HOME_PAGE_URL
+                                    && url != "about:blank"
+                                    && favicon_source_matches_tab(&source_url, &url)
+                                {
                                     let icon_px = scale_px(16, self.dpi_scale).max(12) as u32;
                                     if let Some(pm) = decode_favicon_pixmap(&png_bytes, icon_px) {
                                         self.tab_favicons.insert(tab_id, pm);
@@ -3844,12 +4085,16 @@ mod win_window {
         }
 
         fn on_left_button_down(&mut self, x: i32, y: i32) {
+            if !self.popup_open_flag.get() {
+                self.last_popover_kind = None;
+                self.confirm_clear_passwords_until = None;
+            }
             let target = hit_test(&self.layout, x, y);
             self.pending_hover = None;
             self.hovered_preview_tab = None;
             self.hovered_tooltip_target = HitTarget::None;
             self.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
-            if self.url_edit_active && target != HitTarget::UrlBox {
+            if self.url_edit_active && !matches!(target, HitTarget::UrlBox | HitTarget::NewTab) {
                 self.cancel_url_edit(matches!(target, HitTarget::DragArea | HitTarget::None));
             }
             match target {
@@ -3900,7 +4145,9 @@ mod win_window {
                     let focus = url == HOME_PAGE_URL || url == "about:blank";
                     self.open_new_tab(url);
                     if focus {
-                        self.focus_url_bar();
+                        self.focus_url_bar_with_options(true, Some(String::new()));
+                    } else if self.url_edit_active {
+                        self.cancel_url_edit(true);
                     }
                 }
                 HitTarget::Workspace(ws_id) => self.switch_workspace_by_id(ws_id),
@@ -4196,6 +4443,7 @@ mod win_window {
             popup_host,
             fullscreen_flag: Cell::new(false),
             suppress_en_change: Cell::new(false),
+            pending_url_submit: RefCell::new(None),
             dpi_scale: Cell::new(dpi_scale),
             app: RefCell::new(app),
         });
@@ -4315,7 +4563,11 @@ mod win_window {
     ) {
         for op in ops {
             match op {
-                DeferredWinOp::ShowAndFocusUrlEdit(rect, initial_text) => {
+                DeferredWinOp::ShowAndFocusUrlEdit {
+                    rect,
+                    initial_text,
+                    select_all,
+                } => {
                     if let Some(text) = initial_text {
                         let wide = HSTRING::from(text.as_str());
                         let _ = with_ctx(hwnd, |ctx| ctx.suppress_en_change.set(true));
@@ -4323,36 +4575,25 @@ mod win_window {
                             let _ = SetWindowTextW(url_edit, &wide);
                         }
                         let _ = with_ctx(hwnd, |ctx| ctx.suppress_en_change.set(false));
-                        unsafe {
-                            let _ = SetWindowPos(
-                                url_edit,
-                                Some(HWND_TOP),
-                                rect.x,
-                                rect.y,
-                                rect.w,
-                                rect.h,
-                                SWP_SHOWWINDOW,
-                            );
-                            let _ = SetFocus(Some(url_edit));
+                    }
+                    unsafe {
+                        let _ = SetWindowPos(
+                            url_edit,
+                            Some(HWND_TOP),
+                            rect.x,
+                            rect.y,
+                            rect.w,
+                            rect.h,
+                            SWP_SHOWWINDOW,
+                        );
+                        let _ = SetFocus(Some(url_edit));
+                        if select_all {
                             let _ = SendMessageW(
                                 url_edit,
                                 EM_SETSEL,
                                 Some(WPARAM(0)),
                                 Some(LPARAM(-1)),
                             );
-                        }
-                    } else {
-                        unsafe {
-                            let _ = SetWindowPos(
-                                url_edit,
-                                Some(HWND_TOP),
-                                rect.x,
-                                rect.y,
-                                rect.w,
-                                rect.h,
-                                SWP_SHOWWINDOW,
-                            );
-                            let _ = SetFocus(Some(url_edit));
                         }
                     }
                 }
@@ -4524,41 +4765,77 @@ mod win_window {
                 }
                 DeferredWinOp::PickCsvAndImport => {
                     if let Some(csv_path) = passwords::pick_csv_file_dialog(hwnd.0 as isize) {
-                        let status_msg = match std::fs::metadata(&csv_path) {
-                            Ok(meta) if meta.len() > MAX_CSV_IMPORT_BYTES => {
-                                "CSV dosyası çok büyük (en fazla 20 MB).".to_string()
-                            }
-                            Ok(_) => match std::fs::read_to_string(&csv_path) {
-                                Ok(raw) => match passwords::parse_google_chrome_csv(&raw) {
-                                    Ok(creds) => {
-                                        let now_ms = now_epoch_ms() as i64;
-                                        with_ctx(hwnd, |ctx| {
-                                            if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                                                let msg = if let Some(ref db) = app.db {
-                                                    match db.import_credentials(&creds, now_ms) {
-                                                        Ok((ins, upd)) => {
-                                                            format!("İçe aktarıldı: {ins} yeni, {upd} güncellendi")
-                                                        }
-                                                        Err(e) => format!("Hata: {e}"),
-                                                    }
-                                                } else {
-                                                    "Veritabanı kullanılamıyor.".to_string()
-                                                };
-                                                app.password_import_status = Some(msg.clone());
-                                                app.refresh_password_match_cache();
-                                                app.invalidate();
-                                                msg
-                                            } else {
-                                                "İçe aktarma tamamlanamadı.".to_string()
-                                            }
-                                        })
-                                        .unwrap_or_else(|| "İçe aktarma tamamlanamadı.".to_string())
+                        let status_msg = match std::fs::File::open(&csv_path) {
+                            Ok(file) => {
+                                let mut buf = Vec::new();
+                                match file
+                                    .take(MAX_CSV_IMPORT_BYTES.saturating_add(1))
+                                    .read_to_end(&mut buf)
+                                {
+                                    Ok(_) if buf.len() as u64 > MAX_CSV_IMPORT_BYTES => {
+                                        zeroize_bytes(&mut buf);
+                                        "CSV dosyası çok büyük (en fazla 20 MB).".to_string()
                                     }
-                                    Err(err) => err,
-                                },
-                                Err(err) => format!("Dosya okunamadı: {err}"),
-                            },
-                            Err(err) => format!("Dosya bilgisi alınamadı: {err}"),
+                                    Ok(_) => match String::from_utf8(buf) {
+                                        Ok(mut raw) => {
+                                            let parsed = passwords::parse_google_chrome_csv(&raw);
+                                            zeroize_string(&mut raw);
+                                            match parsed {
+                                                Ok(mut creds) => {
+                                                    let now_ms = now_epoch_ms() as i64;
+                                                    let msg = with_ctx(hwnd, |ctx| {
+                                                        if let Ok(mut app) =
+                                                            ctx.app.try_borrow_mut()
+                                                        {
+                                                            let msg = if let Some(ref db) = app.db {
+                                                                match db.import_credentials(
+                                                                    &creds, now_ms,
+                                                                ) {
+                                                                    Ok((ins, upd)) => format!(
+                                                                        "İçe aktarıldı: {ins} yeni, {upd} güncellendi"
+                                                                    ),
+                                                                    Err(e) => {
+                                                                        format!("Hata: {e}")
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                "Veritabanı kullanılamıyor."
+                                                                    .to_string()
+                                                            };
+                                                            app.password_import_status =
+                                                                Some(msg.clone());
+                                                            app.refresh_password_match_cache();
+                                                            app.invalidate();
+                                                            msg
+                                                        } else {
+                                                            "İçe aktarma tamamlanamadı.".to_string()
+                                                        }
+                                                    })
+                                                    .unwrap_or_else(|| {
+                                                        "İçe aktarma tamamlanamadı.".to_string()
+                                                    });
+                                                    for cred in &mut creds {
+                                                        zeroize_string(&mut cred.password);
+                                                    }
+                                                    msg
+                                                }
+                                                Err(err) => err,
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let mut invalid = err.into_bytes();
+                                            zeroize_bytes(&mut invalid);
+                                            "CSV dosyası geçerli UTF-8 kodlamasında değil."
+                                                .to_string()
+                                        }
+                                    },
+                                    Err(err) => {
+                                        zeroize_bytes(&mut buf);
+                                        format!("Dosya okunamadı: {err}")
+                                    }
+                                }
+                            }
+                            Err(err) => format!("Dosya açılamadı: {err}"),
                         };
                         let reopen = with_ctx(hwnd, |ctx| {
                             let Ok(mut app) = ctx.app.try_borrow_mut() else {
@@ -4765,10 +5042,15 @@ mod win_window {
             WM_SIZE => {
                 let w = (lparam.0 & 0xFFFF) as u16 as i32;
                 let h = ((lparam.0 >> 16) & 0xFFFF) as u16 as i32;
+                let is_max = IsZoomed(hwnd).as_bool();
                 if let Some(ops) = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.client_w = w;
                         app.client_h = h;
+                        if is_max != app.was_maximized {
+                            app.was_maximized = is_max;
+                            app.apply_dwm_attributes();
+                        }
                         app.dismiss_popups();
                         app.sync_layout_and_views();
                         let scroll_snap = app.tab_scroll_offset as f32;
@@ -4856,11 +5138,22 @@ mod win_window {
                 let notify_code = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 if ctrl_id == URL_EDIT_CTRL_ID {
                     if notify_code == EN_SETFOCUS {
-                        let _ = with_ctx(hwnd, |ctx| {
+                        if let Some(ops) = with_ctx(hwnd, |ctx| {
                             if let Ok(mut app) = ctx.app.try_borrow_mut() {
                                 app.url_edit_active = true;
+                                app.motion.url_focus_alpha.set_target(
+                                    1.0,
+                                    ChromeMotionState::URL_FOCUS_DURATION_SECS,
+                                );
+                                app.ensure_anim_timer();
+                                app.invalidate();
+                                app.take_deferred_ops()
+                            } else {
+                                Vec::new()
                             }
-                        });
+                        }) {
+                            run_deferred_ops(hwnd, ops);
+                        }
                     } else if notify_code == EN_CHANGE {
                         let suppressed =
                             with_ctx(hwnd, |ctx| ctx.suppress_en_change.get()).unwrap_or(false);
@@ -4896,8 +5189,9 @@ mod win_window {
             }
             WM_APP_URL_SUBMIT => {
                 if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    let pending_text = ctx.pending_url_submit.borrow_mut().take();
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                        app.submit_url_edit();
+                        app.submit_url_edit_with_text(pending_text);
                         app.take_deferred_ops()
                     } else {
                         Vec::new()
@@ -5066,10 +5360,14 @@ mod win_window {
                         let was_auto = if let Ok(mut app) = ctx.app.try_borrow_mut() {
                             app.pending_hover = None;
                             app.hovered_preview_tab = None;
+                            app.confirm_clear_passwords_until = None;
                             if matches!(app.last_popover_kind, Some(PopupKind::Autocomplete)) {
                                 app.last_popover_kind = None;
                                 true
                             } else {
+                                if !app.popup_open_flag.get() {
+                                    app.last_popover_kind = None;
+                                }
                                 false
                             }
                         } else {
@@ -5191,7 +5489,11 @@ mod win_window {
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
                 if vk == 0x0D {
-                    // VK_RETURN
+                    // VK_RETURN: snapshot text before EN_KILLFOCUS can clear/hide url_edit.
+                    let raw = read_window_text(hwnd);
+                    let _ = with_ctx(main_hwnd, |ctx| {
+                        *ctx.pending_url_submit.borrow_mut() = Some(raw);
+                    });
                     let _ = PostMessageW(
                         Some(main_hwnd),
                         WM_APP_URL_SUBMIT,
@@ -5202,6 +5504,9 @@ mod win_window {
                 }
                 if vk == 0x1B {
                     // VK_ESCAPE
+                    let _ = with_ctx(main_hwnd, |ctx| {
+                        *ctx.pending_url_submit.borrow_mut() = None;
+                    });
                     let _ = PostMessageW(
                         Some(main_hwnd),
                         WM_APP_URL_CANCEL,
@@ -5363,18 +5668,24 @@ mod win_window {
         out
     }
 
-    fn zeroize_string(s: &mut String) {
-        // SAFETY: We overwrite bytes with valid ASCII 0x00, keeping UTF-8 validity intact.
+    fn zeroize_bytes(bytes: &mut [u8]) {
         unsafe {
-            for b in s.as_bytes_mut() {
+            for b in bytes {
                 std::ptr::write_volatile(b, 0);
             }
         }
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn zeroize_string(s: &mut String) {
+        // SAFETY: We overwrite bytes with valid ASCII 0x00, keeping UTF-8 validity intact.
+        unsafe {
+            zeroize_bytes(s.as_bytes_mut());
+        }
         s.clear();
     }
 
-    fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
+    fn copy_text_to_clipboard_sensitive(hwnd: HWND, text: &str) -> bool {
         const CF_UNICODETEXT: u32 = 13;
         const GMEM_MOVEABLE: u32 = 0x0002;
         #[link(name = "user32")]
@@ -5382,6 +5693,7 @@ mod win_window {
             fn OpenClipboard(h_wnd_new_owner: isize) -> i32;
             fn EmptyClipboard() -> i32;
             fn SetClipboardData(u_format: u32, h_mem: isize) -> isize;
+            fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
             fn CloseClipboard() -> i32;
         }
         #[link(name = "kernel32")]
@@ -5390,6 +5702,30 @@ mod win_window {
             fn GlobalLock(h_mem: isize) -> *mut u8;
             fn GlobalUnlock(h_mem: isize) -> i32;
             fn GlobalFree(h_mem: isize) -> isize;
+        }
+
+        unsafe fn set_clipboard_dword_format(name: &str, value: u32) {
+            let mut wide_name: Vec<u16> = name.encode_utf16().collect();
+            wide_name.push(0);
+            let fmt = RegisterClipboardFormatW(wide_name.as_ptr());
+            if fmt == 0 {
+                return;
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, size_of::<u32>());
+            if hmem == 0 {
+                return;
+            }
+            let ptr = GlobalLock(hmem);
+            if !ptr.is_null() {
+                let bytes = value.to_le_bytes();
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                let _ = GlobalUnlock(hmem);
+                if SetClipboardData(fmt, hmem) == 0 {
+                    let _ = GlobalFree(hmem);
+                }
+            } else {
+                let _ = GlobalFree(hmem);
+            }
         }
 
         let mut wide: Vec<u16> = text.encode_utf16().collect();
@@ -5409,6 +5745,13 @@ mod win_window {
                             std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr, byte_len);
                             let _ = GlobalUnlock(hmem);
                             if SetClipboardData(CF_UNICODETEXT, hmem) != 0 {
+                                // Windows 10/11 clipboard privacy markers: block history, cloud sync, and monitors.
+                                set_clipboard_dword_format("CanIncludeInClipboardHistory", 0);
+                                set_clipboard_dword_format("CanUploadToCloudClipboard", 0);
+                                set_clipboard_dword_format(
+                                    "ExcludeClipboardContentFromMonitorProcessing",
+                                    1,
+                                );
                                 success = true;
                             } else {
                                 let _ = GlobalFree(hmem);
@@ -5747,5 +6090,64 @@ mod tests {
         assert_eq!(split_pane_for_tab(split, 20), Some(SplitPane::Right));
         assert_eq!(split_pane_for_tab(split, 30), None);
         assert_eq!(split_pane_for_tab(None, 10), None);
+    }
+
+    #[test]
+    fn home_history_and_favicon_domain_helpers_work() {
+        let mut hist = NavHistory::new(crate::config::HOME_PAGE_URL);
+        hist.push_url("https://example.com/");
+        assert!(target_history_is_home(&hist, -1));
+        assert!(!target_history_is_home(&hist, 1));
+        assert!(!step_history_if_about_blank_home(
+            &mut hist,
+            "https://example.com/",
+            Some(-1)
+        ));
+        assert!(!step_history_if_about_blank_home(
+            &mut hist,
+            "about:blank",
+            None
+        ));
+        assert!(step_history_if_about_blank_home(
+            &mut hist,
+            "ABOUT:BLANK",
+            Some(-1)
+        ));
+        assert_eq!(hist.current(), crate::config::HOME_PAGE_URL);
+        assert!(hist.can_go_forward());
+
+        // Forward back to site, then back again to home via non-home check.
+        hist.go_forward();
+        hist.push_url(crate::config::HOME_PAGE_URL);
+        hist.go_back();
+        assert!(target_history_is_home(&hist, 1));
+        assert!(step_history_if_about_blank_home(
+            &mut hist,
+            "about:blank",
+            Some(1)
+        ));
+        assert_eq!(hist.current(), crate::config::HOME_PAGE_URL);
+
+        // Favicon cross-domain poisoning guard (strict extract_domain equality).
+        assert!(favicon_source_matches_tab(
+            "https://GITHUB.COM/login",
+            "https://github.com/settings"
+        ));
+        assert!(!favicon_source_matches_tab(
+            "https://www.github.com/login",
+            "https://github.com/settings"
+        ));
+        assert!(!favicon_source_matches_tab(
+            "https://a.example/",
+            "https://b.example/"
+        ));
+        assert!(!favicon_source_matches_tab(
+            "about:blank",
+            "https://example.com/"
+        ));
+        assert!(!favicon_source_matches_tab(
+            "https://example.com/",
+            crate::config::HOME_PAGE_URL
+        ));
     }
 }
