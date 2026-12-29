@@ -2635,6 +2635,7 @@ mod win_window {
                         self.update_check_silent = false;
                         updated = true;
                     }
+                    UpdateEvent::DownloadProgress { .. } => {}
                     UpdateEvent::DownloadError(err) => {
                         self.update_check_silent = false;
                         let short: String = err.chars().take(42).collect();

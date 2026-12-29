@@ -2,19 +2,49 @@ use std::net::Ipv4Addr;
 
 use url::Url;
 
-use crate::config::{SearchEngine, HOME_PAGE_URL};
+use crate::config::{canonical_internal_url, SearchEngine};
+
+const COMMON_FILE_EXTENSIONS: &[&str] = &[
+    "rs", "md", "json", "toml", "yaml", "yml", "html", "htm", "css", "scss", "js", "ts", "tsx",
+    "jsx", "mjs", "cjs", "py", "go", "java", "kt", "c", "cpp", "h", "hpp", "cs", "swift", "rb",
+    "php", "sh", "ps1", "bat", "cmd", "sql", "xml", "csv", "tsv", "txt", "log", "ini", "cfg",
+    "conf", "env", "lock", "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "pdf", "doc",
+    "docx", "xls", "xlsx", "ppt", "pptx", "zip", "rar", "7z", "tar", "gz", "exe", "dll", "msi",
+    "dmg", "apk", "iso", "mp3", "mp4", "wav", "avi", "mkv", "mov", "flac", "ogg", "wasm", "map",
+    "bak", "tmp",
+];
+
+pub fn is_internal_url(url: &str) -> bool {
+    canonical_internal_url(url).is_some()
+}
 
 pub fn resolve_omnibox(raw: &str, engine: SearchEngine) -> String {
+    resolve_omnibox_with_custom(raw, engine, None)
+}
+
+pub fn resolve_omnibox_with_custom(
+    raw: &str,
+    engine: SearchEngine,
+    custom_search_url: Option<&str>,
+) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
         return "about:blank".to_string();
     }
-    if trimmed.eq_ignore_ascii_case(HOME_PAGE_URL) {
-        return HOME_PAGE_URL.to_string();
+    if let Some(internal) = canonical_internal_url(trimmed) {
+        return internal.to_string();
+    }
+
+    if let Some(bang_url) = resolve_search_bang(trimmed) {
+        return bang_url;
+    }
+
+    if let Some(view_source) = resolve_view_source(trimmed) {
+        return view_source;
     }
 
     if trimmed.chars().any(char::is_whitespace) {
-        return engine.search_url(trimmed);
+        return search_with_custom(trimmed, engine, custom_search_url);
     }
 
     if let Some(pos) = trimmed
@@ -22,18 +52,49 @@ pub fn resolve_omnibox(raw: &str, engine: SearchEngine) -> String {
         .filter(|&p| !trimmed[..p].contains(['/', '?', '#']))
     {
         let scheme = &trimmed[..pos];
-        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        if scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("https")
+            || scheme.eq_ignore_ascii_case("file")
+        {
             if let Ok(parsed) = Url::parse(trimmed) {
-                if parsed.host_str().is_some() {
+                if scheme.eq_ignore_ascii_case("file") || parsed.host_str().is_some() {
                     return parsed.into();
                 }
             }
         }
-        return engine.search_url(trimmed);
+        return search_with_custom(trimmed, engine, custom_search_url);
     }
 
     let auth_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
     let authority = &trimmed[..auth_end];
+    let rest = &trimmed[auth_end..];
+
+    // Guard against scheme-less `user:pass@host` leaking credentials to a search engine.
+    if let Some((userinfo, host_part)) = authority.rsplit_once('@') {
+        if userinfo.contains(':') && !host_part.is_empty() {
+            let stripped = format!("{host_part}{rest}");
+            if let Some(scheme_prefixed) = resolve_authority_to_url(host_part, &stripped) {
+                if let Ok(parsed) = Url::parse(&scheme_prefixed) {
+                    if parsed.host_str().is_some() {
+                        return parsed.into();
+                    }
+                }
+            }
+            if is_single_label_hostname(host_part) {
+                if let Ok(parsed) = Url::parse(&format!("https://{stripped}")) {
+                    if parsed.host_str().is_some() {
+                        return parsed.into();
+                    }
+                }
+            }
+            return "about:blank".to_string();
+        }
+    }
+
+    // Treat bare filenames like `README.md` or `main.rs` as search queries, not bogus domains.
+    if rest.is_empty() && !authority.contains(':') && looks_like_filename(authority) {
+        return search_with_custom(trimmed, engine, custom_search_url);
+    }
 
     if let Some(scheme_prefixed) = resolve_authority_to_url(authority, trimmed) {
         if let Ok(parsed) = Url::parse(&scheme_prefixed) {
@@ -43,7 +104,90 @@ pub fn resolve_omnibox(raw: &str, engine: SearchEngine) -> String {
         }
     }
 
-    engine.search_url(trimmed)
+    search_with_custom(trimmed, engine, custom_search_url)
+}
+
+fn search_with_custom(
+    query: &str,
+    engine: SearchEngine,
+    custom_search_url: Option<&str>,
+) -> String {
+    if let Some(template) = custom_search_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if template.contains("{query}") {
+            let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+            let candidate = template.replace("{query}", &encoded);
+            if let Ok(parsed) = Url::parse(&candidate) {
+                if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+                    return parsed.into();
+                }
+            }
+        }
+    }
+    engine.search_url(query)
+}
+
+fn resolve_search_bang(trimmed: &str) -> Option<String> {
+    if !trimmed.starts_with('!') {
+        return None;
+    }
+    let (bang, rest) = trimmed.split_once(char::is_whitespace)?;
+    let query = rest.trim();
+    if query.is_empty() {
+        return None;
+    }
+    let encoded_url = match bang.to_ascii_lowercase().as_str() {
+        "!g" => url::Url::parse_with_params("https://www.google.com/search", [("q", query)]),
+        "!ddg" => url::Url::parse_with_params("https://duckduckgo.com/", [("q", query)]),
+        "!b" => url::Url::parse_with_params("https://www.bing.com/search", [("q", query)]),
+        "!br" => url::Url::parse_with_params("https://search.brave.com/search", [("q", query)]),
+        "!yt" => {
+            url::Url::parse_with_params("https://www.youtube.com/results", [("search_query", query)])
+        }
+        "!gh" => url::Url::parse_with_params(
+            "https://github.com/search",
+            [("q", query), ("type", "repositories")],
+        ),
+        "!w" => {
+            url::Url::parse_with_params("https://tr.wikipedia.org/w/index.php", [("search", query)])
+        }
+        _ => return None,
+    };
+    encoded_url.ok().map(String::from)
+}
+
+fn resolve_view_source(trimmed: &str) -> Option<String> {
+    const PREFIX: &str = "view-source:";
+    let prefix = trimmed.get(..PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    let inner = trimmed[PREFIX.len()..].trim();
+    let parsed = Url::parse(inner).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+        Some(format!("view-source:{parsed}"))
+    } else {
+        None
+    }
+}
+
+fn looks_like_filename(authority: &str) -> bool {
+    let Some((stem, ext)) = authority.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || ext.is_empty() {
+        return false;
+    }
+    let ext_lower = ext.to_ascii_lowercase();
+    COMMON_FILE_EXTENSIONS.contains(&ext_lower.as_str())
+}
+
+fn is_single_label_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && !host.contains('.')
+        && !host.starts_with('-')
+        && !host.ends_with('-')
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !host.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub fn extract_domain(url_str: &str) -> Option<String> {
@@ -70,16 +214,19 @@ fn resolve_authority_to_url(authority: &str, full_input: &str) -> Option<String>
         return Some(format!("http://{full_input}"));
     }
 
-    let host = if let Some((h, port_str)) = authority.split_once(':') {
+    let (host, has_explicit_port) = if let Some((h, port_str)) = authority.split_once(':') {
         if !is_valid_port(port_str) {
             return None;
         }
-        h
+        (h, true)
     } else {
-        authority
+        (authority, false)
     };
 
-    if host.eq_ignore_ascii_case("localhost") || host.parse::<Ipv4Addr>().is_ok() {
+    if host.eq_ignore_ascii_case("localhost")
+        || host.parse::<Ipv4Addr>().is_ok()
+        || (has_explicit_port && is_single_label_hostname(host))
+    {
         Some(format!("http://{full_input}"))
     } else if is_plausible_domain(host) {
         Some(format!("https://{full_input}"))
@@ -214,6 +361,11 @@ mod tests {
         assert!(decimal.starts_with("https://www.google.com/search?q="));
     }
 
+    use crate::config::{
+        CRASH_PAGE_URL, DOWNLOADS_PAGE_URL, HISTORY_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL,
+        SETTINGS_PAGE_URL,
+    };
+
     #[test]
     fn routes_unsafe_schemes_to_search_instead_of_executing() {
         for payload in [
@@ -222,7 +374,8 @@ mod tests {
             "vbscript:msgbox(1)",
             "data:text/html,<script>alert(1)</script>",
             "blob:https://example.com/123",
-            "file:///C:/Windows/System32",
+            "view-source:javascript:alert(1)",
+            "view-source:file:///C:/Windows/System32",
         ] {
             let resolved = resolve_omnibox(payload, SearchEngine::Google);
             assert!(
@@ -230,6 +383,138 @@ mod tests {
                 "payload {payload:?} resolved unexpectedly to {resolved:?}"
             );
         }
+    }
+
+    #[test]
+    fn supports_internal_routes_file_and_view_source() {
+        for route in [
+            HOME_PAGE_URL,
+            SETTINGS_PAGE_URL,
+            PASSWORDS_PAGE_URL,
+            HISTORY_PAGE_URL,
+            DOWNLOADS_PAGE_URL,
+            CRASH_PAGE_URL,
+        ] {
+            assert!(is_internal_url(route));
+            assert_eq!(
+                resolve_omnibox(&format!("  {}  ", route.to_ascii_uppercase()), SearchEngine::Google),
+                route
+            );
+        }
+        assert!(!is_internal_url("anvil://unknown"));
+        assert_eq!(
+            resolve_omnibox("file:///C:/Windows/System32", SearchEngine::Google),
+            "file:///C:/Windows/System32"
+        );
+        assert_eq!(
+            resolve_omnibox("view-source:https://example.com/page", SearchEngine::Google),
+            "view-source:https://example.com/page"
+        );
+        assert_eq!(
+            resolve_omnibox("VIEW-SOURCE:http://localhost:3000/app", SearchEngine::Google),
+            "view-source:http://localhost:3000/app"
+        );
+    }
+
+    #[test]
+    fn protects_credentials_recognizes_filenames_lan_ports_bangs_and_custom_search() {
+        // Scheme-less user:pass@host NEVER leaks to search engine.
+        let cred = resolve_omnibox("admin:supersecret@example.com/panel", SearchEngine::Google);
+        assert!(!cred.contains("supersecret"), "credential leaked: {cred}");
+        assert!(!cred.contains("google.com/search"), "credential sent to search: {cred}");
+        assert_eq!(cred, "https://example.com/panel");
+
+        let cred_lan = resolve_omnibox("root:toor@nas:8080/ui", SearchEngine::Google);
+        assert!(!cred_lan.contains("toor"));
+        assert_eq!(cred_lan, "http://nas:8080/ui");
+
+        let cred_single = resolve_omnibox("user:pass@intranet", SearchEngine::Google);
+        assert!(!cred_single.contains("pass"));
+        assert_eq!(cred_single, "https://intranet/");
+
+        // Common filenames route to search instead of bogus domains.
+        for filename in [
+            "README.md",
+            "main.rs",
+            "config.json",
+            "Cargo.toml",
+            "index.html",
+            "style.css",
+            "app.ts",
+            "notes.txt",
+            "photo.png",
+            "data.csv",
+            "script.py",
+            "setup.exe",
+        ] {
+            let res = resolve_omnibox(filename, SearchEngine::Google);
+            assert!(
+                res.starts_with("https://www.google.com/search?q="),
+                "expected search for filename {filename:?}, got {res:?}"
+            );
+        }
+
+        // LAN single-label host:port resolves to http://.
+        assert_eq!(
+            resolve_omnibox("devbox:3000", SearchEngine::Google),
+            "http://devbox:3000/"
+        );
+        assert_eq!(
+            resolve_omnibox("nas:8080/ui", SearchEngine::Google),
+            "http://nas:8080/ui"
+        );
+        assert_eq!(
+            resolve_omnibox("myserver:5173", SearchEngine::Google),
+            "http://myserver:5173/"
+        );
+
+        // Quick search bangs.
+        assert_eq!(
+            resolve_omnibox("!g rust lang", SearchEngine::DuckDuckGo),
+            "https://www.google.com/search?q=rust+lang"
+        );
+        assert_eq!(
+            resolve_omnibox("!ddg anvil", SearchEngine::Google),
+            "https://duckduckgo.com/?q=anvil"
+        );
+        assert_eq!(
+            resolve_omnibox("!b windows", SearchEngine::Google),
+            "https://www.bing.com/search?q=windows"
+        );
+        assert_eq!(
+            resolve_omnibox("!br privacy", SearchEngine::Google),
+            "https://search.brave.com/search?q=privacy"
+        );
+        assert_eq!(
+            resolve_omnibox("!yt lo-fi", SearchEngine::Google),
+            "https://www.youtube.com/results?search_query=lo-fi"
+        );
+        assert_eq!(
+            resolve_omnibox("!gh rust", SearchEngine::Google),
+            "https://github.com/search?q=rust&type=repositories"
+        );
+        assert_eq!(
+            resolve_omnibox("!w İstanbul", SearchEngine::Google),
+            "https://tr.wikipedia.org/w/index.php?search=%C4%B0stanbul"
+        );
+
+        // Custom search engine template.
+        assert_eq!(
+            resolve_omnibox_with_custom(
+                "merhaba dünya",
+                SearchEngine::Google,
+                Some("https://kagi.com/search?q={query}")
+            ),
+            "https://kagi.com/search?q=merhaba+d%C3%BCnya"
+        );
+        assert_eq!(
+            resolve_omnibox_with_custom(
+                "merhaba",
+                SearchEngine::DuckDuckGo,
+                Some("javascript:alert({query})")
+            ),
+            "https://duckduckgo.com/?q=merhaba"
+        );
     }
 
     #[test]

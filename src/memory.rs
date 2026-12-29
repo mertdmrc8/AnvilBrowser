@@ -1,20 +1,29 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{mpsc, Arc};
 
 const MIB: u64 = 1024 * 1024;
 
-/// Measures total private committed RAM (falling back to working set if unavailable) in rounded
-/// MiB across `root_pids` and all validated descendant processes in the Windows process tree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RamBreakdown {
+    pub total_mb: u64,
+    pub main_mb: u64,
+    pub webview_mb: u64,
+    pub process_count: usize,
+}
+
+/// Measures physical Private Working Set RAM (falling back to WorkingSetSize on older Windows)
+/// across `root_pids` and all validated descendant processes in the Windows process tree.
 #[cfg(windows)]
-pub fn measure_browser_tree_ram_mb(root_pids: &[u32]) -> u64 {
+pub fn measure_browser_tree_breakdown(root_pids: &[u32]) -> RamBreakdown {
     if root_pids.is_empty() {
-        return 0;
+        return RamBreakdown::default();
     }
     let Some(edges) = snapshot_process_edges() else {
-        return 0;
+        return RamBreakdown::default();
     };
     let candidates = collect_descendant_pids(root_pids, &edges);
     if candidates.is_empty() {
-        return 0;
+        return RamBreakdown::default();
     }
 
     let mut creation_times: HashMap<u32, u64> = HashMap::with_capacity(candidates.len());
@@ -28,15 +37,96 @@ pub fn measure_browser_tree_ram_mb(root_pids: &[u32]) -> u64 {
     }
 
     let validated = collect_descendant_pids_with_times(root_pids, &edges, &creation_times);
-    let total_bytes = validated
-        .into_iter()
-        .fold(0u64, |acc, pid| acc.saturating_add(usage_bytes.get(&pid).copied().unwrap_or(0)));
-    bytes_to_mb_rounded(total_bytes)
+    let main_pid = std::process::id();
+    let mut main_bytes = 0u64;
+    let mut webview_bytes = 0u64;
+    let mut total_bytes = 0u64;
+    for &pid in &validated {
+        let b = usage_bytes.get(&pid).copied().unwrap_or(0);
+        total_bytes = total_bytes.saturating_add(b);
+        if pid == main_pid {
+            main_bytes = main_bytes.saturating_add(b);
+        } else {
+            webview_bytes = webview_bytes.saturating_add(b);
+        }
+    }
+
+    RamBreakdown {
+        total_mb: bytes_to_mb_rounded(total_bytes),
+        main_mb: bytes_to_mb_rounded(main_bytes),
+        webview_mb: bytes_to_mb_rounded(webview_bytes),
+        process_count: validated.len(),
+    }
 }
 
 #[cfg(not(windows))]
-pub fn measure_browser_tree_ram_mb(_root_pids: &[u32]) -> u64 {
-    0
+pub fn measure_browser_tree_breakdown(_root_pids: &[u32]) -> RamBreakdown {
+    RamBreakdown::default()
+}
+
+/// Measures total physical Private Working Set RAM (rounded MiB) across `root_pids` and all
+/// validated descendant processes in the Windows process tree.
+pub fn measure_browser_tree_ram_mb(root_pids: &[u32]) -> u64 {
+    measure_browser_tree_breakdown(root_pids).total_mb
+}
+
+/// Lightweight single-thread background RAM monitor that wakes on demand via channel and never
+/// blocks the Win32 UI thread.
+pub struct AsyncRamMonitor {
+    request_tx: Option<mpsc::Sender<Vec<u32>>>,
+    result_rx: mpsc::Receiver<RamBreakdown>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncRamMonitor {
+    pub fn new(wake_ui: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let (request_tx, request_rx) = mpsc::channel::<Vec<u32>>();
+        let (result_tx, result_rx) = mpsc::channel::<RamBreakdown>();
+        let worker = std::thread::Builder::new()
+            .name("anvil-ram-monitor".to_string())
+            .spawn(move || {
+                while let Ok(mut root_pids) = request_rx.recv() {
+                    // Coalesce bursty requests so only the latest PID set is measured.
+                    while let Ok(newer) = request_rx.try_recv() {
+                        root_pids = newer;
+                    }
+                    let breakdown = measure_browser_tree_breakdown(&root_pids);
+                    if result_tx.send(breakdown).is_err() {
+                        break;
+                    }
+                    wake_ui();
+                }
+            })
+            .ok();
+        Self {
+            request_tx: Some(request_tx),
+            result_rx,
+            worker,
+        }
+    }
+
+    pub fn request(&self, root_pids: Vec<u32>) {
+        if let Some(ref tx) = self.request_tx {
+            let _ = tx.send(root_pids);
+        }
+    }
+
+    pub fn try_recv(&self) -> Option<RamBreakdown> {
+        let mut latest = None;
+        while let Ok(item) = self.result_rx.try_recv() {
+            latest = Some(item);
+        }
+        latest
+    }
+}
+
+impl Drop for AsyncRamMonitor {
+    fn drop(&mut self) {
+        self.request_tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[inline]
@@ -109,7 +199,7 @@ mod win {
         TH32CS_SNAPPROCESS,
     };
     use windows::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2,
     };
     use windows::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -195,26 +285,41 @@ mod win {
             }
         };
 
-        let mut counters = PROCESS_MEMORY_COUNTERS_EX {
-            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        let mut counters_v2 = PROCESS_MEMORY_COUNTERS_EX2 {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
             ..Default::default()
         };
-        let ok = unsafe {
+        let ok_v2 = unsafe {
             K32GetProcessMemoryInfo(
                 handle.0,
-                (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
-                counters.cb,
+                (&mut counters_v2 as *mut PROCESS_MEMORY_COUNTERS_EX2).cast(),
+                counters_v2.cb,
             )
         };
-        let bytes = if ok.as_bool() {
-            let private = counters.PrivateUsage as u64;
-            if private > 0 {
-                private
+        let bytes = if ok_v2.as_bool() {
+            let private_ws = counters_v2.PrivateWorkingSetSize as u64;
+            if private_ws > 0 {
+                private_ws
             } else {
-                counters.WorkingSetSize as u64
+                counters_v2.WorkingSetSize as u64
             }
         } else {
-            0
+            let mut counters_ex = PROCESS_MEMORY_COUNTERS_EX {
+                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+                ..Default::default()
+            };
+            let ok_ex = unsafe {
+                K32GetProcessMemoryInfo(
+                    handle.0,
+                    (&mut counters_ex as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                    counters_ex.cb,
+                )
+            };
+            if ok_ex.as_bool() {
+                counters_ex.WorkingSetSize as u64
+            } else {
+                0
+            }
         };
 
         ProcessInfo {
@@ -240,8 +345,35 @@ mod tests {
 
     #[test]
     fn current_process_reports_nonzero_ram() {
-        let mb = measure_browser_tree_ram_mb(&[std::process::id()]);
+        let my_pid = std::process::id();
+        let mb = measure_browser_tree_ram_mb(&[my_pid]);
         assert!(mb > 0, "expected current process RAM > 0 MB, got {mb}");
+        let breakdown = measure_browser_tree_breakdown(&[my_pid]);
+        assert_eq!(breakdown.total_mb, mb);
+        assert!(breakdown.main_mb > 0);
+        assert!(breakdown.process_count >= 1);
+        assert_eq!(
+            measure_browser_tree_breakdown(&[]),
+            RamBreakdown::default()
+        );
+    }
+
+    #[test]
+    fn async_ram_monitor_reports_breakdown_and_fires_wake() {
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let monitor = AsyncRamMonitor::new(Arc::new(move || {
+            let _ = wake_tx.send(());
+        }));
+        monitor.request(vec![std::process::id()]);
+        wake_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("RAM monitor should wake caller");
+        let breakdown = monitor
+            .try_recv()
+            .expect("RAM monitor should deliver breakdown");
+        assert!(breakdown.total_mb > 0);
+        assert!(breakdown.main_mb > 0);
+        assert!(breakdown.process_count >= 1);
     }
 
     #[test]

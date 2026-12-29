@@ -1,4 +1,5 @@
 pub mod adblock_engine;
+pub mod chrome_import;
 pub mod config;
 pub mod home_page;
 pub mod lifecycle;

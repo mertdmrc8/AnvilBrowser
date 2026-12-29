@@ -73,6 +73,7 @@ impl SleepCoordinator {
             || tab.playing_audio
             || tab.pinned
             || tab.active_download
+            || tab.form_dirty
             || extract_domain(&tab.url)
                 .is_some_and(|domain| Self::domain_matches_allowlist(&domain, &settings.never_sleep_domains))
     }
@@ -720,5 +721,33 @@ mod tests {
 
         assert!(coord.sleep_tab_now(&session, bg_pinned));
         assert_eq!(coord.pending_grace_count(), 1);
+    }
+
+    #[test]
+    fn wave2_form_dirty_protects_tab_from_auto_sleep() {
+        let mut session = BrowserSession::new_default(1_000);
+        let bg_dirty = session.active_workspace().active_tab;
+        session.record_navigation(bg_dirty, "https://forms.example.com/edit", "Form");
+        session.tab_mut(bg_dirty).unwrap().form_dirty = true;
+        let _active = session.open_tab("https://example.com", 1_100);
+
+        let visible = session.visible_tab_ids();
+        let settings = settings_with_minutes(5);
+        assert!(SleepCoordinator::is_tab_protected(
+            session.tab(bg_dirty).unwrap(),
+            &visible,
+            &settings
+        ));
+
+        let mut coord = SleepCoordinator::new();
+        assert!(coord
+            .evaluate_due_sleeps(&session, &settings, 1_000 + 60 * 60_000)
+            .is_empty());
+
+        session.tab_mut(bg_dirty).unwrap().form_dirty = false;
+        assert_eq!(
+            coord.evaluate_due_sleeps(&session, &settings, 1_000 + 60 * 60_000),
+            vec![bg_dirty]
+        );
     }
 }
