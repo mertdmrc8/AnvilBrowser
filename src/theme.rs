@@ -22,6 +22,11 @@ impl Color {
         Self { r, g, b, a }
     }
 
+    /// Composites `self` over an opaque backdrop `bg` using source-over alpha blending.
+    ///
+    /// Invariant: `bg` must already be opaque (`bg.a == 0xFF`); translucent themes
+    /// (such as `FrostedGlass` with `uses_mica == true`) must paint `bg` first across
+    /// the window backdrop before layering `surface`, `input_bg`, `tab_active`, or `pop_bg`.
     pub fn opaque_over(self, bg: Color) -> Color {
         if self.a == 0xFF {
             return self;
@@ -296,6 +301,12 @@ fn relative_luminance(color: Color) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
+/// Computes the WCAG 2.1 contrast ratio between `fg` and an opaque `bg`.
+///
+/// Invariant: `bg` must be opaque (`bg.a == 0xFF`). If `fg` is translucent, it is
+/// composited over `bg` first via [`Color::opaque_over`]. For Mica themes
+/// (`uses_mica == true`), composite `theme.bg` over the worst-case window backdrop
+/// before compositing chrome surfaces on top.
 pub fn contrast_ratio(fg: Color, bg: Color) -> f32 {
     let eff_fg = fg.opaque_over(bg);
     let l1 = relative_luminance(eff_fg);
@@ -324,28 +335,37 @@ mod tests {
 
     #[test]
     fn every_theme_meets_wcag_aa_text_contrast() {
+        let backdrops = [Color::hex(0x000000), Color::hex(0xFFFFFF)];
         for t in all_themes() {
-            let fg_on_surface = contrast_ratio(t.fg, t.surface.opaque_over(t.bg));
-            let fg_on_input = contrast_ratio(t.fg, t.input_bg.opaque_over(t.bg));
-            let muted_on_surface = contrast_ratio(t.muted_fg, t.surface.opaque_over(t.bg));
-            assert!(
-                fg_on_surface >= 4.5,
-                "{} fg/surface contrast {:.2} < 4.5",
-                t.name,
-                fg_on_surface
-            );
-            assert!(
-                fg_on_input >= 4.5,
-                "{} fg/input contrast {:.2} < 4.5",
-                t.name,
-                fg_on_input
-            );
-            assert!(
-                muted_on_surface >= 4.5,
-                "{} muted/surface contrast {:.2} < 4.5",
-                t.name,
-                muted_on_surface
-            );
+            for backdrop in backdrops {
+                let base = t.bg.opaque_over(backdrop);
+                let surfaces = [
+                    ("surface", t.surface.opaque_over(base)),
+                    ("input_bg", t.input_bg.opaque_over(base)),
+                    ("tab_active", t.tab_active.opaque_over(base)),
+                    ("pop_bg", t.pop_bg.opaque_over(base)),
+                ];
+                for (layer_name, effective_bg) in surfaces {
+                    let fg_ratio = contrast_ratio(t.fg, effective_bg);
+                    let muted_ratio = contrast_ratio(t.muted_fg, effective_bg);
+                    assert!(
+                        fg_ratio >= 4.5,
+                        "{} fg/{} over {} contrast {:.2} < 4.5",
+                        t.name,
+                        layer_name,
+                        backdrop.to_hex_rgb(),
+                        fg_ratio
+                    );
+                    assert!(
+                        muted_ratio >= 4.5,
+                        "{} muted_fg/{} over {} contrast {:.2} < 4.5",
+                        t.name,
+                        layer_name,
+                        backdrop.to_hex_rgb(),
+                        muted_ratio
+                    );
+                }
+            }
         }
     }
 
