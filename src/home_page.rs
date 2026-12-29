@@ -1,0 +1,879 @@
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::HOME_PAGE_URL;
+use crate::storage::DEFAULT_BOOKMARK_GROUP;
+use crate::theme::{Color, ThemeTokens};
+
+const MAX_BRIDGE_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_FIELD_CHARS: usize = 2048;
+
+const MONOGRAM_COLORS: [&str; 6] = [
+    "#2563EB", "#0D9488", "#7C3AED", "#D97706", "#DC2626", "#059669",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeBookmarkCard {
+    pub url: String,
+    pub title: String,
+    pub domain: String,
+    pub group_name: String,
+    pub favicon_data_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HomeBridgeMessage {
+    Search {
+        query: String,
+    },
+    Navigate {
+        url: String,
+    },
+    AddBookmark {
+        url: String,
+        title: String,
+        group_name: String,
+    },
+    RemoveBookmark {
+        url: String,
+    },
+    MoveBookmarkGroup {
+        url: String,
+        group_name: String,
+    },
+    OpenSettings,
+}
+
+pub fn parse_home_message(raw_json: &str) -> Option<HomeBridgeMessage> {
+    if raw_json.len() > MAX_BRIDGE_MESSAGE_BYTES {
+        return None;
+    }
+    let msg: HomeBridgeMessage = serde_json::from_str(raw_json).ok()?;
+    match msg {
+        HomeBridgeMessage::Search { query } => {
+            let query = clean_text(&query)?;
+            Some(HomeBridgeMessage::Search { query })
+        }
+        HomeBridgeMessage::Navigate { url } => {
+            let url = validate_navigation_url(&url)?;
+            Some(HomeBridgeMessage::Navigate { url })
+        }
+        HomeBridgeMessage::AddBookmark {
+            url,
+            title,
+            group_name,
+        } => {
+            let url = validate_http_url(&url)?;
+            let title = clean_text(&title).unwrap_or_else(|| {
+                url::Url::parse(&url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| url.clone())
+            });
+            let group_name = clean_group(&group_name);
+            Some(HomeBridgeMessage::AddBookmark {
+                url,
+                title,
+                group_name,
+            })
+        }
+        HomeBridgeMessage::RemoveBookmark { url } => {
+            let url = validate_http_url(&url)?;
+            Some(HomeBridgeMessage::RemoveBookmark { url })
+        }
+        HomeBridgeMessage::MoveBookmarkGroup { url, group_name } => {
+            let url = validate_http_url(&url)?;
+            let group_name = clean_group(&group_name);
+            Some(HomeBridgeMessage::MoveBookmarkGroup { url, group_name })
+        }
+        HomeBridgeMessage::OpenSettings => Some(HomeBridgeMessage::OpenSettings),
+    }
+}
+
+pub fn render_home_html(
+    theme: &ThemeTokens,
+    search_engine_name: &str,
+    bookmarks: &[HomeBookmarkCard],
+    groups: &[String],
+    is_private: bool,
+) -> String {
+    let base_backdrop = if theme.is_dark {
+        Color::hex(0x0B1020)
+    } else {
+        Color::hex(0xFFFFFF)
+    };
+    let bg_css = color_to_css(theme.bg);
+    let bg_base = base_backdrop.to_hex_rgb();
+    let surface_css = color_to_css(theme.surface);
+    let fg_css = color_to_css(theme.fg);
+    let muted_fg_css = color_to_css(theme.muted_fg);
+    let border_css = color_to_css(theme.border);
+    let input_bg_css = color_to_css(theme.input_bg);
+    let accent_css = color_to_css(theme.accent);
+    let accent_soft_css = color_to_css(theme.accent_soft);
+    let accent_border_css = color_to_css(theme.accent_border);
+    let spec_top_css = color_to_css(theme.specular_top());
+    let glow_a_css = color_to_css(theme.ambient_glow());
+    let glow_b_css = color_to_css(theme.secondary_glow());
+    let hover_css = color_to_css(theme.hover);
+    let card_shadow = if theme.is_dark {
+        "0 12px 32px rgba(0, 0, 0, 0.24)"
+    } else {
+        "0 10px 28px rgba(15, 23, 42, 0.08)"
+    };
+    let card_shadow_hover = if theme.is_dark {
+        "0 18px 40px rgba(0, 0, 0, 0.34)"
+    } else {
+        "0 14px 32px rgba(15, 23, 42, 0.12)"
+    };
+    let sheen_top = if theme.is_dark {
+        "rgba(255, 255, 255, 0.065)"
+    } else {
+        "rgba(255, 255, 255, 0.65)"
+    };
+    let orb_opacity = if theme.uses_mica {
+        if theme.is_dark { "0.95" } else { "0.75" }
+    } else if theme.is_dark {
+        "0.55"
+    } else {
+        "0.45"
+    };
+    let url_radius = theme.url_radius.max(0.0);
+    let ctrl_radius = theme.ctrl_radius.max(0.0);
+
+    let effective_groups = collect_groups(groups, bookmarks);
+    let groups_json = json_for_script_tag(&effective_groups);
+    let esc_engine = escape_html(search_engine_name);
+
+    let mut html = String::with_capacity(14 * 1024);
+    let _ = write!(
+        html,
+        r#"<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none';">
+<title>AnvilBrowser — Anasayfa</title>
+<style>
+:root{{--bg:{bg_css};--bg-base:{bg_base};--surface:{surface_css};--fg:{fg_css};--muted:{muted_fg_css};--border:{border_css};--input-bg:{input_bg_css};--hover:{hover_css};--accent:{accent_css};--accent-soft:{accent_soft_css};--accent-border:{accent_border_css};--spec-top:{spec_top_css};--glow-a:{glow_a_css};--glow-b:{glow_b_css};--sheen:{sheen_top};--shadow:{card_shadow};--shadow-hover:{card_shadow_hover};--orb-op:{orb_opacity};--url-r:{url_radius}px;--ctrl-r:{ctrl_radius}px;}}
+*{{box-sizing:border-box;margin:0;padding:0;}}
+html,body{{min-height:100%;background:var(--bg-base);color:var(--fg);font-family:"Segoe UI Variable","Segoe UI",system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden;}}
+body{{position:relative;background-color:var(--bg);background-image:radial-gradient(860px 380px at 18% -12%,var(--glow-a),transparent 70%),radial-gradient(780px 360px at 84% 6%,var(--glow-b),transparent 72%),radial-gradient(640px 260px at 50% -40px,var(--accent-soft),transparent 72%);}}
+@keyframes anvilFadeUp{{from{{opacity:0;transform:translateY(14px);}}to{{opacity:1;transform:translateY(0);}}}}
+@keyframes orbFloat{{0%{{transform:translate3d(0,0,0) scale(1);}}100%{{transform:translate3d(26px,18px,0) scale(1.06);}}}}
+body::before,body::after{{content:"";position:fixed;border-radius:999px;pointer-events:none;z-index:0;filter:blur(92px);opacity:var(--orb-op);will-change:transform;}}
+body::before{{width:46vw;height:46vw;max-width:560px;max-height:560px;top:-180px;left:-120px;background:radial-gradient(circle,var(--glow-a) 0%,var(--accent-soft) 38%,transparent 72%);animation:orbFloat 14s ease-in-out infinite alternate;}}
+body::after{{width:42vw;height:42vw;max-width:520px;max-height:520px;bottom:-160px;right:-110px;background:radial-gradient(circle,var(--glow-b) 0%,var(--accent-soft) 30%,transparent 72%);animation:orbFloat 16s ease-in-out infinite alternate-reverse;}}
+button,input,select{{font:inherit;color:inherit;}}
+.page{{position:relative;z-index:1;max-width:980px;margin:0 auto;padding:28px 28px 60px;display:flex;flex-direction:column;gap:30px;}}
+.topbar{{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;animation:anvilFadeUp .34s cubic-bezier(.22,1,.36,1) both;}}
+.brand{{display:flex;align-items:center;gap:11px;font-weight:600;font-size:15px;letter-spacing:-0.015em;}}
+.logo{{width:32px;height:32px;border-radius:999px;display:grid;place-items:center;flex:none;filter:drop-shadow(0 4px 12px var(--glow-a));}}
+.badge{{font-size:11px;font-weight:600;padding:3px 9px;border-radius:999px;background:linear-gradient(180deg,var(--sheen),transparent),var(--accent-soft);border:1px solid var(--accent-border);box-shadow:inset 0 1px 0 var(--spec-top);color:var(--fg);}}
+.top-right{{display:flex;align-items:center;gap:14px;}}
+.clock-wrap{{text-align:right;line-height:1.25;}}
+.greeting{{font-size:12px;color:var(--muted);}}
+.clock{{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:0.01em;}}
+.btn{{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:7px 13px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent),var(--surface);backdrop-filter:blur(20px) saturate(155%);-webkit-backdrop-filter:blur(20px) saturate(155%);box-shadow:inset 0 1px 0 var(--spec-top),0 4px 14px rgba(0,0,0,0.12);color:var(--fg);font-size:12.5px;font-weight:500;cursor:pointer;transition:border-color .18s cubic-bezier(.22,1,.36,1),background .18s cubic-bezier(.22,1,.36,1),transform .18s cubic-bezier(.22,1,.36,1),box-shadow .18s cubic-bezier(.22,1,.36,1);}}
+.btn:hover,.btn:focus-visible{{border-color:var(--accent-border);background:linear-gradient(180deg,var(--sheen),transparent),var(--accent-soft);box-shadow:inset 0 1px 0 var(--spec-top),0 8px 22px var(--glow-a);transform:translateY(-1px);outline:none;}}
+.btn:active{{transform:scale(.97);}}
+.btn-accent{{background:linear-gradient(180deg,var(--sheen),transparent),var(--accent-soft);border-color:var(--accent-border);}}
+.btn-sm{{padding:4px 9px;font-size:11px;}}
+.hero{{display:flex;flex-direction:column;align-items:center;gap:12px;padding:24px 0 8px;animation:anvilFadeUp .38s cubic-bezier(.22,1,.36,1) .05s both;}}
+.search-form{{width:100%;max-width:650px;position:relative;display:flex;align-items:center;}}
+.search-ico{{position:absolute;left:20px;color:var(--muted);pointer-events:none;display:grid;place-items:center;z-index:2;}}
+.search-input{{width:100%;padding:15px 22px 15px 50px;border-radius:999px;border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 60%),var(--input-bg);backdrop-filter:blur(28px) saturate(175%);-webkit-backdrop-filter:blur(28px) saturate(175%);box-shadow:inset 0 1px 0 var(--spec-top),var(--shadow);color:var(--fg);font-size:14.5px;outline:none;transition:border-color .22s cubic-bezier(.22,1,.36,1),box-shadow .22s cubic-bezier(.22,1,.36,1),transform .22s cubic-bezier(.22,1,.36,1);}}
+.search-input::placeholder{{color:var(--muted);}}
+.search-input:focus{{border-color:var(--accent);box-shadow:inset 0 1px 0 var(--spec-top),0 0 0 3px var(--accent-soft),0 18px 42px var(--glow-a);transform:scale(1.012);}}
+.private-hint{{font-size:12px;color:var(--muted);}}
+.section-head{{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px;animation:anvilFadeUp .38s cubic-bezier(.22,1,.36,1) .09s both;}}
+.section-title{{font-size:12.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.08em;}}
+.pills{{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1;justify-content:center;}}
+.pill{{padding:5px 12px;border-radius:999px;border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent),var(--surface);backdrop-filter:blur(18px) saturate(150%);-webkit-backdrop-filter:blur(18px) saturate(150%);box-shadow:inset 0 1px 0 var(--spec-top);color:var(--muted);font-size:12px;font-weight:500;cursor:pointer;transition:all .18s cubic-bezier(.22,1,.36,1);}}
+.pill:hover,.pill.active{{color:var(--fg);border-color:var(--accent-border);background:linear-gradient(180deg,var(--sheen),transparent),var(--accent-soft);box-shadow:inset 0 1px 0 var(--spec-top),0 6px 16px var(--glow-a);}}
+.pill:active{{transform:scale(.96);}}
+.add-form{{margin-bottom:18px;padding:16px;border-radius:calc(var(--ctrl-r) + 4px);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 52%),var(--surface);backdrop-filter:blur(24px) saturate(165%);-webkit-backdrop-filter:blur(24px) saturate(165%);box-shadow:inset 0 1px 0 var(--spec-top),var(--shadow);display:grid;grid-template-columns:1.2fr 1fr 1fr auto;gap:10px;align-items:end;}}
+.add-form[hidden]{{display:none;}}
+.field{{display:flex;flex-direction:column;gap:4px;}}
+.field label{{font-size:11px;color:var(--muted);font-weight:500;}}
+.field input,.field select{{width:100%;padding:8px 11px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);box-shadow:inset 0 1px 0 var(--spec-top);font-size:12.5px;outline:none;transition:border-color .15s,box-shadow .15s;}}
+.field input:focus,.field select:focus{{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);}}
+.form-actions{{display:flex;gap:6px;}}
+.groups{{display:flex;flex-direction:column;gap:22px;}}
+.group-section[hidden]{{display:none;}}
+.group-hdr{{display:flex;align-items:center;gap:8px;margin-bottom:11px;font-size:13px;font-weight:600;}}
+.group-count{{font-size:11px;color:var(--muted);padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--surface);box-shadow:inset 0 1px 0 var(--spec-top);}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(222px,1fr));gap:12px;}}
+.card{{position:relative;border-radius:calc(var(--ctrl-r) + 4px);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 54%),var(--surface);backdrop-filter:blur(24px) saturate(165%);-webkit-backdrop-filter:blur(24px) saturate(165%);box-shadow:inset 0 1px 0 var(--spec-top),var(--shadow);animation:anvilFadeUp .38s cubic-bezier(.22,1,.36,1) both;transition:border-color .20s cubic-bezier(.22,1,.36,1),background .20s cubic-bezier(.22,1,.36,1),transform .20s cubic-bezier(.22,1,.36,1),box-shadow .20s cubic-bezier(.22,1,.36,1);}}
+.card:nth-child(2){{animation-delay:.03s;}}
+.card:nth-child(3){{animation-delay:.06s;}}
+.card:nth-child(4){{animation-delay:.09s;}}
+.card:nth-child(5){{animation-delay:.12s;}}
+.card:nth-child(6){{animation-delay:.15s;}}
+.card:nth-child(7){{animation-delay:.18s;}}
+.card:nth-child(8){{animation-delay:.21s;}}
+.card:hover,.card:focus-within{{transform:translateY(-2px);border-color:var(--accent-border);background:linear-gradient(180deg,var(--sheen),transparent 62%),var(--accent-soft);box-shadow:inset 0 1px 0 var(--spec-top),var(--shadow-hover),0 0 0 1px var(--accent-soft);}}
+.card:active{{transform:scale(.98);}}
+.card-link{{display:flex;align-items:center;gap:12px;padding:12px 13px;text-decoration:none;color:inherit;min-width:0;border-radius:calc(var(--ctrl-r) + 4px);}}
+.ico-box{{width:36px;height:36px;border-radius:calc(var(--ctrl-r) + 1px);display:grid;place-items:center;flex:none;overflow:hidden;border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent),var(--input-bg);box-shadow:inset 0 1px 0 var(--spec-top);}}
+.ico-box img{{width:20px;height:20px;object-fit:contain;display:block;}}
+.mono{{width:100%;height:100%;display:grid;place-items:center;color:#fff;font-size:13.5px;font-weight:700;}}
+.meta{{min-width:0;flex:1;}}
+.title{{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:-0.01em;}}
+.domain{{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;}}
+.card-actions{{position:absolute;top:7px;right:7px;display:flex;gap:4px;opacity:0;pointer-events:none;transition:opacity .14s;}}
+.card:hover .card-actions,.card:focus-within .card-actions{{opacity:1;pointer-events:auto;}}
+.act-btn{{padding:3px 7px;font-size:10.5px;border-radius:7px;border:1px solid var(--border);background:var(--input-bg);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:inset 0 1px 0 var(--spec-top);color:var(--fg);cursor:pointer;transition:border-color .16s cubic-bezier(.22,1,.36,1),background .16s cubic-bezier(.22,1,.36,1),transform .14s cubic-bezier(.22,1,.36,1);}}
+.act-btn:hover{{border-color:var(--accent-border);background:var(--hover);}}
+.act-btn:active{{transform:scale(.95);}}
+.move-box{{padding:8px 10px 10px;border-top:1px solid var(--border);display:flex;gap:6px;flex-wrap:wrap;align-items:center;}}
+.move-box select,.move-box input{{flex:1;min-width:95px;padding:4px 7px;border-radius:7px;border:1px solid var(--border);background:var(--input-bg);font-size:11.5px;}}
+.empty{{border:1px dashed var(--border);border-radius:calc(var(--ctrl-r) + 6px);padding:40px 24px;text-align:center;background:linear-gradient(180deg,var(--sheen),transparent 60%),var(--surface);backdrop-filter:blur(24px) saturate(165%);-webkit-backdrop-filter:blur(24px) saturate(165%);box-shadow:inset 0 1px 0 var(--spec-top),var(--shadow);display:flex;flex-direction:column;align-items:center;gap:12px;animation:anvilFadeUp .38s cubic-bezier(.22,1,.36,1) .1s both;}}
+.empty p{{font-size:13px;color:var(--muted);max-width:360px;line-height:1.5;}}
+@media(max-width:720px){{.add-form{{grid-template-columns:1fr;}}}}
+@media(prefers-reduced-motion:reduce){{*,*::before,*::after{{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important;}}}}
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg width="32" height="32" viewBox="0 0 512 512" fill="none">
+          <defs>
+            <radialGradient id="ab_c" cx="45%" cy="38%" r="62%"><stop offset="0%" stop-color='#1A2238'/><stop offset="70%" stop-color='#0B0F1D'/><stop offset="100%" stop-color='#05070E'/></radialGradient>
+            <linearGradient id="ab_f" x1="0%" y1="100%" x2="100%" y2="0%"><stop offset="0%" stop-color='#BE123C'/><stop offset="45%" stop-color='#F97316'/><stop offset="100%" stop-color='#FDE047'/></linearGradient>
+            <linearGradient id="ab_i" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color='#67E8F9'/><stop offset="48%" stop-color='#3B82F6'/><stop offset="100%" stop-color='#312E81'/></linearGradient>
+            <linearGradient id="ab_r" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color='#38BDF8'/><stop offset="100%" stop-color='#6366F1'/></linearGradient>
+          </defs>
+          <circle cx="256" cy="256" r="214" fill="url(#ab_c)"/>
+          <path d="M74 176C110 66 236 12 350 56 454 96 504 214 468 320 446 382 396 426 336 450 402 398 432 308 406 224 378 136 296 88 206 104 148 114 102 142 74 176Z" fill="url(#ab_f)"/>
+          <path d="M438 336C402 446 276 500 162 456 58 416 8 298 44 192 66 130 116 86 176 62 110 114 80 204 106 288 134 376 216 424 306 408 364 398 410 370 438 336Z" fill="url(#ab_i)"/>
+          <polygon points="256,132 354,344 298,344 256,244" fill="url(#ab_r)"/>
+          <polygon points="256,132 158,344 214,344 256,244" fill='#F8FAFC'/>
+          <polygon points="196,294 316,294 334,332 178,332" fill="url(#ab_f)"/>
+          <polygon points="256,240 278,280 256,268 234,280" fill='#FFFFFF'/>
+        </svg>
+      </div>
+      <span>AnvilBrowser</span>
+      {private_badge}
+    </div>
+    <div class="top-right">
+      <div class="clock-wrap">
+        <div class="greeting" id="greeting">İyi günler</div>
+        <div class="clock" id="clock">--:--</div>
+      </div>
+      <button type="button" class="btn" id="settingsBtn">Ayarlar</button>
+    </div>
+  </header>
+
+  <section class="hero">
+    <form class="search-form" id="searchForm" autocomplete="off">
+      <span class="search-ico" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
+        </svg>
+      </span>
+      <input class="search-input" id="searchInput" type="text" placeholder="{esc_engine} ile ara veya URL yaz...">
+    </form>
+    {private_hint}
+  </section>
+
+  <section aria-label="Yer İmleri">
+    <div class="section-head">
+      <h2 class="section-title">Yer İmleri</h2>
+      <div class="pills" id="groupPills">
+        <button type="button" class="pill active" data-group="*">Tümü</button>
+"#,
+        private_badge = if is_private {
+            r#"<span class="badge">Gizli Sekme</span>"#
+        } else {
+            ""
+        },
+        private_hint = if is_private {
+            r#"<div class="private-hint">Geçmiş ve çerezler bu gizli sekmede kaydedilmez.</div>"#
+        } else {
+            ""
+        },
+    );
+
+    for group in &effective_groups {
+        let esc_group = escape_html(group);
+        let _ = writeln!(
+            html,
+            r#"        <button type="button" class="pill" data-group="{esc_group}">{esc_group}</button>"#
+        );
+    }
+
+    html.push_str(
+        r#"      </div>
+      <button type="button" class="btn btn-accent" id="toggleAddBtn">+ Yer İmi Ekle</button>
+    </div>
+
+    <form class="add-form" id="addForm" hidden>
+      <div class="field">
+        <label for="bmUrl">URL</label>
+        <input id="bmUrl" type="text" placeholder="https://example.com" required>
+      </div>
+      <div class="field">
+        <label for="bmTitle">Başlık</label>
+        <input id="bmTitle" type="text" placeholder="Örn: GitHub">
+      </div>
+      <div class="field">
+        <label for="bmGroup">Grup</label>
+        <select id="bmGroup">
+"#,
+    );
+
+    for group in &effective_groups {
+        let esc_group = escape_html(group);
+        let _ = writeln!(
+            html,
+            r#"          <option value="{esc_group}">{esc_group}</option>"#
+        );
+    }
+    html.push_str(
+        r#"          <option value="__new__">+ Yeni grup...</option>
+        </select>
+        <input id="bmNewGroup" type="text" placeholder="Yeni grup adı" hidden>
+      </div>
+      <div class="form-actions">
+        <button type="button" class="btn" id="cancelAddBtn">Vazgeç</button>
+        <button type="submit" class="btn btn-accent">Ekle</button>
+      </div>
+    </form>
+"#,
+    );
+
+    let safe_cards: Vec<&HomeBookmarkCard> = bookmarks
+        .iter()
+        .filter(|card| validate_http_url(&card.url).is_some())
+        .collect();
+
+    if safe_cards.is_empty() {
+        html.push_str(
+            r#"    <div class="empty">
+      <p>Henüz yer imi eklenmedi. Sık kullandığınız siteleri gruplayarak buraya sabitleyebilirsiniz.</p>
+      <button type="button" class="btn btn-accent" id="emptyAddBtn">+ Yer İmi Ekle</button>
+    </div>
+"#,
+        );
+    } else {
+        html.push_str("    <div class=\"groups\" id=\"groupsWrap\">\n");
+        for group in &effective_groups {
+            let group_cards: Vec<&&HomeBookmarkCard> = safe_cards
+                .iter()
+                .filter(|card| normalize_group(&card.group_name) == *group)
+                .collect();
+            if group_cards.is_empty() {
+                continue;
+            }
+            let esc_group = escape_html(group);
+            let _ = write!(
+                html,
+                r#"      <div class="group-section" data-group="{esc_group}">
+        <div class="group-hdr"><span>{esc_group}</span><span class="group-count">{count}</span></div>
+        <div class="grid">
+"#,
+                count = group_cards.len(),
+            );
+
+            for card in group_cards {
+                let esc_url = escape_html(card.url.trim());
+                let esc_title = escape_html(display_title(card));
+                let esc_domain = escape_html(display_domain(card));
+                let esc_card_group = escape_html(group);
+
+                let _ = write!(
+                    html,
+                    r#"          <div class="card" data-url="{esc_url}" data-group="{esc_card_group}">
+            <a class="card-link" href="{esc_url}" data-nav="{esc_url}">
+              <div class="ico-box">"#
+                );
+
+                if let Some(uri) = card
+                    .favicon_data_uri
+                    .as_deref()
+                    .and_then(sanitize_favicon_data_uri)
+                {
+                    let esc_uri = escape_html(uri);
+                    let _ = write!(html, r#"<img src="{esc_uri}" alt="">"#);
+                } else {
+                    let letter = monogram_char(display_title(card), display_domain(card));
+                    let color = monogram_color(display_domain(card));
+                    let _ = write!(
+                        html,
+                        r#"<span class="mono" style="background:{color}">{}</span>"#,
+                        escape_html(&letter)
+                    );
+                }
+
+                let _ = write!(
+                    html,
+                    r#"</div>
+              <div class="meta">
+                <div class="title">{esc_title}</div>
+                <div class="domain">{esc_domain}</div>
+              </div>
+            </a>
+            <div class="card-actions">
+              <button type="button" class="act-btn" data-act="move" title="Grup Değiştir">Grup Değiştir</button>
+              <button type="button" class="act-btn" data-act="remove" title="Sil">Sil</button>
+            </div>
+          </div>
+"#
+                );
+            }
+
+            html.push_str("        </div>\n      </div>\n");
+        }
+        html.push_str("    </div>\n");
+    }
+
+    let _ = write!(
+        html,
+        r##"  </section>
+</div>
+<script>
+(function(){{
+  const GROUPS={groups_json};
+  const post=(m)=>{{try{{window.chrome.webview.postMessage(JSON.stringify(m));}}catch(_){{}}}};
+  const updClock=()=>{{
+    const d=new Date(),h=d.getHours();
+    const g=document.getElementById("greeting"),c=document.getElementById("clock");
+    if(g)g.textContent=h>=5&&h<12?"Günaydın":h>=12&&h<18?"İyi günler":"İyi akşamlar";
+    if(c)c.textContent=d.toLocaleTimeString("tr-TR",{{hour:"2-digit",minute:"2-digit"}});
+  }};
+  updClock();setInterval(updClock,15000);
+  const sf=document.getElementById("searchForm"),si=document.getElementById("searchInput");
+  if(sf&&si)sf.addEventListener("submit",(e)=>{{e.preventDefault();const q=si.value.trim();if(q)post({{type:"search",query:q}});}});
+  const sb=document.getElementById("settingsBtn");
+  if(sb)sb.addEventListener("click",()=>post({{type:"open_settings"}}));
+  const af=document.getElementById("addForm"),gs=document.getElementById("bmGroup"),ng=document.getElementById("bmNewGroup");
+  const openAdd=()=>{{if(!af)return;af.hidden=false;const u=document.getElementById("bmUrl");if(u)u.focus();}};
+  const tab=document.getElementById("toggleAddBtn"),eab=document.getElementById("emptyAddBtn"),cab=document.getElementById("cancelAddBtn");
+  if(tab)tab.addEventListener("click",()=>{{if(af)af.hidden?openAdd():(af.hidden=true);}});
+  if(eab)eab.addEventListener("click",openAdd);
+  if(cab)cab.addEventListener("click",()=>{{if(af)af.hidden=true;}});
+  if(gs&&ng)gs.addEventListener("change",()=>{{const isNew=gs.value==="__new__";ng.hidden=!isNew;if(isNew)ng.focus();}});
+  if(af)af.addEventListener("submit",(e)=>{{
+    e.preventDefault();
+    const url=(document.getElementById("bmUrl").value||"").trim();
+    const title=(document.getElementById("bmTitle").value||"").trim();
+    const group=gs&&gs.value==="__new__"?(ng.value||"").trim():(gs?gs.value:"Genel");
+    if(!url)return;
+    post({{type:"add_bookmark",url,title,group_name:group||"Genel"}});
+    af.reset();if(ng)ng.hidden=true;af.hidden=true;
+  }});
+  const pills=document.querySelectorAll("#groupPills .pill");
+  pills.forEach((p)=>p.addEventListener("click",()=>{{
+    const target=p.getAttribute("data-group");
+    pills.forEach((x)=>x.classList.toggle("active",x===p));
+    document.querySelectorAll(".group-section").forEach((sec)=>{{
+      sec.hidden=target!=="*"&&sec.getAttribute("data-group")!==target;
+    }});
+  }}));
+  document.querySelectorAll(".card-link").forEach((a)=>a.addEventListener("click",(e)=>{{
+    e.preventDefault();
+    const u=a.getAttribute("data-nav");
+    if(u)post({{type:"navigate",url:u}});
+  }}));
+  document.querySelectorAll(".card .act-btn").forEach((btn)=>btn.addEventListener("click",(e)=>{{
+    e.stopPropagation();
+    const card=btn.closest(".card"),url=card&&card.getAttribute("data-url");
+    if(!card||!url)return;
+    const act=btn.getAttribute("data-act");
+    if(act==="remove"){{post({{type:"remove_bookmark",url}});return;}}
+    if(act==="move"){{
+      const ex=card.querySelector(".move-box");
+      if(ex){{ex.remove();return;}}
+      const box=document.createElement("div");box.className="move-box";
+      const sel=document.createElement("select");
+      const cur=card.getAttribute("data-group")||"Genel";
+      GROUPS.forEach((g)=>{{const o=document.createElement("option");o.value=g;o.textContent=g;if(g===cur)o.selected=true;sel.appendChild(o);}});
+      const no=document.createElement("option");no.value="__new__";no.textContent="+ Yeni grup...";sel.appendChild(no);
+      const inp=document.createElement("input");inp.type="text";inp.placeholder="Grup adı";inp.hidden=true;
+      sel.addEventListener("change",()=>{{inp.hidden=sel.value!=="__new__";if(!inp.hidden)inp.focus();}});
+      const ok=document.createElement("button");ok.type="button";ok.className="btn btn-sm btn-accent";ok.textContent="Taşı";
+      ok.addEventListener("click",()=>{{
+        const gn=(sel.value==="__new__"?inp.value:sel.value).trim()||"Genel";
+        post({{type:"move_bookmark_group",url,group_name:gn}});
+        box.remove();
+      }});
+      box.appendChild(sel);box.appendChild(inp);box.appendChild(ok);
+      card.appendChild(box);
+    }}
+  }}));
+}})();
+</script>
+</body>
+</html>
+"##
+    );
+
+    html
+}
+
+fn color_to_css(color: Color) -> String {
+    if color.a == 0xFF {
+        color.to_hex_rgb()
+    } else {
+        format!(
+            "rgba({}, {}, {}, {:.3})",
+            color.r,
+            color.g,
+            color.b,
+            color.a as f32 / 255.0
+        )
+    }
+}
+
+fn collect_groups(groups: &[String], bookmarks: &[HomeBookmarkCard]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    seen.insert(DEFAULT_BOOKMARK_GROUP.to_string());
+    out.push(DEFAULT_BOOKMARK_GROUP.to_string());
+    for g in groups {
+        let name = normalize_group(g);
+        if seen.insert(name.clone()) {
+            out.push(name);
+        }
+    }
+    for card in bookmarks {
+        let name = normalize_group(&card.group_name);
+        if seen.insert(name.clone()) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn normalize_group(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DEFAULT_BOOKMARK_GROUP.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn clean_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_FIELD_CHARS).collect())
+}
+
+fn clean_group(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        DEFAULT_BOOKMARK_GROUP.to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+fn validate_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_FIELD_CHARS {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    match parsed.scheme() {
+        "http" | "https" if parsed.host_str().is_some() => Some(trimmed.to_string()),
+        _ => None,
+    }
+}
+
+fn validate_navigation_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case(HOME_PAGE_URL) {
+        return Some(HOME_PAGE_URL.to_string());
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Some("about:blank".to_string());
+    }
+    validate_http_url(trimmed)
+}
+
+fn sanitize_favicon_data_uri(uri: &str) -> Option<&str> {
+    let trimmed = uri.trim();
+    const ALLOWED_PREFIXES: [&str; 7] = [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/jpg;base64,",
+        "data:image/webp;base64,",
+        "data:image/gif;base64,",
+        "data:image/x-icon;base64,",
+        "data:image/vnd.microsoft.icon;base64,",
+    ];
+    let has_allowed_prefix = ALLOWED_PREFIXES.iter().any(|prefix| {
+        trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    });
+    let safe_chars = trimmed.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'+' | b'/' | b'=' | b':' | b';' | b',' | b'-' | b'.')
+    });
+    if has_allowed_prefix && safe_chars {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn display_title(card: &HomeBookmarkCard) -> &str {
+    let title = card.title.trim();
+    if !title.is_empty() {
+        title
+    } else {
+        display_domain(card)
+    }
+}
+
+fn display_domain(card: &HomeBookmarkCard) -> &str {
+    let domain = card.domain.trim();
+    if !domain.is_empty() {
+        domain
+    } else {
+        card.url.trim()
+    }
+}
+
+fn monogram_char(title: &str, domain: &str) -> String {
+    let source = if !title.trim().is_empty() {
+        title.trim()
+    } else {
+        domain.trim()
+    };
+    let Some(first) = source.chars().next() else {
+        return "A".to_string();
+    };
+    if first == 'i' || source.starts_with("I\u{0307}") {
+        "İ".to_string()
+    } else {
+        first.to_uppercase().collect()
+    }
+}
+
+fn monogram_color(domain: &str) -> &'static str {
+    let hash = domain
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    MONOGRAM_COLORS[hash % MONOGRAM_COLORS.len()]
+}
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn json_for_script_tag<T: Serialize>(value: &T) -> String {
+    let raw = serde_json::to_string(value).unwrap_or_else(|_| "[]".to_string());
+    raw.replace('<', "\\u003C")
+        .replace('>', "\\u003E")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{all_themes, theme_by_id, ThemeId};
+
+    fn sample_cards() -> Vec<HomeBookmarkCard> {
+        vec![
+            HomeBookmarkCard {
+                url: "https://github.com/".to_string(),
+                title: "GitHub".to_string(),
+                domain: "github.com".to_string(),
+                group_name: "Geliştirme".to_string(),
+                favicon_data_uri: Some("data:image/png;base64,iVBORw0KGgo=".to_string()),
+            },
+            HomeBookmarkCard {
+                url: "https://www.trt.net.tr/".to_string(),
+                title: "İstanbul Haber".to_string(),
+                domain: "trt.net.tr".to_string(),
+                group_name: "Genel".to_string(),
+                favicon_data_uri: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn parse_home_message_roundtrip_and_security_validation() {
+        assert_eq!(
+            parse_home_message(r#"{"type":"search","query":"  rust sqlite  "}"#),
+            Some(HomeBridgeMessage::Search {
+                query: "rust sqlite".to_string()
+            })
+        );
+        assert_eq!(parse_home_message(r#"{"type":"search","query":"   "}"#), None);
+
+        assert_eq!(
+            parse_home_message(r#"{"type":"navigate","url":"https://example.com/"}"#),
+            Some(HomeBridgeMessage::Navigate {
+                url: "https://example.com/".to_string()
+            })
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"navigate","url":"ANVIL://HOME"}"#),
+            Some(HomeBridgeMessage::Navigate {
+                url: HOME_PAGE_URL.to_string()
+            })
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"navigate","url":"javascript:alert(1)"}"#),
+            None
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"navigate","url":"file:///C:/Windows/cmd.exe"}"#),
+            None
+        );
+
+        assert_eq!(
+            parse_home_message(
+                r#"{"type":"add_bookmark","url":"https://docs.rs/","title":"","group_name":"  "}"#
+            ),
+            Some(HomeBridgeMessage::AddBookmark {
+                url: "https://docs.rs/".to_string(),
+                title: "docs.rs".to_string(),
+                group_name: "Genel".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_home_message(
+                r#"{"type":"add_bookmark","url":"data:text/html,<h1>x</h1>","title":"Bad","group_name":"Genel"}"#
+            ),
+            None
+        );
+
+        assert_eq!(
+            parse_home_message(r#"{"type":"remove_bookmark","url":"https://docs.rs/"}"#),
+            Some(HomeBridgeMessage::RemoveBookmark {
+                url: "https://docs.rs/".to_string()
+            })
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"remove_bookmark","url":"javascript:x"}"#),
+            None
+        );
+
+        assert_eq!(
+            parse_home_message(
+                r#"{"type":"move_bookmark_group","url":"https://docs.rs/","group_name":"  Çalışma  "}"#
+            ),
+            Some(HomeBridgeMessage::MoveBookmarkGroup {
+                url: "https://docs.rs/".to_string(),
+                group_name: "Çalışma".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"open_settings"}"#),
+            Some(HomeBridgeMessage::OpenSettings)
+        );
+        assert_eq!(parse_home_message("{bad json"), None);
+    }
+
+    #[test]
+    fn render_home_html_covers_all_eight_themes_and_empty_and_private_states() {
+        let cards = sample_cards();
+        let groups = vec!["Genel".to_string(), "Geliştirme".to_string()];
+
+        for theme in all_themes() {
+            let html = render_home_html(theme, "DuckDuckGo", &cards, &groups, false);
+            assert!(html.contains("<!DOCTYPE html>"));
+            assert!(html.contains("form-action 'none'; base-uri 'none';"));
+            assert!(!html.contains("autofocus"));
+            assert!(html.contains(&color_to_css(theme.bg)));
+            assert!(html.contains(&color_to_css(theme.surface)));
+            assert!(html.contains(&color_to_css(theme.fg)));
+            assert!(html.contains(&color_to_css(theme.muted_fg)));
+            assert!(html.contains(&color_to_css(theme.border)));
+            assert!(html.contains(&color_to_css(theme.input_bg)));
+            assert!(html.contains(&color_to_css(theme.accent)));
+            assert!(html.contains(&color_to_css(theme.accent_soft)));
+            assert!(html.contains(&color_to_css(theme.accent_border)));
+            assert!(html.contains("backdrop-filter:blur(24px)"));
+            assert!(html.contains("body::before,body::after"));
+            assert!(html.contains("--spec-top:"));
+            assert!(html.contains("anvilFadeUp"));
+            assert!(html.contains("orbFloat"));
+            assert!(html.contains("prefers-reduced-motion"));
+            assert!(html.contains("DuckDuckGo ile ara veya URL yaz..."));
+            assert!(html.contains("data:image/png;base64,iVBORw0KGgo="));
+            assert!(html.contains("Geliştirme"));
+            assert!(html.contains("Genel"));
+            assert!(html.contains("Tümü"));
+            assert!(html.contains("+ Yer İmi Ekle"));
+            assert!(html.contains("Grup Değiştir"));
+            assert!(html.contains("Sil"));
+            assert!(html.contains("İ"));
+            assert!(!html.contains("https://cdn"));
+        }
+
+        let empty_html = render_home_html(theme_by_id(ThemeId::OledCarbon), "Google", &[], &[], true);
+        assert!(empty_html.contains("Henüz yer imi eklenmedi"));
+        assert!(empty_html.contains("Gizli Sekme"));
+        assert!(empty_html.contains("kaydedilmez"));
+    }
+
+    #[test]
+    fn render_home_html_strictly_escapes_xss_in_all_user_fields() {
+        let xss_group = "</script><script>alert('grp')</script>";
+        let xss_title = "<script>alert('title')</script>\"'&";
+        let xss_domain = "<img src=x onerror=alert(1)>";
+        let cards = vec![
+            HomeBookmarkCard {
+                url: "https://example.com/?a=1&b=\"><script>alert(2)</script>".to_string(),
+                title: xss_title.to_string(),
+                domain: xss_domain.to_string(),
+                group_name: xss_group.to_string(),
+                favicon_data_uri: Some("data:image/svg+xml,<svg onload=alert(3)>".to_string()),
+            },
+            HomeBookmarkCard {
+                url: "javascript:alert(4)".to_string(),
+                title: "Evil Link".to_string(),
+                domain: "evil".to_string(),
+                group_name: "Genel".to_string(),
+                favicon_data_uri: None,
+            },
+        ];
+
+        let html = render_home_html(
+            theme_by_id(ThemeId::MidnightShield),
+            "Brave\"<script>",
+            &cards,
+            &[xss_group.to_string()],
+            false,
+        );
+
+        assert!(!html.contains("<script>alert("));
+        assert!(!html.contains("<img src=x onerror=alert(1)>"));
+        assert!(!html.contains("data:image/svg+xml"));
+        assert!(!html.contains("javascript:alert(4)"));
+        assert!(!html.contains("Brave\"<script>"));
+        assert!(html.contains("&lt;script&gt;alert(&#39;title&#39;)&lt;/script&gt;"));
+        assert!(html.contains("\\u003C/script\\u003E"));
+        assert!(html.contains("Brave&quot;&lt;script&gt; ile ara veya URL yaz..."));
+    }
+}

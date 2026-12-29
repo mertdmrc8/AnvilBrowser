@@ -1,8 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection};
+
+use crate::passwords::{self, ImportedCredential, SavedPasswordRecord};
+
+pub const DEFAULT_BOOKMARK_GROUP: &str = "Genel";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
@@ -18,6 +22,7 @@ pub struct Bookmark {
     pub id: i64,
     pub url: String,
     pub title: String,
+    pub group_name: String,
     pub created_ms: i64,
 }
 
@@ -103,6 +108,7 @@ impl BrowserDb {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 url TEXT NOT NULL UNIQUE,
                 title TEXT NOT NULL,
+                group_name TEXT NOT NULL DEFAULT 'Genel',
                 created_ms INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_bookmarks_created
@@ -117,8 +123,24 @@ impl BrowserDb {
                 created_ms INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_downloads_created
-                ON downloads(created_ms DESC);",
+                ON downloads(created_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS saved_passwords (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                site_name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                host TEXT NOT NULL,
+                username TEXT NOT NULL,
+                password_blob BLOB NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(host, username)
+            );
+            CREATE INDEX IF NOT EXISTS idx_saved_passwords_host
+                ON saved_passwords(host);",
         )?;
+        ensure_bookmarks_group_column(&conn)?;
         Ok(Self { conn })
     }
 
@@ -164,16 +186,67 @@ impl BrowserDb {
         rows.collect()
     }
 
+    pub fn clear_history(&self) -> Result<(), rusqlite::Error> {
+        self.conn.execute("DELETE FROM history", [])?;
+        Ok(())
+    }
+
     pub fn add_bookmark(&self, url: &str, title: &str, now_ms: i64) -> Result<(), rusqlite::Error> {
+        self.add_bookmark_in_group(url, title, DEFAULT_BOOKMARK_GROUP, now_ms)
+    }
+
+    pub fn add_bookmark_in_group(
+        &self,
+        url: &str,
+        title: &str,
+        group_name: &str,
+        now_ms: i64,
+    ) -> Result<(), rusqlite::Error> {
+        let group = normalize_bookmark_group(group_name);
         self.conn.execute(
-            "INSERT INTO bookmarks (url, title, created_ms)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO bookmarks (url, title, group_name, created_ms)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(url) DO UPDATE SET
                 title = excluded.title,
+                group_name = excluded.group_name,
                 created_ms = excluded.created_ms",
-            params![url, title, now_ms],
+            params![url, title, group, now_ms],
         )?;
         Ok(())
+    }
+
+    pub fn update_bookmark_group(
+        &self,
+        url: &str,
+        group_name: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let group = normalize_bookmark_group(group_name);
+        let updated = self.conn.execute(
+            "UPDATE bookmarks SET group_name = ?1 WHERE url = ?2",
+            params![group, url],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn list_bookmark_groups(&self) -> Result<Vec<String>, rusqlite::Error> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT group_name FROM bookmarks")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut unique = BTreeSet::new();
+        for row in rows {
+            let group = normalize_bookmark_group(&row?);
+            if group != DEFAULT_BOOKMARK_GROUP {
+                unique.insert(group);
+            }
+        }
+        let mut others: Vec<String> = unique.into_iter().collect();
+        others.sort_by(|a, b| tr_sort_key(a).cmp(&tr_sort_key(b)).then_with(|| a.cmp(b)));
+
+        let mut groups = Vec::with_capacity(others.len() + 1);
+        groups.push(DEFAULT_BOOKMARK_GROUP.to_string());
+        groups.extend(others);
+        Ok(groups)
     }
 
     pub fn remove_bookmark(&self, url: &str) -> Result<bool, rusqlite::Error> {
@@ -185,7 +258,7 @@ impl BrowserDb {
 
     pub fn list_bookmarks(&self) -> Result<Vec<Bookmark>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, url, title, created_ms
+            "SELECT id, url, title, group_name, created_ms
              FROM bookmarks
              ORDER BY created_ms DESC, id DESC",
         )?;
@@ -194,7 +267,8 @@ impl BrowserDb {
                 id: row.get(0)?,
                 url: row.get(1)?,
                 title: row.get(2)?,
-                created_ms: row.get(3)?,
+                group_name: row.get(3)?,
+                created_ms: row.get(4)?,
             })
         })?;
         rows.collect()
@@ -320,6 +394,218 @@ impl BrowserDb {
 
         Ok(results)
     }
+
+    pub fn import_credentials(
+        &self,
+        creds: &[ImportedCredential],
+        now_ms: i64,
+    ) -> Result<(usize, usize), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|err| format!("Veritabanı işlemi başlatılamadı: {err}"))?;
+        let mut inserted = 0usize;
+        let mut updated = 0usize;
+
+        for cred in creds {
+            let Some(host) = passwords::normalize_credential_host(&cred.url)
+                .or_else(|| passwords::normalize_credential_host(&cred.host))
+            else {
+                continue;
+            };
+            if cred.url.trim().is_empty() || cred.password.is_empty() {
+                continue;
+            }
+            let blob = passwords::encrypt_password(&cred.password)?;
+            let existed: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM saved_passwords WHERE host = ?1 AND username = ?2)",
+                    params![host, cred.username],
+                    |row| row.get(0),
+                )
+                .map_err(|err| format!("Mevcut parola kontrol edilemedi: {err}"))?;
+            let site_name = if cred.site_name.trim().is_empty() {
+                host.as_str()
+            } else {
+                cred.site_name.trim()
+            };
+            tx.execute(
+                "INSERT INTO saved_passwords (site_name, url, host, username, password_blob, note, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                 ON CONFLICT(host, username) DO UPDATE SET
+                    site_name = excluded.site_name,
+                    url = excluded.url,
+                    password_blob = excluded.password_blob,
+                    note = excluded.note,
+                    updated_at = excluded.updated_at",
+                params![site_name, cred.url.trim(), host, cred.username, blob, cred.note, now_ms],
+            )
+            .map_err(|err| format!("Parola kaydedilemedi: {err}"))?;
+            if existed {
+                updated += 1;
+            } else {
+                inserted += 1;
+            }
+        }
+
+        tx.commit()
+            .map_err(|err| format!("Parola işlemi onaylanamadı: {err}"))?;
+        Ok((inserted, updated))
+    }
+
+    pub fn find_passwords_for_url(
+        &self,
+        page_url: &str,
+    ) -> Result<Vec<SavedPasswordRecord>, rusqlite::Error> {
+        let Some(host) = passwords::normalize_credential_host(page_url) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT id, site_name, url, host, username, password_blob, note, updated_at
+             FROM saved_passwords
+             WHERE host = ?1
+             ORDER BY updated_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![host], map_saved_password_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let rec = row?;
+            if credential_matches_page_url(&rec.url, page_url) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_passwords(&self, limit: usize) -> Result<Vec<SavedPasswordRecord>, rusqlite::Error> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, site_name, url, host, username, password_blob, note, updated_at
+             FROM saved_passwords
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![clamp_limit(limit)], map_saved_password_row)?;
+        rows.collect()
+    }
+
+    pub fn count_passwords(&self) -> Result<usize, rusqlite::Error> {
+        let count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM saved_passwords", [], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn delete_password(&self, id: i64) -> Result<bool, rusqlite::Error> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM saved_passwords WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn clear_passwords(&self) -> Result<usize, rusqlite::Error> {
+        self.conn.execute("DELETE FROM saved_passwords", [])
+    }
+}
+
+fn parse_http_url(raw: &str) -> Option<url::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = if trimmed.contains("://") {
+        url::Url::parse(trimmed).ok()?
+    } else {
+        url::Url::parse(&format!("https://{trimmed}")).ok()?
+    };
+    matches!(parsed.scheme(), "http" | "https").then_some(parsed)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim_end_matches('.').to_ascii_lowercase();
+    if trimmed == "localhost" {
+        return true;
+    }
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&trimmed);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn credential_matches_page_url(stored_url: &str, page_url: &str) -> bool {
+    let (Some(stored), Some(page)) = (parse_http_url(stored_url), parse_http_url(page_url)) else {
+        return false;
+    };
+    // Prevent HTTPS -> HTTP credential downgrade.
+    if stored.scheme() == "https" && page.scheme() == "http" {
+        return false;
+    }
+    // Enforce port isolation for loopback development hosts when ports differ.
+    if let (Some(sh), Some(ph)) = (stored.host_str(), page.host_str()) {
+        if is_loopback_host(sh)
+            && is_loopback_host(ph)
+            && stored.port_or_known_default() != page.port_or_known_default()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn map_saved_password_row(row: &rusqlite::Row<'_>) -> Result<SavedPasswordRecord, rusqlite::Error> {
+    Ok(SavedPasswordRecord {
+        id: row.get(0)?,
+        site_name: row.get(1)?,
+        url: row.get(2)?,
+        host: row.get(3)?,
+        username: row.get(4)?,
+        password_blob: row.get(5)?,
+        note: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn ensure_bookmarks_group_column(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare("PRAGMA table_info(bookmarks)")?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|col| col == "group_name") {
+        conn.execute(
+            "ALTER TABLE bookmarks ADD COLUMN group_name TEXT NOT NULL DEFAULT 'Genel'",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn normalize_bookmark_group(group_name: &str) -> String {
+    let trimmed = group_name.trim();
+    if trimmed.is_empty() {
+        DEFAULT_BOOKMARK_GROUP.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn tr_sort_key(s: &str) -> Vec<(char, u8)> {
+    fold_tr_unicode(s)
+        .chars()
+        .map(|ch| match ch {
+            'ç' => ('c', 1),
+            'ğ' => ('g', 1),
+            'ı' => ('i', 0),
+            'i' => ('i', 1),
+            'ö' => ('o', 1),
+            'ş' => ('s', 1),
+            'ü' => ('u', 1),
+            other => (other, 0),
+        })
+        .collect()
 }
 
 fn clamp_limit(limit: usize) -> i64 {
@@ -527,5 +813,280 @@ mod tests {
         assert!(BrowserDb::open(&blocking_file.join("browser.db")).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grouped_bookmarks_upsert_move_list_groups_and_clear_history() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        assert_eq!(db.list_bookmark_groups().unwrap(), vec!["Genel"]);
+
+        db.add_bookmark_in_group("https://docs.rs/", "Docs", "  Geliştirme  ", 100)
+            .unwrap();
+        db.add_bookmark_in_group("https://youtube.com/", "YouTube", "Video", 200)
+            .unwrap();
+        db.add_bookmark_in_group("https://empty-group.example/", "Empty", "   ", 300)
+            .unwrap();
+        db.add_bookmark_in_group("https://calisma.example/", "Çalışma", "Çalışma", 350)
+            .unwrap();
+
+        let groups = db.list_bookmark_groups().unwrap();
+        assert_eq!(groups, vec!["Genel", "Çalışma", "Geliştirme", "Video"]);
+
+        // Upsert updates both title and group_name.
+        db.add_bookmark_in_group("https://docs.rs/", "Docs.rs", "Araçlar", 400)
+            .unwrap();
+        let list = db.list_bookmarks().unwrap();
+        let docs = list.iter().find(|b| b.url == "https://docs.rs/").unwrap();
+        assert_eq!(docs.title, "Docs.rs");
+        assert_eq!(docs.group_name, "Araçlar");
+
+        // Move group and reject missing URL.
+        assert!(db
+            .update_bookmark_group("https://youtube.com/", "   ")
+            .unwrap());
+        assert!(!db
+            .update_bookmark_group("https://missing.example/", "Video")
+            .unwrap());
+        let list2 = db.list_bookmarks().unwrap();
+        assert_eq!(
+            list2
+                .iter()
+                .find(|b| b.url == "https://youtube.com/")
+                .unwrap()
+                .group_name,
+            "Genel"
+        );
+        assert_eq!(db.list_bookmark_groups().unwrap(), vec!["Genel", "Araçlar", "Çalışma"]);
+
+        // Clear history empties history while leaving bookmarks intact.
+        db.add_history("https://docs.rs/", "Docs.rs", 500).unwrap();
+        assert_eq!(db.search_history("", 10).unwrap().len(), 1);
+        db.clear_history().unwrap();
+        assert!(db.search_history("", 10).unwrap().is_empty());
+        assert_eq!(db.list_bookmarks().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn migrates_legacy_bookmarks_table_without_group_name_column() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "anvil_browser_db_migrate_test_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE bookmarks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL
+                );
+                INSERT INTO bookmarks (url, title, created_ms)
+                VALUES ('https://labs.google/', 'Google Labs', 42);",
+            )
+            .unwrap();
+        }
+
+        let db = BrowserDb::open(&db_path).unwrap();
+        let items = db.list_bookmarks().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].url, "https://labs.google/");
+        assert_eq!(items[0].title, "Google Labs");
+        assert_eq!(items[0].group_name, "Genel");
+        assert_eq!(db.list_bookmark_groups().unwrap(), vec!["Genel"]);
+
+        // Adding a grouped bookmark after migration succeeds cleanly.
+        db.add_bookmark_in_group("https://rust-lang.org/", "Rust", "Kod", 99)
+            .unwrap();
+        assert_eq!(db.list_bookmark_groups().unwrap(), vec!["Genel", "Kod"]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_passwords_import_dedup_strict_host_match_delete_and_clear() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        assert_eq!(db.count_passwords().unwrap(), 0);
+
+        let batch1 = vec![
+            ImportedCredential {
+                site_name: "GitHub".to_string(),
+                url: "https://www.github.com/login".to_string(),
+                host: "github.com".to_string(),
+                username: "dev".to_string(),
+                password: "pw-1".to_string(),
+                note: "first".to_string(),
+            },
+            ImportedCredential {
+                site_name: "Sub".to_string(),
+                url: "https://gist.github.com/".to_string(),
+                host: "gist.github.com".to_string(),
+                username: "dev".to_string(),
+                password: "pw-sub".to_string(),
+                note: "".to_string(),
+            },
+        ];
+        assert_eq!(db.import_credentials(&batch1, 1000).unwrap(), (2, 0));
+        assert_eq!(db.count_passwords().unwrap(), 2);
+
+        // Re-import updates existing (host, username) and inserts new account.
+        let batch2 = vec![
+            ImportedCredential {
+                site_name: "GitHub Pro".to_string(),
+                url: "https://github.com/session".to_string(),
+                host: "github.com".to_string(),
+                username: "dev".to_string(),
+                password: "pw-updated".to_string(),
+                note: "updated".to_string(),
+            },
+            ImportedCredential {
+                site_name: "Example".to_string(),
+                url: "https://example.com/login".to_string(),
+                host: "example.com".to_string(),
+                username: "ali@example.com".to_string(),
+                password: "şifre-123".to_string(),
+                note: "".to_string(),
+            },
+        ];
+        assert_eq!(db.import_credentials(&batch2, 2000).unwrap(), (1, 1));
+        assert_eq!(db.count_passwords().unwrap(), 3);
+
+        // Strict normalized host match never leaks across unrelated subdomains.
+        let gh = db.find_passwords_for_url("https://www.github.com/settings").unwrap();
+        assert_eq!(gh.len(), 1);
+        assert_eq!(gh[0].site_name, "GitHub Pro");
+        assert_eq!(gh[0].note, "updated");
+        assert_eq!(
+            passwords::decrypt_password(&gh[0].password_blob).unwrap(),
+            "pw-updated"
+        );
+        assert!(db
+            .find_passwords_for_url("https://api.github.com/")
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .find_passwords_for_url("https://evilgithub.com/")
+            .unwrap()
+            .is_empty());
+        assert!(db.find_passwords_for_url("anvil://home").unwrap().is_empty());
+
+        let all = db.list_passwords(10).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(db.list_passwords(0).unwrap().is_empty());
+        assert_eq!(db.list_passwords(1).unwrap().len(), 1);
+
+        assert!(db.delete_password(gh[0].id).unwrap());
+        assert!(!db.delete_password(gh[0].id).unwrap());
+        assert_eq!(db.count_passwords().unwrap(), 2);
+
+        let cleared = db.clear_passwords().unwrap();
+        assert_eq!(cleared, 2);
+        assert_eq!(db.count_passwords().unwrap(), 0);
+    }
+
+    #[test]
+    fn saved_passwords_normalize_host_block_downgrade_and_isolate_loopback_ports() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        let creds = vec![
+            // Forged raw host must be ignored in favor of normalized URL host.
+            ImportedCredential {
+                site_name: "Real".to_string(),
+                url: "https://WWW.RealSite.Example/login".to_string(),
+                host: "evil.example".to_string(),
+                username: "u1".to_string(),
+                password: "pw1".to_string(),
+                note: String::new(),
+            },
+            // HTTP-saved credential may upgrade to HTTPS.
+            ImportedCredential {
+                site_name: "Legacy".to_string(),
+                url: "http://legacy.example/login".to_string(),
+                host: String::new(),
+                username: "u2".to_string(),
+                password: "pw2".to_string(),
+                note: String::new(),
+            },
+            // Loopback ports must remain isolated.
+            ImportedCredential {
+                site_name: "Local3000".to_string(),
+                url: "http://localhost:3000/login".to_string(),
+                host: "localhost".to_string(),
+                username: "dev3000".to_string(),
+                password: "pw3000".to_string(),
+                note: String::new(),
+            },
+            ImportedCredential {
+                site_name: "LocalIPv6".to_string(),
+                url: "http://[::1]:8080/login".to_string(),
+                host: "[::1]".to_string(),
+                username: "dev6".to_string(),
+                password: "pw6".to_string(),
+                note: String::new(),
+            },
+        ];
+        assert_eq!(db.import_credentials(&creds, 1000).unwrap(), (4, 0));
+
+        // Forged host does not match; normalized URL host does.
+        assert!(db
+            .find_passwords_for_url("https://evil.example/")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.find_passwords_for_url("https://realsite.example/account")
+                .unwrap()
+                .len(),
+            1
+        );
+        // HTTPS -> HTTP downgrade is blocked.
+        assert!(db
+            .find_passwords_for_url("http://realsite.example/account")
+            .unwrap()
+            .is_empty());
+        // HTTP -> HTTPS upgrade is permitted.
+        assert_eq!(
+            db.find_passwords_for_url("https://legacy.example/login")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.find_passwords_for_url("http://legacy.example/login")
+                .unwrap()
+                .len(),
+            1
+        );
+        // Loopback port isolation works for localhost and IPv6 loopback.
+        assert_eq!(
+            db.find_passwords_for_url("http://localhost:3000/dashboard")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(db
+            .find_passwords_for_url("http://localhost:8080/dashboard")
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .find_passwords_for_url("http://localhost/dashboard")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.find_passwords_for_url("http://[::1]:8080/settings")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(db
+            .find_passwords_for_url("http://[::1]:9000/settings")
+            .unwrap()
+            .is_empty());
     }
 }

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use image::imageops::FilterType;
 
-use crate::config::{SearchEngine, Settings};
+use crate::config::{NewTabBehavior, SearchEngine, Settings, StartupBehavior, TabBarPosition};
 use crate::session::{TabId, WorkspaceId};
 use crate::storage::{Bookmark, DownloadEntry, HistoryEntry};
 use crate::theme::{all_themes, Color, ThemeId, ThemeTokens};
@@ -22,7 +22,14 @@ const ANCHOR_GAP_LOGICAL: i32 = 4;
 const MAX_PREVIEW_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LIBRARY_ITEMS: usize = 8;
 const MAX_AUTOCOMPLETE_ITEMS: usize = 6;
-const MAX_NEVER_SLEEP_CHIPS: usize = 4;
+const MAX_NEVER_SLEEP_CHIPS: usize = 16;
+const MAX_SAVED_PASSWORD_ROWS: usize = 50;
+const MAX_MATCHING_PASSWORD_ROWS: usize = 8;
+const SETTINGS_W_LOGICAL: i32 = 640;
+const SETTINGS_H_LOGICAL: i32 = 560;
+const SETTINGS_RAIL_W_LOGICAL: i32 = 152;
+const SETTINGS_HDR_H_LOGICAL: i32 = 44;
+const DWM_BORDER_COLOR_ATTR: u32 = 34;
 
 thread_local! {
     static POPUP_RENDERER: RefCell<ChromeRenderer> = RefCell::new(ChromeRenderer::new());
@@ -35,16 +42,68 @@ pub enum LibraryTab {
     Downloads,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsCategory {
+    General,
+    Appearance,
+    Passwords,
+    Performance,
+    Privacy,
+    Updates,
+}
+
+impl SettingsCategory {
+    pub const ALL: [SettingsCategory; 6] = [
+        SettingsCategory::General,
+        SettingsCategory::Appearance,
+        SettingsCategory::Passwords,
+        SettingsCategory::Performance,
+        SettingsCategory::Privacy,
+        SettingsCategory::Updates,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsCategory::General => "Genel",
+            SettingsCategory::Appearance => "Görünüm",
+            SettingsCategory::Passwords => "Şifreler",
+            SettingsCategory::Performance => "Performans",
+            SettingsCategory::Privacy => "Gizlilik",
+            SettingsCategory::Updates => "Güncelleme",
+        }
+    }
+
+    pub fn icon(self) -> IconId {
+        match self {
+            SettingsCategory::General => IconId::Globe,
+            SettingsCategory::Appearance => IconId::Split,
+            SettingsCategory::Passwords => IconId::Key,
+            SettingsCategory::Performance => IconId::Sleep,
+            SettingsCategory::Privacy => IconId::Shield,
+            SettingsCategory::Updates => IconId::Reload,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupKind {
     ShieldMenu,
     RamMenu,
     MainMenu,
-    SettingsDrawer,
+    SettingsDrawer(SettingsCategory),
+    PasswordsPopover,
     LibraryDrawer(LibraryTab),
     Autocomplete,
     TabContextMenu(TabId),
     FindBar,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasswordSummary {
+    pub id: i64,
+    pub site_name: String,
+    pub host: String,
+    pub username: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +125,34 @@ pub enum PopupAction {
     SwitchToTab(TabId),
     OpenLibrary(LibraryTab),
     OpenSettings,
+    SetSettingsCategory(SettingsCategory),
+    SetHomepage(String),
+    SetHomepageToCurrent,
+    SetNewTabBehavior(NewTabBehavior),
+    SetStartupBehavior(StartupBehavior),
+    SetDefaultZoomPercent(u16),
+    SetTabBarPosition(TabBarPosition),
+    SetSidebarExpanded(bool),
+    ToggleHoverPreview,
+    ToggleShowHomeButton,
+    ToggleShowRamPill,
+    ToggleShowWorkspaces,
+    SetWorkspaceGraceSeconds(u32),
+    SleepBackgroundTabsNow,
+    TogglePasswordAutosave,
+    ToggleGeneralAutofill,
+    ImportPasswordsCsv,
+    DeleteSavedPassword(i64),
+    ClearAllPasswords,
+    AutofillPassword(i64),
+    CopyPassword(i64),
+    RemoveAdblockPausedDomain(String),
+    ToggleClearHistoryOnExit,
+    ClearHistoryNow,
+    ClearPreviewCacheNow,
+    PickDownloadDir,
+    ResetDownloadDir,
+    ToggleAutoCheckUpdates,
     OpenPrivateWindow,
     OpenDevTools,
     ToggleBookmark,
@@ -128,6 +215,12 @@ pub struct PopoverData {
     pub history: Vec<HistoryEntry>,
     pub downloads: Vec<DownloadEntry>,
     pub autocomplete_items: Vec<AutocompleteEntry>,
+    pub matching_passwords: Vec<PasswordSummary>,
+    pub saved_passwords: Vec<PasswordSummary>,
+    pub saved_password_count: usize,
+    pub confirm_clear_passwords: bool,
+    pub password_import_status: Option<String>,
+    pub privacy_status: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +228,7 @@ struct HitRegion {
     rect: Rect,
     action: Option<PopupAction>,
     kind: RegionKind,
+    clip: Option<Rect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +246,27 @@ enum RegionKind {
     },
     TogglePill {
         on: bool,
+    },
+    ToggleRow {
+        label: String,
+        on: bool,
+    },
+    CategoryRow {
+        icon: IconId,
+        label: String,
+        active: bool,
+    },
+    PasswordCard {
+        site_name: String,
+        username: String,
+    },
+    PasswordRow {
+        site_name: String,
+        username: String,
+    },
+    InfoBox {
+        text: String,
+        mono: bool,
     },
     Chip {
         label: String,
@@ -211,13 +326,14 @@ fn safe_dpi(dpi_scale: f32) -> f32 {
 }
 
 /// Computes the screen-space bounds for the non-activating tab hover preview card.
-/// Places a DPI-scaled `248x174` card to the right of `tab_screen_rect` + `8px` gap,
-/// flipping horizontally when near the right monitor edge and clamping strictly inside
-/// `monitor_bounds` (including negative multi-monitor coordinates).
-pub fn compute_hover_preview_rect(
+/// Places a DPI-scaled `248x174` card to the right of `tab_screen_rect` + `8px` gap
+/// (or below `tab_screen_rect` when `below_anchor` is `true` for top-tabs mode),
+/// flipping when near the monitor edge and clamping strictly inside `monitor_bounds`.
+pub fn compute_hover_preview_rect_at(
     tab_screen_rect: Rect,
     monitor_bounds: Rect,
     dpi_scale: f32,
+    below_anchor: bool,
 ) -> Rect {
     let dpi = safe_dpi(dpi_scale);
     let raw_w = scale_px(HOVER_CARD_WIDTH_LOGICAL, dpi);
@@ -225,11 +341,32 @@ pub fn compute_hover_preview_rect(
     let gap = scale_px(HOVER_CARD_GAP_LOGICAL, dpi);
 
     if monitor_bounds.is_empty() {
-        return Rect::new(tab_screen_rect.right() + gap, tab_screen_rect.y, raw_w, raw_h);
+        return if below_anchor {
+            Rect::new(tab_screen_rect.x, tab_screen_rect.bottom() + gap, raw_w, raw_h)
+        } else {
+            Rect::new(tab_screen_rect.right() + gap, tab_screen_rect.y, raw_w, raw_h)
+        };
     }
 
     let card_w = raw_w.min(monitor_bounds.w.max(1));
     let card_h = raw_h.min(monitor_bounds.h.max(1));
+
+    if below_anchor {
+        let max_x = (monitor_bounds.right() - card_w).max(monitor_bounds.x);
+        let x = tab_screen_rect.x.clamp(monitor_bounds.x, max_x);
+        let below_y = tab_screen_rect.bottom() + gap;
+        let above_y = tab_screen_rect.y - gap - card_h;
+        let pref_y = if below_y + card_h <= monitor_bounds.bottom() {
+            below_y
+        } else if above_y >= monitor_bounds.y {
+            above_y
+        } else {
+            below_y
+        };
+        let max_y = (monitor_bounds.bottom() - card_h).max(monitor_bounds.y);
+        let y = pref_y.clamp(monitor_bounds.y, max_y);
+        return Rect::new(x, y, card_w, card_h);
+    }
 
     let right_x = tab_screen_rect.right() + gap;
     let pref_x = if right_x + card_w <= monitor_bounds.right() {
@@ -244,6 +381,64 @@ pub fn compute_hover_preview_rect(
     let y = tab_screen_rect.y.clamp(monitor_bounds.y, max_y);
 
     Rect::new(x, y, card_w, card_h)
+}
+
+/// Computes the screen-space bounds for the non-activating tab hover preview card
+/// placed to the right of left-rail tabs.
+pub fn compute_hover_preview_rect(
+    tab_screen_rect: Rect,
+    monitor_bounds: Rect,
+    dpi_scale: f32,
+) -> Rect {
+    compute_hover_preview_rect_at(tab_screen_rect, monitor_bounds, dpi_scale, false)
+}
+
+pub fn tooltip_preferred_size(text: &str, dpi_scale: f32) -> (i32, i32) {
+    let dpi = safe_dpi(dpi_scale);
+    let char_count = text.chars().count().clamp(1, 72) as f32;
+    let w = ((char_count * 6.4 + 20.0) * dpi).round() as i32;
+    (w.clamp(scale_px(56, dpi), scale_px(320, dpi)), scale_px(28, dpi))
+}
+
+pub fn compute_tooltip_rect(
+    anchor_screen_rect: Rect,
+    tip_w: i32,
+    tip_h: i32,
+    monitor_bounds: Rect,
+) -> Rect {
+    let raw_w = tip_w.max(1);
+    let raw_h = tip_h.max(1);
+    let gap = 6;
+    if monitor_bounds.is_empty() {
+        return Rect::new(anchor_screen_rect.x, anchor_screen_rect.bottom() + gap, raw_w, raw_h);
+    }
+    let w = raw_w.min(monitor_bounds.w.max(1));
+    let h = raw_h.min(monitor_bounds.h.max(1));
+    let max_x = (monitor_bounds.right() - w).max(monitor_bounds.x);
+    let max_y = (monitor_bounds.bottom() - h).max(monitor_bounds.y);
+
+    // Narrow vertical buttons hugging the left edge show tooltips to their right so the icon stays visible.
+    if anchor_screen_rect.x - monitor_bounds.x < 72 && anchor_screen_rect.w <= 68 {
+        let right_x = anchor_screen_rect.right() + gap;
+        if right_x + w <= monitor_bounds.right() {
+            let cy = anchor_screen_rect.y + (anchor_screen_rect.h - h) / 2;
+            return Rect::new(right_x, cy.clamp(monitor_bounds.y, max_y), w, h);
+        }
+    }
+
+    let cx = anchor_screen_rect.x + (anchor_screen_rect.w - w) / 2;
+    let x = cx.clamp(monitor_bounds.x, max_x);
+    let below_y = anchor_screen_rect.bottom() + gap;
+    let above_y = anchor_screen_rect.y - gap - h;
+    let y = if below_y + h <= monitor_bounds.bottom() {
+        below_y
+    } else if above_y >= monitor_bounds.y {
+        above_y
+    } else {
+        below_y
+    }
+    .clamp(monitor_bounds.y, max_y);
+    Rect::new(x, y, w, h)
 }
 
 /// Computes screen-space bounds for an anchored popup, dropping below `anchor_screen_rect`
@@ -337,21 +532,16 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
             let rows = if data.is_private { 6 } else { 7 };
             (s(256), s(16 + rows * 32 + 18))
         }
-        PopupKind::SettingsDrawer => {
-            let mut h = 34; // header
-            h += 15 + 4 * 40 + 3 * 4 + 7; // 8 themes 2x4 grid
-            h += 15 + 24 + 7; // search engine
-            h += 15 + 24 + 7; // auto sleep
-            let chip_rows = data
-                .settings
-                .never_sleep_domains
-                .len()
-                .min(MAX_NEVER_SLEEP_CHIPS)
-                .div_ceil(2) as i32;
-            h += 19 + chip_rows * 24 + 5;
-            h += 15 + if data.adblock_refresh_status.is_some() { 46 } else { 28 } + 7;
-            h += 15 + 26 + 10; // update section
-            (s(356), s(h))
+        PopupKind::SettingsDrawer(_) => (s(SETTINGS_W_LOGICAL), s(SETTINGS_H_LOGICAL)),
+        PopupKind::PasswordsPopover => {
+            let count = data.matching_passwords.len().min(MAX_MATCHING_PASSWORD_ROWS);
+            let body_h = if count == 0 {
+                104
+            } else {
+                (count as i32) * 76 + ((count as i32 - 1).max(0)) * 8
+            };
+            let h = (66 + body_h + 14).min(460);
+            (s(320), s(h))
         }
         PopupKind::LibraryDrawer(_) => (s(364), s(386)),
         PopupKind::Autocomplete => {
@@ -376,18 +566,21 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
     }
 }
 
-fn build_popover_regions(
+fn build_popover_regions_with_scroll(
     kind: &PopupKind,
     data: &PopoverData,
     width: i32,
     height: i32,
     dpi_scale: f32,
-) -> Vec<HitRegion> {
+    scroll_offset: i32,
+) -> (Vec<HitRegion>, i32, Option<Rect>) {
     let dpi = safe_dpi(dpi_scale);
     let s = |v: i32| scale_px(v, dpi);
     let pad = s(12);
     let inner_w = (width - 2 * pad).max(40);
     let mut regions = Vec::new();
+    let mut max_scroll = 0;
+    let mut content_clip = None;
 
     match kind {
         PopupKind::ShieldMenu => {
@@ -396,6 +589,7 @@ fn build_popover_regions(
             let toggle_w = s(50);
             let toggle_h = s(22);
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(pad, y0, inner_w - toggle_w - s(8), s(24)),
                 action: None,
                 kind: RegionKind::StaticLabel {
@@ -408,6 +602,7 @@ fn build_popover_regions(
                 },
             });
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(pad + inner_w - toggle_w, y0 + s(1), toggle_w, toggle_h),
                 action: Some(PopupAction::ToggleAdblockGlobal),
                 kind: RegionKind::TogglePill {
@@ -419,6 +614,7 @@ fn build_popover_regions(
             let gap = s(8);
             let stat_w = (inner_w - gap) / 2;
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(pad, stat_y, stat_w, s(50)),
                 action: None,
                 kind: RegionKind::StatBox {
@@ -427,6 +623,7 @@ fn build_popover_regions(
                 },
             });
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(pad + stat_w + gap, stat_y, inner_w - stat_w - gap, s(50)),
                 action: None,
                 kind: RegionKind::StatBox {
@@ -442,6 +639,7 @@ fn build_popover_regions(
                 data.current_domain.clone()
             };
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(pad, dom_y, inner_w, s(22)),
                 action: None,
                 kind: RegionKind::StaticLabel {
@@ -464,6 +662,7 @@ fn build_popover_regions(
                 "Bu sitede duraklat"
             };
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(pad, btn_y, inner_w, s(32)),
                 action: has_domain
                     .then(|| PopupAction::ToggleAdblockSite(data.current_domain.clone())),
@@ -482,6 +681,7 @@ fn build_popover_regions(
                 "Google Auth & Flow koruması aktif."
             };
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(pad, hint_y, inner_w, s(18)),
                 action: None,
                 kind: RegionKind::StaticLabel {
@@ -498,6 +698,7 @@ fn build_popover_regions(
         PopupKind::RamMenu => {
             let y0 = pad;
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(pad, y0, inner_w - s(76), s(24)),
                 action: None,
                 kind: RegionKind::StaticLabel {
@@ -510,6 +711,7 @@ fn build_popover_regions(
                 },
             });
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(pad + inner_w - s(72), y0 + s(1), s(72), s(22)),
                 action: None,
                 kind: RegionKind::Chip {
@@ -531,6 +733,7 @@ fn build_popover_regions(
             {
                 let x = pad + idx as i32 * (col_w + gap);
                 regions.push(HitRegion {
+                clip: None,
                     rect: Rect::new(x, stat_y, col_w, s(50)),
                     action: None,
                     kind: RegionKind::StatBox {
@@ -542,6 +745,7 @@ fn build_popover_regions(
 
             let btn_y = stat_y + s(62);
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(pad, btn_y, inner_w, s(34)),
                 action: Some(PopupAction::SleepAllInactive),
                 kind: RegionKind::PillButton {
@@ -553,6 +757,7 @@ fn build_popover_regions(
             });
 
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(pad, btn_y + s(42), inner_w, s(22)),
                 action: None,
                 kind: RegionKind::StaticLabel {
@@ -576,6 +781,7 @@ fn build_popover_regions(
                             shortcut: &str,
                             action: PopupAction| {
                 regions.push(HitRegion {
+                clip: None,
                     rect: Rect::new(s(8), *y, width - s(16), row_h),
                     action: Some(action),
                     kind: RegionKind::MenuRow {
@@ -590,6 +796,7 @@ fn build_popover_regions(
             };
             let push_divider = |regions: &mut Vec<HitRegion>, y: &mut i32| {
                 regions.push(HitRegion {
+                clip: None,
                     rect: Rect::new(pad, *y + s(4), inner_w, 1),
                     action: None,
                     kind: RegionKind::Divider,
@@ -667,13 +874,1045 @@ fn build_popover_regions(
             );
         }
 
-        PopupKind::SettingsDrawer => {
-            let mut y = s(8);
+        PopupKind::SettingsDrawer(active_cat) => {
+            let hdr_h = s(SETTINGS_HDR_H_LOGICAL).min(height);
+            let rail_w = s(SETTINGS_RAIL_W_LOGICAL).min(width / 2);
+            let h_pad = s(16);
+
             regions.push(HitRegion {
-                rect: Rect::new(pad, y, inner_w - s(28), s(22)),
+                clip: None,
+                rect: Rect::new(h_pad, s(8), width - h_pad - s(46), hdr_h - s(16)),
                 action: None,
                 kind: RegionKind::StaticLabel {
                     text: "Ayarlar".to_string(),
+                    font_logical: 15,
+                    bold: true,
+                    mono: false,
+                    muted: false,
+                    align: TextAlign::Left,
+                },
+            });
+            let close_sz = s(28);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(width - s(12) - close_sz, (hdr_h - close_sz) / 2, close_sz, close_sz),
+                action: Some(PopupAction::Dismiss),
+                kind: RegionKind::IconButton {
+                    icon: IconId::Close,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(0, hdr_h, width, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(rail_w, hdr_h + 1, 1, (height - hdr_h - 1).max(0)),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+
+            let mut ry = hdr_h + s(12);
+            let cat_w = (rail_w - s(20)).max(60);
+            let cat_h = s(34);
+            let cat_gap = s(5);
+            for cat in SettingsCategory::ALL {
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(s(10), ry, cat_w, cat_h),
+                    action: Some(PopupAction::SetSettingsCategory(cat)),
+                    kind: RegionKind::CategoryRow {
+                        icon: cat.icon(),
+                        label: cat.label().to_string(),
+                        active: cat == *active_cat,
+                    },
+                });
+                ry += cat_h + cat_gap;
+            }
+
+            let pane_clip = Rect::new(
+                rail_w + 1,
+                hdr_h + 1,
+                (width - rail_w - 1).max(1),
+                (height - hdr_h - 1).max(1),
+            );
+            let px = pane_clip.x + s(18);
+            let pw = (pane_clip.right() - s(20) - px).max(120);
+            let mut y = pane_clip.y + s(16);
+            let mut pane_regions: Vec<HitRegion> = Vec::new();
+
+            let push_section = |list: &mut Vec<HitRegion>, yy: &mut i32, title: &str| {
+                list.push(HitRegion {
+                    clip: Some(pane_clip),
+                    rect: Rect::new(px, *yy, pw, s(16)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: title.to_string(),
+                        font_logical: 9,
+                        bold: true,
+                        mono: false,
+                        muted: true,
+                        align: TextAlign::Left,
+                    },
+                });
+                *yy += s(20);
+            };
+            let push_toggle_row = |list: &mut Vec<HitRegion>,
+                                   yy: &mut i32,
+                                   label: &str,
+                                   on: bool,
+                                   action: PopupAction| {
+                let row_h = s(36);
+                list.push(HitRegion {
+                    clip: Some(pane_clip),
+                    rect: Rect::new(px, *yy, pw, row_h),
+                    action: Some(action),
+                    kind: RegionKind::ToggleRow {
+                        label: label.to_string(),
+                        on,
+                    },
+                });
+                *yy += row_h + s(6);
+            };
+
+            match active_cat {
+                SettingsCategory::General => {
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, pw, s(24)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: "Genel".to_string(),
+                            font_logical: 14,
+                            bold: true,
+                            mono: false,
+                            muted: false,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    y += s(34);
+
+                    push_section(&mut pane_regions, &mut y, "BAŞLANGIÇTA");
+                    let gap = s(8);
+                    let bw3 = (pw - 2 * gap) / 3;
+                    for (idx, (beh, lbl)) in [
+                        (StartupBehavior::RestoreSession, "Son Oturum"),
+                        (StartupBehavior::OpenHomepage, "Anasayfa"),
+                        (StartupBehavior::OpenNewTab, "Yeni Sekme"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px + idx as i32 * (bw3 + gap), y, bw3, s(32)),
+                            action: Some(PopupAction::SetStartupBehavior(beh)),
+                            kind: RegionKind::PillButton {
+                                label: lbl.to_string(),
+                                active: data.settings.startup_behavior == beh,
+                                primary: false,
+                                disabled: false,
+                            },
+                        });
+                    }
+                    y += s(46);
+
+                    push_section(&mut pane_regions, &mut y, "ANASAYFA");
+                    let hp_text = if data.settings.homepage_url.trim().is_empty() {
+                        crate::config::HOME_PAGE_URL.to_string()
+                    } else {
+                        data.settings.homepage_url.clone()
+                    };
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, pw, s(34)),
+                        action: None,
+                        kind: RegionKind::InfoBox {
+                            text: hp_text,
+                            mono: true,
+                        },
+                    });
+                    y += s(42);
+                    let can_set_current = !data.current_url.trim().is_empty()
+                        && (data.current_url.starts_with("http://")
+                            || data.current_url.starts_with("https://")
+                            || data.current_url == crate::config::HOME_PAGE_URL);
+                    for (idx, (lbl, active, action, disabled)) in [
+                        (
+                            "Anvil Anasayfa",
+                            data.settings.homepage_url == crate::config::HOME_PAGE_URL,
+                            Some(PopupAction::SetHomepage(crate::config::HOME_PAGE_URL.to_string())),
+                            false,
+                        ),
+                        (
+                            "Google",
+                            data.settings.homepage_url == "https://www.google.com/",
+                            Some(PopupAction::SetHomepage("https://www.google.com/".to_string())),
+                            false,
+                        ),
+                        (
+                            "Mevcut Sayfayı Yap",
+                            false,
+                            can_set_current.then_some(PopupAction::SetHomepageToCurrent),
+                            !can_set_current,
+                        ),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px + idx as i32 * (bw3 + gap), y, bw3, s(30)),
+                            action,
+                            kind: RegionKind::PillButton {
+                                label: lbl.to_string(),
+                                active,
+                                primary: false,
+                                disabled,
+                            },
+                        });
+                    }
+                    y += s(46);
+
+                    push_section(&mut pane_regions, &mut y, "YENİ SEKME");
+                    let bw2 = (pw - gap) / 2;
+                    for (idx, (beh, lbl)) in [
+                        (NewTabBehavior::AnvilHome, "Anvil Anasayfa"),
+                        (NewTabBehavior::SameAsHomepage, "Anasayfa"),
+                        (NewTabBehavior::Google, "Google"),
+                        (NewTabBehavior::Blank, "Boş Sayfa"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let col = (idx % 2) as i32;
+                        let row = (idx / 2) as i32;
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px + col * (bw2 + gap), y + row * s(36), bw2, s(30)),
+                            action: Some(PopupAction::SetNewTabBehavior(beh)),
+                            kind: RegionKind::PillButton {
+                                label: lbl.to_string(),
+                                active: data.settings.new_tab_behavior == beh,
+                                primary: false,
+                                disabled: false,
+                            },
+                        });
+                    }
+                    y += s(82);
+
+                    push_section(&mut pane_regions, &mut y, "ARAMA MOTORU");
+                    let chip_gap = s(6);
+                    let bw4 = (pw - 3 * chip_gap) / 4;
+                    for (idx, eng) in [
+                        SearchEngine::Google,
+                        SearchEngine::DuckDuckGo,
+                        SearchEngine::Brave,
+                        SearchEngine::Bing,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px + idx as i32 * (bw4 + chip_gap), y, bw4, s(30)),
+                            action: Some(PopupAction::SetSearchEngine(eng)),
+                            kind: RegionKind::PillButton {
+                                label: eng.name().to_string(),
+                                active: data.settings.search_engine == eng,
+                                primary: false,
+                                disabled: false,
+                            },
+                        });
+                    }
+                    y += s(46);
+
+                    push_section(&mut pane_regions, &mut y, "VARSAYILAN YAKINLAŞTIRMA");
+                    let z_gap = s(6);
+                    let zw = (pw - 5 * z_gap) / 6;
+                    for (idx, pct) in [80u16, 90, 100, 110, 125, 150].into_iter().enumerate() {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px + idx as i32 * (zw + z_gap), y, zw, s(30)),
+                            action: Some(PopupAction::SetDefaultZoomPercent(pct)),
+                            kind: RegionKind::PillButton {
+                                label: format!("%{pct}"),
+                                active: data.settings.default_zoom_percent == pct,
+                                primary: false,
+                                disabled: false,
+                            },
+                        });
+                    }
+                    y += s(40);
+                }
+
+                SettingsCategory::Appearance => {
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, pw, s(24)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: "Görünüm".to_string(),
+                            font_logical: 14,
+                            bold: true,
+                            mono: false,
+                            muted: false,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    y += s(34);
+
+                    push_section(&mut pane_regions, &mut y, "TEMALAR");
+                    let gap = s(8);
+                    let tile_w = (pw - gap) / 2;
+                    let tile_h = s(48);
+                    for (idx, theme_tok) in all_themes().iter().enumerate() {
+                        let col = (idx % 2) as i32;
+                        let row = (idx / 2) as i32;
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(
+                                px + col * (tile_w + gap),
+                                y + row * (tile_h + gap),
+                                tile_w,
+                                tile_h,
+                            ),
+                            action: Some(PopupAction::SelectTheme(theme_tok.id)),
+                            kind: RegionKind::ThemeTile {
+                                theme_id: theme_tok.id,
+                                label: theme_tok.name,
+                                selected: theme_tok.id == data.settings.theme,
+                            },
+                        });
+                    }
+                    let theme_rows = all_themes().len().div_ceil(2) as i32;
+                    y += theme_rows * (tile_h + gap) + s(10);
+
+                    push_section(&mut pane_regions, &mut y, "SEKME KONUMU");
+                    let bw2 = (pw - gap) / 2;
+                    for (idx, (pos, lbl)) in [
+                        (TabBarPosition::Left, "Sol Kenar"),
+                        (TabBarPosition::Top, "Üst (Klasik)"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px + idx as i32 * (bw2 + gap), y, bw2, s(32)),
+                            action: Some(PopupAction::SetTabBarPosition(pos)),
+                            kind: RegionKind::PillButton {
+                                label: lbl.to_string(),
+                                active: data.settings.tab_bar_position == pos,
+                                primary: false,
+                                disabled: false,
+                            },
+                        });
+                    }
+                    y += s(46);
+
+                    push_section(&mut pane_regions, &mut y, "SOL KENAR MODU");
+                    let is_expanded = data.settings.sidebar_expanded;
+                    for (idx, (expanded, lbl)) in [(false, "İkon Rayı"), (true, "Geniş")]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px + idx as i32 * (bw2 + gap), y, bw2, s(32)),
+                            action: Some(PopupAction::SetSidebarExpanded(expanded)),
+                            kind: RegionKind::PillButton {
+                                label: lbl.to_string(),
+                                active: is_expanded == expanded,
+                                primary: false,
+                                disabled: false,
+                            },
+                        });
+                    }
+                    y += s(46);
+
+                    push_section(&mut pane_regions, &mut y, "ARAYÜZ ÖĞELERİ");
+                    push_toggle_row(
+                        &mut pane_regions,
+                        &mut y,
+                        "Anasayfa Düğmesi",
+                        data.settings.show_home_button,
+                        PopupAction::ToggleShowHomeButton,
+                    );
+                    push_toggle_row(
+                        &mut pane_regions,
+                        &mut y,
+                        "RAM Göstergesi",
+                        data.settings.show_ram_pill,
+                        PopupAction::ToggleShowRamPill,
+                    );
+                    push_toggle_row(
+                        &mut pane_regions,
+                        &mut y,
+                        "Çalışma Alanları",
+                        data.settings.show_workspaces,
+                        PopupAction::ToggleShowWorkspaces,
+                    );
+                    push_toggle_row(
+                        &mut pane_regions,
+                        &mut y,
+                        "Sekme Hover Önizleme",
+                        data.settings.hover_preview_enabled,
+                        PopupAction::ToggleHoverPreview,
+                    );
+                }
+
+                SettingsCategory::Passwords => {
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, pw, s(24)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: "Şifreler ve Otomatik Doldurma".to_string(),
+                            font_logical: 14,
+                            bold: true,
+                            mono: false,
+                            muted: false,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    y += s(34);
+
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, pw, s(36)),
+                        action: (!data.is_private).then_some(PopupAction::ImportPasswordsCsv),
+                        kind: RegionKind::PillButton {
+                            label: "Google / Chrome CSV İçe Aktar".to_string(),
+                            active: false,
+                            primary: !data.is_private,
+                            disabled: data.is_private,
+                        },
+                    });
+                    y += s(42);
+                    if let Some(ref status) = data.password_import_status {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px, y, pw, s(20)),
+                            action: None,
+                            kind: RegionKind::StaticLabel {
+                                text: status.clone(),
+                                font_logical: 10,
+                                bold: false,
+                                mono: false,
+                                muted: true,
+                                align: TextAlign::Left,
+                            },
+                        });
+                        y += s(26);
+                    }
+
+                    push_toggle_row(
+                        &mut pane_regions,
+                        &mut y,
+                        "Otomatik Şifre Kaydetme (WebView2)",
+                        data.settings.password_autosave_enabled,
+                        PopupAction::TogglePasswordAutosave,
+                    );
+                    push_toggle_row(
+                        &mut pane_regions,
+                        &mut y,
+                        "Genel Form Otomatik Doldurma",
+                        data.settings.general_autofill_enabled,
+                        PopupAction::ToggleGeneralAutofill,
+                    );
+                    y += s(8);
+
+                    let can_clear = !data.is_private && data.saved_password_count > 0;
+                    let clear_armed = can_clear && data.confirm_clear_passwords;
+                    let clear_w = if clear_armed { s(176) } else { s(128) };
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, pw - clear_w - s(8), s(26)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: format!("KAYITLI ŞİFRE KASASI ({})", data.saved_password_count),
+                            font_logical: 9,
+                            bold: true,
+                            mono: false,
+                            muted: true,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px + pw - clear_w, y, clear_w, s(26)),
+                        action: can_clear.then_some(PopupAction::ClearAllPasswords),
+                        kind: RegionKind::PillButton {
+                            label: if clear_armed {
+                                "Emin misiniz? Tekrar Tıkla".to_string()
+                            } else {
+                                "Tüm Şifreleri Sil".to_string()
+                            },
+                            active: clear_armed,
+                            primary: clear_armed,
+                            disabled: !can_clear,
+                        },
+                    });
+                    y += s(34);
+
+                    if data.is_private {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px, y, pw, s(32)),
+                            action: None,
+                            kind: RegionKind::InfoBox {
+                                text: "Gizli pencerede şifre kasası kullanılamaz.".to_string(),
+                                mono: false,
+                            },
+                        });
+                        y += s(40);
+                    } else if data.saved_passwords.is_empty() {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px, y, pw, s(36)),
+                            action: None,
+                            kind: RegionKind::InfoBox {
+                                text: "Henüz kayıtlı şifre yok. CSV dosyası ile içe aktarabilirsiniz.".to_string(),
+                                mono: false,
+                            },
+                        });
+                        y += s(44);
+                    } else {
+                        let row_h = s(46);
+                        let del_sz = s(28);
+                        for entry in data.saved_passwords.iter().take(MAX_SAVED_PASSWORD_ROWS) {
+                            let site_label = if entry.site_name.trim().is_empty() {
+                                entry.host.clone()
+                            } else {
+                                format!("{} ({})", entry.site_name, entry.host)
+                            };
+                            let user_label = if entry.username.trim().is_empty() {
+                                "(Kullanıcı adı yok)".to_string()
+                            } else {
+                                entry.username.clone()
+                            };
+                            pane_regions.push(HitRegion {
+                                clip: Some(pane_clip),
+                                rect: Rect::new(px, y, pw - del_sz - s(6), row_h),
+                                action: None,
+                                kind: RegionKind::PasswordRow {
+                                    site_name: site_label,
+                                    username: user_label,
+                                },
+                            });
+                            pane_regions.push(HitRegion {
+                                clip: Some(pane_clip),
+                                rect: Rect::new(
+                                    px + pw - del_sz,
+                                    y + (row_h - del_sz) / 2,
+                                    del_sz,
+                                    del_sz,
+                                ),
+                                action: Some(PopupAction::DeleteSavedPassword(entry.id)),
+                                kind: RegionKind::IconButton {
+                                    icon: IconId::Close,
+                                },
+                            });
+                            y += row_h + s(6);
+                        }
+                    }
+                }
+
+                SettingsCategory::Performance => {
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, pw, s(24)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: "Performans".to_string(),
+                            font_logical: 14,
+                            bold: true,
+                            mono: false,
+                            muted: false,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    y += s(34);
+
+                    push_section(&mut pane_regions, &mut y, "OTOMATİK SEKME UYUTMA");
+                    let gap = s(6);
+                    let bw5 = (pw - 4 * gap) / 5;
+                    for (idx, (mins, lbl)) in [
+                        (2u32, "2 dk"),
+                        (5, "5 dk"),
+                        (10, "10 dk"),
+                        (30, "30 dk"),
+                        (0, "Kapalı"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px + idx as i32 * (bw5 + gap), y, bw5, s(32)),
+                            action: Some(PopupAction::SetAutoSleepMinutes(mins)),
+                            kind: RegionKind::PillButton {
+                                label: lbl.to_string(),
+                                active: data.settings.auto_sleep_minutes == mins,
+                                primary: false,
+                                disabled: false,
+                            },
+                        });
+                    }
+                    y += s(46);
+
+                    push_section(&mut pane_regions, &mut y, "ÇALIŞMA ALANI GECİKMESİ");
+                    let bw4 = (pw - 3 * gap) / 4;
+                    for (idx, (secs, lbl)) in [
+                        (5u32, "5 sn"),
+                        (45, "45 sn"),
+                        (120, "2 dk"),
+                        (0, "Kapalı"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px + idx as i32 * (bw4 + gap), y, bw4, s(32)),
+                            action: Some(PopupAction::SetWorkspaceGraceSeconds(secs)),
+                            kind: RegionKind::PillButton {
+                                label: lbl.to_string(),
+                                active: data.settings.workspace_grace_seconds == secs,
+                                primary: false,
+                                disabled: false,
+                            },
+                        });
+                    }
+                    y += s(48);
+
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, pw, s(36)),
+                        action: Some(PopupAction::SleepBackgroundTabsNow),
+                        kind: RegionKind::PillButton {
+                            label: "Arka Plan Sekmelerini Şimdi Uyut".to_string(),
+                            active: data.live_bg_tab_count > 0,
+                            primary: true,
+                            disabled: false,
+                        },
+                    });
+                    y += s(42);
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, pw, s(20)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: format!(
+                                "Aktif: {} · Arka Plan: {} · Uykuda: {} · Bellek: {} MB",
+                                data.active_tab_count,
+                                data.live_bg_tab_count,
+                                data.sleeping_tab_count,
+                                data.ram_mb
+                            ),
+                            font_logical: 10,
+                            bold: false,
+                            mono: true,
+                            muted: true,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    y += s(32);
+
+                    let can_protect_current = !data.is_private
+                        && !data.current_domain.is_empty()
+                        && !data
+                            .settings
+                            .never_sleep_domains
+                            .contains(&data.current_domain);
+                    let protect_w = s(120);
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, pw - protect_w - s(8), s(24)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: "ASLA UYUTULMAYACAK SİTELER".to_string(),
+                            font_logical: 9,
+                            bold: true,
+                            mono: false,
+                            muted: true,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    if can_protect_current {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px + pw - protect_w, y - s(2), protect_w, s(26)),
+                            action: Some(PopupAction::AddNeverSleepDomain(
+                                data.current_domain.clone(),
+                            )),
+                            kind: RegionKind::PillButton {
+                                label: "Bu Siteyi Koru".to_string(),
+                                active: true,
+                                primary: false,
+                                disabled: false,
+                            },
+                        });
+                    }
+                    y += s(32);
+
+                    let dom_list: Vec<&String> = data
+                        .settings
+                        .never_sleep_domains
+                        .iter()
+                        .take(MAX_NEVER_SLEEP_CHIPS)
+                        .collect();
+                    if dom_list.is_empty() {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px, y, pw, s(32)),
+                            action: None,
+                            kind: RegionKind::InfoBox {
+                                text: "Özel koruma listesi boş.".to_string(),
+                                mono: false,
+                            },
+                        });
+                        y += s(40);
+                    } else {
+                        let d_gap = s(8);
+                        let d_w = (pw - d_gap) / 2;
+                        let d_h = s(28);
+                        for (idx, dom) in dom_list.iter().enumerate() {
+                            let col = (idx % 2) as i32;
+                            let row = (idx / 2) as i32;
+                            pane_regions.push(HitRegion {
+                                clip: Some(pane_clip),
+                                rect: Rect::new(
+                                    px + col * (d_w + d_gap),
+                                    y + row * (d_h + d_gap),
+                                    d_w,
+                                    d_h,
+                                ),
+                                action: (!data.is_private)
+                                    .then(|| PopupAction::RemoveNeverSleepDomain((*dom).clone())),
+                                kind: RegionKind::Chip {
+                                    label: (*dom).clone(),
+                                    removable: !data.is_private,
+                                },
+                            });
+                        }
+                        y += dom_list.len().div_ceil(2) as i32 * (d_h + d_gap) + s(8);
+                    }
+                }
+
+                SettingsCategory::Privacy => {
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, pw, s(24)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: "Gizlilik".to_string(),
+                            font_logical: 14,
+                            bold: true,
+                            mono: false,
+                            muted: false,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    y += s(34);
+
+                    push_toggle_row(
+                        &mut pane_regions,
+                        &mut y,
+                        "Reklam Engelleyici",
+                        data.adblock_enabled,
+                        PopupAction::ToggleAdblockGlobal,
+                    );
+                    y += s(4);
+
+                    let refresh_label = if data.adblock_refreshing {
+                        "Güncelleniyor..."
+                    } else {
+                        "Filtre Listelerini Güncelle"
+                    };
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, pw, s(34)),
+                        action: (!data.adblock_refreshing)
+                            .then_some(PopupAction::RefreshAdblockLists),
+                        kind: RegionKind::PillButton {
+                            label: refresh_label.to_string(),
+                            active: false,
+                            primary: true,
+                            disabled: data.adblock_refreshing,
+                        },
+                    });
+                    y += s(40);
+                    if let Some(ref msg) = data.adblock_refresh_status {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px, y, pw, s(20)),
+                            action: None,
+                            kind: RegionKind::StaticLabel {
+                                text: msg.clone(),
+                                font_logical: 10,
+                                bold: false,
+                                mono: false,
+                                muted: true,
+                                align: TextAlign::Left,
+                            },
+                        });
+                        y += s(26);
+                    }
+
+                    push_section(&mut pane_regions, &mut y, "DURAKLATILAN SİTELER");
+                    let paused: Vec<&String> = data
+                        .settings
+                        .adblock_paused_domains
+                        .iter()
+                        .take(MAX_NEVER_SLEEP_CHIPS)
+                        .collect();
+                    if paused.is_empty() {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px, y, pw, s(32)),
+                            action: None,
+                            kind: RegionKind::InfoBox {
+                                text: "Duraklatılan site yok.".to_string(),
+                                mono: false,
+                            },
+                        });
+                        y += s(44);
+                    } else {
+                        let d_gap = s(8);
+                        let d_w = (pw - d_gap) / 2;
+                        let d_h = s(28);
+                        for (idx, dom) in paused.iter().enumerate() {
+                            let col = (idx % 2) as i32;
+                            let row = (idx / 2) as i32;
+                            pane_regions.push(HitRegion {
+                                clip: Some(pane_clip),
+                                rect: Rect::new(
+                                    px + col * (d_w + d_gap),
+                                    y + row * (d_h + d_gap),
+                                    d_w,
+                                    d_h,
+                                ),
+                                action: Some(PopupAction::RemoveAdblockPausedDomain(
+                                    (*dom).clone(),
+                                )),
+                                kind: RegionKind::Chip {
+                                    label: (*dom).clone(),
+                                    removable: true,
+                                },
+                            });
+                        }
+                        y += paused.len().div_ceil(2) as i32 * (d_h + d_gap) + s(12);
+                    }
+
+                    push_toggle_row(
+                        &mut pane_regions,
+                        &mut y,
+                        "Çıkışta Geçmişi Temizle",
+                        data.settings.clear_history_on_exit,
+                        PopupAction::ToggleClearHistoryOnExit,
+                    );
+                    y += s(8);
+
+                    push_section(&mut pane_regions, &mut y, "VERİ TEMİZLEME");
+                    let gap = s(8);
+                    let bw2 = (pw - gap) / 2;
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, bw2, s(34)),
+                        action: (!data.is_private).then_some(PopupAction::ClearHistoryNow),
+                        kind: RegionKind::PillButton {
+                            label: "Tarama Geçmişini Sil".to_string(),
+                            active: false,
+                            primary: false,
+                            disabled: data.is_private,
+                        },
+                    });
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px + bw2 + gap, y, bw2, s(34)),
+                        action: (!data.is_private).then_some(PopupAction::ClearPreviewCacheNow),
+                        kind: RegionKind::PillButton {
+                            label: "Önizleme Önbelleğini Sil".to_string(),
+                            active: false,
+                            primary: false,
+                            disabled: data.is_private,
+                        },
+                    });
+                    y += s(42);
+                    if let Some(ref msg) = data.privacy_status {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px, y, pw, s(20)),
+                            action: None,
+                            kind: RegionKind::StaticLabel {
+                                text: msg.clone(),
+                                font_logical: 10,
+                                bold: false,
+                                mono: false,
+                                muted: true,
+                                align: TextAlign::Left,
+                            },
+                        });
+                        y += s(26);
+                    }
+                }
+
+                SettingsCategory::Updates => {
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, pw, s(24)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: "İndirme & Güncelleme".to_string(),
+                            font_logical: 14,
+                            bold: true,
+                            mono: false,
+                            muted: false,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    y += s(34);
+
+                    push_section(&mut pane_regions, &mut y, "İNDİRME KLASÖRÜ");
+                    let dl_text = data
+                        .settings
+                        .download_dir
+                        .clone()
+                        .unwrap_or_else(|| "Varsayılan (İndirilenler)".to_string());
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, pw, s(34)),
+                        action: None,
+                        kind: RegionKind::InfoBox {
+                            text: dl_text,
+                            mono: data.settings.download_dir.is_some(),
+                        },
+                    });
+                    y += s(42);
+                    let gap = s(8);
+                    let bw2 = (pw - gap) / 2;
+                    let has_custom_dir = data.settings.download_dir.is_some();
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, bw2, s(32)),
+                        action: Some(PopupAction::PickDownloadDir),
+                        kind: RegionKind::PillButton {
+                            label: "Klasör Seç".to_string(),
+                            active: false,
+                            primary: true,
+                            disabled: false,
+                        },
+                    });
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px + bw2 + gap, y, bw2, s(32)),
+                        action: has_custom_dir.then_some(PopupAction::ResetDownloadDir),
+                        kind: RegionKind::PillButton {
+                            label: "Sıfırla".to_string(),
+                            active: false,
+                            primary: false,
+                            disabled: !has_custom_dir,
+                        },
+                    });
+                    y += s(48);
+
+                    push_toggle_row(
+                        &mut pane_regions,
+                        &mut y,
+                        "Açılışta Otomatik Güncelleme Denetimi",
+                        data.settings.auto_check_updates,
+                        PopupAction::ToggleAutoCheckUpdates,
+                    );
+                    y += s(10);
+
+                    push_section(
+                        &mut pane_regions,
+                        &mut y,
+                        &format!("GITHUB RELEASES SÜRÜM (v{})", crate::updater::CURRENT_VERSION),
+                    );
+                    let btn_w = if data.update_available_version.is_some() {
+                        s(128)
+                    } else {
+                        s(108)
+                    };
+                    let status_w = (pw - btn_w - s(10)).max(80);
+                    let status_text = if data.update_status_text.is_empty() {
+                        format!("Sürüm v{}", crate::updater::CURRENT_VERSION)
+                    } else {
+                        data.update_status_text.clone()
+                    };
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, status_w, s(34)),
+                        action: None,
+                        kind: RegionKind::InfoBox {
+                            text: status_text,
+                            mono: false,
+                        },
+                    });
+                    let (btn_label, btn_action, btn_primary) =
+                        if let Some(ref ver) = data.update_available_version {
+                            let lbl = if data.update_busy {
+                                "İndiriliyor...".to_string()
+                            } else {
+                                format!("v{ver} Kur")
+                            };
+                            (
+                                lbl,
+                                (!data.update_busy).then_some(PopupAction::InstallUpdate),
+                                true,
+                            )
+                        } else {
+                            let lbl = if data.update_busy {
+                                "Kontrol...".to_string()
+                            } else {
+                                "Denetle".to_string()
+                            };
+                            (
+                                lbl,
+                                (!data.update_busy).then_some(PopupAction::CheckForUpdates),
+                                false,
+                            )
+                        };
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px + pw - btn_w, y, btn_w, s(34)),
+                        action: btn_action,
+                        kind: RegionKind::PillButton {
+                            label: btn_label,
+                            active: data.update_available_version.is_some() && !data.update_busy,
+                            primary: btn_primary,
+                            disabled: data.update_busy,
+                        },
+                    });
+                    y += s(44);
+                }
+            }
+
+            let content_total_h = (y + s(16)) - pane_clip.y;
+            let calc_max = (content_total_h - pane_clip.h).max(0);
+            let clamped = scroll_offset.clamp(0, calc_max);
+            for r in &mut pane_regions {
+                r.rect.y -= clamped;
+            }
+            regions.extend(pane_regions);
+            max_scroll = calc_max;
+            content_clip = Some(pane_clip);
+        }
+
+        PopupKind::PasswordsPopover => {
+            let mut y = s(12);
+            let close_sz = s(24);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w - close_sz - s(6), s(22)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: "Kayıtlı Şifreler".to_string(),
                     font_logical: 13,
                     bold: true,
                     mono: false,
@@ -682,300 +1921,120 @@ fn build_popover_regions(
                 },
             });
             regions.push(HitRegion {
-                rect: Rect::new(pad + inner_w - s(22), y, s(22), s(22)),
+                clip: None,
+                rect: Rect::new(pad + inner_w - close_sz, y, close_sz, close_sz),
                 action: Some(PopupAction::Dismiss),
                 kind: RegionKind::IconButton {
                     icon: IconId::Close,
                 },
             });
-            y += s(26);
+            y += s(22);
 
-            // Section 1: 8 themes in a 2x4 grid.
-            regions.push(HitRegion {
-                rect: Rect::new(pad, y, inner_w, s(14)),
-                action: None,
-                kind: RegionKind::StaticLabel {
-                    text: "TEMA".to_string(),
-                    font_logical: 9,
-                    bold: true,
-                    mono: false,
-                    muted: true,
-                    align: TextAlign::Left,
-                },
-            });
-            y += s(15);
-            let gap = s(4);
-            let tile_w = (inner_w - gap) / 2;
-            let tile_h = s(40);
-            for (idx, theme_tok) in all_themes().iter().enumerate() {
-                let col = (idx % 2) as i32;
-                let row = (idx / 2) as i32;
-                let tx = pad + col * (tile_w + gap);
-                let ty = y + row * (tile_h + gap);
-                regions.push(HitRegion {
-                    rect: Rect::new(tx, ty, tile_w, tile_h),
-                    action: Some(PopupAction::SelectTheme(theme_tok.id)),
-                    kind: RegionKind::ThemeTile {
-                        theme_id: theme_tok.id,
-                        label: theme_tok.name,
-                        selected: theme_tok.id == data.settings.theme,
-                    },
-                });
-            }
-            y += 4 * tile_h + 3 * gap + s(7);
-
-            // Section 2: Search engine chips.
-            regions.push(HitRegion {
-                rect: Rect::new(pad, y, inner_w, s(14)),
-                action: None,
-                kind: RegionKind::StaticLabel {
-                    text: "ARAMA MOTORU".to_string(),
-                    font_logical: 9,
-                    bold: true,
-                    mono: false,
-                    muted: true,
-                    align: TextAlign::Left,
-                },
-            });
-            y += s(15);
-            let engines = [
-                SearchEngine::Google,
-                SearchEngine::DuckDuckGo,
-                SearchEngine::Brave,
-                SearchEngine::Bing,
-            ];
-            let chip_gap = s(5);
-            let chip_w = (inner_w - 3 * chip_gap) / 4;
-            for (idx, eng) in engines.into_iter().enumerate() {
-                let x = pad + idx as i32 * (chip_w + chip_gap);
-                regions.push(HitRegion {
-                    rect: Rect::new(x, y, chip_w, s(24)),
-                    action: Some(PopupAction::SetSearchEngine(eng)),
-                    kind: RegionKind::PillButton {
-                        label: eng.name().to_string(),
-                        active: data.settings.search_engine == eng,
-                        primary: false,
-                        disabled: false,
-                    },
-                });
-            }
-            y += s(31);
-
-            // Section 3: Auto-sleep timeout.
-            regions.push(HitRegion {
-                rect: Rect::new(pad, y, inner_w, s(14)),
-                action: None,
-                kind: RegionKind::StaticLabel {
-                    text: "OTOMATİK UYKU".to_string(),
-                    font_logical: 9,
-                    bold: true,
-                    mono: false,
-                    muted: true,
-                    align: TextAlign::Left,
-                },
-            });
-            y += s(15);
-            for (idx, (mins, label)) in [
-                (5u32, "5 dk"),
-                (10, "10 dk"),
-                (30, "30 dk"),
-                (0, "Kapalı"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let x = pad + idx as i32 * (chip_w + chip_gap);
-                regions.push(HitRegion {
-                    rect: Rect::new(x, y, chip_w, s(24)),
-                    action: Some(PopupAction::SetAutoSleepMinutes(mins)),
-                    kind: RegionKind::PillButton {
-                        label: label.to_string(),
-                        active: data.settings.auto_sleep_minutes == mins,
-                        primary: false,
-                        disabled: false,
-                    },
-                });
-            }
-            y += s(31);
-
-            // Section 4: Never-sleep domains.
-            let can_protect_current = !data.is_private
-                && !data.current_domain.is_empty()
-                && !data.settings.never_sleep_domains.contains(&data.current_domain);
-            regions.push(HitRegion {
-                rect: Rect::new(pad, y, inner_w - s(110), s(14)),
-                action: None,
-                kind: RegionKind::StaticLabel {
-                    text: "ASLA UYUTMA".to_string(),
-                    font_logical: 9,
-                    bold: true,
-                    mono: false,
-                    muted: true,
-                    align: TextAlign::Left,
-                },
-            });
-            if can_protect_current {
-                regions.push(HitRegion {
-                    rect: Rect::new(pad + inner_w - s(104), y - s(2), s(104), s(18)),
-                    action: Some(PopupAction::AddNeverSleepDomain(
-                        data.current_domain.clone(),
-                    )),
-                    kind: RegionKind::PillButton {
-                        label: "Bu siteyi koru".to_string(),
-                        active: true,
-                        primary: false,
-                        disabled: false,
-                    },
-                });
-            }
-            y += s(19);
-            let dom_list: Vec<&String> = data
-                .settings
-                .never_sleep_domains
-                .iter()
-                .take(MAX_NEVER_SLEEP_CHIPS)
-                .collect();
-            if !dom_list.is_empty() {
-                let d_w = (inner_w - gap) / 2;
-                let d_h = s(20);
-                for (idx, dom) in dom_list.iter().enumerate() {
-                    let col = (idx % 2) as i32;
-                    let row = (idx / 2) as i32;
-                    let dx = pad + col * (d_w + gap);
-                    let dy = y + row * (d_h + s(4));
-                    regions.push(HitRegion {
-                        rect: Rect::new(dx, dy, d_w, d_h),
-                        action: (!data.is_private)
-                            .then(|| PopupAction::RemoveNeverSleepDomain((*dom).clone())),
-                        kind: RegionKind::Chip {
-                            label: (*dom).clone(),
-                            removable: !data.is_private,
-                        },
-                    });
-                }
-                y += dom_list.len().div_ceil(2) as i32 * s(24) + s(5);
+            let host_text = if data.current_domain.is_empty() {
+                "Sistem sayfası".to_string()
             } else {
-                y += s(5);
-            }
-
-            // Section 5: Online adblock list refresh (background thread).
-            regions.push(HitRegion {
-                rect: Rect::new(pad, y, inner_w, s(14)),
-                action: None,
-                kind: RegionKind::StaticLabel {
-                    text: "REKLAM ENGELLEYİCİ".to_string(),
-                    font_logical: 9,
-                    bold: true,
-                    mono: false,
-                    muted: true,
-                    align: TextAlign::Left,
-                },
-            });
-            y += s(15);
-            let refresh_label = if data.adblock_refreshing {
-                "Güncelleniyor..."
-            } else {
-                "Filtre Listelerini Güncelle"
+                data.current_domain.clone()
             };
             regions.push(HitRegion {
-                rect: Rect::new(pad, y, inner_w, s(28)),
-                action: (!data.adblock_refreshing).then_some(PopupAction::RefreshAdblockLists),
-                kind: RegionKind::PillButton {
-                    label: refresh_label.to_string(),
-                    active: false,
-                    primary: true,
-                    disabled: data.adblock_refreshing,
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, s(18)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: host_text,
+                    font_logical: 10,
+                    bold: false,
+                    mono: !data.current_domain.is_empty(),
+                    muted: true,
+                    align: TextAlign::Left,
                 },
             });
-            if let Some(ref msg) = data.adblock_refresh_status {
+            y += s(22);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            y += s(10);
+
+            if data.matching_passwords.is_empty() {
                 regions.push(HitRegion {
-                    rect: Rect::new(pad, y + s(30), inner_w, s(16)),
+                    clip: None,
+                    rect: Rect::new(pad, y + s(6), inner_w, s(26)),
                     action: None,
                     kind: RegionKind::StaticLabel {
-                        text: msg.clone(),
-                        font_logical: 10,
+                        text: "Bu site için kayıtlı şifre yok".to_string(),
+                        font_logical: 11,
                         bold: false,
                         mono: false,
                         muted: true,
-                        align: TextAlign::Left,
+                        align: TextAlign::Center,
                     },
                 });
-                y += s(46) + s(7);
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y + s(44), inner_w, s(34)),
+                    action: (!data.is_private).then_some(PopupAction::ImportPasswordsCsv),
+                    kind: RegionKind::PillButton {
+                        label: "Google / Chrome CSV İçe Aktar".to_string(),
+                        active: false,
+                        primary: !data.is_private,
+                        disabled: data.is_private,
+                    },
+                });
             } else {
-                y += s(28) + s(7);
+                let card_h = s(76);
+                let gap = s(8);
+                let btn_h = s(26);
+                let btn_w = (inner_w - s(24)) / 2;
+                for item in data.matching_passwords.iter().take(MAX_MATCHING_PASSWORD_ROWS) {
+                    if y + card_h > height - s(4) {
+                        break;
+                    }
+                    let uname = if item.username.trim().is_empty() {
+                        "(Kullanıcı adı yok)".to_string()
+                    } else {
+                        item.username.clone()
+                    };
+                    regions.push(HitRegion {
+                        clip: None,
+                        rect: Rect::new(pad, y, inner_w, card_h),
+                        action: None,
+                        kind: RegionKind::PasswordCard {
+                            site_name: if item.site_name.trim().is_empty() {
+                                item.host.clone()
+                            } else {
+                                item.site_name.clone()
+                            },
+                            username: uname,
+                        },
+                    });
+                    let by = y + card_h - btn_h - s(8);
+                    regions.push(HitRegion {
+                        clip: None,
+                        rect: Rect::new(pad + s(8), by, btn_w, btn_h),
+                        action: Some(PopupAction::AutofillPassword(item.id)),
+                        kind: RegionKind::PillButton {
+                            label: "Doldur".to_string(),
+                            active: true,
+                            primary: true,
+                            disabled: false,
+                        },
+                    });
+                    regions.push(HitRegion {
+                        clip: None,
+                        rect: Rect::new(pad + s(16) + btn_w, by, inner_w - s(24) - btn_w, btn_h),
+                        action: Some(PopupAction::CopyPassword(item.id)),
+                        kind: RegionKind::PillButton {
+                            label: "Kopyala".to_string(),
+                            active: false,
+                            primary: false,
+                            disabled: false,
+                        },
+                    });
+                    y += card_h + gap;
+                }
             }
-
-            // Section 6: GitHub Releases auto-update.
-            regions.push(HitRegion {
-                rect: Rect::new(pad, y, inner_w, s(14)),
-                action: None,
-                kind: RegionKind::StaticLabel {
-                    text: format!("GÜNCELLEME (v{})", crate::updater::CURRENT_VERSION),
-                    font_logical: 9,
-                    bold: true,
-                    mono: false,
-                    muted: true,
-                    align: TextAlign::Left,
-                },
-            });
-            y += s(15);
-            let btn_w = if data.update_available_version.is_some() {
-                s(116)
-            } else {
-                s(92)
-            };
-            let status_w = (inner_w - btn_w - s(8)).max(60);
-            let status_text = if data.update_status_text.is_empty() {
-                format!("Sürüm v{}", crate::updater::CURRENT_VERSION)
-            } else {
-                data.update_status_text.clone()
-            };
-            regions.push(HitRegion {
-                rect: Rect::new(pad, y, status_w, s(26)),
-                action: None,
-                kind: RegionKind::StaticLabel {
-                    text: status_text,
-                    font_logical: 10,
-                    bold: false,
-                    mono: false,
-                    muted: data.update_available_version.is_none(),
-                    align: TextAlign::Left,
-                },
-            });
-            let (btn_label, btn_action, btn_primary) =
-                if let Some(ref ver) = data.update_available_version {
-                    let lbl = if data.update_busy {
-                        "İndiriliyor...".to_string()
-                    } else {
-                        format!("v{ver} Kur")
-                    };
-                    (
-                        lbl,
-                        (!data.update_busy).then_some(PopupAction::InstallUpdate),
-                        true,
-                    )
-                } else {
-                    let lbl = if data.update_busy {
-                        "Kontrol...".to_string()
-                    } else {
-                        "Denetle".to_string()
-                    };
-                    (
-                        lbl,
-                        (!data.update_busy).then_some(PopupAction::CheckForUpdates),
-                        false,
-                    )
-                };
-            regions.push(HitRegion {
-                rect: Rect::new(pad + inner_w - btn_w, y, btn_w, s(26)),
-                action: btn_action,
-                kind: RegionKind::PillButton {
-                    label: btn_label,
-                    active: data.update_available_version.is_some() && !data.update_busy,
-                    primary: btn_primary,
-                    disabled: data.update_busy,
-                },
-            });
         }
 
         PopupKind::LibraryDrawer(active_tab) => {
@@ -994,6 +2053,7 @@ fn build_popover_regions(
             {
                 let x = pad + idx as i32 * (tw + tab_gap);
                 regions.push(HitRegion {
+                clip: None,
                     rect: Rect::new(x, y, tw, s(26)),
                     action: Some(PopupAction::OpenLibrary(tab)),
                     kind: RegionKind::TabHeader {
@@ -1003,6 +2063,7 @@ fn build_popover_regions(
                 });
             }
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(pad + inner_w - close_sz, y + s(1), close_sz, close_sz),
                 action: Some(PopupAction::Dismiss),
                 kind: RegionKind::IconButton {
@@ -1012,6 +2073,7 @@ fn build_popover_regions(
             y += s(34);
 
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(pad, y, inner_w, 1),
                 action: None,
                 kind: RegionKind::Divider,
@@ -1020,6 +2082,7 @@ fn build_popover_regions(
 
             if data.is_private {
                 regions.push(HitRegion {
+                clip: None,
                     rect: Rect::new(pad, y, inner_w, s(24)),
                     action: None,
                     kind: RegionKind::StaticLabel {
@@ -1039,6 +2102,7 @@ fn build_popover_regions(
                 LibraryTab::Bookmarks => {
                     if data.bookmarks.is_empty() {
                         regions.push(HitRegion {
+                clip: None,
                             rect: Rect::new(pad, y + s(40), inner_w, s(24)),
                             action: None,
                             kind: RegionKind::StaticLabel {
@@ -1058,6 +2122,7 @@ fn build_popover_regions(
                             let rm_sz = s(22);
                             let subtitle = extract_domain(&bm.url).unwrap_or_else(|| bm.url.clone());
                             regions.push(HitRegion {
+                clip: None,
                                 rect: Rect::new(s(8), y, width - s(16) - rm_sz - s(4), row_h),
                                 action: Some(PopupAction::Navigate(bm.url.clone())),
                                 kind: RegionKind::ListRow {
@@ -1072,6 +2137,7 @@ fn build_popover_regions(
                                 },
                             });
                             regions.push(HitRegion {
+                clip: None,
                                 rect: Rect::new(
                                     width - s(8) - rm_sz,
                                     y + (row_h - rm_sz) / 2,
@@ -1090,6 +2156,7 @@ fn build_popover_regions(
                 LibraryTab::History => {
                     if data.history.is_empty() {
                         regions.push(HitRegion {
+                clip: None,
                             rect: Rect::new(pad, y + s(40), inner_w, s(24)),
                             action: None,
                             kind: RegionKind::StaticLabel {
@@ -1109,6 +2176,7 @@ fn build_popover_regions(
                             let subtitle =
                                 extract_domain(&item.url).unwrap_or_else(|| item.url.clone());
                             regions.push(HitRegion {
+                clip: None,
                                 rect: Rect::new(s(8), y, width - s(16), row_h),
                                 action: Some(PopupAction::Navigate(item.url.clone())),
                                 kind: RegionKind::ListRow {
@@ -1130,6 +2198,7 @@ fn build_popover_regions(
                 LibraryTab::Downloads => {
                     if data.downloads.is_empty() {
                         regions.push(HitRegion {
+                clip: None,
                             rect: Rect::new(pad, y + s(40), inner_w, s(24)),
                             action: None,
                             kind: RegionKind::StaticLabel {
@@ -1153,6 +2222,7 @@ fn build_popover_regions(
                                 other => other,
                             };
                             regions.push(HitRegion {
+                clip: None,
                                 rect: Rect::new(s(8), y, width - s(16), row_h),
                                 action: None,
                                 kind: RegionKind::ListRow {
@@ -1185,6 +2255,7 @@ fn build_popover_regions(
                     IconId::Globe
                 };
                 regions.push(HitRegion {
+                clip: None,
                     rect: Rect::new(s(6), y, width - s(12), row_h),
                     action: Some(action),
                     kind: RegionKind::AutocompleteRow {
@@ -1212,6 +2283,7 @@ fn build_popover_regions(
                 "Sabitle"
             };
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(s(6), y, width - s(12), row_h),
                 action: Some(PopupAction::TogglePinTab(tid)),
                 kind: RegionKind::MenuRow {
@@ -1225,6 +2297,7 @@ fn build_popover_regions(
             y += row_h;
 
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(s(6), y, width - s(12), row_h),
                 action: data
                     .target_tab_can_sleep
@@ -1240,6 +2313,7 @@ fn build_popover_regions(
             y += row_h;
 
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(s(6), y, width - s(12), row_h),
                 action: data
                     .target_tab_can_split
@@ -1261,12 +2335,14 @@ fn build_popover_regions(
                 .collect();
             if !others.is_empty() {
                 regions.push(HitRegion {
+                clip: None,
                     rect: Rect::new(pad, y + s(4), inner_w, 1),
                     action: None,
                     kind: RegionKind::Divider,
                 });
                 y += s(10);
                 regions.push(HitRegion {
+                clip: None,
                     rect: Rect::new(pad, y, inner_w, s(16)),
                     action: None,
                     kind: RegionKind::StaticLabel {
@@ -1281,6 +2357,7 @@ fn build_popover_regions(
                 y += s(18);
                 for (ws_id, ws_name, ws_badge) in others {
                     regions.push(HitRegion {
+                clip: None,
                         rect: Rect::new(s(6), y, width - s(12), s(28)),
                         action: Some(PopupAction::MoveTabWorkspace(tid, *ws_id)),
                         kind: RegionKind::WorkspaceMoveRow {
@@ -1293,6 +2370,7 @@ fn build_popover_regions(
             }
 
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(pad, y + s(4), inner_w, 1),
                 action: None,
                 kind: RegionKind::Divider,
@@ -1300,6 +2378,7 @@ fn build_popover_regions(
             y += s(10);
 
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(s(6), y, width - s(12), row_h),
                 action: Some(PopupAction::DuplicateTab(tid)),
                 kind: RegionKind::MenuRow {
@@ -1313,6 +2392,7 @@ fn build_popover_regions(
             y += row_h;
 
             regions.push(HitRegion {
+                clip: None,
                 rect: Rect::new(s(6), y, width - s(12), row_h),
                 action: Some(PopupAction::CloseTab(tid)),
                 kind: RegionKind::MenuRow {
@@ -1328,42 +2408,183 @@ fn build_popover_regions(
         PopupKind::FindBar => {}
     }
 
-    regions
+    (regions, max_scroll, content_clip)
 }
 
-fn hit_test_region_index(
+#[allow(clippy::too_many_arguments)]
+fn hit_test_region_index_scrolled(
     kind: &PopupKind,
     data: &PopoverData,
     width: i32,
     height: i32,
     dpi_scale: f32,
+    scroll_offset: i32,
     x: i32,
     y: i32,
 ) -> Option<usize> {
-    let regions = build_popover_regions(kind, data, width, height, dpi_scale);
+    let (regions, _, _) =
+        build_popover_regions_with_scroll(kind, data, width, height, dpi_scale, scroll_offset);
     regions
         .iter()
         .enumerate()
         .rev()
-        .find(|(_, r)| r.action.is_some() && r.rect.contains(x, y))
+        .find(|(_, r)| {
+            r.action.is_some()
+                && r.clip.is_none_or(|c| c.contains(x, y))
+                && r.rect.contains(x, y)
+        })
         .map(|(idx, _)| idx)
 }
 
-pub(crate) fn hit_test_popover(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hit_test_popover_scrolled(
     kind: &PopupKind,
     data: &PopoverData,
     width: i32,
     height: i32,
     dpi_scale: f32,
+    scroll_offset: i32,
     x: i32,
     y: i32,
 ) -> Option<PopupAction> {
-    let regions = build_popover_regions(kind, data, width, height, dpi_scale);
+    let (regions, _, _) =
+        build_popover_regions_with_scroll(kind, data, width, height, dpi_scale, scroll_offset);
     regions
         .into_iter()
         .rev()
-        .find(|r| r.action.is_some() && r.rect.contains(x, y))
+        .find(|r| {
+            r.action.is_some()
+                && r.clip.is_none_or(|c| c.contains(x, y))
+                && r.rect.contains(x, y)
+        })
         .and_then(|r| r.action)
+}
+
+fn draw_popover_glass_frame(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    full: Rect,
+    radius: f32,
+    theme: &ThemeTokens,
+    pop_bg: Color,
+    pop_border: Color,
+) {
+    pm.fill(to_skia_color(pop_bg));
+    draw_rounded_rect(pm, full, radius, Some(pop_bg), None);
+
+    let sheen_h = ((full.h as f32 * 0.36).round() as i32).clamp(16, 140).min(full.h);
+    let max_alpha = if !theme.is_dark {
+        0x52u8
+    } else if theme.uses_mica {
+        0x16u8
+    } else {
+        0x0Cu8
+    };
+    if sheen_h > 0 && max_alpha > 0 {
+        let mut pb = tiny_skia::PathBuilder::new();
+        let x = full.x as f32;
+        let y = full.y as f32;
+        let w = full.w as f32;
+        let h = full.h as f32;
+        let r = radius.clamp(0.0, w.min(h) * 0.5);
+        let c = r * 0.552_284_8;
+        let right = x + w;
+        let bottom = y + h;
+        pb.move_to(x + r, y);
+        pb.line_to(right - r, y);
+        pb.cubic_to(right - r + c, y, right, y + r - c, right, y + r);
+        pb.line_to(right, bottom - r);
+        pb.cubic_to(right, bottom - r + c, right - r + c, bottom, right - r, bottom);
+        pb.line_to(x + r, bottom);
+        pb.cubic_to(x + r - c, bottom, x, bottom - r + c, x, bottom - r);
+        pb.line_to(x, y + r);
+        pb.cubic_to(x, y + r - c, x + r - c, y, x + r, y);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            if let Some(grad) = tiny_skia::LinearGradient::new(
+                tiny_skia::Point::from_xy(0.0, y),
+                tiny_skia::Point::from_xy(0.0, y + sheen_h as f32),
+                vec![
+                    tiny_skia::GradientStop::new(0.0, tiny_skia::Color::from_rgba8(255, 255, 255, max_alpha)),
+                    tiny_skia::GradientStop::new(1.0, tiny_skia::Color::from_rgba8(255, 255, 255, 0)),
+                ],
+                tiny_skia::SpreadMode::Pad,
+                tiny_skia::Transform::identity(),
+            ) {
+                let paint = tiny_skia::Paint {
+                    shader: grad,
+                    anti_alias: true,
+                    ..Default::default()
+                };
+                pm.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+            }
+        }
+    }
+
+    let spec = theme.specular_top();
+    let inset = (radius * 0.55).round() as i32;
+    let spec_w = (full.w - 2 * inset).max(0);
+    if spec_w > 0 && spec.a > 0 {
+        fill_rect(pm, Rect::new(full.x + inset, full.y + 1, spec_w, 1), spec);
+    }
+
+    draw_rounded_rect(pm, full, radius, None, Some((pop_border, 1.0)));
+}
+
+/// Renders a crisp non-activating glass tooltip pill into an opaque top-down BGRA buffer.
+pub fn render_tooltip_bgra(
+    text: &str,
+    theme: &ThemeTokens,
+    dpi_scale: f32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let Some(byte_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
+        return Vec::new();
+    };
+    let dpi = safe_dpi(dpi_scale);
+    let fallback = if theme.is_dark {
+        Color::hex(0x000000)
+    } else {
+        Color::hex(0xFFFFFF)
+    };
+    let base_bg = theme.bg.opaque_over(fallback);
+    let pop_bg = theme.pop_bg.opaque_over(base_bg);
+    let pop_border = theme.pop_border.opaque_over(pop_bg);
+    let full = Rect::new(0, 0, width as i32, height as i32);
+    let mut pm = pixmap.as_mut();
+    draw_popover_glass_frame(&mut pm, full, 7.0 * dpi, theme, pop_bg, pop_border);
+    let tx = Rect::new(
+        scale_px(8, dpi),
+        0,
+        (width as i32 - scale_px(16, dpi)).max(1),
+        height as i32,
+    );
+    POPUP_RENDERER.with(|cell| {
+        let mut renderer = cell.borrow_mut();
+        renderer.draw_text_line(
+            &mut pm,
+            text,
+            tx,
+            10.5 * dpi,
+            theme.fg,
+            false,
+            true,
+            TextAlign::Center,
+            tx,
+        );
+    });
+    let mut out = vec![0u8; byte_len];
+    copy_rgba_to_bgra(pixmap.data(), &mut out);
+    out
 }
 
 /// Renders the non-activating tab hover preview card into an opaque top-down BGRA buffer.
@@ -1402,8 +2623,7 @@ pub fn render_hover_preview_card(
 
     let full = Rect::new(0, 0, width as i32, height as i32);
     let mut pm = pixmap.as_mut();
-    pm.fill(to_skia_color(pop_bg));
-    draw_rounded_rect(&mut pm, full, 10.0 * dpi, Some(pop_bg), Some((pop_border, 1.0)));
+    draw_popover_glass_frame(&mut pm, full, 10.0 * dpi, theme, pop_bg, pop_border);
 
     let pad = scale_px(8, dpi);
     let thumb_h = (height as i32 - scale_px(56, dpi)).max(24);
@@ -1538,8 +2758,9 @@ pub fn render_hover_preview_card(
     out
 }
 
-/// Renders an interactive popover surface into an opaque top-down BGRA buffer.
-pub fn render_popover_bgra(
+/// Renders an interactive popover surface into an opaque top-down BGRA buffer (scrolled).
+#[allow(clippy::too_many_arguments)]
+pub fn render_popover_bgra_scrolled(
     kind: &PopupKind,
     data: &PopoverData,
     theme: &ThemeTokens,
@@ -1547,6 +2768,7 @@ pub fn render_popover_bgra(
     width: u32,
     height: u32,
     hovered_idx: Option<usize>,
+    scroll_offset: i32,
 ) -> Vec<u8> {
     if width == 0 || height == 0 {
         return Vec::new();
@@ -1577,12 +2799,28 @@ pub fn render_popover_bgra(
     let danger_red = Color::hex(0xEF4444);
 
     let full = Rect::new(0, 0, width as i32, height as i32);
+    let radius = if matches!(kind, PopupKind::SettingsDrawer(_)) {
+        12.0 * dpi
+    } else {
+        9.0 * dpi
+    };
     let mut pm = pixmap.as_mut();
-    pm.fill(to_skia_color(pop_bg));
-    draw_rounded_rect(&mut pm, full, 8.0 * dpi, Some(pop_bg), Some((pop_border, 1.0)));
+    draw_popover_glass_frame(&mut pm, full, radius, theme, pop_bg, pop_border);
 
-    let regions = build_popover_regions(kind, data, width as i32, height as i32, dpi);
+    let (regions, max_scroll, content_clip) = build_popover_regions_with_scroll(
+        kind,
+        data,
+        width as i32,
+        height as i32,
+        dpi,
+        scroll_offset,
+    );
+    let clamped_scroll = scroll_offset.clamp(0, max_scroll);
     let ctrl_r = (theme.ctrl_radius * dpi).min(8.0 * dpi);
+
+    let mut clip_scratch: Option<tiny_skia::Pixmap> = content_clip
+        .filter(|c| !c.is_empty())
+        .and_then(|_| tiny_skia::Pixmap::new(width, height));
 
     POPUP_RENDERER.with(|cell| {
         let mut renderer = cell.borrow_mut();
@@ -1590,316 +2828,544 @@ pub fn render_popover_bgra(
         for (idx, reg) in regions.iter().enumerate() {
             let hovered = hovered_idx == Some(idx) && reg.action.is_some();
             let r = reg.rect;
-            match &reg.kind {
-                RegionKind::Divider => {
-                    fill_rect(&mut pm, r, pop_border);
-                }
-                RegionKind::StaticLabel {
-                    text,
-                    font_logical,
-                    bold,
-                    mono,
-                    muted,
-                    align,
-                } => {
-                    let fg = if *muted { theme.muted_fg } else { theme.fg };
-                    renderer.draw_text_line(
-                        &mut pm,
-                        text,
+            let eff_clip = reg.clip.unwrap_or(full);
+            let visible_box = intersect_rect(r, eff_clip);
+            if visible_box.is_empty() {
+                continue;
+            }
+            let needs_offscreen_clip = reg.clip.is_some()
+                && (r.x < eff_clip.x
+                    || r.y < eff_clip.y
+                    || r.right() > eff_clip.right()
+                    || r.bottom() > eff_clip.bottom());
+
+            if needs_offscreen_clip {
+                if let Some(ref mut scratch) = clip_scratch {
+                    let pw_px = width as usize;
+                    let row_bytes = visible_box.w as usize * 4;
+                    {
+                        let src_data = pm.data_mut();
+                        let dst_data = scratch.data_mut();
+                        for py in visible_box.y..visible_box.bottom() {
+                            let off = (py as usize * pw_px + visible_box.x as usize) * 4;
+                            dst_data[off..off + row_bytes]
+                                .copy_from_slice(&src_data[off..off + row_bytes]);
+                        }
+                    }
+                    let mut spm = scratch.as_mut();
+                    draw_single_region(
+                        &mut spm,
+                        &mut renderer,
+                        &reg.kind,
                         r,
-                        *font_logical as f32 * dpi,
-                        fg,
-                        *mono,
-                        *bold,
-                        *align,
-                        r,
+                        eff_clip,
+                        hovered,
+                        dpi,
+                        ctrl_r,
+                        theme,
+                        pop_bg,
+                        pop_border,
+                        input_bg,
+                        hover_bg,
+                        accent_soft,
+                        accent_border,
+                        danger_red,
                     );
-                }
-                RegionKind::StatBox { label, value } => {
-                    draw_rounded_rect(&mut pm, r, ctrl_r, Some(input_bg), Some((pop_border, 1.0)));
-                    let val_r = Rect::new(r.x + scale_px(6, dpi), r.y + scale_px(5, dpi), r.w - scale_px(12, dpi), scale_px(22, dpi));
-                    let lbl_r = Rect::new(r.x + scale_px(6, dpi), val_r.bottom(), r.w - scale_px(12, dpi), scale_px(16, dpi));
-                    renderer.draw_text_line(&mut pm, value, val_r, 15.0 * dpi, theme.fg, true, true, TextAlign::Center, val_r);
-                    renderer.draw_text_line(&mut pm, label, lbl_r, 9.5 * dpi, theme.muted_fg, false, false, TextAlign::Center, lbl_r);
-                }
-                RegionKind::TogglePill { on } => {
-                    let pill_bg = if *on { theme.accent } else { input_bg };
-                    let border = if *on { theme.accent } else { pop_border };
-                    draw_rounded_rect(&mut pm, r, r.h as f32 * 0.5, Some(pill_bg), Some((border, 1.0)));
-                    let knob_d = (r.h - scale_px(6, dpi)).max(8);
-                    let knob_x = if *on {
-                        r.right() - scale_px(3, dpi) - knob_d
-                    } else {
-                        r.x + scale_px(3, dpi)
-                    };
-                    let knob_r = Rect::new(knob_x, r.y + (r.h - knob_d) / 2, knob_d, knob_d);
-                    let knob_color = if *on { Color::hex(0xFFFFFF) } else { theme.muted_fg };
-                    draw_rounded_rect(&mut pm, knob_r, knob_d as f32 * 0.5, Some(knob_color), None);
-                }
-                RegionKind::PillButton {
-                    label,
-                    active,
-                    primary,
-                    disabled,
-                } => {
-                    let (bg, border, fg) = if *disabled {
-                        (input_bg, pop_border, theme.muted_fg)
-                    } else if *active {
-                        (
-                            if hovered { accent_border } else { accent_soft },
-                            accent_border,
-                            theme.fg,
-                        )
-                    } else if *primary {
-                        (
-                            if hovered { hover_bg } else { accent_soft },
-                            accent_border,
-                            theme.fg,
-                        )
-                    } else {
-                        (
-                            if hovered { hover_bg } else { input_bg },
-                            if hovered { accent_border } else { pop_border },
-                            theme.fg,
-                        )
-                    };
-                    draw_rounded_rect(&mut pm, r, ctrl_r, Some(bg), Some((border, 1.0)));
-                    renderer.draw_text_line(
-                        &mut pm,
-                        label,
-                        Rect::new(r.x + scale_px(4, dpi), r.y, (r.w - scale_px(8, dpi)).max(1), r.h),
-                        10.5 * dpi,
-                        fg,
-                        false,
-                        *active || *primary,
-                        TextAlign::Center,
-                        r,
-                    );
-                }
-                RegionKind::Chip { label, removable } => {
-                    let bg = if hovered { hover_bg } else { input_bg };
-                    let border = if hovered { accent_border } else { pop_border };
-                    draw_rounded_rect(&mut pm, r, r.h as f32 * 0.5, Some(bg), Some((border, 1.0)));
-                    if *removable {
-                        let icon_sz = scale_px(10, dpi).max(8) as u32;
-                        let ix = r.right() - scale_px(7, dpi) - icon_sz as i32;
-                        let iy = r.y + (r.h - icon_sz as i32) / 2;
-                        let tx_r = Rect::new(
-                            r.x + scale_px(8, dpi),
-                            r.y,
-                            (ix - r.x - scale_px(11, dpi)).max(10),
-                            r.h,
-                        );
-                        renderer.draw_text_line(&mut pm, label, tx_r, 9.8 * dpi, theme.fg, true, false, TextAlign::Left, tx_r);
-                        renderer.draw_icon(&mut pm, IconId::Close, icon_sz, theme.muted_fg, ix, iy, r, 1.0);
-                    } else {
-                        renderer.draw_text_line(&mut pm, label, r, 10.0 * dpi, theme.fg, true, true, TextAlign::Center, r);
+                    let src_data = scratch.data();
+                    let dst_data = pm.data_mut();
+                    for py in visible_box.y..visible_box.bottom() {
+                        let off = (py as usize * pw_px + visible_box.x as usize) * 4;
+                        dst_data[off..off + row_bytes]
+                            .copy_from_slice(&src_data[off..off + row_bytes]);
                     }
-                }
-                RegionKind::ThemeTile {
-                    theme_id,
-                    label,
-                    selected,
-                } => {
-                    let tok = crate::theme::theme_by_id(*theme_id);
-                    let tile_bg = if hovered { hover_bg } else { input_bg };
-                    let border = if *selected {
-                        (theme.accent, 1.5 * dpi)
-                    } else if hovered {
-                        (accent_border, 1.0)
-                    } else {
-                        (pop_border, 1.0)
-                    };
-                    draw_rounded_rect(&mut pm, r, ctrl_r, Some(tile_bg), Some(border));
-
-                    // 4-color swatch bar.
-                    let sw_pad = scale_px(7, dpi);
-                    let sw_h = scale_px(10, dpi);
-                    let sw_w = scale_px(18, dpi);
-                    let sw_gap = scale_px(2, dpi);
-                    let sw_fb = if tok.is_dark { Color::hex(0x000000) } else { Color::hex(0xFFFFFF) };
-                    let t_bg = tok.bg.opaque_over(sw_fb);
-                    let swatches = [
-                        t_bg,
-                        tok.surface.opaque_over(t_bg),
-                        tok.accent,
-                        tok.fg,
-                    ];
-                    for (si, sw_c) in swatches.into_iter().enumerate() {
-                        let sr = Rect::new(
-                            r.x + sw_pad + si as i32 * (sw_w + sw_gap),
-                            r.y + scale_px(5, dpi),
-                            sw_w,
-                            sw_h,
-                        );
-                        draw_rounded_rect(&mut pm, sr, 2.5 * dpi, Some(sw_c), Some((pop_border, 0.75)));
-                    }
-
-                    if *selected {
-                        draw_checkmark(
-                            &mut pm,
-                            r.right() - scale_px(14, dpi),
-                            r.y + scale_px(10, dpi),
-                            scale_px(9, dpi) as f32,
-                            theme.accent,
-                        );
-                    }
-
-                    let name_r = Rect::new(
-                        r.x + sw_pad,
-                        r.y + scale_px(19, dpi),
-                        (r.w - 2 * sw_pad).max(1),
-                        scale_px(16, dpi),
-                    );
-                    renderer.draw_text_line(
-                        &mut pm,
-                        label,
-                        name_r,
-                        9.8 * dpi,
-                        if *selected { theme.fg } else { theme.muted_fg },
-                        false,
-                        *selected,
-                        TextAlign::Left,
-                        name_r,
-                    );
-                }
-                RegionKind::TabHeader { label, active } => {
-                    let (bg, border, fg) = if *active {
-                        (accent_soft, accent_border, theme.fg)
-                    } else if hovered {
-                        (hover_bg, pop_border, theme.fg)
-                    } else {
-                        (input_bg, pop_border, theme.muted_fg)
-                    };
-                    draw_rounded_rect(&mut pm, r, ctrl_r, Some(bg), Some((border, 1.0)));
-                    renderer.draw_text_line(&mut pm, label, r, 10.5 * dpi, fg, false, *active, TextAlign::Center, r);
-                }
-                RegionKind::IconButton { icon } => {
-                    if hovered {
-                        draw_rounded_rect(&mut pm, r, 5.0 * dpi, Some(hover_bg), None);
-                    }
-                    let icon_sz = scale_px(13, dpi).max(10) as u32;
-                    let ix = r.x + (r.w - icon_sz as i32) / 2;
-                    let iy = r.y + (r.h - icon_sz as i32) / 2;
-                    let tint = if hovered { theme.fg } else { theme.muted_fg };
-                    renderer.draw_icon(&mut pm, *icon, icon_sz, tint, ix, iy, r, 1.0);
-                }
-                RegionKind::MenuRow {
-                    icon,
-                    label,
-                    shortcut,
-                    disabled,
-                    danger,
-                } => {
-                    if hovered && !*disabled {
-                        draw_rounded_rect(&mut pm, r, 6.0 * dpi, Some(hover_bg), None);
-                    }
-                    let icon_sz = scale_px(14, dpi).max(10) as u32;
-                    let ix = r.x + scale_px(8, dpi);
-                    let iy = r.y + (r.h - icon_sz as i32) / 2;
-                    let fg = if *disabled {
-                        theme.muted_fg
-                    } else if *danger && hovered {
-                        danger_red
-                    } else {
-                        theme.fg
-                    };
-                    let icon_tint = if *danger && hovered {
-                        danger_red
-                    } else if hovered && !*disabled {
-                        theme.accent
-                    } else {
-                        theme.muted_fg
-                    };
-                    let op = if *disabled { 0.45 } else { 1.0 };
-                    renderer.draw_icon(&mut pm, *icon, icon_sz, icon_tint, ix, iy, r, op);
-
-                    let sc_w = if shortcut.is_empty() {
-                        0
-                    } else {
-                        scale_px(76, dpi)
-                    };
-                    let lbl_x = ix + icon_sz as i32 + scale_px(8, dpi);
-                    let lbl_r = Rect::new(lbl_x, r.y, (r.right() - scale_px(8, dpi) - sc_w - lbl_x).max(1), r.h);
-                    renderer.draw_text_line(&mut pm, label, lbl_r, 11.2 * dpi, fg, false, false, TextAlign::Left, lbl_r);
-                    if !shortcut.is_empty() {
-                        let sc_r = Rect::new(r.right() - scale_px(8, dpi) - sc_w, r.y, sc_w, r.h);
-                        renderer.draw_text_line(&mut pm, shortcut, sc_r, 9.5 * dpi, theme.muted_fg, true, false, TextAlign::Right, sc_r);
-                    }
-                }
-                RegionKind::WorkspaceMoveRow { badge, name } => {
-                    if hovered {
-                        draw_rounded_rect(&mut pm, r, 6.0 * dpi, Some(hover_bg), None);
-                    }
-                    let b_w = scale_px(24, dpi);
-                    let b_h = scale_px(18, dpi);
-                    let b_r = Rect::new(r.x + scale_px(8, dpi), r.y + (r.h - b_h) / 2, b_w, b_h);
-                    draw_rounded_rect(&mut pm, b_r, 4.0 * dpi, Some(input_bg), Some((pop_border, 1.0)));
-                    renderer.draw_text_line(&mut pm, badge, b_r, 8.8 * dpi, theme.muted_fg, true, true, TextAlign::Center, b_r);
-                    let tx_x = b_r.right() + scale_px(8, dpi);
-                    let tx_r = Rect::new(tx_x, r.y, (r.right() - scale_px(8, dpi) - tx_x).max(1), r.h);
-                    renderer.draw_text_line(&mut pm, name, tx_r, 11.0 * dpi, theme.fg, false, false, TextAlign::Left, tx_r);
-                }
-                RegionKind::ListRow {
-                    icon,
-                    title,
-                    subtitle,
-                    badge,
-                } => {
-                    if hovered {
-                        draw_rounded_rect(&mut pm, r, 6.0 * dpi, Some(hover_bg), None);
-                    }
-                    let icon_sz = scale_px(14, dpi).max(10) as u32;
-                    let ix = r.x + scale_px(8, dpi);
-                    let iy = r.y + (r.h - icon_sz as i32) / 2;
-                    renderer.draw_icon(&mut pm, *icon, icon_sz, theme.muted_fg, ix, iy, r, 1.0);
-
-                    let badge_w = if badge.is_some() { scale_px(72, dpi) } else { 0 };
-                    let tx_x = ix + icon_sz as i32 + scale_px(8, dpi);
-                    let tx_w = (r.right() - scale_px(8, dpi) - badge_w - tx_x).max(1);
-                    let top_r = Rect::new(tx_x, r.y + scale_px(4, dpi), tx_w, scale_px(17, dpi));
-                    let sub_r = Rect::new(tx_x, top_r.bottom(), tx_w, scale_px(15, dpi));
-                    renderer.draw_text_line(&mut pm, title, top_r, 11.0 * dpi, theme.fg, false, true, TextAlign::Left, top_r);
-                    renderer.draw_text_line(&mut pm, subtitle, sub_r, 9.5 * dpi, theme.muted_fg, true, false, TextAlign::Left, sub_r);
-                    if let Some(b_text) = badge {
-                        let br = Rect::new(r.right() - scale_px(8, dpi) - badge_w, r.y + scale_px(11, dpi), badge_w, scale_px(18, dpi));
-                        draw_rounded_rect(&mut pm, br, 9.0 * dpi, Some(input_bg), Some((pop_border, 1.0)));
-                        renderer.draw_text_line(&mut pm, b_text, br, 8.8 * dpi, theme.muted_fg, false, false, TextAlign::Center, br);
-                    }
-                }
-                RegionKind::AutocompleteRow {
-                    icon,
-                    title,
-                    url,
-                    badge,
-                } => {
-                    if hovered {
-                        draw_rounded_rect(&mut pm, r, 6.0 * dpi, Some(hover_bg), None);
-                    }
-                    let icon_sz = scale_px(13, dpi).max(10) as u32;
-                    let ix = r.x + scale_px(8, dpi);
-                    let iy = r.y + (r.h - icon_sz as i32) / 2;
-                    renderer.draw_icon(&mut pm, *icon, icon_sz, theme.accent, ix, iy, r, 1.0);
-
-                    let badge_w = scale_px(56, dpi);
-                    let tx_x = ix + icon_sz as i32 + scale_px(8, dpi);
-                    let tx_w = (r.right() - scale_px(8, dpi) - badge_w - tx_x).max(1);
-                    let top_r = Rect::new(tx_x, r.y + scale_px(3, dpi), tx_w, scale_px(17, dpi));
-                    let sub_r = Rect::new(tx_x, top_r.bottom(), tx_w, scale_px(15, dpi));
-                    renderer.draw_text_line(&mut pm, title, top_r, 11.0 * dpi, theme.fg, false, true, TextAlign::Left, top_r);
-                    renderer.draw_text_line(&mut pm, url, sub_r, 9.2 * dpi, theme.muted_fg, true, false, TextAlign::Left, sub_r);
-
-                    let br = Rect::new(r.right() - scale_px(6, dpi) - badge_w, r.y + scale_px(10, dpi), badge_w, scale_px(18, dpi));
-                    draw_rounded_rect(&mut pm, br, 9.0 * dpi, Some(input_bg), Some((pop_border, 1.0)));
-                    renderer.draw_text_line(&mut pm, badge, br, 8.8 * dpi, theme.muted_fg, false, false, TextAlign::Center, br);
+                    continue;
                 }
             }
+
+            draw_single_region(
+                &mut pm,
+                &mut renderer,
+                &reg.kind,
+                r,
+                eff_clip,
+                hovered,
+                dpi,
+                ctrl_r,
+                theme,
+                pop_bg,
+                pop_border,
+                input_bg,
+                hover_bg,
+                accent_soft,
+                accent_border,
+                danger_red,
+            );
         }
     });
+
+    if max_scroll > 0 {
+        if let Some(clip) = content_clip {
+            let track_w = scale_px(4, dpi).max(3);
+            let track_pad = scale_px(6, dpi);
+            let track_y = clip.y + track_pad;
+            let track_h = (clip.h - 2 * track_pad).max(20);
+            let track_x = clip.right() - scale_px(8, dpi);
+            let total_h = clip.h + max_scroll;
+            let thumb_h = ((clip.h as f32 / total_h.max(1) as f32) * track_h as f32)
+                .round()
+                .clamp(scale_px(28, dpi) as f32, track_h as f32) as i32;
+            let travel = (track_h - thumb_h).max(0);
+            let thumb_y = track_y + ((clamped_scroll as f32 / max_scroll as f32) * travel as f32).round() as i32;
+            let thumb_color = if theme.is_dark {
+                Color::rgba(255, 255, 255, 0x3D)
+            } else {
+                Color::rgba(15, 23, 42, 0x38)
+            };
+            draw_rounded_rect(
+                &mut pm,
+                Rect::new(track_x, thumb_y, track_w, thumb_h),
+                track_w as f32 * 0.5,
+                Some(thumb_color),
+                None,
+            );
+        }
+    }
+
+    draw_rounded_rect(&mut pm, full, radius, None, Some((pop_border, 1.0)));
 
     let mut out = vec![0u8; byte_len];
     copy_rgba_to_bgra(pixmap.data(), &mut out);
     out
+}
+
+/// Renders an interactive popover surface into an opaque top-down BGRA buffer.
+pub fn render_popover_bgra(
+    kind: &PopupKind,
+    data: &PopoverData,
+    theme: &ThemeTokens,
+    dpi_scale: f32,
+    width: u32,
+    height: u32,
+    hovered_idx: Option<usize>,
+) -> Vec<u8> {
+    render_popover_bgra_scrolled(kind, data, theme, dpi_scale, width, height, hovered_idx, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_single_region(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    renderer: &mut ChromeRenderer,
+    kind: &RegionKind,
+    r: Rect,
+    eff_clip: Rect,
+    hovered: bool,
+    dpi: f32,
+    ctrl_r: f32,
+    theme: &ThemeTokens,
+    _pop_bg: Color,
+    pop_border: Color,
+    input_bg: Color,
+    hover_bg: Color,
+    accent_soft: Color,
+    accent_border: Color,
+    danger_red: Color,
+) {
+    match kind {
+        RegionKind::Divider => {
+            fill_rect(pm, intersect_rect(r, eff_clip), pop_border);
+        }
+        RegionKind::StaticLabel {
+            text,
+            font_logical,
+            bold,
+            mono,
+            muted,
+            align,
+        } => {
+            let fg = if *muted { theme.muted_fg } else { theme.fg };
+            renderer.draw_text_line(
+                pm,
+                text,
+                r,
+                *font_logical as f32 * dpi,
+                fg,
+                *mono,
+                *bold,
+                *align,
+                eff_clip,
+            );
+        }
+        RegionKind::InfoBox { text, mono } => {
+            draw_rounded_rect(pm, r, ctrl_r, Some(input_bg), Some((pop_border, 1.0)));
+            let tx = Rect::new(
+                r.x + scale_px(10, dpi),
+                r.y,
+                (r.w - scale_px(20, dpi)).max(1),
+                r.h,
+            );
+            renderer.draw_text_line(
+                pm,
+                text,
+                tx,
+                10.5 * dpi,
+                theme.fg,
+                *mono,
+                false,
+                TextAlign::Left,
+                intersect_rect(tx, eff_clip),
+            );
+        }
+        RegionKind::CategoryRow { icon, label, active } => {
+            let (bg, border, fg, tint) = if *active {
+                (accent_soft, Some((accent_border, 1.0)), theme.fg, theme.accent)
+            } else if hovered {
+                (hover_bg, None, theme.fg, theme.fg)
+            } else {
+                (Color::rgba(0, 0, 0, 0), None, theme.muted_fg, theme.muted_fg)
+            };
+            if bg.a > 0 || border.is_some() {
+                draw_rounded_rect(pm, r, ctrl_r, (bg.a > 0).then_some(bg), border);
+            }
+            let icon_sz = scale_px(14, dpi).max(10) as u32;
+            let ix = r.x + scale_px(10, dpi);
+            let iy = r.y + (r.h - icon_sz as i32) / 2;
+            renderer.draw_icon(pm, *icon, icon_sz, tint, ix, iy, eff_clip, 1.0);
+            let tx = Rect::new(
+                ix + icon_sz as i32 + scale_px(9, dpi),
+                r.y,
+                (r.right() - scale_px(8, dpi) - (ix + icon_sz as i32 + scale_px(9, dpi))).max(1),
+                r.h,
+            );
+            renderer.draw_text_line(pm, label, tx, 11.2 * dpi, fg, false, *active, TextAlign::Left, intersect_rect(tx, eff_clip));
+        }
+        RegionKind::ToggleRow { label, on } => {
+            let bg = if hovered { hover_bg } else { input_bg };
+            let border = if hovered { accent_border } else { pop_border };
+            draw_rounded_rect(pm, r, ctrl_r, Some(bg), Some((border, 1.0)));
+            let tw = scale_px(44, dpi);
+            let th = scale_px(22, dpi);
+            let tr = Rect::new(r.right() - scale_px(10, dpi) - tw, r.y + (r.h - th) / 2, tw, th);
+            let tx = Rect::new(
+                r.x + scale_px(12, dpi),
+                r.y,
+                (tr.x - r.x - scale_px(20, dpi)).max(1),
+                r.h,
+            );
+            renderer.draw_text_line(pm, label, tx, 11.0 * dpi, theme.fg, false, false, TextAlign::Left, intersect_rect(tx, eff_clip));
+            let pill_bg = if *on { theme.accent } else { Color::rgba(theme.muted_fg.r, theme.muted_fg.g, theme.muted_fg.b, 0x33) };
+            let pill_border = if *on { theme.accent } else { pop_border };
+            draw_rounded_rect(pm, tr, th as f32 * 0.5, Some(pill_bg), Some((pill_border, 1.0)));
+            let knob_d = (th - scale_px(6, dpi)).max(8);
+            let knob_x = if *on {
+                tr.right() - scale_px(3, dpi) - knob_d
+            } else {
+                tr.x + scale_px(3, dpi)
+            };
+            let knob_r = Rect::new(knob_x, tr.y + (th - knob_d) / 2, knob_d, knob_d);
+            let knob_color = if *on { theme.accent_fg() } else { theme.muted_fg };
+            draw_rounded_rect(pm, knob_r, knob_d as f32 * 0.5, Some(knob_color), None);
+        }
+        RegionKind::PasswordCard { site_name, username } => {
+            draw_rounded_rect(pm, r, ctrl_r, Some(input_bg), Some((pop_border, 1.0)));
+            let tx_x = r.x + scale_px(10, dpi);
+            let tx_w = (r.w - scale_px(20, dpi)).max(1);
+            let top_r = Rect::new(tx_x, r.y + scale_px(6, dpi), tx_w, scale_px(17, dpi));
+            let sub_r = Rect::new(tx_x, top_r.bottom() + scale_px(1, dpi), tx_w, scale_px(15, dpi));
+            renderer.draw_text_line(pm, site_name, top_r, 11.2 * dpi, theme.fg, false, true, TextAlign::Left, intersect_rect(top_r, eff_clip));
+            renderer.draw_text_line(pm, username, sub_r, 9.8 * dpi, theme.muted_fg, true, false, TextAlign::Left, intersect_rect(sub_r, eff_clip));
+        }
+        RegionKind::PasswordRow { site_name, username } => {
+            draw_rounded_rect(pm, r, ctrl_r, Some(input_bg), Some((pop_border, 1.0)));
+            let icon_sz = scale_px(14, dpi).max(10) as u32;
+            let ix = r.x + scale_px(10, dpi);
+            let iy = r.y + (r.h - icon_sz as i32) / 2;
+            renderer.draw_icon(pm, IconId::Key, icon_sz, theme.accent, ix, iy, eff_clip, 1.0);
+            let tx_x = ix + icon_sz as i32 + scale_px(10, dpi);
+            let tx_w = (r.right() - scale_px(10, dpi) - tx_x).max(1);
+            let top_r = Rect::new(tx_x, r.y + scale_px(6, dpi), tx_w, scale_px(17, dpi));
+            let sub_r = Rect::new(tx_x, top_r.bottom() + scale_px(1, dpi), tx_w, scale_px(15, dpi));
+            renderer.draw_text_line(pm, site_name, top_r, 10.8 * dpi, theme.fg, false, true, TextAlign::Left, intersect_rect(top_r, eff_clip));
+            renderer.draw_text_line(pm, username, sub_r, 9.5 * dpi, theme.muted_fg, true, false, TextAlign::Left, intersect_rect(sub_r, eff_clip));
+        }
+        RegionKind::StatBox { label, value } => {
+            draw_rounded_rect(pm, r, ctrl_r, Some(input_bg), Some((pop_border, 1.0)));
+            let val_r = Rect::new(r.x + scale_px(6, dpi), r.y + scale_px(5, dpi), r.w - scale_px(12, dpi), scale_px(22, dpi));
+            let lbl_r = Rect::new(r.x + scale_px(6, dpi), val_r.bottom(), r.w - scale_px(12, dpi), scale_px(16, dpi));
+            renderer.draw_text_line(pm, value, val_r, 15.0 * dpi, theme.fg, true, true, TextAlign::Center, intersect_rect(val_r, eff_clip));
+            renderer.draw_text_line(pm, label, lbl_r, 9.5 * dpi, theme.muted_fg, false, false, TextAlign::Center, intersect_rect(lbl_r, eff_clip));
+        }
+        RegionKind::TogglePill { on } => {
+            let pill_bg = if *on { theme.accent } else { input_bg };
+            let border = if *on { theme.accent } else { pop_border };
+            draw_rounded_rect(pm, r, r.h as f32 * 0.5, Some(pill_bg), Some((border, 1.0)));
+            let knob_d = (r.h - scale_px(6, dpi)).max(8);
+            let knob_x = if *on {
+                r.right() - scale_px(3, dpi) - knob_d
+            } else {
+                r.x + scale_px(3, dpi)
+            };
+            let knob_r = Rect::new(knob_x, r.y + (r.h - knob_d) / 2, knob_d, knob_d);
+            let knob_color = if *on { theme.accent_fg() } else { theme.muted_fg };
+            draw_rounded_rect(pm, knob_r, knob_d as f32 * 0.5, Some(knob_color), None);
+        }
+        RegionKind::PillButton {
+            label,
+            active,
+            primary,
+            disabled,
+        } => {
+            let (bg, border, fg) = if *disabled {
+                (input_bg, pop_border, theme.muted_fg)
+            } else if *active {
+                (
+                    if hovered { accent_border } else { accent_soft },
+                    accent_border,
+                    theme.fg,
+                )
+            } else if *primary {
+                (
+                    if hovered { hover_bg } else { accent_soft },
+                    accent_border,
+                    theme.fg,
+                )
+            } else {
+                (
+                    if hovered { hover_bg } else { input_bg },
+                    if hovered { accent_border } else { pop_border },
+                    theme.fg,
+                )
+            };
+            draw_rounded_rect(pm, r, ctrl_r, Some(bg), Some((border, 1.0)));
+            let tx = Rect::new(r.x + scale_px(4, dpi), r.y, (r.w - scale_px(8, dpi)).max(1), r.h);
+            renderer.draw_text_line(
+                pm,
+                label,
+                tx,
+                10.5 * dpi,
+                fg,
+                false,
+                *active || *primary,
+                TextAlign::Center,
+                intersect_rect(tx, eff_clip),
+            );
+        }
+        RegionKind::Chip { label, removable } => {
+            let bg = if hovered { hover_bg } else { input_bg };
+            let border = if hovered { accent_border } else { pop_border };
+            draw_rounded_rect(pm, r, r.h as f32 * 0.5, Some(bg), Some((border, 1.0)));
+            if *removable {
+                let icon_sz = scale_px(10, dpi).max(8) as u32;
+                let ix = r.right() - scale_px(7, dpi) - icon_sz as i32;
+                let iy = r.y + (r.h - icon_sz as i32) / 2;
+                let tx_r = Rect::new(
+                    r.x + scale_px(8, dpi),
+                    r.y,
+                    (ix - r.x - scale_px(11, dpi)).max(10),
+                    r.h,
+                );
+                renderer.draw_text_line(pm, label, tx_r, 9.8 * dpi, theme.fg, true, false, TextAlign::Left, intersect_rect(tx_r, eff_clip));
+                renderer.draw_icon(pm, IconId::Close, icon_sz, theme.muted_fg, ix, iy, eff_clip, 1.0);
+            } else {
+                renderer.draw_text_line(pm, label, r, 10.0 * dpi, theme.fg, true, true, TextAlign::Center, eff_clip);
+            }
+        }
+        RegionKind::ThemeTile {
+            theme_id,
+            label,
+            selected,
+        } => {
+            let tok = crate::theme::theme_by_id(*theme_id);
+            let tile_bg = if hovered { hover_bg } else { input_bg };
+            let border = if *selected {
+                (theme.accent, 1.5 * dpi)
+            } else if hovered {
+                (accent_border, 1.0)
+            } else {
+                (pop_border, 1.0)
+            };
+            draw_rounded_rect(pm, r, ctrl_r, Some(tile_bg), Some(border));
+
+            let sw_pad = scale_px(9, dpi);
+            let sw_h = scale_px(13, dpi);
+            let sw_w = scale_px(24, dpi);
+            let sw_gap = scale_px(3, dpi);
+            let sw_fb = if tok.is_dark { Color::hex(0x000000) } else { Color::hex(0xFFFFFF) };
+            let t_bg = tok.bg.opaque_over(sw_fb);
+            let swatches = [
+                t_bg,
+                tok.surface.opaque_over(t_bg),
+                tok.accent,
+                tok.fg,
+            ];
+            for (si, sw_c) in swatches.into_iter().enumerate() {
+                let sr = Rect::new(
+                    r.x + sw_pad + si as i32 * (sw_w + sw_gap),
+                    r.y + scale_px(8, dpi),
+                    sw_w,
+                    sw_h,
+                );
+                draw_rounded_rect(pm, sr, 3.0 * dpi, Some(sw_c), Some((pop_border, 0.75)));
+            }
+
+            if *selected {
+                draw_checkmark(
+                    pm,
+                    r.right() - scale_px(16, dpi),
+                    r.y + scale_px(14, dpi),
+                    scale_px(10, dpi) as f32,
+                    theme.accent,
+                );
+            }
+
+            let name_r = Rect::new(
+                r.x + sw_pad,
+                r.y + scale_px(25, dpi),
+                (r.w - 2 * sw_pad).max(1),
+                scale_px(17, dpi),
+            );
+            renderer.draw_text_line(
+                pm,
+                label,
+                name_r,
+                10.2 * dpi,
+                if *selected { theme.fg } else { theme.muted_fg },
+                false,
+                *selected,
+                TextAlign::Left,
+                intersect_rect(name_r, eff_clip),
+            );
+        }
+        RegionKind::TabHeader { label, active } => {
+            let (bg, border, fg) = if *active {
+                (accent_soft, accent_border, theme.fg)
+            } else if hovered {
+                (hover_bg, pop_border, theme.fg)
+            } else {
+                (input_bg, pop_border, theme.muted_fg)
+            };
+            draw_rounded_rect(pm, r, ctrl_r, Some(bg), Some((border, 1.0)));
+            renderer.draw_text_line(pm, label, r, 10.5 * dpi, fg, false, *active, TextAlign::Center, eff_clip);
+        }
+        RegionKind::IconButton { icon } => {
+            if hovered {
+                draw_rounded_rect(pm, r, 6.0 * dpi, Some(hover_bg), None);
+            }
+            let icon_sz = scale_px(13, dpi).max(10) as u32;
+            let ix = r.x + (r.w - icon_sz as i32) / 2;
+            let iy = r.y + (r.h - icon_sz as i32) / 2;
+            let tint = if hovered { theme.fg } else { theme.muted_fg };
+            renderer.draw_icon(pm, *icon, icon_sz, tint, ix, iy, eff_clip, 1.0);
+        }
+        RegionKind::MenuRow {
+            icon,
+            label,
+            shortcut,
+            disabled,
+            danger,
+        } => {
+            if hovered && !*disabled {
+                draw_rounded_rect(pm, r, 6.0 * dpi, Some(hover_bg), None);
+            }
+            let icon_sz = scale_px(14, dpi).max(10) as u32;
+            let ix = r.x + scale_px(8, dpi);
+            let iy = r.y + (r.h - icon_sz as i32) / 2;
+            let fg = if *disabled {
+                theme.muted_fg
+            } else if *danger && hovered {
+                danger_red
+            } else {
+                theme.fg
+            };
+            let icon_tint = if *danger && hovered {
+                danger_red
+            } else if hovered && !*disabled {
+                theme.accent
+            } else {
+                theme.muted_fg
+            };
+            let op = if *disabled { 0.45 } else { 1.0 };
+            renderer.draw_icon(pm, *icon, icon_sz, icon_tint, ix, iy, eff_clip, op);
+
+            let sc_w = if shortcut.is_empty() {
+                0
+            } else {
+                scale_px(76, dpi)
+            };
+            let lbl_x = ix + icon_sz as i32 + scale_px(8, dpi);
+            let lbl_r = Rect::new(lbl_x, r.y, (r.right() - scale_px(8, dpi) - sc_w - lbl_x).max(1), r.h);
+            renderer.draw_text_line(pm, label, lbl_r, 11.2 * dpi, fg, false, false, TextAlign::Left, intersect_rect(lbl_r, eff_clip));
+            if !shortcut.is_empty() {
+                let sc_r = Rect::new(r.right() - scale_px(8, dpi) - sc_w, r.y, sc_w, r.h);
+                renderer.draw_text_line(pm, shortcut, sc_r, 9.5 * dpi, theme.muted_fg, true, false, TextAlign::Right, intersect_rect(sc_r, eff_clip));
+            }
+        }
+        RegionKind::WorkspaceMoveRow { badge, name } => {
+            if hovered {
+                draw_rounded_rect(pm, r, 6.0 * dpi, Some(hover_bg), None);
+            }
+            let b_w = scale_px(24, dpi);
+            let b_h = scale_px(18, dpi);
+            let b_r = Rect::new(r.x + scale_px(8, dpi), r.y + (r.h - b_h) / 2, b_w, b_h);
+            draw_rounded_rect(pm, b_r, 4.0 * dpi, Some(input_bg), Some((pop_border, 1.0)));
+            renderer.draw_text_line(pm, badge, b_r, 8.8 * dpi, theme.muted_fg, true, true, TextAlign::Center, intersect_rect(b_r, eff_clip));
+            let tx_x = b_r.right() + scale_px(8, dpi);
+            let tx_r = Rect::new(tx_x, r.y, (r.right() - scale_px(8, dpi) - tx_x).max(1), r.h);
+            renderer.draw_text_line(pm, name, tx_r, 11.0 * dpi, theme.fg, false, false, TextAlign::Left, intersect_rect(tx_r, eff_clip));
+        }
+        RegionKind::ListRow {
+            icon,
+            title,
+            subtitle,
+            badge,
+        } => {
+            if hovered {
+                draw_rounded_rect(pm, r, 6.0 * dpi, Some(hover_bg), None);
+            }
+            let icon_sz = scale_px(14, dpi).max(10) as u32;
+            let ix = r.x + scale_px(8, dpi);
+            let iy = r.y + (r.h - icon_sz as i32) / 2;
+            renderer.draw_icon(pm, *icon, icon_sz, theme.muted_fg, ix, iy, eff_clip, 1.0);
+
+            let badge_w = if badge.is_some() { scale_px(72, dpi) } else { 0 };
+            let tx_x = ix + icon_sz as i32 + scale_px(8, dpi);
+            let tx_w = (r.right() - scale_px(8, dpi) - badge_w - tx_x).max(1);
+            let top_r = Rect::new(tx_x, r.y + scale_px(4, dpi), tx_w, scale_px(17, dpi));
+            let sub_r = Rect::new(tx_x, top_r.bottom(), tx_w, scale_px(15, dpi));
+            renderer.draw_text_line(pm, title, top_r, 11.0 * dpi, theme.fg, false, true, TextAlign::Left, intersect_rect(top_r, eff_clip));
+            renderer.draw_text_line(pm, subtitle, sub_r, 9.5 * dpi, theme.muted_fg, true, false, TextAlign::Left, intersect_rect(sub_r, eff_clip));
+            if let Some(b_text) = badge {
+                let br = Rect::new(r.right() - scale_px(8, dpi) - badge_w, r.y + scale_px(11, dpi), badge_w, scale_px(18, dpi));
+                draw_rounded_rect(pm, br, 9.0 * dpi, Some(input_bg), Some((pop_border, 1.0)));
+                renderer.draw_text_line(pm, b_text, br, 8.8 * dpi, theme.muted_fg, false, false, TextAlign::Center, intersect_rect(br, eff_clip));
+            }
+        }
+        RegionKind::AutocompleteRow {
+            icon,
+            title,
+            url,
+            badge,
+        } => {
+            if hovered {
+                draw_rounded_rect(pm, r, 6.0 * dpi, Some(hover_bg), None);
+            }
+            let icon_sz = scale_px(13, dpi).max(10) as u32;
+            let ix = r.x + scale_px(8, dpi);
+            let iy = r.y + (r.h - icon_sz as i32) / 2;
+            renderer.draw_icon(pm, *icon, icon_sz, theme.accent, ix, iy, eff_clip, 1.0);
+
+            let badge_w = scale_px(56, dpi);
+            let tx_x = ix + icon_sz as i32 + scale_px(8, dpi);
+            let tx_w = (r.right() - scale_px(8, dpi) - badge_w - tx_x).max(1);
+            let top_r = Rect::new(tx_x, r.y + scale_px(3, dpi), tx_w, scale_px(17, dpi));
+            let sub_r = Rect::new(tx_x, top_r.bottom(), tx_w, scale_px(15, dpi));
+            renderer.draw_text_line(pm, title, top_r, 11.0 * dpi, theme.fg, false, true, TextAlign::Left, intersect_rect(top_r, eff_clip));
+            renderer.draw_text_line(pm, url, sub_r, 9.2 * dpi, theme.muted_fg, true, false, TextAlign::Left, intersect_rect(sub_r, eff_clip));
+
+            let br = Rect::new(r.right() - scale_px(6, dpi) - badge_w, r.y + scale_px(10, dpi), badge_w, scale_px(18, dpi));
+            draw_rounded_rect(pm, br, 9.0 * dpi, Some(input_bg), Some((pop_border, 1.0)));
+            renderer.draw_text_line(pm, badge, br, 8.8 * dpi, theme.muted_fg, false, false, TextAlign::Center, intersect_rect(br, eff_clip));
+        }
+    }
 }
 
 /// Renders the Find-in-Page popup background and prev/next/close SVG icon buttons.
@@ -1936,8 +3402,7 @@ pub fn render_find_bar_bgra(
 
     let full = Rect::new(0, 0, width as i32, height as i32);
     let mut pm = pixmap.as_mut();
-    pm.fill(to_skia_color(pop_bg));
-    draw_rounded_rect(&mut pm, full, 8.0 * dpi, Some(pop_bg), Some((pop_border, 1.0)));
+    draw_popover_glass_frame(&mut pm, full, 8.0 * dpi, theme, pop_bg, pop_border);
 
     let edit_r = compute_find_bar_edit_rect(width as i32, height as i32, dpi);
     let edit_outer = Rect::new(
@@ -2156,8 +3621,8 @@ mod win_popups {
 
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-        DWMWCP_ROUND,
+        DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW,
@@ -2174,13 +3639,15 @@ mod win_popups {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowTextLengthW,
-        GetWindowTextW, IsWindow, IsWindowVisible, LoadCursorW, RegisterClassExW, SendMessageW,
-        SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CS_DROPSHADOW, GWLP_USERDATA,
-        HTTRANSPARENT, HWND_TOP, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+        GetWindowTextW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW,
+        SendMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        SetWindowTextW, ShowWindow, CS_DROPSHADOW, GWLP_USERDATA, HTTRANSPARENT, HWND_TOP,
+        IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOZORDER,
         SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_COMMAND,
         WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-        WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_TIMER,
+        WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     };
     use windows_core::{w, HSTRING, PCWSTR};
 
@@ -2188,10 +3655,12 @@ mod win_popups {
     use crate::ui::layout::{scale_px, Rect};
 
     use super::{
-        compute_anchored_popup_rect, compute_find_bar_buttons, compute_find_bar_edit_rect,
-        compute_hover_preview_rect, find_bar_size, hit_test_popover, hit_test_region_index,
+        build_popover_regions_with_scroll, compute_anchored_popup_rect, compute_find_bar_buttons,
+        compute_find_bar_edit_rect, compute_hover_preview_rect_at, compute_tooltip_rect,
+        find_bar_size, hit_test_popover_scrolled, hit_test_region_index_scrolled,
         popover_preferred_size, render_find_bar_bgra, render_hover_preview_card,
-        render_popover_bgra, HoverPreviewData, PopoverData, PopupAction, PopupKind,
+        render_popover_bgra_scrolled, render_tooltip_bgra, tooltip_preferred_size,
+        HoverPreviewData, PopoverData, PopupAction, PopupKind, DWM_BORDER_COLOR_ATTR,
     };
 
     const HOVER_CLASS_NAME: PCWSTR = w!("AnvilBrowserHoverPreview");
@@ -2199,6 +3668,123 @@ mod win_popups {
     const FIND_CLASS_NAME: PCWSTR = w!("AnvilBrowserFindBar");
     const FIND_EDIT_CTRL_ID: usize = 2001;
     const FIND_EDIT_SUBCLASS_ID: usize = 2;
+    const TIMER_ID_POPUP_ANIM: usize = 10;
+    const POPUP_ANIM_FRAME_MS: u32 = 16;
+    const POPUP_ANIM_DURATION_MS: u64 = 135;
+    const POPUP_START_ALPHA: u8 = 20;
+
+    #[derive(Debug, Clone, Copy)]
+    struct PopupRevealAnim {
+        start_time: Instant,
+        duration_ms: u64,
+        target_rect: Rect,
+        slide_y: i32,
+        active: bool,
+    }
+
+    impl PopupRevealAnim {
+        fn inactive() -> Self {
+            Self {
+                start_time: Instant::now(),
+                duration_ms: POPUP_ANIM_DURATION_MS,
+                target_rect: Rect::ZERO,
+                slide_y: 0,
+                active: false,
+            }
+        }
+
+        fn begin(&mut self, target_rect: Rect, slide_y: i32) {
+            self.start_time = Instant::now();
+            self.duration_ms = POPUP_ANIM_DURATION_MS;
+            self.target_rect = target_rect;
+            self.slide_y = slide_y;
+            self.active = true;
+        }
+
+        fn cancel(&mut self) {
+            self.active = false;
+        }
+
+        /// Returns `Some((alpha, rect, finished))` when an animation step should be applied.
+        fn step(&mut self) -> Option<(u8, Rect, bool)> {
+            if !self.active {
+                return None;
+            }
+            let elapsed_ms = self.start_time.elapsed().as_secs_f32() * 1000.0;
+            let progress = (elapsed_ms / (self.duration_ms.max(1) as f32)).clamp(0.0, 1.0);
+            if progress >= 1.0 {
+                self.active = false;
+                Some((255, self.target_rect, true))
+            } else {
+                let eased = crate::ui::anim::ease_out_cubic(progress);
+                let span = (255 - POPUP_START_ALPHA) as f32;
+                let alpha = (POPUP_START_ALPHA as f32 + span * eased)
+                    .round()
+                    .clamp(POPUP_START_ALPHA as f32, 255.0) as u8;
+                let y_off = ((self.slide_y as f32) * (1.0 - eased)).round() as i32;
+                let r = Rect::new(
+                    self.target_rect.x,
+                    self.target_rect.y + y_off,
+                    self.target_rect.w,
+                    self.target_rect.h,
+                );
+                Some((alpha, r, false))
+            }
+        }
+    }
+
+    fn apply_reveal_start(
+        hwnd: HWND,
+        insert_after: Option<HWND>,
+        target: Rect,
+        slide_y: i32,
+        swp_flags: SET_WINDOW_POS_FLAGS,
+    ) {
+        unsafe {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), POPUP_START_ALPHA, LWA_ALPHA);
+            let _ = SetWindowPos(
+                hwnd,
+                insert_after,
+                target.x,
+                target.y + slide_y,
+                target.w,
+                target.h,
+                swp_flags,
+            );
+            let _ = SetTimer(Some(hwnd), TIMER_ID_POPUP_ANIM, POPUP_ANIM_FRAME_MS, None);
+        }
+    }
+
+    fn apply_reveal_step(hwnd: HWND, step: Option<(u8, Rect, bool)>) {
+        let Some((alpha, rect, finished)) = step else {
+            unsafe {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                let _ = KillTimer(Some(hwnd), TIMER_ID_POPUP_ANIM);
+            }
+            return;
+        };
+        unsafe {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if finished {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_POPUP_ANIM);
+            }
+        }
+    }
+
+    fn stop_reveal_timer(hwnd: HWND) {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_ID_POPUP_ANIM);
+        }
+    }
 
     const EM_SETSEL: u32 = 0x00B1;
     const EN_CHANGE: u32 = 0x0300;
@@ -2209,6 +3795,7 @@ mod win_popups {
         bgra: Vec<u8>,
         width: u32,
         height: u32,
+        anim: PopupRevealAnim,
     }
 
     struct PopoverState {
@@ -2220,8 +3807,11 @@ mod win_popups {
         width: u32,
         height: u32,
         hovered_idx: Option<usize>,
+        scroll_offset: i32,
+        max_scroll: i32,
         tracking_leave: bool,
         bgra: Vec<u8>,
+        anim: PopupRevealAnim,
         action_tx: Sender<PopupAction>,
         wake_ui: Arc<dyn Fn() + Send + Sync>,
         open_flag: Rc<Cell<bool>>,
@@ -2358,6 +3948,7 @@ mod win_popups {
         tracking_leave: bool,
         suppress_en_change: bool,
         bgra: Vec<u8>,
+        anim: PopupRevealAnim,
         action_tx: Sender<PopupAction>,
         wake_ui: Arc<dyn Fn() + Send + Sync>,
     }
@@ -2386,12 +3977,12 @@ mod win_popups {
             let owner = HWND(owner_hwnd as *mut _);
 
             register_popup_class(HOVER_CLASS_NAME, hinst, hover_wnd_proc, false);
-            register_popup_class(POPOVER_CLASS_NAME, hinst, popover_wnd_proc, true);
-            register_popup_class(FIND_CLASS_NAME, hinst, find_wnd_proc, true);
+            register_popup_class(POPOVER_CLASS_NAME, hinst, popover_wnd_proc, false);
+            register_popup_class(FIND_CLASS_NAME, hinst, find_wnd_proc, false);
 
             let hover_hwnd = unsafe {
                 CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
                     HOVER_CLASS_NAME,
                     w!(""),
                     WS_POPUP,
@@ -2409,7 +4000,7 @@ mod win_popups {
 
             let popover_hwnd = unsafe {
                 CreateWindowExW(
-                    WS_EX_TOOLWINDOW,
+                    WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                     POPOVER_CLASS_NAME,
                     w!(""),
                     WS_POPUP,
@@ -2432,7 +4023,7 @@ mod win_popups {
 
             let find_hwnd = unsafe {
                 CreateWindowExW(
-                    WS_EX_TOOLWINDOW,
+                    WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                     FIND_CLASS_NAME,
                     w!(""),
                     WS_POPUP,
@@ -2503,6 +4094,7 @@ mod win_popups {
                 bgra: Vec::new(),
                 width: 0,
                 height: 0,
+                anim: PopupRevealAnim::inactive(),
             }));
             let popover_state = Box::new(RefCell::new(PopoverState {
                 kind: None,
@@ -2513,8 +4105,11 @@ mod win_popups {
                 width: 0,
                 height: 0,
                 hovered_idx: None,
+                scroll_offset: 0,
+                max_scroll: 0,
                 tracking_leave: false,
                 bgra: Vec::new(),
+                anim: PopupRevealAnim::inactive(),
                 action_tx: action_tx.clone(),
                 wake_ui: Arc::clone(&wake_ui),
                 open_flag: Rc::clone(&popover_open_flag),
@@ -2531,6 +4126,7 @@ mod win_popups {
                 tracking_leave: false,
                 suppress_en_change: false,
                 bgra: Vec::new(),
+                anim: PopupRevealAnim::inactive(),
                 action_tx,
                 wake_ui,
             }));
@@ -2543,11 +4139,14 @@ mod win_popups {
                     Box::into_raw(popover_state) as isize,
                 );
                 SetWindowLongPtrW(find_hwnd, GWLP_USERDATA, Box::into_raw(find_state) as isize);
+                let _ = SetLayeredWindowAttributes(hover_hwnd, COLORREF(0), 255, LWA_ALPHA);
+                let _ = SetLayeredWindowAttributes(popover_hwnd, COLORREF(0), 255, LWA_ALPHA);
+                let _ = SetLayeredWindowAttributes(find_hwnd, COLORREF(0), 255, LWA_ALPHA);
             }
 
-            apply_popup_dwm(hover_hwnd, true);
-            apply_popup_dwm(popover_hwnd, true);
-            apply_popup_dwm(find_hwnd, true);
+            apply_popup_dwm(hover_hwnd, theme_by_id(ThemeId::OledCarbon));
+            apply_popup_dwm(popover_hwnd, theme_by_id(ThemeId::OledCarbon));
+            apply_popup_dwm(find_hwnd, theme_by_id(ThemeId::OledCarbon));
 
             Ok(Self {
                 hover_hwnd,
@@ -2562,6 +4161,66 @@ mod win_popups {
             })
         }
 
+        pub fn show_hover_preview_at(
+            &self,
+            screen_rect: Rect,
+            data: HoverPreviewData,
+            theme: &ThemeTokens,
+            dpi_scale: f32,
+            below_anchor: bool,
+        ) {
+            if self.destroyed.get() {
+                return;
+            }
+            let mon = monitor_work_bounds(screen_rect);
+            let target = compute_hover_preview_rect_at(screen_rect, mon, dpi_scale, below_anchor);
+            let w = target.w.max(1) as u32;
+            let h = target.h.max(1) as u32;
+            let bgra = render_hover_preview_card(&data, theme, dpi_scale, w, h);
+
+            let was_visible = self.hover_visible_flag.get();
+            let slide_y = scale_px(5, dpi_scale);
+            let anim_active = with_state::<HoverState, _>(self.hover_hwnd, |st| {
+                st.bgra = bgra;
+                st.width = w;
+                st.height = h;
+                if !was_visible {
+                    st.anim.begin(target, slide_y);
+                } else if st.anim.active {
+                    st.anim.target_rect = target;
+                }
+                st.anim.active
+            })
+            .unwrap_or(false);
+            apply_popup_dwm(self.hover_hwnd, theme);
+            if !was_visible {
+                apply_reveal_start(
+                    self.hover_hwnd,
+                    None,
+                    target,
+                    slide_y,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            } else if !anim_active {
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(self.hover_hwnd, COLORREF(0), 255, LWA_ALPHA);
+                    let _ = SetWindowPos(
+                        self.hover_hwnd,
+                        None,
+                        target.x,
+                        target.y,
+                        target.w,
+                        target.h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(self.hover_hwnd), None, false);
+            }
+            self.hover_visible_flag.set(true);
+        }
+
         pub fn show_hover_preview(
             &self,
             screen_rect: Rect,
@@ -2569,31 +4228,63 @@ mod win_popups {
             theme: &ThemeTokens,
             dpi_scale: f32,
         ) {
-            if self.destroyed.get() {
+            self.show_hover_preview_at(screen_rect, data, theme, dpi_scale, false);
+        }
+
+        pub fn show_tooltip(
+            &self,
+            screen_rect: Rect,
+            text: &str,
+            theme: &ThemeTokens,
+            dpi_scale: f32,
+        ) {
+            if self.destroyed.get() || text.trim().is_empty() {
                 return;
             }
+            let (tw, th) = tooltip_preferred_size(text, dpi_scale);
             let mon = monitor_work_bounds(screen_rect);
-            let target = compute_hover_preview_rect(screen_rect, mon, dpi_scale);
+            let target = compute_tooltip_rect(screen_rect, tw, th, mon);
             let w = target.w.max(1) as u32;
             let h = target.h.max(1) as u32;
-            let bgra = render_hover_preview_card(&data, theme, dpi_scale, w, h);
-
-            with_state::<HoverState, _>(self.hover_hwnd, |st| {
+            let bgra = render_tooltip_bgra(text, theme, dpi_scale, w, h);
+            let was_visible = self.hover_visible_flag.get();
+            let slide_y = scale_px(5, dpi_scale);
+            let anim_active = with_state::<HoverState, _>(self.hover_hwnd, |st| {
                 st.bgra = bgra;
                 st.width = w;
                 st.height = h;
-            });
-            apply_popup_dwm(self.hover_hwnd, theme.is_dark);
-            unsafe {
-                let _ = SetWindowPos(
+                if !was_visible {
+                    st.anim.begin(target, slide_y);
+                } else if st.anim.active {
+                    st.anim.target_rect = target;
+                }
+                st.anim.active
+            })
+            .unwrap_or(false);
+            apply_popup_dwm(self.hover_hwnd, theme);
+            if !was_visible {
+                apply_reveal_start(
                     self.hover_hwnd,
                     None,
-                    target.x,
-                    target.y,
-                    target.w,
-                    target.h,
+                    target,
+                    slide_y,
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
+            } else if !anim_active {
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(self.hover_hwnd, COLORREF(0), 255, LWA_ALPHA);
+                    let _ = SetWindowPos(
+                        self.hover_hwnd,
+                        None,
+                        target.x,
+                        target.y,
+                        target.w,
+                        target.h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+            unsafe {
                 let _ = InvalidateRect(Some(self.hover_hwnd), None, false);
             }
             self.hover_visible_flag.set(true);
@@ -2603,6 +4294,10 @@ mod win_popups {
             if self.destroyed.get() {
                 return;
             }
+            with_state::<HoverState, _>(self.hover_hwnd, |st| {
+                st.anim.cancel();
+            });
+            stop_reveal_timer(self.hover_hwnd);
             if unsafe { IsWindow(Some(self.hover_hwnd)).as_bool() } {
                 unsafe {
                     let _ = ShowWindow(self.hover_hwnd, SW_HIDE);
@@ -2641,7 +4336,12 @@ mod win_popups {
             let target = compute_anchored_popup_rect(screen_rect, pref_w, pref_h, mon);
             let w = target.w.max(1) as u32;
             let h = target.h.max(1) as u32;
-            let bgra = render_popover_bgra(&kind, &data, theme, dpi_scale, w, h, None);
+            let (_, max_scroll, _) =
+                build_popover_regions_with_scroll(&kind, &data, w as i32, h as i32, dpi_scale, 0);
+            let bgra = render_popover_bgra_scrolled(&kind, &data, theme, dpi_scale, w, h, None, 0);
+
+            let was_visible = self.popover_open_flag.get();
+            let slide_y = scale_px(7, dpi_scale);
 
             with_state::<PopoverState, _>(self.popover_hwnd, |st| {
                 st.kind = Some(kind.clone());
@@ -2652,28 +4352,43 @@ mod win_popups {
                 st.width = w;
                 st.height = h;
                 st.hovered_idx = None;
+                st.scroll_offset = 0;
+                st.max_scroll = max_scroll;
                 st.bgra = bgra;
+                if !was_visible {
+                    st.anim.begin(target, slide_y);
+                } else {
+                    st.anim.cancel();
+                }
             });
             *self.popover_kind.borrow_mut() = Some(kind);
             *self.last_deactivated.borrow_mut() = None;
             self.popover_open_flag.set(true);
 
-            apply_popup_dwm(self.popover_hwnd, theme.is_dark);
+            apply_popup_dwm(self.popover_hwnd, theme);
             let flags = if is_auto {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW
             } else {
                 SWP_SHOWWINDOW
             };
+            if !was_visible {
+                apply_reveal_start(self.popover_hwnd, Some(HWND_TOP), target, slide_y, flags);
+            } else {
+                stop_reveal_timer(self.popover_hwnd);
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(self.popover_hwnd, COLORREF(0), 255, LWA_ALPHA);
+                    let _ = SetWindowPos(
+                        self.popover_hwnd,
+                        Some(HWND_TOP),
+                        target.x,
+                        target.y,
+                        target.w,
+                        target.h,
+                        flags,
+                    );
+                }
+            }
             unsafe {
-                let _ = SetWindowPos(
-                    self.popover_hwnd,
-                    Some(HWND_TOP),
-                    target.x,
-                    target.y,
-                    target.w,
-                    target.h,
-                    flags,
-                );
                 let _ = InvalidateRect(Some(self.popover_hwnd), None, false);
             }
         }
@@ -2707,21 +4422,51 @@ mod win_popups {
                 let w = target.w.max(1) as u32;
                 let h = target.h.max(1) as u32;
                 let resized = w != st.width || h != st.height;
-                let bgra =
-                    render_popover_bgra(kind, &data, theme, dpi_scale, w, h, st.hovered_idx);
+                let (_, max_scroll, _) = build_popover_regions_with_scroll(
+                    kind,
+                    &data,
+                    w as i32,
+                    h as i32,
+                    dpi_scale,
+                    st.scroll_offset,
+                );
+                let scroll_offset = st.scroll_offset.clamp(0, max_scroll);
+                let bgra = render_popover_bgra_scrolled(
+                    kind,
+                    &data,
+                    theme,
+                    dpi_scale,
+                    w,
+                    h,
+                    st.hovered_idx,
+                    scroll_offset,
+                );
                 st.data = Some(data);
                 st.theme_id = theme.id;
                 st.dpi_scale = dpi_scale;
                 st.width = w;
                 st.height = h;
+                st.scroll_offset = scroll_offset;
+                st.max_scroll = max_scroll;
                 st.bgra = bgra;
-                Some((resized, target))
+                if resized && st.anim.active {
+                    st.anim.target_rect = target;
+                }
+                Some((resized, target, st.anim.active))
             })
             .flatten();
-            if let Some((resized, target)) = updated {
-                apply_popup_dwm(self.popover_hwnd, theme.is_dark);
+            if let Some((resized, target, anim_active)) = updated {
+                apply_popup_dwm(self.popover_hwnd, theme);
                 unsafe {
-                    if resized {
+                    if !anim_active {
+                        let _ = SetLayeredWindowAttributes(
+                            self.popover_hwnd,
+                            COLORREF(0),
+                            255,
+                            LWA_ALPHA,
+                        );
+                    }
+                    if resized && !anim_active {
                         let _ = SetWindowPos(
                             self.popover_hwnd,
                             None,
@@ -2741,6 +4486,7 @@ mod win_popups {
             if self.destroyed.get() {
                 return;
             }
+            stop_reveal_timer(self.popover_hwnd);
             if unsafe { IsWindow(Some(self.popover_hwnd)).as_bool() } {
                 unsafe {
                     let _ = ShowWindow(self.popover_hwnd, SW_HIDE);
@@ -2750,6 +4496,7 @@ mod win_popups {
                 st.kind = None;
                 st.data = None;
                 st.hovered_idx = None;
+                st.anim.cancel();
             });
             *self.popover_kind.borrow_mut() = None;
             self.popover_open_flag.set(false);
@@ -2785,6 +4532,10 @@ mod win_popups {
             let bgra = render_find_bar_bgra(theme, dpi_scale, bw as u32, bh as u32, None);
             let edit_r = compute_find_bar_edit_rect(bw, bh, dpi_scale);
 
+            let was_visible = self.find_visible_flag.get();
+            let slide_y = scale_px(7, dpi_scale);
+            let target = Rect::new(x, y, bw, bh);
+
             let edit_hwnd = with_state::<FindBarState, _>(self.find_hwnd, |st| {
                 st.theme_id = theme.id;
                 st.dpi_scale = dpi_scale;
@@ -2793,20 +4544,39 @@ mod win_popups {
                 st.hovered_btn = None;
                 st.bgra = bgra;
                 st.edit_style.apply(st.edit_hwnd, theme, dpi_scale);
+                if !was_visible {
+                    st.anim.begin(target, slide_y);
+                } else {
+                    st.anim.cancel();
+                }
                 st.edit_hwnd
             });
 
-            apply_popup_dwm(self.find_hwnd, theme.is_dark);
-            unsafe {
-                let _ = SetWindowPos(
+            apply_popup_dwm(self.find_hwnd, theme);
+            if !was_visible {
+                apply_reveal_start(
                     self.find_hwnd,
                     Some(HWND_TOP),
-                    x,
-                    y,
-                    bw,
-                    bh,
+                    target,
+                    slide_y,
                     SWP_SHOWWINDOW,
                 );
+            } else {
+                stop_reveal_timer(self.find_hwnd);
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(self.find_hwnd, COLORREF(0), 255, LWA_ALPHA);
+                    let _ = SetWindowPos(
+                        self.find_hwnd,
+                        Some(HWND_TOP),
+                        x,
+                        y,
+                        bw,
+                        bh,
+                        SWP_SHOWWINDOW,
+                    );
+                }
+            }
+            unsafe {
                 let _ = ShowWindow(self.find_hwnd, SW_SHOW);
                 if let Some(eh) = edit_hwnd {
                     let _ = SetWindowPos(
@@ -2839,7 +4609,7 @@ mod win_popups {
                 st.bgra = render_find_bar_bgra(theme, dpi_scale, st.width, st.height, st.hovered_btn);
                 st.edit_style.apply(st.edit_hwnd, theme, dpi_scale);
             });
-            apply_popup_dwm(self.find_hwnd, theme.is_dark);
+            apply_popup_dwm(self.find_hwnd, theme);
             unsafe {
                 let _ = InvalidateRect(Some(self.find_hwnd), None, false);
             }
@@ -2849,7 +4619,9 @@ mod win_popups {
             if self.destroyed.get() {
                 return;
             }
+            stop_reveal_timer(self.find_hwnd);
             with_state::<FindBarState, _>(self.find_hwnd, |st| {
+                st.anim.cancel();
                 st.suppress_en_change = true;
                 unsafe {
                     let _ = SetWindowTextW(st.edit_hwnd, &HSTRING::from(""));
@@ -2908,6 +4680,7 @@ mod win_popups {
                 st.edit_style.destroy(st.edit_hwnd);
             });
             for hwnd in [self.hover_hwnd, self.popover_hwnd, self.find_hwnd] {
+                stop_reveal_timer(hwnd);
                 if unsafe { IsWindow(Some(hwnd)).as_bool() } {
                     unsafe {
                         let _ = DestroyWindow(hwnd);
@@ -2941,9 +4714,17 @@ mod win_popups {
         let _ = unsafe { RegisterClassExW(&wc) };
     }
 
-    fn apply_popup_dwm(hwnd: HWND, is_dark: bool) {
-        let dark: i32 = i32::from(is_dark);
+    fn apply_popup_dwm(hwnd: HWND, theme: &ThemeTokens) {
+        let dark: i32 = i32::from(theme.is_dark);
         let round: i32 = DWMWCP_ROUND.0;
+        let fallback = if theme.is_dark {
+            Color::hex(0x000000)
+        } else {
+            Color::hex(0xFFFFFF)
+        };
+        let base_bg = theme.bg.opaque_over(fallback);
+        let eff_border = theme.border.opaque_over(base_bg);
+        let border_color: u32 = color_to_colorref(eff_border).0;
         unsafe {
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -2956,6 +4737,12 @@ mod win_popups {
                 DWMWA_WINDOW_CORNER_PREFERENCE,
                 &round as *const _ as *const _,
                 size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(DWM_BORDER_COLOR_ATTR as i32),
+                &border_color as *const _ as *const _,
+                size_of::<u32>() as u32,
             );
         }
     }
@@ -3053,7 +4840,15 @@ mod win_popups {
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }
+            WM_TIMER => {
+                if wparam.0 == TIMER_ID_POPUP_ANIM {
+                    let step = with_state::<HoverState, _>(hwnd, |st| st.anim.step()).flatten();
+                    apply_reveal_step(hwnd, step);
+                }
+                LRESULT(0)
+            }
             WM_NCDESTROY => {
+                stop_reveal_timer(hwnd);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<HoverState>;
                 if !ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -3095,6 +4890,7 @@ mod win_popups {
                             }
                             st.data = None;
                             st.hovered_idx = None;
+                            st.anim.cancel();
                             st.open_flag.set(false);
                             true
                         } else {
@@ -3103,6 +4899,7 @@ mod win_popups {
                     })
                     .unwrap_or(false);
                     if should_hide {
+                        stop_reveal_timer(hwnd);
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
                 }
@@ -3136,19 +4933,20 @@ mod win_popups {
                     let (Some(ref kind), Some(ref data)) = (&st.kind, &st.data) else {
                         return false;
                     };
-                    let next = hit_test_region_index(
+                    let next = hit_test_region_index_scrolled(
                         kind,
                         data,
                         st.width as i32,
                         st.height as i32,
                         st.dpi_scale,
+                        st.scroll_offset,
                         x,
                         y,
                     );
                     if next != st.hovered_idx {
                         st.hovered_idx = next;
                         let theme = theme_by_id(st.theme_id);
-                        st.bgra = render_popover_bgra(
+                        st.bgra = render_popover_bgra_scrolled(
                             kind,
                             data,
                             theme,
@@ -3156,11 +4954,49 @@ mod win_popups {
                             st.width,
                             st.height,
                             next,
+                            st.scroll_offset,
                         );
                         true
                     } else {
                         false
                     }
+                })
+                .unwrap_or(false);
+                if dirty {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let dirty = with_state::<PopoverState, _>(hwnd, |st| {
+                    if st.max_scroll <= 0 {
+                        return false;
+                    }
+                    let (Some(ref kind), Some(ref data)) = (&st.kind, &st.data) else {
+                        return false;
+                    };
+                    let step = scale_px(40, st.dpi_scale).max(16);
+                    let scroll_delta = -((delta as i64 * step as i64) / 120) as i32;
+                    let next_scroll = (st.scroll_offset.saturating_add(scroll_delta))
+                        .clamp(0, st.max_scroll);
+                    if next_scroll == st.scroll_offset {
+                        return false;
+                    }
+                    st.scroll_offset = next_scroll;
+                    st.hovered_idx = None;
+                    let theme = theme_by_id(st.theme_id);
+                    st.bgra = render_popover_bgra_scrolled(
+                        kind,
+                        data,
+                        theme,
+                        st.dpi_scale,
+                        st.width,
+                        st.height,
+                        None,
+                        next_scroll,
+                    );
+                    true
                 })
                 .unwrap_or(false);
                 if dirty {
@@ -3174,7 +5010,7 @@ mod win_popups {
                     if st.hovered_idx.take().is_some() {
                         if let (Some(ref kind), Some(ref data)) = (&st.kind, &st.data) {
                             let theme = theme_by_id(st.theme_id);
-                            st.bgra = render_popover_bgra(
+                            st.bgra = render_popover_bgra_scrolled(
                                 kind,
                                 data,
                                 theme,
@@ -3182,6 +5018,7 @@ mod win_popups {
                                 st.width,
                                 st.height,
                                 None,
+                                st.scroll_offset,
                             );
                             return true;
                         }
@@ -3201,12 +5038,13 @@ mod win_popups {
                     let (Some(ref kind), Some(ref data)) = (&st.kind, &st.data) else {
                         return;
                     };
-                    if let Some(action) = hit_test_popover(
+                    if let Some(action) = hit_test_popover_scrolled(
                         kind,
                         data,
                         st.width as i32,
                         st.height as i32,
                         st.dpi_scale,
+                        st.scroll_offset,
                         x,
                         y,
                     ) {
@@ -3223,6 +5061,7 @@ mod win_popups {
                         st.kind = None;
                         st.data = None;
                         st.hovered_idx = None;
+                        st.anim.cancel();
                         st.open_flag.set(false);
                         let _ = st.action_tx.send(PopupAction::Dismiss);
                         (st.wake_ui)();
@@ -3230,13 +5069,22 @@ mod win_popups {
                     })
                     .unwrap_or(false);
                     if should_hide {
+                        stop_reveal_timer(hwnd);
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            WM_TIMER => {
+                if wparam.0 == TIMER_ID_POPUP_ANIM {
+                    let step = with_state::<PopoverState, _>(hwnd, |st| st.anim.step()).flatten();
+                    apply_reveal_step(hwnd, step);
+                }
+                LRESULT(0)
+            }
             WM_NCDESTROY => {
+                stop_reveal_timer(hwnd);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<PopoverState>;
                 if !ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -3418,7 +5266,15 @@ mod win_popups {
                 });
                 LRESULT(0)
             }
+            WM_TIMER => {
+                if wparam.0 == TIMER_ID_POPUP_ANIM {
+                    let step = with_state::<FindBarState, _>(hwnd, |st| st.anim.step()).flatten();
+                    apply_reveal_step(hwnd, step);
+                }
+                LRESULT(0)
+            }
             WM_NCDESTROY => {
+                stop_reveal_timer(hwnd);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<FindBarState>;
                 if !ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -3548,6 +5404,7 @@ mod tests {
                 id: 1,
                 url: "https://rust-lang.org/".to_string(),
                 title: "Rust".to_string(),
+                group_name: "Genel".to_string(),
                 created_ms: 1000,
             }],
             history: vec![HistoryEntry {
@@ -3579,17 +5436,41 @@ mod tests {
                     tab_id: None,
                 },
             ],
+            matching_passwords: vec![PasswordSummary {
+                id: 101,
+                site_name: "Example".to_string(),
+                host: "example.com".to_string(),
+                username: "ali@example.com".to_string(),
+            }],
+            saved_passwords: vec![PasswordSummary {
+                id: 101,
+                site_name: "Example".to_string(),
+                host: "example.com".to_string(),
+                username: "ali@example.com".to_string(),
+            }],
+            saved_password_count: 1,
+            confirm_clear_passwords: false,
+            password_import_status: None,
+            privacy_status: None,
         }
     }
 
     fn collect_actions_for(kind: &PopupKind, data: &PopoverData, dpi: f32) -> Vec<PopupAction> {
         let (w, h) = popover_preferred_size(kind, data, dpi);
+        let (_, max_scroll, _) = build_popover_regions_with_scroll(kind, data, w, h, dpi, 0);
         let mut found = Vec::new();
-        for y in (0..h).step_by(4) {
-            for x in (0..w).step_by(6) {
-                if let Some(action) = hit_test_popover(kind, data, w, h, dpi, x, y) {
-                    if !found.contains(&action) {
-                        found.push(action);
+        let mut offsets = vec![0];
+        if max_scroll > 0 {
+            offsets.push(max_scroll / 2);
+            offsets.push(max_scroll);
+        }
+        for scroll in offsets {
+            for y in (0..h).step_by(4) {
+                for x in (0..w).step_by(6) {
+                    if let Some(action) = hit_test_popover_scrolled(kind, data, w, h, dpi, scroll, x, y) {
+                        if !found.contains(&action) {
+                            found.push(action);
+                        }
                     }
                 }
             }
@@ -3727,22 +5608,103 @@ mod tests {
     }
 
     #[test]
-    fn popover_hit_testing_covers_all_eight_themes_shield_ram_and_tab_context_menu() {
+    fn popover_hit_testing_covers_all_six_settings_categories_passwords_and_menus() {
         let data = sample_popover_data();
 
-        let settings_actions = collect_actions_for(&PopupKind::SettingsDrawer, &data, 1.0);
+        // General category
+        let gen_actions = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::General), &data, 1.0);
+        for cat in SettingsCategory::ALL {
+            assert!(gen_actions.contains(&PopupAction::SetSettingsCategory(cat)));
+        }
+        assert!(gen_actions.contains(&PopupAction::SetStartupBehavior(StartupBehavior::OpenHomepage)));
+        assert!(gen_actions.contains(&PopupAction::SetHomepage("https://www.google.com/".to_string())));
+        assert!(gen_actions.contains(&PopupAction::SetHomepageToCurrent));
+        assert!(gen_actions.contains(&PopupAction::SetNewTabBehavior(NewTabBehavior::Blank)));
+        assert!(gen_actions.contains(&PopupAction::SetSearchEngine(SearchEngine::Brave)));
+        assert!(gen_actions.contains(&PopupAction::SetDefaultZoomPercent(125)));
+
+        // Appearance category (all 10 themes + toggles + tab bar position)
+        let app_actions = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Appearance), &data, 1.0);
         for theme in all_themes() {
             assert!(
-                settings_actions.contains(&PopupAction::SelectTheme(theme.id)),
+                app_actions.contains(&PopupAction::SelectTheme(theme.id)),
                 "missing SelectTheme tile for {:?}",
                 theme.id
             );
         }
-        assert!(settings_actions.contains(&PopupAction::RefreshAdblockLists));
-        assert!(settings_actions.contains(&PopupAction::SetSearchEngine(SearchEngine::Brave)));
-        assert!(settings_actions.contains(&PopupAction::SetAutoSleepMinutes(0)));
-        assert!(settings_actions.contains(&PopupAction::SetAutoSleepMinutes(5)));
-        assert!(settings_actions.contains(&PopupAction::AddNeverSleepDomain("example.com".to_string())));
+        assert!(app_actions.contains(&PopupAction::SetTabBarPosition(TabBarPosition::Top)));
+        assert!(app_actions.contains(&PopupAction::SetSidebarExpanded(true)));
+        assert!(app_actions.contains(&PopupAction::ToggleShowHomeButton));
+        assert!(app_actions.contains(&PopupAction::ToggleShowRamPill));
+        assert!(app_actions.contains(&PopupAction::ToggleShowWorkspaces));
+        assert!(app_actions.contains(&PopupAction::ToggleHoverPreview));
+
+        // Passwords category
+        let pw_actions = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Passwords), &data, 1.0);
+        assert!(pw_actions.contains(&PopupAction::ImportPasswordsCsv));
+        assert!(pw_actions.contains(&PopupAction::TogglePasswordAutosave));
+        assert!(pw_actions.contains(&PopupAction::ToggleGeneralAutofill));
+        assert!(pw_actions.contains(&PopupAction::DeleteSavedPassword(101)));
+        assert!(pw_actions.contains(&PopupAction::ClearAllPasswords));
+
+        // Armed two-step confirmation swaps label to confirmation prompt.
+        let (unarmed_regions, _, _) = build_popover_regions_with_scroll(
+            &PopupKind::SettingsDrawer(SettingsCategory::Passwords),
+            &data,
+            640,
+            560,
+            1.0,
+            0,
+        );
+        assert!(unarmed_regions.iter().any(|r| matches!(
+            &r.kind,
+            RegionKind::PillButton { label, primary: false, .. } if label == "Tüm Şifreleri Sil"
+        )));
+        let mut armed_data = data.clone();
+        armed_data.confirm_clear_passwords = true;
+        let (armed_regions, _, _) = build_popover_regions_with_scroll(
+            &PopupKind::SettingsDrawer(SettingsCategory::Passwords),
+            &armed_data,
+            640,
+            560,
+            1.0,
+            0,
+        );
+        assert!(armed_regions.iter().any(|r| matches!(
+            &r.kind,
+            RegionKind::PillButton { label, primary: true, active: true, .. } if label == "Emin misiniz? Tekrar Tıkla"
+        )));
+
+        // Performance category
+        let perf_actions = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Performance), &data, 1.0);
+        assert!(perf_actions.contains(&PopupAction::SetAutoSleepMinutes(2)));
+        assert!(perf_actions.contains(&PopupAction::SetAutoSleepMinutes(0)));
+        assert!(perf_actions.contains(&PopupAction::SetWorkspaceGraceSeconds(5)));
+        assert!(perf_actions.contains(&PopupAction::SleepBackgroundTabsNow));
+        assert!(perf_actions.contains(&PopupAction::AddNeverSleepDomain("example.com".to_string())));
+
+        // Privacy category
+        let priv_cat_actions = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Privacy), &data, 1.0);
+        assert!(priv_cat_actions.contains(&PopupAction::ToggleAdblockGlobal));
+        assert!(priv_cat_actions.contains(&PopupAction::RefreshAdblockLists));
+        assert!(priv_cat_actions.contains(&PopupAction::ToggleClearHistoryOnExit));
+        assert!(priv_cat_actions.contains(&PopupAction::ClearHistoryNow));
+        assert!(priv_cat_actions.contains(&PopupAction::ClearPreviewCacheNow));
+
+        // Updates category
+        let upd_actions = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Updates), &data, 1.0);
+        assert!(upd_actions.contains(&PopupAction::PickDownloadDir));
+        assert!(upd_actions.contains(&PopupAction::ToggleAutoCheckUpdates));
+        assert!(upd_actions.contains(&PopupAction::CheckForUpdates));
+
+        // Passwords popover (with match & empty)
+        let pop_pw = collect_actions_for(&PopupKind::PasswordsPopover, &data, 1.0);
+        assert!(pop_pw.contains(&PopupAction::AutofillPassword(101)));
+        assert!(pop_pw.contains(&PopupAction::CopyPassword(101)));
+        let mut empty_pw_data = data.clone();
+        empty_pw_data.matching_passwords.clear();
+        let pop_pw_empty = collect_actions_for(&PopupKind::PasswordsPopover, &empty_pw_data, 1.0);
+        assert!(pop_pw_empty.contains(&PopupAction::ImportPasswordsCsv));
 
         let shield_actions = collect_actions_for(&PopupKind::ShieldMenu, &data, 1.0);
         assert!(shield_actions.contains(&PopupAction::ToggleAdblockSite("example.com".to_string())));
@@ -3766,17 +5728,13 @@ mod tests {
         assert!(!priv_menu.contains(&PopupAction::ToggleBookmark));
         assert!(priv_menu.contains(&PopupAction::OpenSettings));
 
-        let priv_settings = collect_actions_for(&PopupKind::SettingsDrawer, &priv_data, 1.0);
+        let priv_perf = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Performance), &priv_data, 1.0);
         assert!(
-            !priv_settings
-                .iter()
-                .any(|a| matches!(a, PopupAction::AddNeverSleepDomain(_))),
+            !priv_perf.iter().any(|a| matches!(a, PopupAction::AddNeverSleepDomain(_))),
             "private mode SettingsDrawer must not emit AddNeverSleepDomain"
         );
         assert!(
-            !priv_settings
-                .iter()
-                .any(|a| matches!(a, PopupAction::RemoveNeverSleepDomain(_))),
+            !priv_perf.iter().any(|a| matches!(a, PopupAction::RemoveNeverSleepDomain(_))),
             "private mode SettingsDrawer must not emit RemoveNeverSleepDomain"
         );
 
@@ -3791,16 +5749,10 @@ mod tests {
         assert!(auto_actions.contains(&PopupAction::SwitchToTab(2)));
         assert!(auto_actions.contains(&PopupAction::Navigate("https://rust-lang.org/".to_string())));
 
-        let (_, base_h) = popover_preferred_size(&PopupKind::SettingsDrawer, &data, 1.0);
-        let mut status_data = data.clone();
-        status_data.adblock_refresh_status = Some("Güncellendi (54000 kural)".to_string());
-        let (_, status_h) = popover_preferred_size(&PopupKind::SettingsDrawer, &status_data, 1.0);
-        assert!(status_h > base_h);
-
-        let frosted = theme_by_id(ThemeId::FrostedGlass);
-        let (sw, sh) = popover_preferred_size(&PopupKind::SettingsDrawer, &data, 1.0);
+        let frosted = theme_by_id(ThemeId::LiquidGlass);
+        let (sw, sh) = popover_preferred_size(&PopupKind::SettingsDrawer(SettingsCategory::Appearance), &data, 1.0);
         let buf = render_popover_bgra(
-            &PopupKind::SettingsDrawer,
+            &PopupKind::SettingsDrawer(SettingsCategory::Appearance),
             &data,
             frosted,
             1.0,
@@ -3810,51 +5762,78 @@ mod tests {
         );
         assert_eq!(buf.len(), (sw * sh * 4) as usize);
         assert!(buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+
+        // Top-tab hover preview drops below anchor, and tooltip renders cleanly.
+        let top_tab = Rect::new(120, 4, 180, 30);
+        let mon = Rect::new(0, 0, 1280, 720);
+        let below = compute_hover_preview_rect_at(top_tab, mon, 1.0, true);
+        assert!(below.y >= top_tab.bottom());
+        assert!(below.right() <= mon.right());
+        let (tw, th) = tooltip_preferred_size("Çalışma Alanı: Genel (3 sekme)", 1.0);
+        let tip_buf = render_tooltip_bgra("Çalışma Alanı: Genel (3 sekme)", frosted, 1.0, tw as u32, th as u32);
+        assert_eq!(tip_buf.len(), (tw * th * 4) as usize);
+        assert!(tip_buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
 
     #[test]
     fn settings_drawer_hit_tests_check_and_install_update_actions() {
         let mut data = sample_popover_data();
-        let idle_actions = collect_actions_for(&PopupKind::SettingsDrawer, &data, 1.0);
+        let kind = PopupKind::SettingsDrawer(SettingsCategory::Updates);
+        let idle_actions = collect_actions_for(&kind, &data, 1.0);
         assert!(idle_actions.contains(&PopupAction::CheckForUpdates));
         assert!(!idle_actions.contains(&PopupAction::InstallUpdate));
 
         data.update_busy = true;
-        let busy_actions = collect_actions_for(&PopupKind::SettingsDrawer, &data, 1.0);
+        let busy_actions = collect_actions_for(&kind, &data, 1.0);
         assert!(!busy_actions.contains(&PopupAction::CheckForUpdates));
         assert!(!busy_actions.contains(&PopupAction::InstallUpdate));
 
         data.update_busy = false;
         data.update_available_version = Some("0.2.0".to_string());
         data.update_status_text = "Yeni sürüm hazır: v0.2.0".to_string();
-        let avail_actions = collect_actions_for(&PopupKind::SettingsDrawer, &data, 1.0);
+        let avail_actions = collect_actions_for(&kind, &data, 1.0);
         assert!(avail_actions.contains(&PopupAction::InstallUpdate));
         assert!(!avail_actions.contains(&PopupAction::CheckForUpdates));
 
-        // Max height stays compact for 1366x768 @ 125% DPI and all regions stay inside bounds with no overlap.
-        data.settings.never_sleep_domains = ["a.com", "b.com", "c.com", "d.com"]
-            .into_iter()
-            .map(String::from)
+        // Verify zero overlap across all 6 categories at scroll=0 and max_scroll.
+        data.saved_passwords = (1..=14)
+            .map(|i| PasswordSummary {
+                id: i,
+                site_name: format!("Site {i}"),
+                host: format!("s{i}.example"),
+                username: format!("user{i}@s{i}.example"),
+            })
             .collect();
-        data.adblock_refresh_status = Some("Güncellendi (54000 kural)".to_string());
-        let (w, h) = popover_preferred_size(&PopupKind::SettingsDrawer, &data, 1.0);
-        assert!(h <= 545, "SettingsDrawer height {h} exceeds 545 logical px");
-        let regions = build_popover_regions(&PopupKind::SettingsDrawer, &data, w, h, 1.0);
-        for (i, a) in regions.iter().enumerate() {
-            assert!(
-                a.rect.x >= 0 && a.rect.y >= 0 && a.rect.right() <= w && a.rect.bottom() <= h,
-                "region {i} {:?} overflows {w}x{h}",
-                a.rect
-            );
-            for (j, b) in regions.iter().enumerate().skip(i + 1) {
-                let overlap_x = a.rect.x.max(b.rect.x) < a.rect.right().min(b.rect.right());
-                let overlap_y = a.rect.y.max(b.rect.y) < a.rect.bottom().min(b.rect.bottom());
-                assert!(
-                    !(overlap_x && overlap_y),
-                    "regions {i} {:?} and {j} {:?} overlap",
-                    a.rect,
-                    b.rect
-                );
+        data.saved_password_count = 14;
+        for cat in SettingsCategory::ALL {
+            let ck = PopupKind::SettingsDrawer(cat);
+            let (w, h) = popover_preferred_size(&ck, &data, 1.0);
+            assert_eq!((w, h), (SETTINGS_W_LOGICAL, SETTINGS_H_LOGICAL));
+            let (regions, max_scroll, _) = build_popover_regions_with_scroll(&ck, &data, w, h, 1.0, 0);
+            if cat == SettingsCategory::Passwords {
+                assert!(max_scroll > 0, "Passwords with 14 rows should be scrollable");
+            }
+            for (i, a) in regions.iter().enumerate() {
+                if a.clip.is_none() {
+                    assert!(
+                        a.rect.x >= 0 && a.rect.y >= 0 && a.rect.right() <= w && a.rect.bottom() <= h,
+                        "{cat:?} fixed region {i} {:?} overflows {w}x{h}",
+                        a.rect
+                    );
+                }
+                for (j, b) in regions.iter().enumerate().skip(i + 1) {
+                    if a.clip != b.clip {
+                        continue;
+                    }
+                    let overlap_x = a.rect.x.max(b.rect.x) < a.rect.right().min(b.rect.right());
+                    let overlap_y = a.rect.y.max(b.rect.y) < a.rect.bottom().min(b.rect.bottom());
+                    assert!(
+                        !(overlap_x && overlap_y),
+                        "{cat:?} regions {i} {:?} and {j} {:?} overlap",
+                        a.rect,
+                        b.rect
+                    );
+                }
             }
         }
     }

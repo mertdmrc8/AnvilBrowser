@@ -25,8 +25,9 @@ impl Color {
     /// Composites `self` over an opaque backdrop `bg` using source-over alpha blending.
     ///
     /// Invariant: `bg` must already be opaque (`bg.a == 0xFF`); translucent themes
-    /// (such as `FrostedGlass` with `uses_mica == true`) must paint `bg` first across
-    /// the window backdrop before layering `surface`, `input_bg`, `tab_active`, or `pop_bg`.
+    /// (such as `FrostedGlass`, `LiquidGlass`, or `AuroraGlass` with `uses_mica == true`)
+    /// must paint `bg` first across the window backdrop before layering `surface`,
+    /// `input_bg`, `tab_active`, or `pop_bg`.
     pub fn opaque_over(self, bg: Color) -> Color {
         if self.a == 0xFF {
             return self;
@@ -54,6 +55,10 @@ impl Color {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ThemeId {
     #[default]
+    #[serde(rename = "liquid-glass")]
+    LiquidGlass,
+    #[serde(rename = "aurora-glass")]
+    AuroraGlass,
     OledCarbon,
     MidnightShield,
     FrostedGlass,
@@ -88,7 +93,102 @@ pub struct ThemeTokens {
     pub canvas_radius: f32,
 }
 
-const ALL_THEMES: [ThemeTokens; 8] = [
+impl ThemeTokens {
+    /// Returns a crisp, subtle 1px top-edge specular rim highlight tuned for glass vs solid themes.
+    pub fn specular_top(&self) -> Color {
+        if !self.is_dark {
+            Color::rgba(0xFF, 0xFF, 0xFF, 0xBF)
+        } else if self.uses_mica {
+            Color::rgba(0xFF, 0xFF, 0xFF, 0x26)
+        } else {
+            Color::rgba(0xFF, 0xFF, 0xFF, 0x17)
+        }
+    }
+
+    /// Returns a soft ambient glow color derived from `accent` for atmospheric glass backdrops.
+    pub fn ambient_glow(&self) -> Color {
+        let alpha = if self.uses_mica {
+            if self.is_dark { 0x24 } else { 0x1F }
+        } else {
+            0x0F
+        };
+        Color::rgba(self.accent.r, self.accent.g, self.accent.b, alpha)
+    }
+
+    /// Returns a secondary atmospheric glow hue harmonious with the theme accent.
+    pub fn secondary_glow(&self) -> Color {
+        let (r, g, b) = match self.id {
+            ThemeId::LiquidGlass => (0x63, 0x66, 0xF1), // refined indigo depth glow
+            ThemeId::AuroraGlass => (0x2D, 0xD4, 0xBF), // emerald-teal aurora luminescence
+            ThemeId::FrostedGlass => (0x38, 0xBD, 0xF8),
+            ThemeId::IndigoEmber => (0x63, 0x66, 0xF1),
+            ThemeId::NordicTeal => (0x38, 0xBD, 0xF8),
+            _ => (self.accent.r, self.accent.g, self.accent.b),
+        };
+        let alpha = if self.uses_mica {
+            if self.is_dark { 0x16 } else { 0x14 }
+        } else {
+            0x0A
+        };
+        Color::rgba(r, g, b, alpha)
+    }
+
+    /// Returns high-contrast foreground ink intended for solid `accent` fills (e.g. badges).
+    pub fn accent_fg(&self) -> Color {
+        match self.id {
+            ThemeId::LiquidGlass => Color::hex(0x04131E),
+            ThemeId::AuroraGlass => Color::hex(0x0F0A1E),
+            _ if self.is_dark => Color::hex(0x0B0F17),
+            _ => Color::hex(0xFFFFFF),
+        }
+    }
+}
+
+const ALL_THEMES: [ThemeTokens; 10] = [
+    ThemeTokens {
+        id: ThemeId::LiquidGlass,
+        name: "Liquid Glass",
+        is_dark: true,
+        uses_mica: true,
+        bg: Color::hex(0x0B101B),
+        surface: Color::rgba(0xFF, 0xFF, 0xFF, 0x14),
+        fg: Color::hex(0xF1F6FF),
+        muted_fg: Color::hex(0x9BAEC8),
+        border: Color::rgba(0xFF, 0xFF, 0xFF, 0x24),
+        input_bg: Color::rgba(0x07, 0x0B, 0x14, 0xC2),
+        hover: Color::rgba(0xFF, 0xFF, 0xFF, 0x21),
+        tab_active: Color::rgba(0x38, 0xBD, 0xF8, 0x2E),
+        accent: Color::hex(0x38BDF8),
+        accent_soft: Color::rgba(0x38, 0xBD, 0xF8, 0x2E),
+        accent_border: Color::rgba(0x38, 0xBD, 0xF8, 0x70),
+        pop_bg: Color::rgba(0x0E, 0x15, 0x23, 0xF2),
+        pop_border: Color::rgba(0xFF, 0xFF, 0xFF, 0x29),
+        url_radius: 10.0,
+        ctrl_radius: 9.0,
+        canvas_radius: 10.0,
+    },
+    ThemeTokens {
+        id: ThemeId::AuroraGlass,
+        name: "Aurora Glass",
+        is_dark: true,
+        uses_mica: true,
+        bg: Color::hex(0x0D0B1A),
+        surface: Color::rgba(0xFF, 0xFF, 0xFF, 0x14),
+        fg: Color::hex(0xF4F2FF),
+        muted_fg: Color::hex(0xA9A2CC),
+        border: Color::rgba(0xD2, 0xC8, 0xFF, 0x29),
+        input_bg: Color::rgba(0x0A, 0x08, 0x16, 0xC7),
+        hover: Color::rgba(0xFF, 0xFF, 0xFF, 0x24),
+        tab_active: Color::rgba(0xA7, 0x8B, 0xFA, 0x33),
+        accent: Color::hex(0xA78BFA),
+        accent_soft: Color::rgba(0xA7, 0x8B, 0xFA, 0x33),
+        accent_border: Color::rgba(0xA7, 0x8B, 0xFA, 0x73),
+        pop_bg: Color::rgba(0x14, 0x11, 0x26, 0xF2),
+        pop_border: Color::rgba(0xD2, 0xC8, 0xFF, 0x33),
+        url_radius: 10.0,
+        ctrl_radius: 9.0,
+        canvas_radius: 10.0,
+    },
     ThemeTokens {
         id: ThemeId::OledCarbon,
         name: "OLED Karbon & Zümrüt",
@@ -142,15 +242,15 @@ const ALL_THEMES: [ThemeTokens; 8] = [
         surface: Color::rgba(0x18, 0x1F, 0x30, 0xAD),
         fg: Color::hex(0xF8FAFC),
         muted_fg: Color::hex(0xCBD5E1),
-        border: Color::rgba(0xFF, 0xFF, 0xFF, 0x24),
+        border: Color::rgba(0xFF, 0xFF, 0xFF, 0x29),
         input_bg: Color::rgba(0x0F, 0x17, 0x2A, 0x8C),
-        hover: Color::rgba(0xFF, 0xFF, 0xFF, 0x1A),
+        hover: Color::rgba(0xFF, 0xFF, 0xFF, 0x1C),
         tab_active: Color::rgba(0xA7, 0x8B, 0xFA, 0x2E),
         accent: Color::hex(0xA78BFA),
         accent_soft: Color::rgba(0xA7, 0x8B, 0xFA, 0x2B),
         accent_border: Color::rgba(0xA7, 0x8B, 0xFA, 0x70),
-        pop_bg: Color::rgba(0x14, 0x1B, 0x2B, 0xE8),
-        pop_border: Color::rgba(0xFF, 0xFF, 0xFF, 0x2A),
+        pop_bg: Color::rgba(0x14, 0x1B, 0x2B, 0xEC),
+        pop_border: Color::rgba(0xFF, 0xFF, 0xFF, 0x30),
         url_radius: 10.0,
         ctrl_radius: 9.0,
         canvas_radius: 10.0,
@@ -234,9 +334,9 @@ const ALL_THEMES: [ThemeTokens; 8] = [
         input_bg: Color::hex(0xFFFFFF),
         hover: Color::hex(0xE6F7F4),
         tab_active: Color::hex(0xFFFFFF),
-        accent: Color::hex(0x0D9488),
-        accent_soft: Color::rgba(0x0D, 0x94, 0x88, 0x1A),
-        accent_border: Color::rgba(0x0D, 0x94, 0x88, 0x59),
+        accent: Color::hex(0x0F766E),
+        accent_soft: Color::rgba(0x0F, 0x76, 0x6E, 0x1A),
+        accent_border: Color::rgba(0x0F, 0x76, 0x6E, 0x59),
         pop_bg: Color::hex(0xFFFFFF),
         pop_border: Color::hex(0x99F6E4),
         url_radius: 9.0,
@@ -273,14 +373,16 @@ pub fn all_themes() -> &'static [ThemeTokens] {
 
 pub fn theme_by_id(id: ThemeId) -> &'static ThemeTokens {
     let idx = match id {
-        ThemeId::OledCarbon => 0,
-        ThemeId::MidnightShield => 1,
-        ThemeId::FrostedGlass => 2,
-        ThemeId::StudioCanvas => 3,
-        ThemeId::IndigoEmber => 4,
-        ThemeId::GraphiteAmber => 5,
-        ThemeId::NordicTeal => 6,
-        ThemeId::SwissMono => 7,
+        ThemeId::LiquidGlass => 0,
+        ThemeId::AuroraGlass => 1,
+        ThemeId::OledCarbon => 2,
+        ThemeId::MidnightShield => 3,
+        ThemeId::FrostedGlass => 4,
+        ThemeId::StudioCanvas => 5,
+        ThemeId::IndigoEmber => 6,
+        ThemeId::GraphiteAmber => 7,
+        ThemeId::NordicTeal => 8,
+        ThemeId::SwissMono => 9,
     };
     &ALL_THEMES[idx]
 }
@@ -322,15 +424,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_eight_themes_exist_with_unique_ids_and_default_is_oled() {
+    fn all_ten_themes_exist_with_unique_ids_and_default_is_liquid_glass() {
         let themes = all_themes();
-        assert_eq!(themes.len(), 8);
+        assert_eq!(themes.len(), 10);
         let unique_ids: HashSet<ThemeId> = themes.iter().map(|t| t.id).collect();
-        assert_eq!(unique_ids.len(), 8);
-        assert_eq!(ThemeId::default(), ThemeId::OledCarbon);
+        assert_eq!(unique_ids.len(), 10);
+        assert_eq!(ThemeId::default(), ThemeId::LiquidGlass);
+        assert!(theme_by_id(ThemeId::LiquidGlass).uses_mica);
+        assert_eq!(theme_by_id(ThemeId::LiquidGlass).accent, Color::hex(0x38BDF8));
+        assert_eq!(theme_by_id(ThemeId::LiquidGlass).accent_fg(), Color::hex(0x04131E));
+        assert!(theme_by_id(ThemeId::AuroraGlass).uses_mica);
+        assert_eq!(theme_by_id(ThemeId::AuroraGlass).accent, Color::hex(0xA78BFA));
+        assert_eq!(theme_by_id(ThemeId::AuroraGlass).accent_fg(), Color::hex(0x0F0A1E));
         assert_eq!(theme_by_id(ThemeId::OledCarbon).accent, Color::hex(0x22C55E));
         assert_eq!(theme_by_id(ThemeId::SwissMono).ctrl_radius, 5.0);
         assert!(theme_by_id(ThemeId::FrostedGlass).uses_mica);
+        assert_eq!(
+            serde_json::to_string(&ThemeId::LiquidGlass).unwrap(),
+            "\"liquid-glass\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ThemeId::AuroraGlass).unwrap(),
+            "\"aurora-glass\""
+        );
+        assert_eq!(
+            theme_by_id(ThemeId::LiquidGlass).specular_top(),
+            Color::rgba(0xFF, 0xFF, 0xFF, 0x26)
+        );
+        assert_eq!(
+            theme_by_id(ThemeId::OledCarbon).specular_top(),
+            Color::rgba(0xFF, 0xFF, 0xFF, 0x17)
+        );
+        assert_eq!(
+            theme_by_id(ThemeId::NordicTeal).specular_top(),
+            Color::rgba(0xFF, 0xFF, 0xFF, 0xBF)
+        );
+        assert_eq!(theme_by_id(ThemeId::LiquidGlass).ambient_glow().a, 0x24);
     }
 
     #[test]
@@ -366,6 +495,19 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn every_theme_meets_wcag_aa_accent_fg_contrast() {
+        for t in all_themes() {
+            let ratio = contrast_ratio(t.accent_fg(), t.accent);
+            assert!(
+                ratio >= 4.5,
+                "{} accent_fg/accent contrast {:.2} < 4.5",
+                t.name,
+                ratio
+            );
         }
     }
 

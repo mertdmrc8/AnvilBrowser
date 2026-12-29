@@ -1,0 +1,843 @@
+use std::path::PathBuf;
+
+use url::Url;
+
+const MAX_IMPORT_ROWS: usize = 20_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedCredential {
+    pub site_name: String,
+    pub url: String,
+    pub host: String,
+    pub username: String,
+    pub password: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedPasswordRecord {
+    pub id: i64,
+    pub site_name: String,
+    pub url: String,
+    pub host: String,
+    pub username: String,
+    pub password_blob: Vec<u8>,
+    pub note: String,
+    pub updated_at: i64,
+}
+
+/// Normalizes a credential or page URL to its lowercase exact host (stripping a single leading
+/// `www.` only when the remainder still contains a `.`). Returns `None` for invalid or
+/// non-HTTP(S) URLs.
+pub fn normalize_credential_host(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let parsed = if trimmed.contains("://") {
+        Url::parse(trimmed).ok()?
+    } else {
+        if let Ok(direct) = Url::parse(trimmed) {
+            if matches!(
+                direct.scheme(),
+                "javascript"
+                    | "data"
+                    | "file"
+                    | "about"
+                    | "mailto"
+                    | "blob"
+                    | "chrome"
+                    | "edge"
+                    | "anvil"
+                    | "android"
+            ) {
+                return None;
+            }
+        }
+        Url::parse(&format!("https://{trimmed}")).ok()?
+    };
+
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+
+    let normalized = if let Some(rest) = host.strip_prefix("www.") {
+        if rest.contains('.') {
+            rest
+        } else {
+            &host
+        }
+    } else {
+        &host
+    };
+
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized.to_string())
+    }
+}
+
+/// Parses a Google / Chrome password export CSV (`name,url,username,password,note`) using a full
+/// RFC 4180 state machine. Also tolerates common Firefox / Turkish header aliases while giving
+/// Chrome's exact column names priority.
+pub fn parse_google_chrome_csv(content: &str) -> Result<Vec<ImportedCredential>, String> {
+    let stripped = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut records = parse_csv_records(stripped);
+    let Some(header_pos) = records
+        .iter()
+        .position(|row| row.iter().any(|cell| !cell.trim().is_empty()))
+    else {
+        return Err("CSV dosyası boş veya başlık satırı içermiyor.".to_string());
+    };
+
+    let header_row = records.remove(header_pos);
+    let headers: Vec<String> = header_row
+        .iter()
+        .map(|h| {
+            crate::storage::fold_tr_unicode(h.strip_prefix('\u{feff}').unwrap_or(h).trim())
+        })
+        .collect();
+
+    let url_col = find_column(
+        &headers,
+        "url",
+        &["origin", "website", "login_uri", "adres"],
+    );
+    let password_col = find_column(
+        &headers,
+        "password",
+        &["pass", "login_password", "şifre", "sifre", "parola"],
+    );
+    if url_col.is_none() || password_col.is_none() {
+        return Err(
+            "CSV başlık satırında en az 'url' ve 'password' sütunları bulunmalıdır.".to_string(),
+        );
+    }
+    let url_idx = url_col.expect("checked above");
+    let password_idx = password_col.expect("checked above");
+    let name_col = find_column(
+        &headers,
+        "name",
+        &["title", "site", "site_name", "başlık", "başlik", "baslik", "ad"],
+    );
+    let user_col = find_column(
+        &headers,
+        "username",
+        &[
+            "user",
+            "email",
+            "login_username",
+            "kullanıcı",
+            "kullanıcı adı",
+            "kullanici",
+            "kullanici adi",
+            "kullanici_adi",
+        ],
+    );
+    let note_col = find_column(&headers, "note", &["notes", "comment", "not", "notlar"]);
+
+    let mut out = Vec::new();
+    for row in records.into_iter().skip(header_pos) {
+        if out.len() >= MAX_IMPORT_ROWS {
+            break;
+        }
+        let raw_url = row.get(url_idx).map(|s| s.trim()).unwrap_or("");
+        let password = row.get(password_idx).map(|s| s.as_str()).unwrap_or("");
+        if raw_url.is_empty() || password.is_empty() {
+            continue;
+        }
+        let Some(host) = normalize_credential_host(raw_url) else {
+            continue;
+        };
+        let normalized_url = if raw_url.contains("://") {
+            raw_url.to_string()
+        } else {
+            format!("https://{raw_url}")
+        };
+        let raw_name = name_col
+            .and_then(|idx| row.get(idx))
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let site_name = if raw_name.is_empty() {
+            host.clone()
+        } else {
+            raw_name.to_string()
+        };
+        let username = user_col
+            .and_then(|idx| row.get(idx))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let note = note_col
+            .and_then(|idx| row.get(idx))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        out.push(ImportedCredential {
+            site_name,
+            url: normalized_url,
+            host,
+            username,
+            password: password.to_string(),
+            note,
+        });
+    }
+
+    Ok(out)
+}
+
+fn find_column(headers: &[String], exact: &str, aliases: &[&str]) -> Option<usize> {
+    if let Some(pos) = headers.iter().position(|h| h == exact) {
+        return Some(pos);
+    }
+    headers
+        .iter()
+        .position(|h| aliases.iter().any(|alias| h == alias))
+}
+
+fn parse_csv_records(input: &str) -> Vec<Vec<String>> {
+    let mut records = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut chars = input.chars().peekable();
+    let mut in_quotes = false;
+    let mut field_started = false;
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+            continue;
+        }
+
+        match ch {
+            '"' if !field_started && field.is_empty() => {
+                in_quotes = true;
+                field_started = true;
+            }
+            ',' => {
+                row.push(std::mem::take(&mut field));
+                field_started = false;
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row.push(std::mem::take(&mut field));
+                field_started = false;
+                if !(row.len() == 1 && row[0].is_empty()) {
+                    records.push(std::mem::take(&mut row));
+                } else {
+                    row.clear();
+                }
+            }
+            '\n' => {
+                row.push(std::mem::take(&mut field));
+                field_started = false;
+                if !(row.len() == 1 && row[0].is_empty()) {
+                    records.push(std::mem::take(&mut row));
+                } else {
+                    row.clear();
+                }
+            }
+            _ => {
+                field.push(ch);
+                field_started = true;
+            }
+        }
+    }
+
+    if field_started || !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        if !(row.len() == 1 && row[0].is_empty()) {
+            records.push(row);
+        }
+    }
+
+    records
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+mod dpapi {
+    use std::ffi::c_void;
+
+    use super::zeroize_bytes;
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    const VAULT_ENTROPY: &[u8] = b"AnvilBrowser.Vault.v1";
+
+    #[repr(C)]
+    struct DATA_BLOB {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DATA_BLOB,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DATA_BLOB,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DATA_BLOB,
+        ) -> i32;
+        fn CryptUnprotectData(
+            p_data_in: *const DATA_BLOB,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DATA_BLOB,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DATA_BLOB,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    struct LocalBlobGuard {
+        blob: DATA_BLOB,
+        zeroize_on_drop: bool,
+    }
+
+    impl Drop for LocalBlobGuard {
+        fn drop(&mut self) {
+            if !self.blob.pb_data.is_null() {
+                if self.zeroize_on_drop && self.blob.cb_data > 0 {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            self.blob.pb_data,
+                            self.blob.cb_data as usize,
+                        )
+                    };
+                    zeroize_bytes(slice);
+                }
+                unsafe {
+                    LocalFree(self.blob.pb_data as *mut c_void);
+                }
+                self.blob.pb_data = std::ptr::null_mut();
+                self.blob.cb_data = 0;
+            }
+        }
+    }
+
+    pub fn encrypt(plaintext: &str) -> Result<Vec<u8>, String> {
+        let mut input_bytes = plaintext.as_bytes().to_vec();
+        let res = (|| {
+            let cb_data = u32::try_from(input_bytes.len())
+                .map_err(|_| "Şifre verisi boyut sınırını aşıyor.".to_string())?;
+            let in_blob = DATA_BLOB {
+                cb_data,
+                pb_data: input_bytes.as_mut_ptr(),
+            };
+            let entropy = DATA_BLOB {
+                cb_data: VAULT_ENTROPY.len() as u32,
+                pb_data: VAULT_ENTROPY.as_ptr() as *mut u8,
+            };
+            let mut out_blob = DATA_BLOB {
+                cb_data: 0,
+                pb_data: std::ptr::null_mut(),
+            };
+            let ok = unsafe {
+                CryptProtectData(
+                    &in_blob,
+                    std::ptr::null(),
+                    &entropy,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out_blob,
+                )
+            };
+            if ok == 0 {
+                return Err("DPAPI şifreleme başarısız oldu.".to_string());
+            }
+            let guard = LocalBlobGuard {
+                blob: out_blob,
+                zeroize_on_drop: false,
+            };
+            let out = if guard.blob.pb_data.is_null() || guard.blob.cb_data == 0 {
+                Vec::new()
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(guard.blob.pb_data, guard.blob.cb_data as usize)
+                }
+                .to_vec()
+            };
+            Ok(out)
+        })();
+        zeroize_bytes(&mut input_bytes);
+        res
+    }
+
+    pub fn decrypt(ciphertext: &[u8]) -> Result<String, String> {
+        if ciphertext.is_empty() {
+            return Err("Şifreli parola verisi boş.".to_string());
+        }
+        let cb_data = u32::try_from(ciphertext.len())
+            .map_err(|_| "Şifreli parola verisi boyut sınırını aşıyor.".to_string())?;
+        let in_blob = DATA_BLOB {
+            cb_data,
+            pb_data: ciphertext.as_ptr() as *mut u8,
+        };
+        let entropy = DATA_BLOB {
+            cb_data: VAULT_ENTROPY.len() as u32,
+            pb_data: VAULT_ENTROPY.as_ptr() as *mut u8,
+        };
+        let mut out_blob = DATA_BLOB {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                std::ptr::null_mut(),
+                &entropy,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 {
+            return Err("DPAPI şifre çözme başarısız oldu.".to_string());
+        }
+        let guard = LocalBlobGuard {
+            blob: out_blob,
+            zeroize_on_drop: true,
+        };
+        let mut plain = if guard.blob.pb_data.is_null() || guard.blob.cb_data == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(guard.blob.pb_data, guard.blob.cb_data as usize) }
+                .to_vec()
+        };
+        match String::from_utf8(plain) {
+            Ok(s) => Ok(s),
+            Err(err) => {
+                plain = err.into_bytes();
+                zeroize_bytes(&mut plain);
+                Err("Çözülen parola geçerli UTF-8 değil.".to_string())
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod dpapi {
+    const PREFIX: &[u8] = b"anvil-fallback-v1:";
+    const MASK: u8 = 0x5A;
+
+    pub fn encrypt(plaintext: &str) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(PREFIX.len() + plaintext.len());
+        out.extend_from_slice(PREFIX);
+        for &b in plaintext.as_bytes() {
+            out.push(b ^ MASK);
+        }
+        Ok(out)
+    }
+
+    pub fn decrypt(ciphertext: &[u8]) -> Result<String, String> {
+        let body = ciphertext
+            .strip_prefix(PREFIX)
+            .ok_or_else(|| "Geçersiz parola blob biçimi.".to_string())?;
+        let plain: Vec<u8> = body.iter().map(|&b| b ^ MASK).collect();
+        String::from_utf8(plain).map_err(|_| "Çözülen parola geçerli UTF-8 değil.".to_string())
+    }
+}
+
+pub fn encrypt_password(plaintext: &str) -> Result<Vec<u8>, String> {
+    dpapi::encrypt(plaintext)
+}
+
+pub fn decrypt_password(blob: &[u8]) -> Result<String, String> {
+    dpapi::decrypt(blob)
+}
+
+/// Builds a safe, injection-proof JavaScript snippet that fills login forms (including React/Vue
+/// controlled inputs and username-only first-step flows like Google Sign-In) without submitting.
+pub fn build_autofill_js(username: &str, password: &str) -> String {
+    let user_json = serde_json::to_string(username)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace("</", "<\\/");
+    let pass_json = serde_json::to_string(password)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace("</", "<\\/");
+
+    format!(
+        r#"(function(){{try{{var u={user_json};var p={pass_json};var setter=(Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')||{{}}).set;function vis(el){{if(!el||el.disabled||el.readOnly)return false;var st=window.getComputedStyle(el);if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity)===0)return false;var r=el.getBoundingClientRect();return r.width>0&&r.height>0;}}var trSearchRe=/(?:^|[^a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc])ara(?:ma)?(?:[^a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc]|$)/i;function isSearch(el){{if(!el)return true;var t=(el.type||'').toLowerCase();if(t==='search')return true;if((el.getAttribute('role')||'').toLowerCase()==='combobox')return true;if((el.name||'').toLowerCase()==='q')return true;var ph=(el.placeholder||'').toLowerCase();var al=(el.getAttribute('aria-label')||'').toLowerCase();return ph.indexOf('search')!==-1||al.indexOf('search')!==-1||trSearchRe.test(ph)||trSearchRe.test(al);}}function collectInputs(root){{var out=[];if(!root||!root.querySelectorAll)return out;var nodes=root.querySelectorAll('*');for(var i=0;i<nodes.length;i++){{var el=nodes[i];if(el.tagName==='INPUT')out.push(el);if(el.shadowRoot){{var sub=collectInputs(el.shadowRoot);for(var j=0;j<sub.length;j++)out.push(sub[j]);}}}}return out;}}function setVal(el,val){{if(!el)return;if(setter){{setter.call(el,val);}}else{{el.value=val;}}el.dispatchEvent(new Event('input',{{bubbles:true,composed:true}}));el.dispatchEvent(new Event('change',{{bubbles:true,composed:true}}));el.dispatchEvent(new Event('blur',{{bubbles:true,composed:true}}));}}var userSel='input[type="email"],input[type="text"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="user" i],input[name*="email" i],input[name*="login" i]';var allInputs=collectInputs(document);var pwList=allInputs.filter(function(el){{return el.matches('input[type="password"]')&&vis(el);}});var activeForm=document.activeElement&&document.activeElement.form?document.activeElement.form:null;var pw=null;if(activeForm){{pw=pwList.find(function(el){{return el.form===activeForm;}})||null;}}if(!pw&&pwList.length>0){{pw=pwList[0];}}if(pw){{var scope=pw.form||document;var cands=collectInputs(scope).filter(function(el){{return el.matches(userSel)&&vis(el)&&!isSearch(el);}});var userEl=null;for(var i=cands.length-1;i>=0;i--){{var c=cands[i];if(c===pw)continue;if(c.compareDocumentPosition(pw)&Node.DOCUMENT_POSITION_FOLLOWING){{userEl=c;break;}}}}if(!userEl&&pw.form){{userEl=cands.find(function(c){{return c!==pw;}})||null;}}if(userEl&&u.length>0){{setVal(userEl,u);}}if(p.length>0){{setVal(pw,p);pw.focus();}}return;}}if(u.length>0){{var step1=allInputs.filter(function(el){{return el.matches('input[type="email"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="email" i],input[name*="user" i],input[name*="login" i],input[type="text"]')&&vis(el)&&!isSearch(el);}});if(step1.length>0){{setVal(step1[0],u);step1[0].focus();}}}}}}catch(_){{}}}})();"#
+    )
+}
+
+#[cfg(windows)]
+mod win_dialogs {
+    use std::ffi::c_void;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
+    const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
+    const BIF_USENEWUI: u32 = 0x0000_0050;
+
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    struct OPENFILENAMEW {
+        l_struct_size: u32,
+        hwnd_owner: isize,
+        h_instance: isize,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_custom_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: usize,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    struct BROWSEINFOW {
+        hwnd_owner: isize,
+        pidl_root: *const c_void,
+        psz_display_name: *mut u16,
+        lpsz_title: *const u16,
+        ul_flags: u32,
+        lpfn: usize,
+        l_param: isize,
+        i_image: i32,
+    }
+
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHBrowseForFolderW(lpbi: *mut BROWSEINFOW) -> *mut c_void;
+        fn SHGetPathFromIDListW(pidl: *const c_void, psz_path: *mut u16) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    struct CoTaskGuard(*mut c_void);
+
+    impl Drop for CoTaskGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CoTaskMemFree(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    pub fn pick_csv(owner_hwnd: isize) -> Option<PathBuf> {
+        let filter: Vec<u16> = "CSV Dosyaları (*.csv)\0*.csv\0Tüm Dosyalar (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let mut file_buf = vec![0u16; 4096];
+        let mut ofn = OPENFILENAMEW {
+            l_struct_size: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwnd_owner: owner_hwnd,
+            h_instance: 0,
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_custom_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: std::ptr::null(),
+            flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: std::ptr::null(),
+            l_cust_data: 0,
+            lpfn_hook: 0,
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok == 0 {
+            return None;
+        }
+        let len = file_buf
+            .iter()
+            .position(|&u| u == 0)
+            .unwrap_or(file_buf.len());
+        if len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(&file_buf[..len])))
+    }
+
+    pub fn pick_folder(owner_hwnd: isize, title: &str) -> Option<PathBuf> {
+        let mut display_buf = vec![0u16; 260];
+        let mut title_w: Vec<u16> = title.encode_utf16().collect();
+        title_w.push(0);
+        let mut bi = BROWSEINFOW {
+            hwnd_owner: owner_hwnd,
+            pidl_root: std::ptr::null(),
+            psz_display_name: display_buf.as_mut_ptr(),
+            lpsz_title: title_w.as_ptr(),
+            ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI,
+            lpfn: 0,
+            l_param: 0,
+            i_image: 0,
+        };
+        let pidl = unsafe { SHBrowseForFolderW(&mut bi) };
+        if pidl.is_null() {
+            return None;
+        }
+        let guard = CoTaskGuard(pidl);
+        let mut path_buf = vec![0u16; 1024];
+        let ok = unsafe { SHGetPathFromIDListW(guard.0, path_buf.as_mut_ptr()) };
+        if ok == 0 {
+            return None;
+        }
+        let len = path_buf
+            .iter()
+            .position(|&u| u == 0)
+            .unwrap_or(path_buf.len());
+        if len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(&path_buf[..len])))
+    }
+}
+
+#[cfg(windows)]
+pub fn pick_csv_file_dialog(owner_hwnd: isize) -> Option<PathBuf> {
+    win_dialogs::pick_csv(owner_hwnd)
+}
+
+#[cfg(windows)]
+pub fn pick_folder_dialog(owner_hwnd: isize, title: &str) -> Option<PathBuf> {
+    win_dialogs::pick_folder(owner_hwnd, title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_credential_host_handles_schemes_www_ports_and_rejects_invalid() {
+        assert_eq!(
+            normalize_credential_host("https://WWW.Example.COM./login?a=1"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            normalize_credential_host("http://accounts.google.com:8443/signin"),
+            Some("accounts.google.com".to_string())
+        );
+        assert_eq!(
+            normalize_credential_host("www.www.example.com/path"),
+            Some("www.example.com".to_string())
+        );
+        assert_eq!(
+            normalize_credential_host("example.com/login"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            normalize_credential_host("localhost:3000/app"),
+            Some("localhost".to_string())
+        );
+        assert_eq!(
+            normalize_credential_host("https://www.localhost/"),
+            Some("www.localhost".to_string())
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "file:///C:/Windows/win.ini",
+            "android://abc@com.example.app/",
+            "chrome://settings",
+            "anvil://home",
+            "about:blank",
+        ] {
+            assert_eq!(normalize_credential_host(bad), None, "bad={bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_chrome_csv_handles_bom_quotes_newlines_aliases_and_limits() {
+        let csv = concat!(
+            "\u{feff}name,url,username,password,note\r\n",
+            "\"Acme, \"\"Inc.\"\"\",https://www.acme.example/login,ali@acme.example,\"p@ss,word\nline2\",\"ilk satır\r\nikinci\"\r\n",
+            ",github.com/login,dev,\" s3cr3t \",keep spaces\n",
+            "EmptyPass,https://skip.example/,u,,no password\n",
+            "EmptyUrl,,u,secret,no url\n",
+            "BadScheme,javascript:alert(1),u,secret,skip\n",
+            "\r\n"
+        );
+        let parsed = parse_google_chrome_csv(csv).expect("CSV should parse");
+        assert_eq!(parsed.len(), 2);
+
+        assert_eq!(parsed[0].site_name, "Acme, \"Inc.\"");
+        assert_eq!(parsed[0].url, "https://www.acme.example/login");
+        assert_eq!(parsed[0].host, "acme.example");
+        assert_eq!(parsed[0].username, "ali@acme.example");
+        assert_eq!(parsed[0].password, "p@ss,word\nline2");
+        assert_eq!(parsed[0].note, "ilk satır\r\nikinci");
+
+        assert_eq!(parsed[1].site_name, "github.com");
+        assert_eq!(parsed[1].url, "https://github.com/login");
+        assert_eq!(parsed[1].host, "github.com");
+        assert_eq!(parsed[1].username, "dev");
+        assert_eq!(parsed[1].password, " s3cr3t ");
+        assert_eq!(parsed[1].note, "keep spaces");
+
+        // Tolerate Turkish / alternate aliases.
+        let alias_csv = "başlık,origin,kullanıcı adı,şifre,notlar\nÖrnek,https://ornek.tr/,veli,parola123,test";
+        let alias_parsed = parse_google_chrome_csv(alias_csv).unwrap();
+        assert_eq!(alias_parsed.len(), 1);
+        assert_eq!(alias_parsed[0].site_name, "Örnek");
+        assert_eq!(alias_parsed[0].host, "ornek.tr");
+        assert_eq!(alias_parsed[0].username, "veli");
+        assert_eq!(alias_parsed[0].password, "parola123");
+        assert_eq!(alias_parsed[0].note, "test");
+
+        let upper_tr = "BAŞLIK,URL,KULLANICI ADI,ŞİFRE,NOTLAR\nİyzico,https://www.iyzico.com/,ayse,gizli123,tr header";
+        let upper_parsed = parse_google_chrome_csv(upper_tr).unwrap();
+        assert_eq!(upper_parsed.len(), 1);
+        assert_eq!(upper_parsed[0].site_name, "İyzico");
+        assert_eq!(upper_parsed[0].host, "iyzico.com");
+        assert_eq!(upper_parsed[0].username, "ayse");
+        assert_eq!(upper_parsed[0].password, "gizli123");
+        assert_eq!(upper_parsed[0].note, "tr header");
+
+        // Exact Chrome column wins over alias when both exist.
+        let mixed = "origin,url,pass,password\nhttps://wrong.example,https://right.example,wrong,right\n";
+        let mixed_parsed = parse_google_chrome_csv(mixed).unwrap();
+        assert_eq!(mixed_parsed[0].host, "right.example");
+        assert_eq!(mixed_parsed[0].password, "right");
+
+        // Missing required columns returns clear Turkish error.
+        let err_missing = parse_google_chrome_csv("name,username\nSite,User\n").unwrap_err();
+        assert!(err_missing.contains("url") && err_missing.contains("password"));
+        let err_empty = parse_google_chrome_csv("\u{feff}\r\n   \n").unwrap_err();
+        assert!(err_empty.contains("CSV"));
+
+        // Safety cap at 20,000 rows.
+        let mut big = String::from("url,username,password\n");
+        for i in 0..20_050 {
+            big.push_str(&format!("https://s{i}.example/,u{i},p{i}\n"));
+        }
+        let capped = parse_google_chrome_csv(&big).unwrap();
+        assert_eq!(capped.len(), MAX_IMPORT_ROWS);
+    }
+
+    #[test]
+    fn dpapi_encrypt_decrypt_roundtrip_and_tamper_rejection() {
+        for sample in [
+            "s3cr3t!",
+            "şekerleme-İSTANBUL-🔐-123",
+            "leading trailing ",
+            "",
+        ] {
+            let blob = encrypt_password(sample).expect("encrypt should succeed");
+            #[cfg(windows)]
+            {
+                assert!(!blob.is_empty());
+                if !sample.is_empty() {
+                    assert!(!blob.windows(sample.len()).any(|w| w == sample.as_bytes()));
+                }
+            }
+            let back = decrypt_password(&blob).expect("decrypt should succeed");
+            assert_eq!(back, sample);
+        }
+
+        assert!(decrypt_password(&[]).is_err());
+        #[cfg(windows)]
+        {
+            let mut tampered = encrypt_password("secret-value").unwrap();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0xFF;
+            assert!(decrypt_password(&tampered).is_err());
+        }
+    }
+
+    #[test]
+    fn build_autofill_js_escapes_injection_payloads_and_never_submits() {
+        let user = "user\"'\\</script>\n\rş";
+        let pass = "p@ss\"'\\</script>`${alert(1)}`";
+        let js = build_autofill_js(user, pass);
+        assert!(!js.contains("</script>"));
+        assert!(js.contains("<\\/script>"));
+        assert!(js.contains("HTMLInputElement.prototype"));
+        assert!(js.contains("dispatchEvent(new Event('input'"));
+        assert!(js.contains("dispatchEvent(new Event('change'"));
+        assert!(js.contains("dispatchEvent(new Event('blur'"));
+        assert!(!js.contains(".submit("));
+        assert!(js.contains("try{"));
+        assert!(js.contains("catch(_){}"));
+        assert!(js.contains("shadowRoot"));
+        assert!(js.contains("collectInputs"));
+        assert!(js.contains("isSearch"));
+        assert!(js.contains("t==='search'"));
+        assert!(js.contains("combobox"));
+        assert!(js.contains("aria-label"));
+        assert!(js.contains("trSearchRe.test(ph)"));
+        assert!(!js.contains("ph.indexOf('ara')"));
+        assert!(js.contains("composed:true"));
+        assert!(js.contains("input[type=\"password\"]"));
+        assert!(js.contains("input[type=\"email\"]"));
+    }
+}

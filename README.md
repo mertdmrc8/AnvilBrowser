@@ -1,19 +1,27 @@
-# AnvilBrowser v0.1.0
+<p align="center">
+  <img src="assets/brand/anvilbrowser_banner.png" alt="AnvilBrowser Banner" width="100%" />
+</p>
 
-**Anvil Forge** ekosisteminin **Windows** için **Rust + Win32 + WebView2** ile geliştirilen, düşük bellek tüketimli, dikey sekmeli ve yerleşik reklam engelleyicili masaüstü web tarayıcısı.
+# AnvilBrowser v0.2.0
 
-*A lightweight vertical-tab Windows web browser built with Rust, native Win32 chrome, and WebView2, featuring automatic tab sleeping, built-in ad blocking, split view, workspaces, and GitHub Releases auto-update.*
+**Anvil Forge** ekosisteminin **Windows** için **Rust + Win32 + WebView2** ile geliştirilen, düşük bellek tüketimli, **Liquid Glass** tasarımlı, dikey veya klasik üst sekmeli ve yerleşik reklam engelleyicili masaüstü web tarayıcısı.
+
+*A lightweight Windows web browser built with Rust, native Win32 Liquid Glass chrome, and WebView2, featuring 60fps zero-idle-CPU animations, left-rail or classic top tabs, a DPAPI-encrypted Google/Chrome CSV password vault, grouped bookmark home page, real site favicons, automatic tab sleeping, built-in ad blocking, split view, workspaces, and GitHub Releases auto-update.*
+
+> Marka varlıkları, uygulama simgeleri (`.ico`, PNG, SVG), koyu/açık logolar ve arayüz simge kataloğu için bkz. **[docs/BRAND_ASSETS.md](docs/BRAND_ASSETS.md)**.
 
 ---
 
 ## Öne Çıkan Özellikler / Highlights
 
-- **Dikey Sekmeler & Çalışma Alanları (Workspaces):** Sabitleme, sekme grupları arasında taşıma, sürükle-bırak sıralama, canlı sekme önizleme kartları ve yan yana bölünmüş görünüm (`Ctrl+Shift+S`).
+- **Liquid Glass Arayüz & 60 FPS Akıcı Animasyonlar:** Yeni **Liquid Glass** ve **Aurora Glass** dahil **10 yerleşik tema** (WCAG AA doğrulamalı), 1px specular parlama, kenar çubuğu genişleme, aktif sekme kayması, odak halesi ve açılır panel fade/slide geçişleri — boşta **%0 CPU**.
+- **Sol Kenar veya Klasik Üst Sekmeler:** Ayarlar'dan tek tıkla minimal sol dikey sekme rayı veya klasik Chrome tarzı üst yatay sekme şeridi arasında geçiş; gerçek site favicon'ları, çalışma alanı ipuçları ve yan yana bölünmüş görünüm (`Ctrl+Shift+S`).
+- **Gruplanmış Yer İmi Kartlı Anasayfa (`anvil://home`):** Aktif temayla tam uyumlu buzlu cam anasayfa, kategori grupları, kart ekleme/taşıma/silme ve üst çubuk Anasayfa düğmesi.
+- **Google / Chrome Şifre İçe Aktarma & DPAPI Şifre Kasası:** Google Şifre Yöneticisi / Chrome `.csv` dışa aktarımını tek tıkla içe aktarır, şifreleri **Windows DPAPI** ile şifreleyerek saklar; eşleşen sitelerde adres çubuğu yanındaki anahtar menüsünden tek tıkla otomatik doldurma/kopyalama sunar.
+- **6 Kategorili Geniş Ayarlar Paneli:** Genel & Başlangıç, Görünüm & Düzen, Şifreler, Performans & Uyku, Gizlilik & Reklam Engelleyici, İndirme & Güncelleme.
 - **Otomatik Sekme Uyutma (Memory Saver):** Pasif arka plan sekmelerini belirlenen süre sonunda otomatik uyutur; ses çalan, sabitlenen, aktif indirmesi olan veya "Asla Uyutma" listesindeki alan adlarını korur.
 - **Yerleşik Kalkan & Reklam Engelleyici:** `adblock` motoruyla site bazlı ve genel engelleme kontrolü, arka planda çevrimiçi filtre listesi güncelleme; Google Auth & Flow uyumluluğu.
-- **8 Yerleşik Tema (Win32 DWM + Özel Çizim):** OLED Karbon & Zümrüt, Gece Kalkanı, Buzlu Cam (Mica Glass), Stüdyo Kömürü & Mor, Gece İndigo & Kor, Sıcak Grafit & Kehribar, İskandinav Ferahlık, İsviçre Monokrom & Altın.
-- **Gizlilik & Veri Yönetimi:** SQLite tabanlı yer imleri, geçmiş ve indirme listesi; diske kayıt yapmayan gizli pencere (`--private` / `Ctrl+Shift+N`).
-- **Otomatik Güncelleme (GitHub Releases):** `api.github.com` kota sınırı olmadan (`403` içermeyen) `releases/latest` yönlendirmesi üzerinden sürüm denetimi, sıkı HTTPS alan adı doğrulaması, PE `MZ` + `Content-Length` bütünlük kontrolü ve Inno Setup sessiz güncelleme.
+- **Otomatik Güncelleme (GitHub Releases):** `releases/latest` yönlendirmesi üzerinden sürüm denetimi, sıkı HTTPS alan adı doğrulaması, PE `MZ` + `Content-Length` bütünlük kontrolü ve Inno Setup sessiz güncelleme.
 
 ## Klavye Kısayolları / Shortcuts
 

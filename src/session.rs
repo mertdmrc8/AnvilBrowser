@@ -3,12 +3,12 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::atomic_write_bytes;
+use crate::config::{atomic_write_bytes, HOME_PAGE_URL};
 
 pub type TabId = u64;
 pub type WorkspaceId = u64;
 
-pub const DEFAULT_NEW_TAB_URL: &str = "about:blank";
+pub const DEFAULT_NEW_TAB_URL: &str = HOME_PAGE_URL;
 pub const DEFAULT_NEW_TAB_TITLE: &str = "Yeni Sekme";
 
 const MAX_NAV_HISTORY: usize = 100;
@@ -141,6 +141,8 @@ pub struct TabState {
     pub scroll_y: f64,
     pub zoom_factor: f64,
     pub preview_path: Option<String>,
+    #[serde(default)]
+    pub favicon_path: Option<String>,
     pub lifecycle: TabLifecycleState,
     pub last_active_epoch_ms: u64,
 }
@@ -1099,6 +1101,7 @@ fn build_tab(
         scroll_y: 0.0,
         zoom_factor: 1.0,
         preview_path: None,
+        favicon_path: None,
         lifecycle,
         last_active_epoch_ms: now_ms,
     }
@@ -1112,6 +1115,9 @@ fn sanitize_browser_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_NEW_TAB_URL) {
         return DEFAULT_NEW_TAB_URL.to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return "about:blank".to_string();
     }
     if let Ok(parsed) = url::Url::parse(trimmed) {
         match parsed.scheme() {
@@ -1810,6 +1816,40 @@ mod tests {
         let s_loaded = BrowserSession::load_cold_start(&zoom_path, 2_000).unwrap();
         assert!((s_loaded.tab(z_low).unwrap().zoom_factor - 0.25).abs() < 1e-9);
         assert!((s_loaded.tab(z_high).unwrap().zoom_factor - 5.0).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anvil_home_and_about_blank_urls_and_favicon_path_roundtrip() {
+        assert_eq!(DEFAULT_NEW_TAB_URL, "anvil://home");
+        assert_eq!(sanitize_browser_url("anvil://home"), "anvil://home");
+        assert_eq!(sanitize_browser_url("  ANVIL://HOME  "), "anvil://home");
+        assert_eq!(sanitize_browser_url("about:blank"), "about:blank");
+        assert_eq!(sanitize_browser_url("  ABOUT:BLANK "), "about:blank");
+        assert_eq!(sanitize_browser_url("javascript:alert(1)"), "anvil://home");
+
+        let dir = temp_dir("favicon_home");
+        let path = dir.join("session.json");
+        let mut session = BrowserSession::new_default(1_000);
+        let t_home = session.active_workspace().active_tab;
+        assert_eq!(session.tab(t_home).unwrap().url, "anvil://home");
+        assert_eq!(session.tab(t_home).unwrap().favicon_path, None);
+
+        let t_blank = session.open_tab("about:blank", 1_100);
+        assert_eq!(session.tab(t_blank).unwrap().url, "about:blank");
+
+        let t_web = session.open_tab("https://example.com/", 1_200);
+        session.tab_mut(t_web).unwrap().favicon_path = Some("fav_1.png".to_string());
+        session.save(&path).unwrap();
+
+        let restored = BrowserSession::load_cold_start(&path, 2_000).unwrap();
+        assert_eq!(restored.tab(t_home).unwrap().url, "anvil://home");
+        assert_eq!(restored.tab(t_blank).unwrap().url, "about:blank");
+        assert_eq!(
+            restored.tab(t_web).unwrap().favicon_path.as_deref(),
+            Some("fav_1.png")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
