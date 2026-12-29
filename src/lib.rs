@@ -6,6 +6,7 @@ pub mod memory;
 pub mod passwords;
 pub mod platform;
 pub mod session;
+pub mod single_instance;
 pub mod storage;
 pub mod theme;
 pub mod ui;

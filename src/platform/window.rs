@@ -332,6 +332,7 @@ mod win_window {
         OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -354,7 +355,7 @@ mod win_window {
         MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SHOW_WINDOW_CMD, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
         SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_APP,
-        WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
+        WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CTLCOLOREDIT, WM_DESTROY,
         WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY,
         WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN,
@@ -371,10 +372,11 @@ mod win_window {
     use crate::lifecycle::SleepCoordinator;
     use crate::memory::measure_browser_tree_ram_mb;
     use crate::passwords;
-    use crate::platform::webview::{WebViewEvent, WebViewManager};
+    use crate::platform::webview::{check_webview2_runtime_version, WebViewEvent, WebViewManager};
     use crate::session::{
         BrowserSession, TabId, TabLifecycleState, DEFAULT_NEW_TAB_URL,
     };
+    use crate::single_instance::{decode_copydata_urls, LaunchArgs, MAX_COPYDATA_BYTES};
     use crate::storage::{fold_tr_unicode, AutocompleteKind, BrowserDb};
     use crate::theme::{theme_by_id, Color, ThemeId, ThemeTokens};
     use crate::ui::anim::ChromeMotionState;
@@ -1191,6 +1193,8 @@ mod win_window {
         }
 
         fn init_webview_and_initial_tabs(&mut self) {
+            let bg = opaque_theme_bg(self.theme());
+            self.webview.set_default_background_color(bg.r, bg.g, bg.b);
             self.webview.apply_autofill_settings(
                 self.settings.password_autosave_enabled,
                 self.settings.general_autofill_enabled,
@@ -1204,6 +1208,17 @@ mod win_window {
             );
             let _ = self.webview.init_environment();
             self.ensure_visible_tabs_mounted();
+        }
+
+        fn apply_launch_urls(&mut self, urls: &[String]) {
+            if urls.is_empty() {
+                return;
+            }
+            let first_tab = self.session.focused_tab_id();
+            self.navigate_tab(first_tab, &urls[0]);
+            for url in &urls[1..] {
+                self.open_new_tab(url.clone());
+            }
         }
 
         fn sync_layout_and_views(&mut self) {
@@ -2463,6 +2478,7 @@ mod win_window {
                 updated = true;
             }
             if updated {
+                self.webview.sync_adblock_scripts();
                 self.refresh_settings_popover();
             }
         }
@@ -2689,6 +2705,7 @@ mod win_window {
                     if let Ok(mut guard) = self.paused_domains_shared.write() {
                         *guard = self.settings.adblock_paused_domains.clone();
                     }
+                    self.webview.sync_adblock_scripts();
                     self.save_settings_if_normal();
                     self.webview.reload(focused);
                     self.invalidate();
@@ -2704,6 +2721,7 @@ mod win_window {
                     self.settings.adblock_enabled = !self.settings.adblock_enabled;
                     self.adblock_enabled_shared
                         .store(self.settings.adblock_enabled, Ordering::Release);
+                    self.webview.sync_adblock_scripts();
                     self.save_settings_if_normal();
                     let focused = self.session.focused_tab_id();
                     self.webview.reload(focused);
@@ -3138,6 +3156,7 @@ mod win_window {
                     if let Ok(mut guard) = self.paused_domains_shared.write() {
                         *guard = self.settings.adblock_paused_domains.clone();
                     }
+                    self.webview.sync_adblock_scripts();
                     self.save_settings_if_normal();
                     self.invalidate();
                     self.refresh_settings_popover();
@@ -3275,8 +3294,11 @@ mod win_window {
 
         pub(crate) fn set_theme(&mut self, theme_id: ThemeId) {
             self.settings.theme = theme_id;
+            let theme = theme_by_id(theme_id);
+            let bg = opaque_theme_bg(theme);
+            self.webview.set_default_background_color(bg.r, bg.g, bg.b);
             self.edit_style
-                .apply(self.url_edit, theme_by_id(theme_id), self.dpi_scale);
+                .apply(self.url_edit, theme, self.dpi_scale);
             self.apply_dwm_attributes();
             self.save_settings_if_normal();
             self.refresh_open_home_tabs();
@@ -3663,9 +3685,16 @@ mod win_window {
                         }
                         needs_paint = true;
                     }
-                    WebViewEvent::NavigationCompleted(tab_id) => {
+                    WebViewEvent::LoadingChanged(_tab_id, _loading) => {
+                        needs_paint = true;
+                    }
+                    WebViewEvent::NavigationCompleted {
+                        tab_id,
+                        ok,
+                        error_status: _,
+                    } => {
                         self.pending_nav_dir.remove(&tab_id);
-                        if !self.is_private {
+                        if ok && !self.is_private {
                             if let (Some(ref db), Some(tab)) =
                                 (&self.db, self.session.tab(tab_id))
                             {
@@ -3679,6 +3708,18 @@ mod win_window {
                         }
                         needs_paint = true;
                     }
+                    WebViewEvent::SecurityStateChanged { .. } => {
+                        needs_paint = true;
+                    }
+                    WebViewEvent::ProcessCrashed { tab_id, kind: _ } => {
+                        if let Some(tab) = self.session.tab_mut(tab_id) {
+                            tab.lifecycle = TabLifecycleState::Sleeping;
+                        }
+                        needs_paint = true;
+                    }
+                    WebViewEvent::StatusTextChanged(_, _)
+                    | WebViewEvent::PermissionSeen { .. }
+                    | WebViewEvent::DownloadProgress { .. } => {}
                     WebViewEvent::AudioStateChanged(tab_id, playing) => {
                         if let Some(tab) = self.session.tab_mut(tab_id) {
                             tab.playing_audio = playing;
@@ -4295,7 +4336,9 @@ mod win_window {
         .unwrap_or_default()
     }
 
-    pub fn run_browser_window(is_private: bool) -> Result<(), String> {
+    pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
+        let is_private = args.is_private;
+        let _runtime_version = check_webview2_runtime_version()?;
         let _com = ComGuard::init_sta()?;
 
         unsafe {
@@ -4457,6 +4500,7 @@ mod win_window {
         );
         app.apply_dwm_attributes();
         app.init_webview_and_initial_tabs();
+        app.apply_launch_urls(&args.open_urls);
 
         let ctx = Box::new(WindowContext {
             main_hwnd: hwnd,
@@ -5298,6 +5342,31 @@ mod win_window {
                 }
                 LRESULT(0)
             }
+            WM_COPYDATA => {
+                if lparam.0 != 0 {
+                    let cds = &*(lparam.0 as *const COPYDATASTRUCT);
+                    let len = cds.cbData as usize;
+                    if !cds.lpData.is_null() && len > 0 && len <= MAX_COPYDATA_BYTES {
+                        let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, len);
+                        if let Some(urls) = decode_copydata_urls(cds.dwData, bytes) {
+                            if let Some(ops) = with_ctx(hwnd, |ctx| {
+                                if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                                    for url in urls {
+                                        app.open_new_tab(url);
+                                    }
+                                    app.take_deferred_ops()
+                                } else {
+                                    Vec::new()
+                                }
+                            }) {
+                                run_deferred_ops(hwnd, ops);
+                            }
+                            return LRESULT(1);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
             WM_TIMER => {
                 if wparam.0 == TIMER_ID_MAINTENANCE {
                     let _ = with_ctx(hwnd, |ctx| {
@@ -5595,6 +5664,15 @@ mod win_window {
         COLORREF((c.r as u32) | ((c.g as u32) << 8) | ((c.b as u32) << 16))
     }
 
+    fn opaque_theme_bg(theme: &ThemeTokens) -> Color {
+        let fallback = if theme.is_dark {
+            Color::hex(0x000000)
+        } else {
+            Color::hex(0xFFFFFF)
+        };
+        theme.bg.opaque_over(fallback)
+    }
+
     fn monitor_work_rect(hwnd: HWND) -> RECT {
         let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         let mut mi = MONITORINFO {
@@ -5817,12 +5895,32 @@ mod win_window {
     }
 }
 
+pub const MAIN_WINDOW_CLASS_NAME: &str = "AnvilBrowserMainWindow";
+
 #[cfg(windows)]
 pub(crate) use win_window::load_app_icon;
 
 #[cfg(windows)]
+pub fn run_browser_window_with_args(
+    args: crate::single_instance::LaunchArgs,
+) -> Result<(), String> {
+    win_window::run_browser_window_with_args(args)
+}
+
+#[cfg(windows)]
 pub fn run_browser_window(is_private: bool) -> Result<(), String> {
-    win_window::run_browser_window(is_private)
+    run_browser_window_with_args(crate::single_instance::LaunchArgs {
+        is_private,
+        force_new_window: false,
+        open_urls: Vec::new(),
+    })
+}
+
+#[cfg(not(windows))]
+pub fn run_browser_window_with_args(
+    _args: crate::single_instance::LaunchArgs,
+) -> Result<(), String> {
+    Err("AnvilBrowser requires Windows".to_string())
 }
 
 #[cfg(not(windows))]

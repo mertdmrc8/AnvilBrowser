@@ -411,6 +411,44 @@ impl AdblockService {
             .then_some(YOUTUBE_MITIGATION_JS)
     }
 
+    /// Returns a capped generic cosmetic stylesheet for early document-start injection.
+    pub fn generic_cosmetic_css(&self) -> Option<String> {
+        let mut generic: Vec<&str> = self
+            .generic_selectors
+            .iter()
+            .map(String::as_str)
+            .filter(|sel| is_safe_css_selector(sel))
+            .collect();
+        if generic.is_empty() {
+            return None;
+        }
+        generic.sort_unstable();
+        generic.dedup();
+        generic.truncate(MAX_COSMETIC_SELECTORS);
+        Some(
+            generic
+                .into_iter()
+                .map(|sel| format!("{sel} {{ display: none !important; }}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    /// Returns the static YouTube ad-mitigation script for early host-gated document-start injection.
+    pub fn youtube_mitigation_js() -> &'static str {
+        YOUTUBE_MITIGATION_JS
+    }
+
+    /// Returns protected Google domains that must never receive generic cosmetic CSS injection.
+    pub fn protected_google_domains() -> &'static [&'static str] {
+        PROTECTED_GOOGLE_DOMAINS
+    }
+
+    /// Returns the YouTube hosts eligible for the mitigation script.
+    pub fn youtube_video_hosts() -> &'static [&'static str] {
+        YOUTUBE_VIDEO_HOSTS
+    }
+
     /// Downloads EasyList and EasyPrivacy over HTTPS with timeout, content-type, lossy UTF-8, and
     /// size caps, combines them with the bundled baseline rules, persists `filters_dir/engine.dat`
     /// atomically, and swaps the running engine only after rebuild and write succeed.

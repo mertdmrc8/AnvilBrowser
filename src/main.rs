@@ -1,11 +1,37 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    let is_private = std::env::args().skip(1).any(|arg| arg == "--private");
-    if !is_private {
+    #[cfg(windows)]
+    anvil_browser::single_instance::set_app_user_model_id();
+
+    let args = anvil_browser::single_instance::parse_launch_args(std::env::args());
+
+    #[cfg(windows)]
+    let _instance_guard = match anvil_browser::single_instance::try_acquire_or_forward(
+        &args,
+        anvil_browser::platform::window::MAIN_WINDOW_CLASS_NAME,
+    ) {
+        Ok(anvil_browser::single_instance::InstanceAcquisition::ForwardedToExisting) => {
+            return;
+        }
+        Ok(anvil_browser::single_instance::InstanceAcquisition::Primary(guard)) => Some(guard),
+        Ok(anvil_browser::single_instance::InstanceAcquisition::IndependentWindow) => None,
+        Err(err) => {
+            report_startup_error(&err);
+            std::process::exit(1);
+        }
+    };
+
+    #[cfg(windows)]
+    let should_cleanup = !args.is_private && _instance_guard.is_some();
+    #[cfg(not(windows))]
+    let should_cleanup = !args.is_private;
+
+    if should_cleanup {
         anvil_browser::updater::cleanup_old_binary();
     }
-    if let Err(err) = anvil_browser::platform::window::run_browser_window(is_private) {
+
+    if let Err(err) = anvil_browser::platform::window::run_browser_window_with_args(args) {
         report_startup_error(&err);
         std::process::exit(1);
     }
