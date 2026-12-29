@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400">
+  <title>AnvilBrowser — GitHub / README Banner</title>
+  <defs>
+    
+    <radialGradient id="wm_core" cx="45%" cy="38%" r="62%">
+      <stop offset="0%" stop-color="#1A2238"/>
+      <stop offset="68%" stop-color="#0B0F1D"/>
+      <stop offset="100%" stop-color="#05070E"/>
+    </radialGradient>
+    <linearGradient id="wm_fire" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#BE123C"/>
+      <stop offset="45%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#FDE047"/>
+    </linearGradient>
+    <linearGradient id="wm_ice" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="48%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#312E81"/>
+    </linearGradient>
+    <linearGradient id="wm_a_l" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="60%" stop-color="#F1F5F9"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+    <linearGradient id="wm_a_r" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="wm_text_accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+
+    <linearGradient id="bn_bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="52%" stop-color="#060A14"/>
+      <stop offset="100%" stop-color="#0F0B14"/>
+    </linearGradient>
+    <radialGradient id="bn_glow_l" cx="22%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.28"/>
+      <stop offset="60%" stop-color="#06B6D4" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#060A14" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bn_glow_r" cx="84%" cy="22%" r="46%">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#BE123C" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#060A14" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bn_border" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.5"/>
+      <stop offset="50%" stop-color="#1E293B" stop-opacity="0.8"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0.55"/>
+    </linearGradient>
+    <pattern id="bn_grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#FFFFFF" stroke-width="1" opacity="0.035"/>
+    </pattern>
+    <filter id="bn_sh" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.65"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas & Atmospheric Dual-Energy Glow -->
+  <rect x="0" y="0" width="1280" height="400" rx="28" fill="url(#bn_bg)"/>
+  <rect x="0" y="0" width="1280" height="400" rx="28" fill="url(#bn_grid)"/>
+  <rect x="0" y="0" width="1280" height="400" rx="28" fill="url(#bn_glow_l)"/>
+  <rect x="0" y="0" width="1280" height="400" rx="28" fill="url(#bn_glow_r)"/>
+  <rect x="2" y="2" width="1276" height="396" rx="26" fill="none" stroke="url(#bn_border)" stroke-width="2.5"/>
+
+  <!-- Subtle architectural speed curves in background right -->
+  <path d="M 860 -40 C 1020 90 1120 260 1050 440" fill="none" stroke="#F97316" stroke-width="2" opacity="0.16"/>
+  <path d="M 920 -40 C 1090 100 1190 270 1120 440" fill="none" stroke="#38BDF8" stroke-width="2" opacity="0.14"/>
+
+  <!-- Left Flagship Vortex 'A' Icon -->
+  <g transform="translate(88, 72) scale(0.5)" filter="url(#bn_sh)">
+    
+    <circle cx="256" cy="256" r="214" fill="url(#wm_core)"/>
+    <path d="M 74 176 C 110 66 236 12 350 56 C 454 96 504 214 468 320 C 446 382 396 426 336 450 C 402 398 432 308 406 224 C 378 136 296 88 206 104 C 148 114 102 142 74 176 Z" fill="url(#wm_fire)"/>
+    <path d="M 122 108 C 198 46 312 46 394 114" fill="none" stroke="#FEF9C3" stroke-width="6" stroke-linecap="round" opacity="0.72"/>
+    <path d="M 438 336 C 402 446 276 500 162 456 C 58 416 8 298 44 192 C 66 130 116 86 176 62 C 110 114 80 204 106 288 C 134 376 216 424 306 408 C 364 398 410 370 438 336 Z" fill="url(#wm_ice)"/>
+    <path d="M 106 390 C 56 326 52 228 96 154" fill="none" stroke="#CFFAFE" stroke-width="5" stroke-linecap="round" opacity="0.6"/>
+    <polygon points="256,132 354,344 298,344 256,244" fill="url(#wm_a_r)"/>
+    <polygon points="256,132 158,344 214,344 256,244" fill="url(#wm_a_l)"/>
+    <polygon points="196,294 316,294 334,332 178,332" fill="url(#wm_fire)"/>
+    <polygon points="256,240 278,280 256,268 234,280" fill="#FFFFFF"/>
+
+  </g>
+
+  <!-- Main Brand Typography -->
+  <g transform="translate(394, 0)">
+    <!-- Suite Eyebrow Pill -->
+    <rect x="0" y="72" width="246" height="32" rx="16" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
+    <circle cx="18" cy="88" r="5" fill="#F97316"/>
+    <text x="33" y="93" font-family="'Segoe UI','Inter',system-ui,sans-serif" font-size="13.5" font-weight="600" letter-spacing="1.6" fill="#CBD5E1">ANVIL FORGE ECOSYSTEM</text>
+
+    <!-- Wordmark -->
+    <text x="0" y="196" font-family="'Segoe UI Variable Display','Segoe UI','Inter',system-ui,sans-serif" font-size="94" font-weight="800" letter-spacing="-2.5" fill="#F8FAFC">Anvil<tspan fill="url(#wm_text_accent)" font-weight="600">Browser</tspan></text>
+
+    <!-- Subtitle -->
+    <text x="2" y="246" font-family="'Segoe UI','Inter',system-ui,sans-serif" font-size="24" font-weight="400" fill="#94A3B8">Rust + Win32 + WebView2 tabanlı, hafif ve gizlilik odaklı masaüstü tarayıcı</text>
+
+    <!-- Feature Chips -->
+    <g transform="translate(0, 286)" font-family="'Segoe UI','Inter',system-ui,sans-serif" font-size="15" font-weight="600">
+      <rect x="0" y="0" width="154" height="38" rx="10" fill="#111A2E" stroke="#1E3A5F" stroke-width="1.5"/>
+      <text x="77" y="24" text-anchor="middle" fill="#38BDF8">Dikey Sekmeler</text>
+
+      <rect x="168" y="0" width="154" height="38" rx="10" fill="#1C1414" stroke="#5C281C" stroke-width="1.5"/>
+      <text x="245" y="24" text-anchor="middle" fill="#FB923C">Yerleşik Kalkan</text>
+
+      <rect x="336" y="0" width="166" height="38" rx="10" fill="#0F1F1D" stroke="#1A4D3E" stroke-width="1.5"/>
+      <text x="419" y="24" text-anchor="middle" fill="#34D399">Sekme Uyutma</text>
+
+      <rect x="516" y="0" width="166" height="38" rx="10" fill="#171429" stroke="#37306B" stroke-width="1.5"/>
+      <text x="599" y="24" text-anchor="middle" fill="#A78BFA">Bölünmüş Görünüm</text>
+    </g>
+  </g>
+</svg>
