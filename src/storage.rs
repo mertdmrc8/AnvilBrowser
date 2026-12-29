@@ -4,6 +4,8 @@ use std::path::Path;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection};
 
+use crate::passwords::{self, ImportedCredential, SavedPasswordRecord};
+
 pub const DEFAULT_BOOKMARK_GROUP: &str = "Genel";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +123,22 @@ impl BrowserDb {
                 created_ms INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_downloads_created
-                ON downloads(created_ms DESC);",
+                ON downloads(created_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS saved_passwords (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                site_name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                host TEXT NOT NULL,
+                username TEXT NOT NULL,
+                password_blob BLOB NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(host, username)
+            );
+            CREATE INDEX IF NOT EXISTS idx_saved_passwords_host
+                ON saved_passwords(host);",
         )?;
         ensure_bookmarks_group_column(&conn)?;
         Ok(Self { conn })
@@ -377,6 +394,128 @@ impl BrowserDb {
 
         Ok(results)
     }
+
+    pub fn import_credentials(
+        &self,
+        creds: &[ImportedCredential],
+        now_ms: i64,
+    ) -> Result<(usize, usize), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|err| format!("Veritabanı işlemi başlatılamadı: {err}"))?;
+        let mut inserted = 0usize;
+        let mut updated = 0usize;
+
+        for cred in creds {
+            let host = if !cred.host.trim().is_empty() {
+                cred.host.trim().to_ascii_lowercase()
+            } else if let Some(norm) = passwords::normalize_credential_host(&cred.url) {
+                norm
+            } else {
+                continue;
+            };
+            if cred.url.trim().is_empty() || cred.password.is_empty() {
+                continue;
+            }
+            let blob = passwords::encrypt_password(&cred.password)?;
+            let existed: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM saved_passwords WHERE host = ?1 AND username = ?2)",
+                    params![host, cred.username],
+                    |row| row.get(0),
+                )
+                .map_err(|err| format!("Mevcut parola kontrol edilemedi: {err}"))?;
+            let site_name = if cred.site_name.trim().is_empty() {
+                host.as_str()
+            } else {
+                cred.site_name.trim()
+            };
+            tx.execute(
+                "INSERT INTO saved_passwords (site_name, url, host, username, password_blob, note, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                 ON CONFLICT(host, username) DO UPDATE SET
+                    site_name = excluded.site_name,
+                    url = excluded.url,
+                    password_blob = excluded.password_blob,
+                    note = excluded.note,
+                    updated_at = excluded.updated_at",
+                params![site_name, cred.url.trim(), host, cred.username, blob, cred.note, now_ms],
+            )
+            .map_err(|err| format!("Parola kaydedilemedi: {err}"))?;
+            if existed {
+                updated += 1;
+            } else {
+                inserted += 1;
+            }
+        }
+
+        tx.commit()
+            .map_err(|err| format!("Parola işlemi onaylanamadı: {err}"))?;
+        Ok((inserted, updated))
+    }
+
+    pub fn find_passwords_for_url(
+        &self,
+        page_url: &str,
+    ) -> Result<Vec<SavedPasswordRecord>, rusqlite::Error> {
+        let Some(host) = passwords::normalize_credential_host(page_url) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT id, site_name, url, host, username, password_blob, note, updated_at
+             FROM saved_passwords
+             WHERE host = ?1
+             ORDER BY updated_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![host], map_saved_password_row)?;
+        rows.collect()
+    }
+
+    pub fn list_passwords(&self, limit: usize) -> Result<Vec<SavedPasswordRecord>, rusqlite::Error> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, site_name, url, host, username, password_blob, note, updated_at
+             FROM saved_passwords
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![clamp_limit(limit)], map_saved_password_row)?;
+        rows.collect()
+    }
+
+    pub fn count_passwords(&self) -> Result<usize, rusqlite::Error> {
+        let count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM saved_passwords", [], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn delete_password(&self, id: i64) -> Result<bool, rusqlite::Error> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM saved_passwords WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn clear_passwords(&self) -> Result<usize, rusqlite::Error> {
+        self.conn.execute("DELETE FROM saved_passwords", [])
+    }
+}
+
+fn map_saved_password_row(row: &rusqlite::Row<'_>) -> Result<SavedPasswordRecord, rusqlite::Error> {
+    Ok(SavedPasswordRecord {
+        id: row.get(0)?,
+        site_name: row.get(1)?,
+        url: row.get(2)?,
+        host: row.get(3)?,
+        username: row.get(4)?,
+        password_blob: row.get(5)?,
+        note: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
 }
 
 fn ensure_bookmarks_group_column(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -719,5 +858,86 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_passwords_import_dedup_strict_host_match_delete_and_clear() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        assert_eq!(db.count_passwords().unwrap(), 0);
+
+        let batch1 = vec![
+            ImportedCredential {
+                site_name: "GitHub".to_string(),
+                url: "https://www.github.com/login".to_string(),
+                host: "github.com".to_string(),
+                username: "dev".to_string(),
+                password: "pw-1".to_string(),
+                note: "first".to_string(),
+            },
+            ImportedCredential {
+                site_name: "Sub".to_string(),
+                url: "https://gist.github.com/".to_string(),
+                host: "gist.github.com".to_string(),
+                username: "dev".to_string(),
+                password: "pw-sub".to_string(),
+                note: "".to_string(),
+            },
+        ];
+        assert_eq!(db.import_credentials(&batch1, 1000).unwrap(), (2, 0));
+        assert_eq!(db.count_passwords().unwrap(), 2);
+
+        // Re-import updates existing (host, username) and inserts new account.
+        let batch2 = vec![
+            ImportedCredential {
+                site_name: "GitHub Pro".to_string(),
+                url: "https://github.com/session".to_string(),
+                host: "github.com".to_string(),
+                username: "dev".to_string(),
+                password: "pw-updated".to_string(),
+                note: "updated".to_string(),
+            },
+            ImportedCredential {
+                site_name: "Example".to_string(),
+                url: "https://example.com/login".to_string(),
+                host: "example.com".to_string(),
+                username: "ali@example.com".to_string(),
+                password: "şifre-123".to_string(),
+                note: "".to_string(),
+            },
+        ];
+        assert_eq!(db.import_credentials(&batch2, 2000).unwrap(), (1, 1));
+        assert_eq!(db.count_passwords().unwrap(), 3);
+
+        // Strict normalized host match never leaks across unrelated subdomains.
+        let gh = db.find_passwords_for_url("https://www.github.com/settings").unwrap();
+        assert_eq!(gh.len(), 1);
+        assert_eq!(gh[0].site_name, "GitHub Pro");
+        assert_eq!(gh[0].note, "updated");
+        assert_eq!(
+            passwords::decrypt_password(&gh[0].password_blob).unwrap(),
+            "pw-updated"
+        );
+        assert!(db
+            .find_passwords_for_url("https://api.github.com/")
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .find_passwords_for_url("https://evilgithub.com/")
+            .unwrap()
+            .is_empty());
+        assert!(db.find_passwords_for_url("anvil://home").unwrap().is_empty());
+
+        let all = db.list_passwords(10).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(db.list_passwords(0).unwrap().is_empty());
+        assert_eq!(db.list_passwords(1).unwrap().len(), 1);
+
+        assert!(db.delete_password(gh[0].id).unwrap());
+        assert!(!db.delete_password(gh[0].id).unwrap());
+        assert_eq!(db.count_passwords().unwrap(), 2);
+
+        let cleared = db.clear_passwords().unwrap();
+        assert_eq!(cleared, 2);
+        assert_eq!(db.count_passwords().unwrap(), 0);
     }
 }

@@ -997,6 +997,7 @@ mod win_window {
                 url_edit_active: self.url_edit_active,
                 is_https,
                 shield_count,
+                password_match_count: 0,
                 adblock_paused_on_site,
                 adblock_enabled: self.settings.adblock_enabled,
                 ram_mb: self.ram_mb,
@@ -2850,6 +2851,7 @@ mod win_window {
                 HitTarget::Home => {}
                 HitTarget::UrlBox => self.focus_url_bar(),
                 HitTarget::Shield => self.on_shield_clicked(self.layout.shield_btn),
+                HitTarget::Passwords => {}
                 HitTarget::SplitToggle => self.toggle_split_view(),
                 HitTarget::RamPill => self.on_ram_pill_clicked(self.layout.ram_btn),
                 HitTarget::Menu => self.on_menu_clicked(self.layout.menu_btn),
@@ -3557,6 +3559,7 @@ mod win_window {
                                 | HitTarget::Reload
                                 | HitTarget::Home
                                 | HitTarget::Shield
+                                | HitTarget::Passwords
                                 | HitTarget::SplitToggle
                                 | HitTarget::RamPill
                                 | HitTarget::Menu

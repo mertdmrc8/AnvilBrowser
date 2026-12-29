@@ -3,6 +3,7 @@ pub mod config;
 pub mod home_page;
 pub mod lifecycle;
 pub mod memory;
+pub mod passwords;
 pub mod platform;
 pub mod session;
 pub mod storage;

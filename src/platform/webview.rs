@@ -242,12 +242,13 @@ mod win_host {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
         ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, ICoreWebView2Environment,
-        ICoreWebView2Environment10, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_2,
-        ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
-        COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
-        COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
-        COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-        COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        ICoreWebView2Environment10, ICoreWebView2Settings4, ICoreWebView2_15, ICoreWebView2_19,
+        ICoreWebView2_2, ICoreWebView2_4, ICoreWebView2_8,
+        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_DOWNLOAD_STATE,
+        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
+        COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
+        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     };
@@ -444,6 +445,9 @@ mod win_host {
         pending_popups: SharedPendingPopups,
         cancelled_popups: SharedCancelledPopups,
         popups: HashMap<u64, PopupEntry>,
+        password_autosave: bool,
+        general_autofill: bool,
+        download_dir: Arc<RwLock<Option<PathBuf>>>,
     }
 
     impl WebViewManager {
@@ -483,6 +487,9 @@ mod win_host {
                 pending_popups: Rc::new(RefCell::new(HashMap::new())),
                 cancelled_popups: Rc::new(RefCell::new(HashSet::new())),
                 popups: HashMap::new(),
+                password_autosave: true,
+                general_autofill: true,
+                download_dir: Arc::new(RwLock::new(None)),
             }
         }
 
@@ -803,32 +810,95 @@ mod win_host {
             if url.eq_ignore_ascii_case(HOME_PAGE_URL) {
                 return;
             }
-            if let Some(tab) = self.tabs.get(&tab_id) {
+            if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                tab.active_sleep_op.store(0, Ordering::Release);
+                tab.sleep_op = None;
                 tab.is_home_page.set(false);
+                tab.pending_scroll_restore.set(None);
                 navigate_webview(&tab.webview, url);
             } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
-                req.url = url.to_string();
-                req.pending_html = None;
+                if !req.cancelled {
+                    req.url = url.to_string();
+                    req.pending_html = None;
+                    req.scroll_y = 0.0;
+                }
             } else if let Some(req) = self.pending_tabs.get_mut(&tab_id) {
                 req.url = url.to_string();
                 req.pending_html = None;
+                req.scroll_y = 0.0;
             }
         }
 
         pub fn navigate_to_html(&mut self, tab_id: TabId, html: &str) {
-            if let Some(tab) = self.tabs.get(&tab_id) {
+            if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                tab.active_sleep_op.store(0, Ordering::Release);
+                tab.sleep_op = None;
                 tab.is_home_page.set(true);
                 tab.pending_scroll_restore.set(None);
                 navigate_webview_html(&tab.webview, html);
             } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
-                req.url = HOME_PAGE_URL.to_string();
-                req.pending_html = Some(html.to_string());
-                req.scroll_y = 0.0;
+                if !req.cancelled {
+                    req.url = HOME_PAGE_URL.to_string();
+                    req.pending_html = Some(html.to_string());
+                    req.scroll_y = 0.0;
+                }
             } else if let Some(req) = self.pending_tabs.get_mut(&tab_id) {
                 req.url = HOME_PAGE_URL.to_string();
                 req.pending_html = Some(html.to_string());
                 req.scroll_y = 0.0;
             }
+        }
+
+        pub fn apply_autofill_settings(
+            &mut self,
+            password_autosave: bool,
+            general_autofill: bool,
+        ) {
+            self.password_autosave = password_autosave;
+            self.general_autofill = general_autofill;
+            for tab in self.tabs.values() {
+                apply_autofill_to_webview(&tab.webview, password_autosave, general_autofill);
+            }
+        }
+
+        pub fn set_download_dir(&mut self, dir: Option<PathBuf>) {
+            *self
+                .download_dir
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = dir;
+        }
+
+        pub fn execute_script(&mut self, tab_id: TabId, script: &str) {
+            if let Some(tab) = self.tabs.get(&tab_id) {
+                let wide = HSTRING::from(script);
+                unsafe {
+                    let _ = tab.webview.ExecuteScript(&wide, None);
+                }
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn pending_tab_target(
+            &self,
+            tab_id: TabId,
+        ) -> Option<(&str, Option<&str>)> {
+            self.pending_tabs
+                .get(&tab_id)
+                .or_else(|| self.creating_tabs.get(&tab_id))
+                .map(|req| (req.url.as_str(), req.pending_html.as_deref()))
+        }
+
+        #[cfg(test)]
+        pub(super) fn autofill_settings(&self) -> (bool, bool) {
+            (self.password_autosave, self.general_autofill)
+        }
+
+        #[cfg(test)]
+        pub(super) fn current_download_dir(&self) -> Option<PathBuf> {
+            self.download_dir
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         }
 
         pub fn go_back(&mut self, tab_id: TabId) -> bool {
@@ -1157,6 +1227,8 @@ mod win_host {
             let scroll_cell = Rc::new(Cell::new(pending_scroll_restore));
             let is_home_cell = Rc::new(Cell::new(false));
 
+            apply_autofill_to_webview(&webview, self.password_autosave, self.general_autofill);
+
             let tokens = wire_tab_handlers(
                 tab_id,
                 req.parent_hwnd,
@@ -1165,6 +1237,7 @@ mod win_host {
                 &controller,
                 &webview,
                 &self.adblock_ctx,
+                &self.download_dir,
                 &self.event_tx,
                 &self.wake_ui,
                 &self.internal_queue,
@@ -1341,6 +1414,21 @@ mod win_host {
     fn apply_zoom(controller: &ICoreWebView2Controller, factor: f64) {
         unsafe {
             let _ = controller.SetZoomFactor(factor);
+        }
+    }
+
+    fn apply_autofill_to_webview(
+        webview: &ICoreWebView2,
+        password_autosave: bool,
+        general_autofill: bool,
+    ) {
+        if let Ok(settings) = unsafe { webview.Settings() } {
+            if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
+                unsafe {
+                    let _ = settings4.SetIsPasswordAutosaveEnabled(password_autosave);
+                    let _ = settings4.SetIsGeneralAutofillEnabled(general_autofill);
+                }
+            }
         }
     }
 
@@ -1538,6 +1626,7 @@ mod win_host {
         controller: &ICoreWebView2Controller,
         webview: &ICoreWebView2,
         adblock_ctx: &SharedAdblockContext,
+        download_dir: &Arc<RwLock<Option<PathBuf>>>,
         event_tx: &Sender<WebViewEvent>,
         wake_ui: &Arc<dyn Fn() + Send + Sync>,
         internal_queue: &SharedQueue,
@@ -1765,6 +1854,7 @@ mod win_host {
             let tx = event_tx.clone();
             let wake = Arc::clone(wake_ui);
             let dl_counter = Rc::clone(next_download_id);
+            let dl_dir = Arc::clone(download_dir);
             let mut token = 0i64;
             let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else {
@@ -1782,12 +1872,23 @@ mod win_host {
                     String::new()
                 };
                 let mut path_raw = PWSTR::null();
-                let dest_path = if unsafe { args.ResultFilePath(&mut path_raw) }.is_ok() {
+                let mut dest_path = if unsafe { args.ResultFilePath(&mut path_raw) }.is_ok() {
                     take_pwstr(path_raw)
                 } else {
                     String::new()
                 };
-                let filename = extract_download_filename(&dest_path, &url);
+                let filename = sanitize_download_filename(&extract_download_filename(&dest_path, &url));
+                let custom_dir = dl_dir
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(dir) = custom_dir.filter(|d| d.is_dir()) {
+                    let target = dir.join(&filename);
+                    let target_w = HSTRING::from(target.as_os_str());
+                    if unsafe { args.SetResultFilePath(&target_w) }.is_ok() {
+                        dest_path = target.to_string_lossy().to_string();
+                    }
+                }
 
                 let _ = tx.send(WebViewEvent::DownloadState {
                     download_id,
@@ -2401,6 +2502,24 @@ mod win_host {
         "download".to_string()
     }
 
+    pub(super) fn sanitize_download_filename(raw: &str) -> String {
+        let leaf = raw
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let cleaned: String = leaf
+            .chars()
+            .filter(|&c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control())
+            .collect();
+        let trimmed = cleaned.trim_matches(|c: char| c == ' ' || c == '.');
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            "download".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
     #[derive(Clone, Copy)]
     struct PopupFeatures {
         has_features: bool,
@@ -2915,7 +3034,7 @@ mod tests {
             })
         ));
 
-        // Queueing anvil://home HTML and navigating away before controller creation is safe.
+        // Queueing anvil://home HTML and navigating away before controller creation updates pending state.
         mgr.create_or_wake_tab(
             0,
             44,
@@ -2925,7 +3044,53 @@ mod tests {
             1.0,
         );
         mgr.navigate_to_html(44, "<!DOCTYPE html><title>Home</title>");
+        assert_eq!(
+            mgr.pending_tab_target(44),
+            Some((
+                crate::config::HOME_PAGE_URL,
+                Some("<!DOCTYPE html><title>Home</title>")
+            ))
+        );
+        mgr.navigate(44, "https://www.google.com/search?q=anvil");
+        assert_eq!(
+            mgr.pending_tab_target(44),
+            Some(("https://www.google.com/search?q=anvil", None))
+        );
         mgr.navigate(44, crate::config::HOME_PAGE_URL);
+        assert_eq!(
+            mgr.pending_tab_target(44),
+            Some(("https://www.google.com/search?q=anvil", None))
+        );
         mgr.close_tab(44);
+        assert_eq!(mgr.pending_tab_target(44), None);
+
+        // Autofill and download dir state update cleanly even before controllers exist.
+        assert_eq!(mgr.autofill_settings(), (true, true));
+        mgr.apply_autofill_settings(false, true);
+        assert_eq!(mgr.autofill_settings(), (false, true));
+        assert_eq!(mgr.current_download_dir(), None);
+        let custom_dir = PathBuf::from(r"C:\Temp\AnvilDownloads");
+        mgr.set_download_dir(Some(custom_dir.clone()));
+        assert_eq!(mgr.current_download_dir(), Some(custom_dir));
+        mgr.execute_script(999, "1+1");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sanitize_download_filename_blocks_traversal_and_invalid_chars() {
+        assert_eq!(
+            win_host::sanitize_download_filename(r"..\..\Windows\evil:file?.exe"),
+            "evilfile.exe"
+        );
+        assert_eq!(win_host::sanitize_download_filename(".."), "download");
+        assert_eq!(win_host::sanitize_download_filename("   ...  "), "download");
+        assert_eq!(
+            win_host::sanitize_download_filename("report_2026.pdf"),
+            "report_2026.pdf"
+        );
+        assert_eq!(
+            win_host::sanitize_download_filename("https://host/dir/arşiv.zip"),
+            "arşiv.zip"
+        );
     }
 }

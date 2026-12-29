@@ -12,6 +12,7 @@ pub enum IconId {
     Reload,
     Home,
     Lock,
+    Key,
     Shield,
     Split,
     Plus,
@@ -31,13 +32,14 @@ pub enum IconId {
 }
 
 impl IconId {
-    pub const ALL: [IconId; 22] = [
+    pub const ALL: [IconId; 23] = [
         IconId::Sidebar,
         IconId::Back,
         IconId::Forward,
         IconId::Reload,
         IconId::Home,
         IconId::Lock,
+        IconId::Key,
         IconId::Shield,
         IconId::Split,
         IconId::Plus,
@@ -64,6 +66,7 @@ impl IconId {
             IconId::Reload => include_str!("../../assets/icons/reload.svg"),
             IconId::Home => include_str!("../../assets/icons/home.svg"),
             IconId::Lock => include_str!("../../assets/icons/lock.svg"),
+            IconId::Key => include_str!("../../assets/icons/key.svg"),
             IconId::Shield => include_str!("../../assets/icons/shield.svg"),
             IconId::Split => include_str!("../../assets/icons/split.svg"),
             IconId::Plus => include_str!("../../assets/icons/plus.svg"),
@@ -173,7 +176,7 @@ mod tests {
 
     #[test]
     fn svg_assets_have_no_emojis_and_use_1_8_stroke() {
-        assert_eq!(IconId::ALL.len(), 22);
+        assert_eq!(IconId::ALL.len(), 23);
         for id in IconId::ALL {
             let src = id.svg_source();
             assert!(

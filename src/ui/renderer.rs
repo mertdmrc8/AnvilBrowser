@@ -14,6 +14,7 @@ use crate::theme::{Color, ThemeTokens};
 use crate::ui::icons::{IconCache, IconId};
 use crate::ui::layout::{
     scale_px, ChromeLayout, HitTarget, Rect, NEW_TAB_HEIGHT_LOGICAL, TAB_ROW_HEIGHT_LOGICAL,
+    TOP_TAB_HEIGHT_LOGICAL,
 };
 
 const WIN_CLOSE_HOVER_RED: Color = Color::hex(0xEF4444);
@@ -44,6 +45,7 @@ pub struct ChromeRenderState<'a> {
     pub url_edit_active: bool,
     pub is_https: bool,
     pub shield_count: u32,
+    pub password_match_count: usize,
     pub adblock_paused_on_site: bool,
     pub adblock_enabled: bool,
     pub ram_mb: u64,
@@ -213,6 +215,7 @@ impl<'a> ChromeRenderState<'a> {
             url_edit_active: false,
             is_https: true,
             shield_count: 42,
+            password_match_count: 0,
             adblock_paused_on_site: false,
             adblock_enabled: true,
             ram_mb: 184,
@@ -475,6 +478,16 @@ impl ChromeRenderer {
 
         draw_canvas_frame(&mut pm, state, &palette, dpi);
 
+        if layout.is_top_tabs && !layout.top_tab_strip.is_empty() {
+            draw_top_tab_strip(
+                &mut pm,
+                state,
+                &palette,
+                dpi,
+                &mut self.icons,
+                &mut self.text,
+            );
+        }
         if !layout.top_bar.is_empty() {
             draw_top_bar(
                 &mut pm,
@@ -556,7 +569,9 @@ fn draw_canvas_frame(
 ) {
     let layout = state.layout;
     let theme = state.theme;
-    let in_chrome = !layout.top_bar.is_empty() || !layout.left_rail.is_empty();
+    let in_chrome = !layout.top_bar.is_empty()
+        || !layout.left_rail.is_empty()
+        || !layout.top_tab_strip.is_empty();
 
     if in_chrome && !layout.canvas_outer.is_empty() {
         fill_rect(pm, layout.canvas_outer, pal.surface_eff);
@@ -762,6 +777,40 @@ fn draw_top_bar(
         draw_shield_pill(pm, state, pal, dpi, icons, text);
     }
 
+    // Password vault key button (with subtle accent highlight & match badge when matches > 0).
+    if !layout.passwords_btn.is_empty() {
+        draw_passwords_button(pm, state, pal, dpi, icons, text);
+    }
+
+    // Workspace icon buttons in Row 2 when using classic top tabs.
+    if layout.is_top_tabs {
+        for &(ws_id, ws_rect) in &layout.workspace_rects {
+            if ws_rect.is_empty() {
+                continue;
+            }
+            let is_active = ws_id == state.active_workspace_id;
+            let is_hovered = state.hovered_target == HitTarget::Workspace(ws_id);
+            let (fill, border, icon_tint) = if is_active {
+                (pal.accent_soft_eff, pal.accent_border_eff, theme.accent)
+            } else if is_hovered {
+                (pal.hover_eff, pal.border_eff, theme.fg)
+            } else {
+                (pal.input_bg_eff, pal.border_eff, theme.muted_fg)
+            };
+            draw_rounded_rect(pm, ws_rect, ctrl_r, Some(fill), Some((border, 1.0)));
+            let ws_name = state
+                .workspaces
+                .iter()
+                .find(|w| w.id == ws_id)
+                .map_or("", |w| w.name.as_str());
+            let ws_icon = workspace_icon(ws_name);
+            let ws_icon_sz = scale_px(13, dpi).max(1) as u32;
+            let ix = ws_rect.x + (ws_rect.w - ws_icon_sz as i32) / 2;
+            let iy = ws_rect.y + (ws_rect.h - ws_icon_sz as i32) / 2;
+            draw_icon(pm, icons, ws_icon, ws_icon_sz, icon_tint, ix, iy, ws_rect, 1.0);
+        }
+    }
+
     // Split View toggle button.
     let split_active = is_split_active(layout);
     draw_icon_button(
@@ -808,6 +857,23 @@ fn draw_top_bar(
         );
     }
 
+    // Settings button in Row 2 when using classic top tabs.
+    if layout.is_top_tabs {
+        draw_icon_button(
+            pm,
+            layout.settings_btn,
+            IconId::Settings,
+            icon_sz,
+            state.hovered_target == HitTarget::Settings,
+            false,
+            theme,
+            pal,
+            ctrl_r,
+            top,
+            icons,
+        );
+    }
+
     // Menu icon.
     draw_icon_button(
         pm,
@@ -823,6 +889,356 @@ fn draw_top_bar(
         icons,
     );
 
+    if !layout.is_top_tabs {
+        // Flush-right window caption buttons.
+        let win_icon_sz = scale_px(13, dpi).max(1) as u32;
+        draw_window_button(
+            pm,
+            layout.win_min_btn,
+            IconId::WinMin,
+            win_icon_sz,
+            state.hovered_target == HitTarget::WinMin,
+            false,
+            theme,
+            pal,
+            top,
+            icons,
+        );
+        draw_window_button(
+            pm,
+            layout.win_max_btn,
+            IconId::WinMax,
+            win_icon_sz,
+            state.hovered_target == HitTarget::WinMax,
+            false,
+            theme,
+            pal,
+            top,
+            icons,
+        );
+        draw_window_button(
+            pm,
+            layout.win_close_btn,
+            IconId::WinClose,
+            win_icon_sz,
+            state.hovered_target == HitTarget::WinClose,
+            true,
+            theme,
+            pal,
+            top,
+            icons,
+        );
+    }
+}
+
+fn draw_passwords_button(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    state: &ChromeRenderState<'_>,
+    pal: &ChromePalette,
+    dpi: f32,
+    icons: &mut IconCache,
+    text: &mut TextPainter,
+) {
+    let rect = state.layout.passwords_btn;
+    let theme = state.theme;
+    let has_matches = state.password_match_count > 0;
+    let hovered = state.hovered_target == HitTarget::Passwords;
+    let icon_sz = scale_px(14, dpi).max(1) as u32;
+    draw_icon_button(
+        pm,
+        rect,
+        IconId::Key,
+        icon_sz,
+        hovered,
+        has_matches,
+        theme,
+        pal,
+        theme.ctrl_radius * dpi,
+        state.layout.top_bar,
+        icons,
+    );
+    if has_matches {
+        let label = if state.password_match_count > 9 {
+            "9+".to_string()
+        } else {
+            state.password_match_count.to_string()
+        };
+        let badge_h = scale_px(11, dpi).max(9);
+        let badge_w = if label.len() > 1 {
+            scale_px(14, dpi).max(badge_h)
+        } else {
+            badge_h
+        };
+        let badge = Rect::new(
+            (rect.right() - badge_w + 1).max(rect.x),
+            rect.y,
+            badge_w.min(rect.w),
+            badge_h.min(rect.h),
+        );
+        let badge_fg = if theme.is_dark {
+            Color::hex(0x0B0F17)
+        } else {
+            Color::hex(0xFFFFFF)
+        };
+        draw_rounded_rect(pm, badge, badge.h as f32 * 0.5, Some(theme.accent), None);
+        text.draw_line(
+            pm,
+            &label,
+            badge,
+            7.5 * dpi,
+            badge_fg,
+            true,
+            true,
+            TextAlign::Center,
+            rect,
+        );
+    }
+}
+
+fn draw_top_tab_strip(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    state: &ChromeRenderState<'_>,
+    pal: &ChromePalette,
+    dpi: f32,
+    icons: &mut IconCache,
+    text: &mut TextPainter,
+) {
+    let layout = state.layout;
+    let theme = state.theme;
+    let strip = layout.top_tab_strip;
+    let ctrl_r = theme.ctrl_radius * dpi;
+
+    fill_rect(pm, strip, pal.base_bg);
+    let sep = Rect::new(strip.x, strip.bottom() - 1, strip.w, 1);
+    fill_rect(pm, sep, pal.border_eff);
+
+    let split_active = is_split_active(layout);
+    let clip = layout.tab_list_clip;
+    if !clip.is_empty() {
+        let icon_sz = scale_px(14, dpi).max(1) as u32;
+        let close_icon_sz = scale_px(11, dpi).max(1) as u32;
+        let full_tab_h = scale_px(TOP_TAB_HEIGHT_LOGICAL, dpi).max(1);
+        let full_close_sz = scale_px(16, dpi).max(1);
+        let full_tab_w = scale_px(116, dpi).max(1);
+
+        let mut inferred_tab_w = full_tab_w;
+        for &(_, tr, _) in &layout.tab_rects {
+            if tr.w > inferred_tab_w {
+                inferred_tab_w = tr.w;
+            }
+        }
+
+        for &(tab_id, raw_tab_rect, raw_close_rect) in &layout.tab_rects {
+            let tab_rect = intersect_rect(raw_tab_rect, clip);
+            if tab_rect.is_empty() {
+                continue;
+            }
+            let unclipped_tab = unclipped_col_rect(tab_rect, clip, inferred_tab_w, full_tab_h);
+            let close_rect = intersect_rect(raw_close_rect, tab_rect);
+            let tab = state.tabs.iter().find(|t| t.id == tab_id);
+            let lifecycle = tab.map_or(TabLifecycleState::BackgroundLive, |t| t.lifecycle);
+            let is_sleeping = lifecycle == TabLifecycleState::Sleeping;
+            let is_primary_active = tab_id == state.active_tab_id;
+            let is_visible_in_split = split_active && lifecycle == TabLifecycleState::Active;
+            let is_active = is_primary_active || is_visible_in_split;
+            let is_close_hovered = state.hovered_target == HitTarget::TabClose(tab_id);
+            let is_hovered =
+                state.hovered_target == HitTarget::Tab(tab_id) || is_close_hovered;
+
+            if is_active {
+                let border = if is_primary_active {
+                    pal.accent_border_eff
+                } else {
+                    pal.border_eff
+                };
+                draw_rounded_rect_clipped(
+                    pm,
+                    unclipped_tab,
+                    ctrl_r,
+                    Some(pal.surface_eff),
+                    Some((border, 1.0)),
+                    clip,
+                );
+                let bar_h = scale_px(2, dpi).max(2);
+                let inset = scale_px(8, dpi).min(unclipped_tab.w / 4);
+                let bar_w = (unclipped_tab.w - 2 * inset).max(0);
+                if bar_w > 0 {
+                    let accent_bar = Rect::new(
+                        unclipped_tab.x + inset,
+                        unclipped_tab.y + 1,
+                        bar_w,
+                        bar_h,
+                    );
+                    draw_rounded_rect_clipped(
+                        pm,
+                        accent_bar,
+                        bar_h as f32 * 0.5,
+                        Some(theme.accent),
+                        None,
+                        clip,
+                    );
+                }
+            } else if is_hovered {
+                draw_rounded_rect_clipped(
+                    pm,
+                    unclipped_tab,
+                    ctrl_r,
+                    Some(pal.hover_eff),
+                    None,
+                    clip,
+                );
+            }
+
+            let is_home_tab = tab.is_some_and(|t| t.url.eq_ignore_ascii_case(HOME_PAGE_URL));
+            let favicon = if is_home_tab {
+                None
+            } else {
+                state.tab_favicons.get(&tab_id)
+            };
+            let fallback_icon = if is_home_tab {
+                IconId::Home
+            } else if is_sleeping {
+                IconId::Sleep
+            } else {
+                IconId::Globe
+            };
+            let icon_tint = if is_active {
+                theme.fg
+            } else {
+                theme.muted_fg
+            };
+            let opacity = if is_sleeping { SLEEP_OPACITY } else { 1.0 };
+            let pad_x = scale_px(8, dpi);
+            let ix = unclipped_tab.x + pad_x;
+            let iy = unclipped_tab.y + (unclipped_tab.h - icon_sz as i32) / 2;
+            if let Some(fav_pm) = favicon {
+                blit_favicon_clipped(pm, fav_pm, ix, iy, icon_sz, clip, opacity);
+            } else {
+                draw_icon(pm, icons, fallback_icon, icon_sz, icon_tint, ix, iy, clip, opacity);
+            }
+
+            let show_audio = tab.is_some_and(|t| t.playing_audio);
+            let show_pinned = tab.is_some_and(|t| t.pinned);
+            if show_audio || show_pinned {
+                let dot_sz = scale_px(if show_audio { 6 } else { 5 }, dpi).max(4);
+                let ring_pad = scale_px(1, dpi).max(1);
+                let outer_sz = dot_sz + ring_pad * 2;
+                let dot_x = ix + icon_sz as i32 - dot_sz + scale_px(2, dpi);
+                let dot_y = iy + icon_sz as i32 - dot_sz + scale_px(2, dpi);
+                let row_bg = if is_active {
+                    pal.surface_eff
+                } else if is_hovered {
+                    pal.hover_eff
+                } else {
+                    pal.base_bg
+                };
+                let ring_rect =
+                    Rect::new(dot_x - ring_pad, dot_y - ring_pad, outer_sz, outer_sz);
+                draw_rounded_rect_clipped(
+                    pm,
+                    ring_rect,
+                    outer_sz as f32 * 0.5,
+                    Some(row_bg),
+                    None,
+                    clip,
+                );
+                let dot_rect = Rect::new(dot_x, dot_y, dot_sz, dot_sz);
+                draw_rounded_rect_clipped(
+                    pm,
+                    dot_rect,
+                    dot_sz as f32 * 0.5,
+                    Some(theme.accent),
+                    None,
+                    clip,
+                );
+            }
+
+            let show_close =
+                !close_rect.is_empty() && (is_primary_active || is_hovered || is_close_hovered);
+            let unclipped_close = Rect::new(
+                unclipped_tab.right() - scale_px(6, dpi) - full_close_sz,
+                unclipped_tab.y + (unclipped_tab.h - full_close_sz) / 2,
+                full_close_sz,
+                full_close_sz,
+            );
+            let title_right = if show_close {
+                unclipped_close.x - scale_px(4, dpi)
+            } else {
+                unclipped_tab.right() - scale_px(8, dpi)
+            };
+            let title_x = ix + icon_sz as i32 + scale_px(6, dpi);
+            let title_w = (title_right - title_x).max(0);
+            if title_w > 0 {
+                let title = tab.map_or("", |t| t.title.as_str());
+                let base_fg = if is_active { theme.fg } else { theme.muted_fg };
+                let text_color = if is_sleeping {
+                    Color::rgba(base_fg.r, base_fg.g, base_fg.b, 0x80).opaque_over(pal.base_bg)
+                } else {
+                    base_fg
+                };
+                let title_rect = Rect::new(title_x, unclipped_tab.y, title_w, unclipped_tab.h);
+                text.draw_line(
+                    pm,
+                    title,
+                    title_rect,
+                    11.5 * dpi,
+                    text_color,
+                    false,
+                    is_primary_active,
+                    TextAlign::Left,
+                    clip,
+                );
+            }
+
+            if show_close {
+                if is_close_hovered {
+                    draw_rounded_rect_clipped(
+                        pm,
+                        unclipped_close,
+                        4.0 * dpi,
+                        Some(pal.hover_eff),
+                        None,
+                        clip,
+                    );
+                }
+                let cx = unclipped_close.x + (unclipped_close.w - close_icon_sz as i32) / 2;
+                let cy = unclipped_close.y + (unclipped_close.h - close_icon_sz as i32) / 2;
+                let close_tint = if is_close_hovered {
+                    theme.fg
+                } else {
+                    theme.muted_fg
+                };
+                draw_icon(
+                    pm,
+                    icons,
+                    IconId::Close,
+                    close_icon_sz,
+                    close_tint,
+                    cx,
+                    cy,
+                    clip,
+                    1.0,
+                );
+            }
+        }
+    }
+
+    // New tab (+) button right after last tab (or pinned at right edge of clip when overflowing).
+    let plus_icon_sz = scale_px(14, dpi).max(1) as u32;
+    draw_icon_button(
+        pm,
+        layout.new_tab_btn,
+        IconId::Plus,
+        plus_icon_sz,
+        state.hovered_target == HitTarget::NewTab,
+        false,
+        theme,
+        pal,
+        ctrl_r,
+        strip,
+        icons,
+    );
+
     // Flush-right window caption buttons.
     let win_icon_sz = scale_px(13, dpi).max(1) as u32;
     draw_window_button(
@@ -834,7 +1250,7 @@ fn draw_top_bar(
         false,
         theme,
         pal,
-        top,
+        strip,
         icons,
     );
     draw_window_button(
@@ -846,7 +1262,7 @@ fn draw_top_bar(
         false,
         theme,
         pal,
-        top,
+        strip,
         icons,
     );
     draw_window_button(
@@ -858,7 +1274,7 @@ fn draw_top_bar(
         true,
         theme,
         pal,
-        top,
+        strip,
         icons,
     );
 }
@@ -1569,6 +1985,18 @@ fn unclipped_row_rect(clipped: Rect, clip: Rect, full_h: i32) -> Rect {
         clipped.y
     };
     Rect::new(clipped.x, y, clipped.w, full_h)
+}
+
+fn unclipped_col_rect(clipped: Rect, clip: Rect, full_w: i32, full_h: i32) -> Rect {
+    if clipped.w >= full_w {
+        return Rect::new(clipped.x, clipped.y, clipped.w, full_h);
+    }
+    let x = if clipped.x == clip.x && clipped.right() < clip.right() {
+        clipped.right() - full_w
+    } else {
+        clipped.x
+    };
+    Rect::new(x, clipped.y, full_w, full_h)
 }
 
 fn draw_rounded_rect_clipped(
@@ -2565,6 +2993,100 @@ mod tests {
             count_magenta_in_tab(home_tab_buf, layout.tab_rects[0].1),
             0,
             "anvil://home tab must show Home icon instead of favicon"
+        );
+    }
+
+    #[test]
+    fn top_tabs_and_password_key_button_render_for_all_eight_themes() {
+        use crate::config::TabBarPosition;
+        use crate::ui::layout::{compute_layout_with_options, LayoutOptions};
+
+        let mut renderer = ChromeRenderer::new();
+        let tab_ids = [1u64, 2, 3];
+        let ws_ids = [1u64, 2, 3];
+        let opts = LayoutOptions {
+            tab_bar_position: TabBarPosition::Top,
+            show_home_button: true,
+            show_ram_pill: true,
+            show_workspaces: true,
+            show_passwords_btn: true,
+        };
+        let layout = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            false,
+            false,
+            Some(0.5),
+            &tab_ids,
+            0,
+            &ws_ids,
+            opts,
+        );
+        assert!(layout.is_top_tabs);
+
+        let fav_png = encode_test_png(32, 32, [0xFF, 0x00, 0xFF, 0xFF]);
+        let fav_pm = decode_favicon_pixmap(&fav_png, 14).unwrap();
+        let mut fav_map = HashMap::new();
+        fav_map.insert(1u64, fav_pm);
+
+        for theme in all_themes() {
+            let mut state = ChromeRenderState::sample(theme, &layout);
+            state.tab_favicons = &fav_map;
+            state.password_match_count = 2;
+            let buf = renderer.render_to_bgra(1280, 720, &state);
+            assert_eq!(buf.len(), 1280 * 720 * 4);
+            let mut unique_colors = HashSet::new();
+            for px in buf.as_chunks::<4>().0 {
+                assert_eq!(px[3], 255);
+                unique_colors.insert((px[0], px[1], px[2]));
+            }
+            assert!(
+                unique_colors.len() >= 16,
+                "top tabs rendered too few colors for {}",
+                theme.name
+            );
+        }
+
+        // Verify password badge visibly changes passwords_btn pixels vs count=0.
+        let theme = theme_by_id(ThemeId::OledCarbon);
+        let mut s0 = ChromeRenderState::sample(theme, &layout);
+        s0.password_match_count = 0;
+        let b0 = renderer.render_to_bgra(1280, 720, &s0).to_vec();
+
+        let mut s3 = ChromeRenderState::sample(theme, &layout);
+        s3.password_match_count = 3;
+        let b3 = renderer.render_to_bgra(1280, 720, &s3);
+
+        let mut diff = 0usize;
+        for y in layout.passwords_btn.y..layout.passwords_btn.bottom() {
+            for x in layout.passwords_btn.x..layout.passwords_btn.right() {
+                let off = (y as usize * 1280 + x as usize) * 4;
+                if b0[off..off + 4] != b3[off..off + 4] {
+                    diff += 1;
+                }
+            }
+        }
+        assert!(diff > 0, "password_match_count > 0 must highlight key button");
+
+        // Verify top tabs overflow scroll renders cleanly without panicking.
+        let many: Vec<TabId> = (1..=20).collect();
+        let scroll_layout = compute_layout_with_options(
+            900,
+            600,
+            1.25,
+            false,
+            false,
+            None,
+            &many,
+            180,
+            &ws_ids,
+            opts,
+        );
+        let scroll_state = ChromeRenderState::sample(theme, &scroll_layout);
+        assert_eq!(
+            renderer.render_to_bgra(900, 600, &scroll_state).len(),
+            900 * 600 * 4
         );
     }
 }
