@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -141,7 +142,10 @@ impl Settings {
     pub fn load(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .and_then(|raw| {
+                let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                serde_json::from_str(stripped).ok()
+            })
             .unwrap_or_default()
     }
 
@@ -152,76 +156,141 @@ impl Settings {
             .unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)?;
 
+        if path.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "settings destination path is a directory",
+            ));
+        }
+
         let json = serde_json::to_string_pretty(self)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
 
-        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let file_stem = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("settings.json");
-        let tmp_path = parent.join(format!(".{file_stem}.{}.{seq}.tmp", std::process::id()));
 
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            if let Err(err) = file
-                .write_all(json.as_bytes())
-                .and_then(|()| file.sync_all())
-            {
-                drop(file);
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(err);
-            }
-        }
-
-        replace_file_atomically(&tmp_path, path, parent, file_stem, seq)
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let tmp_path = write_unique_temp_file(
+            parent,
+            file_stem,
+            nanos,
+            &TEMP_COUNTER,
+            json.as_bytes(),
+        )?;
+        replace_file_atomically(&tmp_path, path)
     }
 }
 
-fn replace_file_atomically(
-    tmp_path: &Path,
-    dest_path: &Path,
+fn write_unique_temp_file(
     parent: &Path,
     file_stem: &str,
-    seq: u64,
-) -> std::io::Result<()> {
-    match std::fs::rename(tmp_path, dest_path) {
-        Ok(()) => Ok(()),
-        Err(rename_err) => {
-            // On Windows, renaming over an existing file can fail on some filesystems or locks;
-            // swap through a temporary backup so the destination is never lost on failure.
-            if dest_path.exists() {
-                let bak_path =
-                    parent.join(format!(".{file_stem}.{}.{seq}.bak", std::process::id()));
-                let _ = std::fs::remove_file(&bak_path);
-                if std::fs::rename(dest_path, &bak_path).is_ok() {
-                    match std::fs::rename(tmp_path, dest_path) {
-                        Ok(()) => {
-                            let _ = std::fs::remove_file(&bak_path);
-                            return Ok(());
-                        }
-                        Err(err) => {
-                            let _ = std::fs::rename(&bak_path, dest_path);
-                            let _ = std::fs::remove_file(tmp_path);
-                            return Err(err);
-                        }
-                    }
+    nonce: u128,
+    counter: &AtomicU64,
+    bytes: &[u8],
+) -> std::io::Result<PathBuf> {
+    let pid = std::process::id();
+    let mut last_err = None;
+
+    for _ in 0..16 {
+        let seq = counter.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_stem}.{pid}.{nonce}.{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err);
                 }
+                return Ok(tmp_path);
             }
-            let _ = std::fs::remove_file(tmp_path);
-            Err(rename_err)
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
         }
     }
+
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exhausted unique temporary file attempts",
+        )
+    }))
+}
+
+#[cfg(windows)]
+fn replace_file_atomically(tmp_path: &Path, dest_path: &Path) -> std::io::Result<()> {
+    use std::time::Duration;
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    use windows_core::HSTRING;
+
+    if dest_path.is_dir() {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "settings destination path is a directory",
+        ));
+    }
+
+    let src = HSTRING::from(tmp_path.as_os_str());
+    let dst = HSTRING::from(dest_path.as_os_str());
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+
+    for attempt in 0..5 {
+        let res = unsafe { MoveFileExW(&src, &dst, flags) };
+        if res.is_ok() {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let retryable = matches!(
+            err.raw_os_error(),
+            Some(code)
+                if code == ERROR_SHARING_VIOLATION.0 as i32
+                    || code == ERROR_ACCESS_DENIED.0 as i32
+        );
+        if retryable && attempt < 4 {
+            std::thread::sleep(Duration::from_millis(15));
+            continue;
+        }
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(err);
+    }
+
+    let _ = std::fs::remove_file(tmp_path);
+    Err(std::io::Error::other("atomic replace failed"))
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomically(tmp_path: &Path, dest_path: &Path) -> std::io::Result<()> {
+    if dest_path.is_dir() {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "settings destination path is a directory",
+        ));
+    }
+    if let Err(err) = std::fs::rename(tmp_path, dest_path) {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use super::*;
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -341,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_load_handles_missing_corrupt_and_partial_json() {
+    fn settings_load_handles_missing_corrupt_partial_and_bom_json() {
         let dir = temp_dir("fallback");
         let missing = dir.join("missing.json");
         assert_eq!(Settings::load(&missing), Settings::default());
@@ -358,6 +427,48 @@ mod tests {
         assert_eq!(loaded.workspace_grace_seconds, 45);
         assert!(loaded.adblock_enabled);
         assert!(loaded.never_sleep_domains.contains("labs.google"));
+
+        let bom = dir.join("bom.json");
+        std::fs::write(&bom, "\u{feff}{\"auto_sleep_minutes\": 30}").unwrap();
+        let bom_loaded = Settings::load(&bom);
+        assert_eq!(bom_loaded.auto_sleep_minutes, 30);
+        assert!(bom_loaded.never_sleep_domains.contains("labs.google"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_save_survives_stale_tmp_and_rejects_directory_dest() {
+        let dir = temp_dir("stale_tmp");
+        let file = dir.join("settings.json");
+        let stale = dir.join(format!(".settings.json.{}.0.0.tmp", std::process::id()));
+        std::fs::write(&stale, "stale").unwrap();
+
+        let settings = Settings::default();
+        settings.save(&file).unwrap();
+        assert_eq!(Settings::load(&file), settings);
+
+        // Force deterministic AlreadyExists collisions on attempts 0 and 1, verifying retry to 2.
+        let pid = std::process::id();
+        let fixed_nonce = 999_999u128;
+        for seq_guess in 0..2u64 {
+            let p = dir.join(format!(".probe.{pid}.{fixed_nonce}.{seq_guess}.tmp"));
+            std::fs::write(&p, "collision").unwrap();
+        }
+        let test_counter = AtomicU64::new(0);
+        let created =
+            write_unique_temp_file(&dir, "probe", fixed_nonce, &test_counter, b"{}").unwrap();
+        assert_eq!(
+            created,
+            dir.join(format!(".probe.{pid}.{fixed_nonce}.2.tmp"))
+        );
+        assert!(created.exists());
+
+        // Destination directory guard must fail without clobbering the directory.
+        let dest_dir = dir.join("existing_dir");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        assert!(settings.save(&dest_dir).is_err());
+        assert!(dest_dir.is_dir());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

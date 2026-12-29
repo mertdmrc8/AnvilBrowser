@@ -14,7 +14,10 @@ pub fn resolve_omnibox(raw: &str, engine: SearchEngine) -> String {
         return engine.search_url(trimmed);
     }
 
-    if let Some(pos) = trimmed.find("://") {
+    if let Some(pos) = trimmed
+        .find("://")
+        .filter(|&p| !trimmed[..p].contains(['/', '?', '#']))
+    {
         let scheme = &trimmed[..pos];
         if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
             if let Ok(parsed) = Url::parse(trimmed) {
@@ -45,8 +48,8 @@ pub fn extract_domain(url_str: &str) -> Option<String> {
     match parsed.scheme() {
         "http" | "https" => parsed
             .host_str()
-            .filter(|h| !h.is_empty())
-            .map(|h| h.to_ascii_lowercase()),
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+            .filter(|h| !h.is_empty()),
         _ => None,
     }
 }
@@ -115,8 +118,10 @@ fn is_plausible_domain(host: &str) -> bool {
 
     let tld = rest[rest.len() - 1];
     let is_punycode_tld = tld.len() > 4
-        && tld[..4].eq_ignore_ascii_case("xn--")
-        && tld[4..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        && tld.as_bytes()[..4].eq_ignore_ascii_case(b"xn--")
+        && tld.as_bytes()[4..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-');
     let is_alpha_tld = tld.chars().count() >= 2 && tld.chars().all(|c| c.is_alphabetic());
 
     is_punycode_tld || is_alpha_tld
@@ -232,5 +237,43 @@ mod tests {
         assert_eq!(extract_domain("about:blank"), None);
         assert_eq!(extract_domain("javascript:alert(1)"), None);
         assert_eq!(extract_domain("not a url"), None);
+        assert_eq!(
+            extract_domain("https://labs.google./fx/tools/flow"),
+            Some("labs.google".to_string())
+        );
+        assert_eq!(extract_domain("https://./foo"), None);
+    }
+
+    #[test]
+    fn non_ascii_tlds_do_not_panic() {
+        for input in ["a.müşteri", "a.sığır", "a.aşıı", "a.caféé", "a.日本"] {
+            let resolved = resolve_omnibox(input, SearchEngine::Google);
+            assert!(
+                resolved.starts_with("https://"),
+                "expected valid https URL for {input:?}, got {resolved:?}"
+            );
+        }
+        assert_eq!(
+            resolve_omnibox("example.xn--p1ai", SearchEngine::Google),
+            "https://example.xn--p1ai/"
+        );
+    }
+
+    #[test]
+    fn scheme_delimiter_in_path_or_query_preserves_bare_domain() {
+        assert_eq!(
+            resolve_omnibox(
+                "web.archive.org/web/2020/https://example.com",
+                SearchEngine::Google
+            ),
+            "https://web.archive.org/web/2020/https://example.com"
+        );
+        assert_eq!(
+            resolve_omnibox(
+                "translate.google.com/?url=https://example.com",
+                SearchEngine::Google
+            ),
+            "https://translate.google.com/?url=https://example.com"
+        );
     }
 }

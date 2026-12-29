@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,11 +51,13 @@ pub struct BrowserDb {
 impl BrowserDb {
     pub fn open(path: &Path) -> Result<Self, rusqlite::Error> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)
+                .map_err(|_| rusqlite::Error::InvalidPath(parent.to_path_buf()))?;
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;",
         )?;
@@ -67,6 +70,24 @@ impl BrowserDb {
     }
 
     fn init_with_conn(conn: Connection) -> Result<Self, rusqlite::Error> {
+        conn.create_scalar_function(
+            "anvil_contains",
+            2,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let Some(haystack) = ctx.get::<Option<String>>(0)? else {
+                    return Ok(false);
+                };
+                let Some(needle) = ctx.get::<Option<String>>(1)? else {
+                    return Ok(false);
+                };
+                if needle.is_empty() {
+                    return Ok(true);
+                }
+                Ok(fold_tr_unicode(&haystack).contains(&fold_tr_unicode(&needle)))
+            },
+        )?;
+
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -102,6 +123,7 @@ impl BrowserDb {
     }
 
     pub fn add_history(&self, url: &str, title: &str, now_ms: i64) -> Result<(), rusqlite::Error> {
+        let normalized_title = if title.trim().is_empty() { "" } else { title };
         self.conn.execute(
             "INSERT INTO history (url, title, visit_count, last_visited_ms)
              VALUES (?1, ?2, 1, ?3)
@@ -109,7 +131,7 @@ impl BrowserDb {
                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE history.title END,
                 visit_count = history.visit_count + 1,
                 last_visited_ms = excluded.last_visited_ms",
-            params![url, title, now_ms],
+            params![url, normalized_title, now_ms],
         )?;
         Ok(())
     }
@@ -122,15 +144,15 @@ impl BrowserDb {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let pattern = like_contains_pattern(query.trim());
+        let needle = query.trim();
         let mut stmt = self.conn.prepare(
             "SELECT id, url, title, visit_count, last_visited_ms
              FROM history
-             WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'
+             WHERE anvil_contains(url, ?1) OR anvil_contains(title, ?1)
              ORDER BY last_visited_ms DESC, visit_count DESC, id DESC
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![pattern, clamp_limit(limit)], |row| {
+        let rows = stmt.query_map(params![needle, clamp_limit(limit)], |row| {
             Ok(HistoryEntry {
                 id: row.get(0)?,
                 url: row.get(1)?,
@@ -241,19 +263,19 @@ impl BrowserDb {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let pattern = like_contains_pattern(query.trim());
-        let mut results = Vec::with_capacity(limit);
+        let needle = query.trim();
+        let mut results = Vec::with_capacity(limit.min(64));
         let mut seen = HashSet::new();
 
         {
             let mut bm_stmt = self.conn.prepare(
                 "SELECT url, title
                  FROM bookmarks
-                 WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'
+                 WHERE anvil_contains(url, ?1) OR anvil_contains(title, ?1)
                  ORDER BY created_ms DESC, id DESC
                  LIMIT ?2",
             )?;
-            let bm_rows = bm_stmt.query_map(params![&pattern, clamp_limit(limit)], |row| {
+            let bm_rows = bm_stmt.query_map(params![needle, clamp_limit(limit)], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
             for row in bm_rows {
@@ -273,12 +295,12 @@ impl BrowserDb {
             let mut hist_stmt = self.conn.prepare(
                 "SELECT url, title
                  FROM history
-                 WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'
+                 WHERE anvil_contains(url, ?1) OR anvil_contains(title, ?1)
                  ORDER BY visit_count DESC, last_visited_ms DESC, id DESC
                  LIMIT ?2",
             )?;
             let hist_rows =
-                hist_stmt.query_map(params![&pattern, clamp_limit(fetch_limit)], |row| {
+                hist_stmt.query_map(params![needle, clamp_limit(fetch_limit)], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?;
             for row in hist_rows {
@@ -304,17 +326,23 @@ fn clamp_limit(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX)
 }
 
-fn like_contains_pattern(query: &str) -> String {
-    let mut escaped = String::with_capacity(query.len() + 2);
-    escaped.push('%');
-    for ch in query.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            escaped.push('\\');
+fn fold_tr_unicode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_was_i = false;
+    for ch in s.chars() {
+        if ch == '\u{0130}' {
+            out.push('i');
+            prev_was_i = true;
+        } else if ch == '\u{0307}' && prev_was_i {
+            prev_was_i = false;
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+                prev_was_i = lc == 'i';
+            }
         }
-        escaped.push(ch);
     }
-    escaped.push('%');
-    escaped
+    out
 }
 
 #[cfg(test)]
@@ -345,11 +373,13 @@ mod tests {
     }
 
     #[test]
-    fn history_upsert_and_like_wildcard_escaping() {
+    fn history_upsert_whitespace_guard_and_wildcard_literals() {
         let db = BrowserDb::open_in_memory().unwrap();
         db.add_history("https://example.com/100%_test", "Old Title", 100)
             .unwrap();
         db.add_history("https://example.com/100%_test", "Exact Match", 200)
+            .unwrap();
+        db.add_history("https://example.com/100%_test", "   \t\n ", 250)
             .unwrap();
         db.add_history("https://example.com/1000xtest", "Wildcard Decoy", 300)
             .unwrap();
@@ -358,12 +388,45 @@ mod tests {
         assert_eq!(exact.len(), 1);
         assert_eq!(exact[0].url, "https://example.com/100%_test");
         assert_eq!(exact[0].title, "Exact Match");
-        assert_eq!(exact[0].visit_count, 2);
-        assert_eq!(exact[0].last_visited_ms, 200);
+        assert_eq!(exact[0].visit_count, 3);
+        assert_eq!(exact[0].last_visited_ms, 250);
 
         let all = db.search_history("", 10).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].url, "https://example.com/1000xtest");
+    }
+
+    #[test]
+    fn turkish_and_unicode_case_insensitive_search_works() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        db.add_history("https://tr.example/seker", "Şekerleme Tarifi", 100)
+            .unwrap();
+        db.add_history("https://tr.example/ist", "İstanbul Haberleri", 200)
+            .unwrap();
+        db.add_history("https://tr.example/calisma", "Çalışma Alanı", 300)
+            .unwrap();
+        db.add_history("https://tr.example/ornek", "Örnek Sayfa", 400)
+            .unwrap();
+        db.add_history("https://tr.example/INDEX.HTML", "Main Page", 500)
+            .unwrap();
+        db.add_bookmark("https://tr.example/igdir", "I\u{0307}stanbul ve Iğdır", 600)
+            .unwrap();
+
+        assert_eq!(db.search_history("şekerleme", 10).unwrap().len(), 1);
+        assert_eq!(db.search_history("istanbul", 10).unwrap().len(), 1);
+        assert_eq!(db.search_history("İSTANBUL", 10).unwrap().len(), 1);
+        assert_eq!(db.search_history("çalışma", 10).unwrap().len(), 1);
+        assert_eq!(db.search_history("örnek", 10).unwrap().len(), 1);
+        assert_eq!(db.search_history("index", 10).unwrap().len(), 1);
+
+        let ac = db.autocomplete("istanbul", 10).unwrap();
+        assert_eq!(ac.len(), 2);
+        assert_eq!(ac[0].kind, AutocompleteKind::Bookmark);
+        assert_eq!(ac[1].kind, AutocompleteKind::History);
+
+        assert_eq!(fold_tr_unicode("Iğdır"), "iğdır");
+        assert_eq!(fold_tr_unicode("ığdır"), "ığdır");
+        assert_eq!(fold_tr_unicode("I\u{0307}stanbul"), "istanbul");
     }
 
     #[test]
@@ -402,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn autocomplete_ranks_bookmarks_first_dedups_and_escapes_wildcards() {
+    fn autocomplete_ranks_bookmarks_first_dedups_and_handles_max_limit() {
         let db = BrowserDb::open_in_memory().unwrap();
         db.add_bookmark("https://rust-lang.org/", "Rust Home", 100)
             .unwrap();
@@ -426,6 +489,9 @@ mod tests {
         assert_eq!(items[2].kind, AutocompleteKind::History);
         assert_eq!(items[2].url, "https://play.rust-lang.org/");
 
+        let max_items = db.autocomplete("rust", usize::MAX).unwrap();
+        assert_eq!(max_items.len(), 3);
+
         db.add_history("https://example.com/100%_safe", "Safe", 700)
             .unwrap();
         db.add_history("https://example.com/1000xsafe", "Decoy", 800)
@@ -436,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn file_backed_db_persists_across_reopen() {
+    fn file_backed_db_persists_and_fails_cleanly_on_file_parent() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -455,6 +521,10 @@ mod tests {
             let db = BrowserDb::open(&db_path).unwrap();
             assert!(db.is_bookmarked("https://labs.google/").unwrap());
         }
+
+        let blocking_file = dir.join("not_a_dir");
+        std::fs::write(&blocking_file, "x").unwrap();
+        assert!(BrowserDb::open(&blocking_file.join("browser.db")).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
