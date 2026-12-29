@@ -182,7 +182,7 @@ button,input,select{{font:inherit;color:inherit;}}
 .btn-accent{{background:linear-gradient(180deg,var(--sheen),transparent),var(--accent-soft);border-color:var(--accent-border);}}
 .btn-accent:hover,.btn-accent:focus-visible{{border-color:var(--accent);background:var(--accent-soft);}}
 .btn-primary{{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);box-shadow:inset 0 1px 0 rgba(255,255,255,0.22),0 6px 18px var(--glow-a);font-weight:600;padding:8px 16px;}}
-.btn-primary:hover,.btn-primary:focus-visible{{filter:brightness(1.06);border-color:var(--accent);background:var(--accent);outline:none;}}
+.btn-primary:hover,.btn-primary:focus-visible{{filter:brightness(0.94);border-color:var(--accent);background:var(--accent);outline:none;}}
 .btn-sm{{padding:4px 9px;font-size:11px;}}
 .hero{{display:flex;flex-direction:column;align-items:center;gap:12px;padding:40px 0 18px;}}
 .search-form{{width:100%;max-width:640px;position:relative;display:flex;align-items:center;}}

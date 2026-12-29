@@ -155,7 +155,7 @@ const ALL_THEMES: [ThemeTokens; 10] = [
         bg: Color::hex(0x0D0F14),
         surface: Color::rgba(0xFF, 0xFF, 0xFF, 0x13),
         fg: Color::hex(0xF4F7FB),
-        muted_fg: Color::hex(0x9AA4B5),
+        muted_fg: Color::hex(0xA2ACC0),
         border: Color::rgba(0xFF, 0xFF, 0xFF, 0x24),
         input_bg: Color::rgba(0x09, 0x0B, 0x10, 0xC7),
         hover: Color::rgba(0xFF, 0xFF, 0xFF, 0x1F),

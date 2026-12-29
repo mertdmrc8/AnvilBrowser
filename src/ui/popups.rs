@@ -3721,16 +3721,16 @@ mod win_popups {
     };
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowTextLengthW,
-        GetWindowTextW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW,
-        SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, SetWindowTextW, ShowWindow, CS_DROPSHADOW, GWLP_USERDATA, HTTRANSPARENT,
-        HWND_TOP, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
-        WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_TIMER,
-        WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowLongPtrW,
+        GetWindowTextLengthW, GetWindowTextW, IsChild, IsWindow, IsWindowVisible, KillTimer,
+        LoadCursorW, RegisterClassExW, SendMessageW, SetForegroundWindow,
+        SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+        ShowWindow, CS_DROPSHADOW, GWLP_USERDATA, HTTRANSPARENT, HWND_TOP, IDC_ARROW, LWA_ALPHA,
+        MA_NOACTIVATE, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT,
+        WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CHILD,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     };
     use windows_core::{w, HSTRING, PCWSTR};
 
@@ -3882,6 +3882,7 @@ mod win_popups {
     }
 
     struct PopoverState {
+        owner_hwnd: HWND,
         kind: Option<PopupKind>,
         data: Option<PopoverData>,
         anchor_rect: Rect,
@@ -4182,6 +4183,7 @@ mod win_popups {
                 anim: PopupRevealAnim::inactive(),
             }));
             let popover_state = Box::new(RefCell::new(PopoverState {
+                owner_hwnd: owner,
                 kind: None,
                 data: None,
                 anchor_rect: Rect::ZERO,
@@ -4477,7 +4479,7 @@ mod win_popups {
                     );
                 }
             }
-            if !is_auto {
+            if !is_auto && unsafe { IsWindow(Some(self.popover_hwnd)).as_bool() } {
                 unsafe {
                     let _ = SetForegroundWindow(self.popover_hwnd);
                     let _ = SetActiveWindow(self.popover_hwnd);
@@ -4978,16 +4980,23 @@ mod win_popups {
             WM_ACTIVATE => {
                 let state = (wparam.0 & 0xFFFF) as u32;
                 if state == WA_INACTIVE {
+                    let fg = GetForegroundWindow();
+                    let next_hwnd = HWND(lparam.0 as *mut _);
                     let (should_hide, reassert_focus) = with_state::<PopoverState, _>(hwnd, |st| {
                         let is_auto = matches!(st.kind, Some(PopupKind::Autocomplete));
                         if !is_auto && st.open_flag.get() {
-                            if st
-                                .opened_at
-                                .is_some_and(|t| t.elapsed() < Duration::from_millis(160))
-                            {
-                                let do_reassert = !st.reasserted_focus;
+                            let within_grace = !st.reasserted_focus
+                                && st
+                                    .opened_at
+                                    .is_some_and(|t| t.elapsed() < Duration::from_millis(160));
+                            let owner = st.owner_hwnd;
+                            let owned_handoff = next_hwnd == owner
+                                || fg == owner
+                                || (!fg.0.is_null() && IsChild(owner, fg).as_bool())
+                                || (!next_hwnd.0.is_null() && IsChild(owner, next_hwnd).as_bool());
+                            if within_grace && owned_handoff {
                                 st.reasserted_focus = true;
-                                return (false, do_reassert);
+                                return (false, true);
                             }
                             if let Some(prev_kind) = st.kind.take() {
                                 *st.last_deactivated.borrow_mut() =
@@ -5006,7 +5015,24 @@ mod win_popups {
                     })
                     .unwrap_or((false, false));
                     if reassert_focus {
-                        let _ = SetForegroundWindow(hwnd);
+                        let ok = IsWindow(Some(hwnd)).as_bool()
+                            && SetForegroundWindow(hwnd).as_bool();
+                        if !ok {
+                            let _ = with_state::<PopoverState, _>(hwnd, |st| {
+                                if let Some(prev_kind) = st.kind.take() {
+                                    *st.last_deactivated.borrow_mut() =
+                                        Some((prev_kind, Instant::now()));
+                                }
+                                st.data = None;
+                                st.hovered_idx = None;
+                                st.opened_at = None;
+                                st.reasserted_focus = false;
+                                st.anim.cancel();
+                                st.open_flag.set(false);
+                            });
+                            stop_reveal_timer(hwnd);
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        }
                     } else if should_hide {
                         stop_reveal_timer(hwnd);
                         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -5170,6 +5196,8 @@ mod win_popups {
                         st.kind = None;
                         st.data = None;
                         st.hovered_idx = None;
+                        st.opened_at = None;
+                        st.reasserted_focus = false;
                         st.anim.cancel();
                         st.open_flag.set(false);
                         let _ = st.action_tx.send(PopupAction::Dismiss);

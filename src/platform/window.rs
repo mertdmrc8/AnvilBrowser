@@ -4731,7 +4731,10 @@ mod win_window {
                     dpi_scale,
                 } => {
                     popup_host.hide_hover_preview();
-                    if !matches!(kind, PopupKind::Autocomplete) {
+                    if !matches!(kind, PopupKind::Autocomplete)
+                        && !popup_host.has_open_interactive_popup()
+                        && unsafe { IsWindow(Some(hwnd)).as_bool() }
+                    {
                         unsafe {
                             let _ = SetFocus(Some(hwnd));
                         }
