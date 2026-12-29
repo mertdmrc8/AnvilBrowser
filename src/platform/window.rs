@@ -330,6 +330,7 @@ mod win_window {
         PopupKind,
     };
     use crate::ui::renderer::{ChromeRenderState, ChromeRenderer};
+    use crate::updater::{self, ReleaseInfo, UpdateEvent};
     use crate::url_input::{extract_domain, resolve_omnibox};
 
     use super::{
@@ -351,6 +352,7 @@ mod win_window {
     const WM_APP_URL_CANCEL: u32 = WM_APP + 3;
     const WM_APP_POPUP_ACTION: u32 = WM_APP + 4;
     const WM_APP_ADBLOCK_REFRESH_DONE: u32 = WM_APP + 5;
+    const WM_APP_UPDATE_EVENT: u32 = WM_APP + 6;
 
     const EM_SETSEL: u32 = 0x00B1;
     const EN_CHANGE: u32 = 0x0300;
@@ -507,6 +509,16 @@ mod win_window {
         in_progress: bool,
     }
 
+    enum UpdateUiState {
+        Idle,
+        Checking,
+        UpToDate,
+        Available(ReleaseInfo),
+        Downloading(ReleaseInfo),
+        InstalledPortable,
+        Error(String),
+    }
+
     /// Pending Win32 focus/visibility calls executed after releasing `RefMut<BrowserApp>`
     /// so synchronous `WM_SIZE` / `WM_SETFOCUS` / `WM_KILLFOCUS` never trigger borrow conflicts.
     enum DeferredWinOp {
@@ -584,6 +596,9 @@ mod win_window {
         adblock_refresh_status: Option<String>,
         adblock_refresh_tx: mpsc::Sender<Result<usize, String>>,
         adblock_refresh_rx: Receiver<Result<usize, String>>,
+        update_state: UpdateUiState,
+        update_tx: mpsc::Sender<UpdateEvent>,
+        update_rx: Receiver<UpdateEvent>,
         paused_domains_shared: Arc<RwLock<BTreeSet<String>>>,
         adblock_enabled_shared: Arc<AtomicBool>,
         webview: WebViewManager,
@@ -663,6 +678,7 @@ mod win_window {
                 Arc::new(RwLock::new(settings.adblock_paused_domains.clone()));
             let adblock_enabled_shared = Arc::new(AtomicBool::new(settings.adblock_enabled));
             let (adblock_refresh_tx, adblock_refresh_rx) = mpsc::channel();
+            let (update_tx, update_rx) = mpsc::channel();
 
             let (event_tx, event_rx) = mpsc::channel();
             let raw_hwnd = hwnd.0 as isize;
@@ -721,6 +737,9 @@ mod win_window {
                 adblock_refresh_status: None,
                 adblock_refresh_tx,
                 adblock_refresh_rx,
+                update_state: UpdateUiState::Idle,
+                update_tx,
+                update_rx,
                 paused_domains_shared,
                 adblock_enabled_shared,
                 webview,
@@ -1597,6 +1616,8 @@ mod win_window {
                 (Vec::new(), Vec::new(), Vec::new())
             };
 
+            let (update_status_text, update_available_version, update_busy) =
+                self.update_ui_fields();
             PopoverData {
                 is_private: self.is_private,
                 current_url,
@@ -1607,6 +1628,9 @@ mod win_window {
                 adblock_paused_on_site,
                 adblock_refresh_status: self.adblock_refresh_status.clone(),
                 adblock_refreshing: self.adblock_refreshing,
+                update_status_text,
+                update_available_version,
+                update_busy,
                 is_bookmarked,
                 ram_mb: self.ram_mb,
                 active_tab_count,
@@ -1766,6 +1790,131 @@ mod win_window {
             }
         }
 
+        fn update_ui_fields(&self) -> (String, Option<String>, bool) {
+            match &self.update_state {
+                UpdateUiState::Idle => ("Sürüm kontrol edilmedi".to_string(), None, false),
+                UpdateUiState::Checking => ("Denetleniyor...".to_string(), None, true),
+                UpdateUiState::UpToDate => (
+                    "Güncel sürümü kullanıyorsunuz".to_string(),
+                    None,
+                    false,
+                ),
+                UpdateUiState::Available(info) => (
+                    format!("Yeni sürüm hazır: v{}", info.version),
+                    Some(info.version.clone()),
+                    false,
+                ),
+                UpdateUiState::Downloading(info) => (
+                    "İndiriliyor ve doğrulanıyor...".to_string(),
+                    Some(info.version.clone()),
+                    true,
+                ),
+                UpdateUiState::InstalledPortable => (
+                    "Güncellendi — yeniden başlatın".to_string(),
+                    None,
+                    false,
+                ),
+                UpdateUiState::Error(msg) => (format!("Hata: {msg}"), None, false),
+            }
+        }
+
+        fn make_update_waker(&self) -> Arc<dyn Fn() + Send + Sync> {
+            let alive = Arc::clone(&self.window_alive);
+            let raw_hwnd = self.hwnd.0 as isize;
+            Arc::new(move || {
+                if alive.load(Ordering::Acquire) {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(raw_hwnd as *mut _)),
+                            WM_APP_UPDATE_EVENT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            })
+        }
+
+        fn refresh_settings_popover(&mut self) {
+            let data = self.build_popover_data(None, Vec::new(), false);
+            self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                only_kind: Some(PopupKind::SettingsDrawer),
+                data,
+                theme_id: self.settings.theme,
+                dpi_scale: self.dpi_scale,
+            });
+        }
+
+        fn start_update_check(&mut self) {
+            if matches!(
+                self.update_state,
+                UpdateUiState::Checking | UpdateUiState::Downloading(_)
+            ) {
+                return;
+            }
+            self.update_state = UpdateUiState::Checking;
+            self.refresh_settings_popover();
+            updater::check_for_updates_async(self.update_tx.clone(), self.make_update_waker());
+        }
+
+        fn start_update_install(&mut self) {
+            let info = match &self.update_state {
+                UpdateUiState::Available(info) => info.clone(),
+                _ => return,
+            };
+            if let Some(download_url) = info.download_url.clone() {
+                let is_setup = info.is_setup_installer;
+                self.update_state = UpdateUiState::Downloading(info);
+                self.refresh_settings_popover();
+                updater::download_and_install_async(
+                    download_url,
+                    is_setup,
+                    self.update_tx.clone(),
+                    self.make_update_waker(),
+                );
+            } else {
+                let url = info.html_url;
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.open_new_tab(url);
+            }
+        }
+
+        fn drain_update_events(&mut self) {
+            let mut updated = false;
+            while let Ok(ev) = self.update_rx.try_recv() {
+                match ev {
+                    UpdateEvent::UpToDate => {
+                        self.update_state = UpdateUiState::UpToDate;
+                        updated = true;
+                    }
+                    UpdateEvent::Available(info) => {
+                        self.update_state = UpdateUiState::Available(info);
+                        updated = true;
+                    }
+                    UpdateEvent::Error(err) | UpdateEvent::DownloadError(err) => {
+                        let short: String = err.chars().take(42).collect();
+                        self.update_state = UpdateUiState::Error(short);
+                        updated = true;
+                    }
+                    UpdateEvent::InstallerLaunched => {
+                        self.save_state_if_normal();
+                        unsafe {
+                            let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                        return;
+                    }
+                    UpdateEvent::DownloadFinished(_path) => {
+                        self.update_state = UpdateUiState::InstalledPortable;
+                        updated = true;
+                    }
+                }
+            }
+            if updated {
+                self.refresh_settings_popover();
+            }
+        }
+
         fn drain_popup_actions(&mut self) {
             let mut actions = Vec::new();
             while let Ok(action) = self.popup_action_rx.try_recv() {
@@ -1839,6 +1988,8 @@ mod win_window {
                     });
                 }
                 PopupAction::RefreshAdblockLists => self.start_adblock_refresh_background(),
+                PopupAction::CheckForUpdates => self.start_update_check(),
+                PopupAction::InstallUpdate => self.start_update_install(),
                 PopupAction::SleepAllInactive => {
                     let due = self
                         .sleep
@@ -2989,6 +3140,14 @@ mod win_window {
             let _ = UpdateWindow(hwnd);
         }
 
+        if !is_private {
+            let _ = with_ctx(hwnd, |ctx| {
+                if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                    app.start_update_check();
+                }
+            });
+        }
+
         let mut msg = MSG::default();
         loop {
             let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -3587,6 +3746,19 @@ mod win_window {
                 if let Some(ops) = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.drain_adblock_refresh();
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
+                    }
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
+                LRESULT(0)
+            }
+            WM_APP_UPDATE_EVENT => {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        app.drain_update_events();
                         app.take_deferred_ops()
                     } else {
                         Vec::new()

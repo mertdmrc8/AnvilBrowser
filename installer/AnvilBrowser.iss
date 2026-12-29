@@ -74,5 +74,24 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 ; Windows Masaüstü ve Görev Çubuğu simge önbelleğini yenile
 Filename: "{sys}\ie4uinit.exe"; Parameters: "-ClearIconCache"; Flags: runhidden nowait
 Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait
-; Explorer üzerinden normal (Medium IL) haklarla isteğe bağlı başlat
+; Explorer üzerinden normal (Medium IL) haklarla isteğe bağlı başlat — /VERYSILENT veya /NOAUTOSTART sırasında otomatik açılmaz
 Filename: "{win}\explorer.exe"; Parameters: """{app}\{#MyAppExeName}"""; Description: "{cm:LaunchAppDesc}"; Flags: nowait postinstall skipifsilent
+Filename: "{win}\explorer.exe"; Parameters: """{app}\{#MyAppExeName}"""; Flags: nowait skipifnotsilent; Check: ShouldAutoLaunchSilent
+
+[Code]
+function ShouldAutoLaunchSilent: Boolean;
+var
+  I: Integer;
+  P: String;
+begin
+  Result := True;
+  for I := 1 to ParamCount do
+  begin
+    P := UpperCase(ParamStr(I));
+    if (P = '/VERYSILENT') or (P = '/NOAUTOSTART') then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;

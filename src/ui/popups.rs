@@ -53,6 +53,8 @@ pub enum PopupAction {
     ToggleAdblockSite(String),
     ToggleAdblockGlobal,
     RefreshAdblockLists,
+    CheckForUpdates,
+    InstallUpdate,
     SleepAllInactive,
     TogglePinTab(TabId),
     SleepTabNow(TabId),
@@ -106,6 +108,9 @@ pub struct PopoverData {
     pub adblock_paused_on_site: bool,
     pub adblock_refresh_status: Option<String>,
     pub adblock_refreshing: bool,
+    pub update_status_text: String,
+    pub update_available_version: Option<String>,
+    pub update_busy: bool,
     pub is_bookmarked: bool,
     pub ram_mb: u64,
     pub active_tab_count: usize,
@@ -350,8 +355,9 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
                     .min(MAX_NEVER_SLEEP_CHIPS);
                 chip_count.div_ceil(2).max(1)
             };
-            h += 18 + (chip_rows as i32) * 26 + if chip_rows > 0 { 10 } else { 6 };
-            h += 18 + 34 + if data.adblock_refresh_status.is_some() { 20 } else { 6 } + 10;
+            h += 18 + (chip_rows as i32) * 26 + 6;
+            h += 18 + if data.adblock_refresh_status.is_some() { 56 } else { 36 } + 10;
+            h += 18 + 28 + 12; // update section
             (s(356), s(h))
         }
         PopupKind::LibraryDrawer(_) => (s(364), s(386)),
@@ -901,7 +907,82 @@ fn build_popover_regions(
                         align: TextAlign::Left,
                     },
                 });
+                y += s(56) + s(10);
+            } else {
+                y += s(36) + s(10);
             }
+
+            // Section 6: GitHub Releases auto-update.
+            regions.push(HitRegion {
+                rect: Rect::new(pad, y, inner_w, s(16)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: format!("GÜNCELLEME (v{})", crate::updater::CURRENT_VERSION),
+                    font_logical: 10,
+                    bold: true,
+                    mono: false,
+                    muted: true,
+                    align: TextAlign::Left,
+                },
+            });
+            y += s(18);
+            let btn_w = if data.update_available_version.is_some() {
+                s(116)
+            } else {
+                s(92)
+            };
+            let status_w = (inner_w - btn_w - s(8)).max(60);
+            let status_text = if data.update_status_text.is_empty() {
+                format!("Sürüm v{}", crate::updater::CURRENT_VERSION)
+            } else {
+                data.update_status_text.clone()
+            };
+            regions.push(HitRegion {
+                rect: Rect::new(pad, y, status_w, s(28)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: status_text,
+                    font_logical: 10,
+                    bold: false,
+                    mono: false,
+                    muted: data.update_available_version.is_none(),
+                    align: TextAlign::Left,
+                },
+            });
+            let (btn_label, btn_action, btn_primary) =
+                if let Some(ref ver) = data.update_available_version {
+                    let lbl = if data.update_busy {
+                        "İndiriliyor...".to_string()
+                    } else {
+                        format!("v{ver} Kur")
+                    };
+                    (
+                        lbl,
+                        (!data.update_busy).then_some(PopupAction::InstallUpdate),
+                        true,
+                    )
+                } else {
+                    let lbl = if data.update_busy {
+                        "Kontrol...".to_string()
+                    } else {
+                        "Denetle".to_string()
+                    };
+                    (
+                        lbl,
+                        (!data.update_busy).then_some(PopupAction::CheckForUpdates),
+                        false,
+                    )
+                };
+            regions.push(HitRegion {
+                rect: Rect::new(pad + inner_w - btn_w, y, btn_w, s(28)),
+                action: btn_action,
+                kind: RegionKind::PillButton {
+                    label: btn_label,
+                    active: data.update_available_version.is_some() && !data.update_busy,
+                    primary: btn_primary,
+                    disabled: data.update_busy,
+                },
+            });
         }
 
         PopupKind::LibraryDrawer(active_tab) => {
@@ -3450,6 +3531,9 @@ mod tests {
             adblock_paused_on_site: false,
             adblock_refresh_status: None,
             adblock_refreshing: false,
+            update_status_text: "Güncel sürümü kullanıyorsunuz".to_string(),
+            update_available_version: None,
+            update_busy: false,
             is_bookmarked: false,
             ram_mb: 152,
             active_tab_count: 1,
@@ -3733,6 +3817,26 @@ mod tests {
         );
         assert_eq!(buf.len(), (sw * sh * 4) as usize);
         assert!(buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn settings_drawer_hit_tests_check_and_install_update_actions() {
+        let mut data = sample_popover_data();
+        let idle_actions = collect_actions_for(&PopupKind::SettingsDrawer, &data, 1.0);
+        assert!(idle_actions.contains(&PopupAction::CheckForUpdates));
+        assert!(!idle_actions.contains(&PopupAction::InstallUpdate));
+
+        data.update_busy = true;
+        let busy_actions = collect_actions_for(&PopupKind::SettingsDrawer, &data, 1.0);
+        assert!(!busy_actions.contains(&PopupAction::CheckForUpdates));
+        assert!(!busy_actions.contains(&PopupAction::InstallUpdate));
+
+        data.update_busy = false;
+        data.update_available_version = Some("0.2.0".to_string());
+        data.update_status_text = "Yeni sürüm hazır: v0.2.0".to_string();
+        let avail_actions = collect_actions_for(&PopupKind::SettingsDrawer, &data, 1.0);
+        assert!(avail_actions.contains(&PopupAction::InstallUpdate));
+        assert!(!avail_actions.contains(&PopupAction::CheckForUpdates));
     }
 
     #[test]
