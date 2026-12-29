@@ -1738,6 +1738,9 @@ mod win_host {
                         is_home_for_nav.set(next_is_home);
                         pending_home_for_nav.set(next_pending);
                         *pending_nav.borrow_mut() = Some(uri);
+                    } else {
+                        is_home_for_nav.set(false);
+                        pending_home_for_nav.set(false);
                     }
                 }
                 Ok(())

@@ -1905,7 +1905,11 @@ mod win_window {
             if self.navigate_history_home(tab_id, -1) {
                 return;
             }
-            if self.webview.go_back(tab_id) {
+            let currently_home = self
+                .session
+                .tab(tab_id)
+                .is_some_and(|t| t.url == HOME_PAGE_URL);
+            if !currently_home && self.webview.go_back(tab_id) {
                 self.pending_nav_dir.insert(tab_id, -1);
                 return;
             }
@@ -1944,7 +1948,11 @@ mod win_window {
             if self.navigate_history_home(tab_id, 1) {
                 return;
             }
-            if self.webview.go_forward(tab_id) {
+            let currently_home = self
+                .session
+                .tab(tab_id)
+                .is_some_and(|t| t.url == HOME_PAGE_URL);
+            if !currently_home && self.webview.go_forward(tab_id) {
                 self.pending_nav_dir.insert(tab_id, 1);
                 return;
             }
@@ -2936,6 +2944,14 @@ mod win_window {
                     self.settings.tab_bar_position = pos;
                     self.tab_scroll_offset = 0;
                     self.motion.tab_scroll.snap(0.0);
+                    if pos == TabBarPosition::Top {
+                        let target = if self.settings.sidebar_expanded {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        self.motion.sidebar_progress.snap(target);
+                    }
                     self.save_settings_if_normal();
                     self.sync_layout_and_views();
                     self.sync_active_tab_indicator_target(false);
@@ -3029,6 +3045,7 @@ mod win_window {
                     self.refresh_settings_popover();
                 }
                 PopupAction::ImportPasswordsCsv => {
+                    self.confirm_clear_passwords_until = None;
                     if !self.is_private {
                         self.deferred_ops.push(DeferredWinOp::PickCsvAndImport);
                     }
@@ -5754,6 +5771,16 @@ mod win_window {
                                 );
                                 success = true;
                             } else {
+                                let wipe_ptr = GlobalLock(hmem);
+                                if !wipe_ptr.is_null() {
+                                    for i in 0..byte_len {
+                                        std::ptr::write_volatile(wipe_ptr.add(i), 0);
+                                    }
+                                    std::sync::atomic::compiler_fence(
+                                        std::sync::atomic::Ordering::SeqCst,
+                                    );
+                                    let _ = GlobalUnlock(hmem);
+                                }
                                 let _ = GlobalFree(hmem);
                             }
                         } else {

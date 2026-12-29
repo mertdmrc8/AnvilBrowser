@@ -524,10 +524,16 @@ fn parse_http_url(raw: &str) -> Option<url::Url> {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    matches!(
-        host.trim_end_matches('.').to_ascii_lowercase().as_str(),
-        "localhost" | "127.0.0.1" | "::1" | "[::1]"
-    )
+    let trimmed = host.trim_end_matches('.').to_ascii_lowercase();
+    if trimmed == "localhost" {
+        return true;
+    }
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&trimmed);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn credential_matches_page_url(stored_url: &str, page_url: &str) -> bool {
