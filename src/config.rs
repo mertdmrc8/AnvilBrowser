@@ -8,6 +8,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::ThemeId;
 
+pub const HOME_PAGE_URL: &str = "anvil://home";
+
+fn default_homepage_url() -> String {
+    HOME_PAGE_URL.to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {
     root: PathBuf,
@@ -108,6 +118,23 @@ impl SearchEngine {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum NewTabBehavior {
+    #[default]
+    AnvilHome,
+    SameAsHomepage,
+    Google,
+    Blank,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StartupBehavior {
+    #[default]
+    RestoreSession,
+    OpenHomepage,
+    OpenNewTab,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -119,6 +146,18 @@ pub struct Settings {
     pub adblock_enabled: bool,
     pub adblock_paused_domains: BTreeSet<String>,
     pub never_sleep_domains: BTreeSet<String>,
+    #[serde(default = "default_homepage_url")]
+    pub homepage_url: String,
+    #[serde(default)]
+    pub new_tab_behavior: NewTabBehavior,
+    #[serde(default)]
+    pub startup_behavior: StartupBehavior,
+    #[serde(default = "default_true")]
+    pub hover_preview_enabled: bool,
+    #[serde(default = "default_true")]
+    pub show_home_button: bool,
+    #[serde(default = "default_true")]
+    pub show_ram_pill: bool,
 }
 
 impl Default for Settings {
@@ -134,11 +173,45 @@ impl Default for Settings {
             adblock_enabled: true,
             adblock_paused_domains: BTreeSet::new(),
             never_sleep_domains,
+            homepage_url: default_homepage_url(),
+            new_tab_behavior: NewTabBehavior::AnvilHome,
+            startup_behavior: StartupBehavior::RestoreSession,
+            hover_preview_enabled: true,
+            show_home_button: true,
+            show_ram_pill: true,
         }
     }
 }
 
 impl Settings {
+    pub fn resolved_homepage_url(&self) -> String {
+        let trimmed = self.homepage_url.trim();
+        if trimmed.eq_ignore_ascii_case(HOME_PAGE_URL) {
+            return HOME_PAGE_URL.to_string();
+        }
+        if trimmed.eq_ignore_ascii_case("about:blank") {
+            return "about:blank".to_string();
+        }
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            match parsed.scheme() {
+                "http" | "https" if parsed.host_str().is_some() => {
+                    return trimmed.to_string();
+                }
+                _ => {}
+            }
+        }
+        "about:blank".to_string()
+    }
+
+    pub fn resolved_new_tab_url(&self) -> String {
+        match self.new_tab_behavior {
+            NewTabBehavior::AnvilHome => HOME_PAGE_URL.to_string(),
+            NewTabBehavior::SameAsHomepage => self.resolved_homepage_url(),
+            NewTabBehavior::Google => "https://www.google.com/".to_string(),
+            NewTabBehavior::Blank => "about:blank".to_string(),
+        }
+    }
+
     pub fn load(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
@@ -381,6 +454,69 @@ mod tests {
         assert!(s.adblock_enabled);
         assert!(s.adblock_paused_domains.is_empty());
         assert!(s.never_sleep_domains.contains("labs.google"));
+        assert_eq!(s.homepage_url, HOME_PAGE_URL);
+        assert_eq!(s.new_tab_behavior, NewTabBehavior::AnvilHome);
+        assert_eq!(s.startup_behavior, StartupBehavior::RestoreSession);
+        assert!(s.hover_preview_enabled);
+        assert!(s.show_home_button);
+        assert!(s.show_ram_pill);
+    }
+
+    #[test]
+    fn settings_resolved_urls_sanitize_and_upgrade_legacy_json() {
+        let mut s = Settings::default();
+        assert_eq!(s.resolved_homepage_url(), HOME_PAGE_URL);
+        assert_eq!(s.resolved_new_tab_url(), HOME_PAGE_URL);
+
+        s.homepage_url = "  ANVIL://HOME ".to_string();
+        assert_eq!(s.resolved_homepage_url(), HOME_PAGE_URL);
+
+        s.homepage_url = "https://example.com/start".to_string();
+        assert_eq!(s.resolved_homepage_url(), "https://example.com/start");
+        s.new_tab_behavior = NewTabBehavior::SameAsHomepage;
+        assert_eq!(s.resolved_new_tab_url(), "https://example.com/start");
+
+        s.homepage_url = "http://localhost:3000/".to_string();
+        assert_eq!(s.resolved_homepage_url(), "http://localhost:3000/");
+
+        for unsafe_url in [
+            "",
+            "javascript:alert(1)",
+            "data:text/html,<script>1</script>",
+            "file:///C:/Windows/System32",
+            "about:blank",
+            "not a url",
+        ] {
+            s.homepage_url = unsafe_url.to_string();
+            assert_eq!(s.resolved_homepage_url(), "about:blank", "url={unsafe_url:?}");
+        }
+
+        s.new_tab_behavior = NewTabBehavior::Google;
+        assert_eq!(s.resolved_new_tab_url(), "https://www.google.com/");
+        s.new_tab_behavior = NewTabBehavior::Blank;
+        assert_eq!(s.resolved_new_tab_url(), "about:blank");
+
+        // Legacy v0.1.0 settings.json without any new fields upgrades cleanly with defaults.
+        let legacy_json = r#"{
+            "theme": "MidnightShield",
+            "search_engine": "Brave",
+            "auto_sleep_minutes": 15,
+            "workspace_grace_seconds": 30,
+            "sidebar_expanded": true,
+            "adblock_enabled": false,
+            "adblock_paused_domains": ["example.com"],
+            "never_sleep_domains": ["labs.google"]
+        }"#;
+        let upgraded: Settings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(upgraded.theme, ThemeId::MidnightShield);
+        assert_eq!(upgraded.search_engine, SearchEngine::Brave);
+        assert_eq!(upgraded.auto_sleep_minutes, 15);
+        assert_eq!(upgraded.homepage_url, HOME_PAGE_URL);
+        assert_eq!(upgraded.new_tab_behavior, NewTabBehavior::AnvilHome);
+        assert_eq!(upgraded.startup_behavior, StartupBehavior::RestoreSession);
+        assert!(upgraded.hover_preview_enabled);
+        assert!(upgraded.show_home_button);
+        assert!(upgraded.show_ram_pill);
     }
 
     #[test]

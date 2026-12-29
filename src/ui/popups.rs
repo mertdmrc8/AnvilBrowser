@@ -3548,6 +3548,7 @@ mod tests {
                 id: 1,
                 url: "https://rust-lang.org/".to_string(),
                 title: "Rust".to_string(),
+                group_name: "Genel".to_string(),
                 created_ms: 1000,
             }],
             history: vec![HistoryEntry {

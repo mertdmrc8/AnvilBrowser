@@ -2,12 +2,15 @@ use std::net::Ipv4Addr;
 
 use url::Url;
 
-use crate::config::SearchEngine;
+use crate::config::{SearchEngine, HOME_PAGE_URL};
 
 pub fn resolve_omnibox(raw: &str, engine: SearchEngine) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
         return "about:blank".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case(HOME_PAGE_URL) {
+        return HOME_PAGE_URL.to_string();
     }
 
     if trimmed.chars().any(char::is_whitespace) {
@@ -186,6 +189,15 @@ mod tests {
             resolve_omnibox("  ABOUT:BLANK  ", SearchEngine::Google),
             "about:blank"
         );
+        assert_eq!(
+            resolve_omnibox("anvil://home", SearchEngine::Google),
+            HOME_PAGE_URL
+        );
+        assert_eq!(
+            resolve_omnibox("  ANVIL://HOME  ", SearchEngine::Google),
+            HOME_PAGE_URL
+        );
+        assert_eq!(extract_domain(HOME_PAGE_URL), None);
     }
 
     #[test]

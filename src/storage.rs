@@ -1,8 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection};
+
+pub const DEFAULT_BOOKMARK_GROUP: &str = "Genel";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
@@ -18,6 +20,7 @@ pub struct Bookmark {
     pub id: i64,
     pub url: String,
     pub title: String,
+    pub group_name: String,
     pub created_ms: i64,
 }
 
@@ -103,6 +106,7 @@ impl BrowserDb {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 url TEXT NOT NULL UNIQUE,
                 title TEXT NOT NULL,
+                group_name TEXT NOT NULL DEFAULT 'Genel',
                 created_ms INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_bookmarks_created
@@ -119,6 +123,7 @@ impl BrowserDb {
             CREATE INDEX IF NOT EXISTS idx_downloads_created
                 ON downloads(created_ms DESC);",
         )?;
+        ensure_bookmarks_group_column(&conn)?;
         Ok(Self { conn })
     }
 
@@ -164,16 +169,67 @@ impl BrowserDb {
         rows.collect()
     }
 
+    pub fn clear_history(&self) -> Result<(), rusqlite::Error> {
+        self.conn.execute("DELETE FROM history", [])?;
+        Ok(())
+    }
+
     pub fn add_bookmark(&self, url: &str, title: &str, now_ms: i64) -> Result<(), rusqlite::Error> {
+        self.add_bookmark_in_group(url, title, DEFAULT_BOOKMARK_GROUP, now_ms)
+    }
+
+    pub fn add_bookmark_in_group(
+        &self,
+        url: &str,
+        title: &str,
+        group_name: &str,
+        now_ms: i64,
+    ) -> Result<(), rusqlite::Error> {
+        let group = normalize_bookmark_group(group_name);
         self.conn.execute(
-            "INSERT INTO bookmarks (url, title, created_ms)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO bookmarks (url, title, group_name, created_ms)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(url) DO UPDATE SET
                 title = excluded.title,
+                group_name = excluded.group_name,
                 created_ms = excluded.created_ms",
-            params![url, title, now_ms],
+            params![url, title, group, now_ms],
         )?;
         Ok(())
+    }
+
+    pub fn update_bookmark_group(
+        &self,
+        url: &str,
+        group_name: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let group = normalize_bookmark_group(group_name);
+        let updated = self.conn.execute(
+            "UPDATE bookmarks SET group_name = ?1 WHERE url = ?2",
+            params![group, url],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn list_bookmark_groups(&self) -> Result<Vec<String>, rusqlite::Error> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT group_name FROM bookmarks")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut unique = BTreeSet::new();
+        for row in rows {
+            let group = normalize_bookmark_group(&row?);
+            if group != DEFAULT_BOOKMARK_GROUP {
+                unique.insert(group);
+            }
+        }
+        let mut others: Vec<String> = unique.into_iter().collect();
+        others.sort_by(|a, b| tr_sort_key(a).cmp(&tr_sort_key(b)).then_with(|| a.cmp(b)));
+
+        let mut groups = Vec::with_capacity(others.len() + 1);
+        groups.push(DEFAULT_BOOKMARK_GROUP.to_string());
+        groups.extend(others);
+        Ok(groups)
     }
 
     pub fn remove_bookmark(&self, url: &str) -> Result<bool, rusqlite::Error> {
@@ -185,7 +241,7 @@ impl BrowserDb {
 
     pub fn list_bookmarks(&self) -> Result<Vec<Bookmark>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, url, title, created_ms
+            "SELECT id, url, title, group_name, created_ms
              FROM bookmarks
              ORDER BY created_ms DESC, id DESC",
         )?;
@@ -194,7 +250,8 @@ impl BrowserDb {
                 id: row.get(0)?,
                 url: row.get(1)?,
                 title: row.get(2)?,
-                created_ms: row.get(3)?,
+                group_name: row.get(3)?,
+                created_ms: row.get(4)?,
             })
         })?;
         rows.collect()
@@ -320,6 +377,45 @@ impl BrowserDb {
 
         Ok(results)
     }
+}
+
+fn ensure_bookmarks_group_column(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare("PRAGMA table_info(bookmarks)")?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|col| col == "group_name") {
+        conn.execute(
+            "ALTER TABLE bookmarks ADD COLUMN group_name TEXT NOT NULL DEFAULT 'Genel'",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn normalize_bookmark_group(group_name: &str) -> String {
+    let trimmed = group_name.trim();
+    if trimmed.is_empty() {
+        DEFAULT_BOOKMARK_GROUP.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn tr_sort_key(s: &str) -> Vec<(char, u8)> {
+    fold_tr_unicode(s)
+        .chars()
+        .map(|ch| match ch {
+            'ç' => ('c', 1),
+            'ğ' => ('g', 1),
+            'ı' => ('i', 0),
+            'i' => ('i', 1),
+            'ö' => ('o', 1),
+            'ş' => ('s', 1),
+            'ü' => ('u', 1),
+            other => (other, 0),
+        })
+        .collect()
 }
 
 fn clamp_limit(limit: usize) -> i64 {
@@ -526,6 +622,102 @@ mod tests {
         std::fs::write(&blocking_file, "x").unwrap();
         assert!(BrowserDb::open(&blocking_file.join("browser.db")).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grouped_bookmarks_upsert_move_list_groups_and_clear_history() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        assert_eq!(db.list_bookmark_groups().unwrap(), vec!["Genel"]);
+
+        db.add_bookmark_in_group("https://docs.rs/", "Docs", "  Geliştirme  ", 100)
+            .unwrap();
+        db.add_bookmark_in_group("https://youtube.com/", "YouTube", "Video", 200)
+            .unwrap();
+        db.add_bookmark_in_group("https://empty-group.example/", "Empty", "   ", 300)
+            .unwrap();
+        db.add_bookmark_in_group("https://calisma.example/", "Çalışma", "Çalışma", 350)
+            .unwrap();
+
+        let groups = db.list_bookmark_groups().unwrap();
+        assert_eq!(groups, vec!["Genel", "Çalışma", "Geliştirme", "Video"]);
+
+        // Upsert updates both title and group_name.
+        db.add_bookmark_in_group("https://docs.rs/", "Docs.rs", "Araçlar", 400)
+            .unwrap();
+        let list = db.list_bookmarks().unwrap();
+        let docs = list.iter().find(|b| b.url == "https://docs.rs/").unwrap();
+        assert_eq!(docs.title, "Docs.rs");
+        assert_eq!(docs.group_name, "Araçlar");
+
+        // Move group and reject missing URL.
+        assert!(db
+            .update_bookmark_group("https://youtube.com/", "   ")
+            .unwrap());
+        assert!(!db
+            .update_bookmark_group("https://missing.example/", "Video")
+            .unwrap());
+        let list2 = db.list_bookmarks().unwrap();
+        assert_eq!(
+            list2
+                .iter()
+                .find(|b| b.url == "https://youtube.com/")
+                .unwrap()
+                .group_name,
+            "Genel"
+        );
+        assert_eq!(db.list_bookmark_groups().unwrap(), vec!["Genel", "Araçlar", "Çalışma"]);
+
+        // Clear history empties history while leaving bookmarks intact.
+        db.add_history("https://docs.rs/", "Docs.rs", 500).unwrap();
+        assert_eq!(db.search_history("", 10).unwrap().len(), 1);
+        db.clear_history().unwrap();
+        assert!(db.search_history("", 10).unwrap().is_empty());
+        assert_eq!(db.list_bookmarks().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn migrates_legacy_bookmarks_table_without_group_name_column() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "anvil_browser_db_migrate_test_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE bookmarks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL
+                );
+                INSERT INTO bookmarks (url, title, created_ms)
+                VALUES ('https://labs.google/', 'Google Labs', 42);",
+            )
+            .unwrap();
+        }
+
+        let db = BrowserDb::open(&db_path).unwrap();
+        let items = db.list_bookmarks().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].url, "https://labs.google/");
+        assert_eq!(items[0].title, "Google Labs");
+        assert_eq!(items[0].group_name, "Genel");
+        assert_eq!(db.list_bookmark_groups().unwrap(), vec!["Genel"]);
+
+        // Adding a grouped bookmark after migration succeeds cleanly.
+        db.add_bookmark_in_group("https://rust-lang.org/", "Rust", "Kod", 99)
+            .unwrap();
+        assert_eq!(db.list_bookmark_groups().unwrap(), vec!["Genel", "Kod"]);
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
