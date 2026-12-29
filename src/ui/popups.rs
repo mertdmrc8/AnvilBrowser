@@ -3633,13 +3633,15 @@ mod win_popups {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowTextLengthW,
-        GetWindowTextW, IsWindow, IsWindowVisible, LoadCursorW, RegisterClassExW, SendMessageW,
-        SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CS_DROPSHADOW, GWLP_USERDATA,
-        HTTRANSPARENT, HWND_TOP, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+        GetWindowTextW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW,
+        SendMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        SetWindowTextW, ShowWindow, CS_DROPSHADOW, GWLP_USERDATA, HTTRANSPARENT, HWND_TOP,
+        IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOZORDER,
         SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_COMMAND,
         WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_TIMER,
+        WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     };
     use windows_core::{w, HSTRING, PCWSTR};
 
@@ -3660,6 +3662,122 @@ mod win_popups {
     const FIND_CLASS_NAME: PCWSTR = w!("AnvilBrowserFindBar");
     const FIND_EDIT_CTRL_ID: usize = 2001;
     const FIND_EDIT_SUBCLASS_ID: usize = 2;
+    const TIMER_ID_POPUP_ANIM: usize = 10;
+    const POPUP_ANIM_FRAME_MS: u32 = 16;
+    const POPUP_ANIM_DURATION_MS: u64 = 135;
+    const POPUP_START_ALPHA: u8 = 20;
+
+    #[derive(Debug, Clone, Copy)]
+    struct PopupRevealAnim {
+        start_time: Instant,
+        duration_ms: u64,
+        target_rect: Rect,
+        slide_y: i32,
+        active: bool,
+    }
+
+    impl PopupRevealAnim {
+        fn inactive() -> Self {
+            Self {
+                start_time: Instant::now(),
+                duration_ms: POPUP_ANIM_DURATION_MS,
+                target_rect: Rect::ZERO,
+                slide_y: 0,
+                active: false,
+            }
+        }
+
+        fn begin(&mut self, target_rect: Rect, slide_y: i32) {
+            self.start_time = Instant::now();
+            self.duration_ms = POPUP_ANIM_DURATION_MS;
+            self.target_rect = target_rect;
+            self.slide_y = slide_y;
+            self.active = true;
+        }
+
+        fn cancel(&mut self) {
+            self.active = false;
+        }
+
+        /// Returns `Some((alpha, rect, finished))` when an animation step should be applied.
+        fn step(&mut self) -> Option<(u8, Rect, bool)> {
+            if !self.active {
+                return None;
+            }
+            let elapsed_ms = self.start_time.elapsed().as_secs_f32() * 1000.0;
+            let progress = (elapsed_ms / (self.duration_ms.max(1) as f32)).clamp(0.0, 1.0);
+            if progress >= 1.0 {
+                self.active = false;
+                Some((255, self.target_rect, true))
+            } else {
+                let eased = crate::ui::anim::ease_out_cubic(progress);
+                let span = (255 - POPUP_START_ALPHA) as f32;
+                let alpha = (POPUP_START_ALPHA as f32 + span * eased)
+                    .round()
+                    .clamp(POPUP_START_ALPHA as f32, 255.0) as u8;
+                let y_off = ((self.slide_y as f32) * (1.0 - eased)).round() as i32;
+                let r = Rect::new(
+                    self.target_rect.x,
+                    self.target_rect.y + y_off,
+                    self.target_rect.w,
+                    self.target_rect.h,
+                );
+                Some((alpha, r, false))
+            }
+        }
+    }
+
+    fn apply_reveal_start(
+        hwnd: HWND,
+        insert_after: Option<HWND>,
+        target: Rect,
+        slide_y: i32,
+        swp_flags: SET_WINDOW_POS_FLAGS,
+    ) {
+        unsafe {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), POPUP_START_ALPHA, LWA_ALPHA);
+            let _ = SetWindowPos(
+                hwnd,
+                insert_after,
+                target.x,
+                target.y + slide_y,
+                target.w,
+                target.h,
+                swp_flags,
+            );
+            let _ = SetTimer(Some(hwnd), TIMER_ID_POPUP_ANIM, POPUP_ANIM_FRAME_MS, None);
+        }
+    }
+
+    fn apply_reveal_step(hwnd: HWND, step: Option<(u8, Rect, bool)>) {
+        let Some((alpha, rect, finished)) = step else {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_POPUP_ANIM);
+            }
+            return;
+        };
+        unsafe {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if finished {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_POPUP_ANIM);
+            }
+        }
+    }
+
+    fn stop_reveal_timer(hwnd: HWND) {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_ID_POPUP_ANIM);
+        }
+    }
 
     const EM_SETSEL: u32 = 0x00B1;
     const EN_CHANGE: u32 = 0x0300;
@@ -3670,6 +3788,7 @@ mod win_popups {
         bgra: Vec<u8>,
         width: u32,
         height: u32,
+        anim: PopupRevealAnim,
     }
 
     struct PopoverState {
@@ -3685,6 +3804,7 @@ mod win_popups {
         max_scroll: i32,
         tracking_leave: bool,
         bgra: Vec<u8>,
+        anim: PopupRevealAnim,
         action_tx: Sender<PopupAction>,
         wake_ui: Arc<dyn Fn() + Send + Sync>,
         open_flag: Rc<Cell<bool>>,
@@ -3821,6 +3941,7 @@ mod win_popups {
         tracking_leave: bool,
         suppress_en_change: bool,
         bgra: Vec<u8>,
+        anim: PopupRevealAnim,
         action_tx: Sender<PopupAction>,
         wake_ui: Arc<dyn Fn() + Send + Sync>,
     }
@@ -3854,7 +3975,7 @@ mod win_popups {
 
             let hover_hwnd = unsafe {
                 CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
                     HOVER_CLASS_NAME,
                     w!(""),
                     WS_POPUP,
@@ -3872,7 +3993,7 @@ mod win_popups {
 
             let popover_hwnd = unsafe {
                 CreateWindowExW(
-                    WS_EX_TOOLWINDOW,
+                    WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                     POPOVER_CLASS_NAME,
                     w!(""),
                     WS_POPUP,
@@ -3895,7 +4016,7 @@ mod win_popups {
 
             let find_hwnd = unsafe {
                 CreateWindowExW(
-                    WS_EX_TOOLWINDOW,
+                    WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                     FIND_CLASS_NAME,
                     w!(""),
                     WS_POPUP,
@@ -3966,6 +4087,7 @@ mod win_popups {
                 bgra: Vec::new(),
                 width: 0,
                 height: 0,
+                anim: PopupRevealAnim::inactive(),
             }));
             let popover_state = Box::new(RefCell::new(PopoverState {
                 kind: None,
@@ -3980,6 +4102,7 @@ mod win_popups {
                 max_scroll: 0,
                 tracking_leave: false,
                 bgra: Vec::new(),
+                anim: PopupRevealAnim::inactive(),
                 action_tx: action_tx.clone(),
                 wake_ui: Arc::clone(&wake_ui),
                 open_flag: Rc::clone(&popover_open_flag),
@@ -3996,6 +4119,7 @@ mod win_popups {
                 tracking_leave: false,
                 suppress_en_change: false,
                 bgra: Vec::new(),
+                anim: PopupRevealAnim::inactive(),
                 action_tx,
                 wake_ui,
             }));
@@ -4008,6 +4132,9 @@ mod win_popups {
                     Box::into_raw(popover_state) as isize,
                 );
                 SetWindowLongPtrW(find_hwnd, GWLP_USERDATA, Box::into_raw(find_state) as isize);
+                let _ = SetLayeredWindowAttributes(hover_hwnd, COLORREF(0), 255, LWA_ALPHA);
+                let _ = SetLayeredWindowAttributes(popover_hwnd, COLORREF(0), 255, LWA_ALPHA);
+                let _ = SetLayeredWindowAttributes(find_hwnd, COLORREF(0), 255, LWA_ALPHA);
             }
 
             apply_popup_dwm(hover_hwnd, theme_by_id(ThemeId::OledCarbon));
@@ -4044,22 +4171,44 @@ mod win_popups {
             let h = target.h.max(1) as u32;
             let bgra = render_hover_preview_card(&data, theme, dpi_scale, w, h);
 
-            with_state::<HoverState, _>(self.hover_hwnd, |st| {
+            let was_visible = self.hover_visible_flag.get();
+            let slide_y = scale_px(5, dpi_scale);
+            let anim_active = with_state::<HoverState, _>(self.hover_hwnd, |st| {
                 st.bgra = bgra;
                 st.width = w;
                 st.height = h;
-            });
+                if !was_visible {
+                    st.anim.begin(target, slide_y);
+                } else if st.anim.active {
+                    st.anim.target_rect = target;
+                }
+                st.anim.active
+            })
+            .unwrap_or(false);
             apply_popup_dwm(self.hover_hwnd, theme);
-            unsafe {
-                let _ = SetWindowPos(
+            if !was_visible {
+                apply_reveal_start(
                     self.hover_hwnd,
                     None,
-                    target.x,
-                    target.y,
-                    target.w,
-                    target.h,
+                    target,
+                    slide_y,
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
+            } else if !anim_active {
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(self.hover_hwnd, COLORREF(0), 255, LWA_ALPHA);
+                    let _ = SetWindowPos(
+                        self.hover_hwnd,
+                        None,
+                        target.x,
+                        target.y,
+                        target.w,
+                        target.h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+            unsafe {
                 let _ = InvalidateRect(Some(self.hover_hwnd), None, false);
             }
             self.hover_visible_flag.set(true);
@@ -4091,22 +4240,44 @@ mod win_popups {
             let w = target.w.max(1) as u32;
             let h = target.h.max(1) as u32;
             let bgra = render_tooltip_bgra(text, theme, dpi_scale, w, h);
-            with_state::<HoverState, _>(self.hover_hwnd, |st| {
+            let was_visible = self.hover_visible_flag.get();
+            let slide_y = scale_px(5, dpi_scale);
+            let anim_active = with_state::<HoverState, _>(self.hover_hwnd, |st| {
                 st.bgra = bgra;
                 st.width = w;
                 st.height = h;
-            });
+                if !was_visible {
+                    st.anim.begin(target, slide_y);
+                } else if st.anim.active {
+                    st.anim.target_rect = target;
+                }
+                st.anim.active
+            })
+            .unwrap_or(false);
             apply_popup_dwm(self.hover_hwnd, theme);
-            unsafe {
-                let _ = SetWindowPos(
+            if !was_visible {
+                apply_reveal_start(
                     self.hover_hwnd,
                     None,
-                    target.x,
-                    target.y,
-                    target.w,
-                    target.h,
+                    target,
+                    slide_y,
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
+            } else if !anim_active {
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(self.hover_hwnd, COLORREF(0), 255, LWA_ALPHA);
+                    let _ = SetWindowPos(
+                        self.hover_hwnd,
+                        None,
+                        target.x,
+                        target.y,
+                        target.w,
+                        target.h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+            unsafe {
                 let _ = InvalidateRect(Some(self.hover_hwnd), None, false);
             }
             self.hover_visible_flag.set(true);
@@ -4116,6 +4287,10 @@ mod win_popups {
             if self.destroyed.get() {
                 return;
             }
+            with_state::<HoverState, _>(self.hover_hwnd, |st| {
+                st.anim.cancel();
+            });
+            stop_reveal_timer(self.hover_hwnd);
             if unsafe { IsWindow(Some(self.hover_hwnd)).as_bool() } {
                 unsafe {
                     let _ = ShowWindow(self.hover_hwnd, SW_HIDE);
@@ -4158,6 +4333,9 @@ mod win_popups {
                 build_popover_regions_with_scroll(&kind, &data, w as i32, h as i32, dpi_scale, 0);
             let bgra = render_popover_bgra_scrolled(&kind, &data, theme, dpi_scale, w, h, None, 0);
 
+            let was_visible = self.popover_open_flag.get();
+            let slide_y = scale_px(7, dpi_scale);
+
             with_state::<PopoverState, _>(self.popover_hwnd, |st| {
                 st.kind = Some(kind.clone());
                 st.data = Some(data);
@@ -4170,6 +4348,11 @@ mod win_popups {
                 st.scroll_offset = 0;
                 st.max_scroll = max_scroll;
                 st.bgra = bgra;
+                if !was_visible {
+                    st.anim.begin(target, slide_y);
+                } else {
+                    st.anim.cancel();
+                }
             });
             *self.popover_kind.borrow_mut() = Some(kind);
             *self.last_deactivated.borrow_mut() = None;
@@ -4181,16 +4364,24 @@ mod win_popups {
             } else {
                 SWP_SHOWWINDOW
             };
+            if !was_visible {
+                apply_reveal_start(self.popover_hwnd, Some(HWND_TOP), target, slide_y, flags);
+            } else {
+                stop_reveal_timer(self.popover_hwnd);
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(self.popover_hwnd, COLORREF(0), 255, LWA_ALPHA);
+                    let _ = SetWindowPos(
+                        self.popover_hwnd,
+                        Some(HWND_TOP),
+                        target.x,
+                        target.y,
+                        target.w,
+                        target.h,
+                        flags,
+                    );
+                }
+            }
             unsafe {
-                let _ = SetWindowPos(
-                    self.popover_hwnd,
-                    Some(HWND_TOP),
-                    target.x,
-                    target.y,
-                    target.w,
-                    target.h,
-                    flags,
-                );
                 let _ = InvalidateRect(Some(self.popover_hwnd), None, false);
             }
         }
@@ -4251,13 +4442,24 @@ mod win_popups {
                 st.scroll_offset = scroll_offset;
                 st.max_scroll = max_scroll;
                 st.bgra = bgra;
-                Some((resized, target))
+                if resized && st.anim.active {
+                    st.anim.target_rect = target;
+                }
+                Some((resized, target, st.anim.active))
             })
             .flatten();
-            if let Some((resized, target)) = updated {
+            if let Some((resized, target, anim_active)) = updated {
                 apply_popup_dwm(self.popover_hwnd, theme);
                 unsafe {
-                    if resized {
+                    if !anim_active {
+                        let _ = SetLayeredWindowAttributes(
+                            self.popover_hwnd,
+                            COLORREF(0),
+                            255,
+                            LWA_ALPHA,
+                        );
+                    }
+                    if resized && !anim_active {
                         let _ = SetWindowPos(
                             self.popover_hwnd,
                             None,
@@ -4277,6 +4479,7 @@ mod win_popups {
             if self.destroyed.get() {
                 return;
             }
+            stop_reveal_timer(self.popover_hwnd);
             if unsafe { IsWindow(Some(self.popover_hwnd)).as_bool() } {
                 unsafe {
                     let _ = ShowWindow(self.popover_hwnd, SW_HIDE);
@@ -4286,6 +4489,7 @@ mod win_popups {
                 st.kind = None;
                 st.data = None;
                 st.hovered_idx = None;
+                st.anim.cancel();
             });
             *self.popover_kind.borrow_mut() = None;
             self.popover_open_flag.set(false);
@@ -4321,6 +4525,10 @@ mod win_popups {
             let bgra = render_find_bar_bgra(theme, dpi_scale, bw as u32, bh as u32, None);
             let edit_r = compute_find_bar_edit_rect(bw, bh, dpi_scale);
 
+            let was_visible = self.find_visible_flag.get();
+            let slide_y = scale_px(7, dpi_scale);
+            let target = Rect::new(x, y, bw, bh);
+
             let edit_hwnd = with_state::<FindBarState, _>(self.find_hwnd, |st| {
                 st.theme_id = theme.id;
                 st.dpi_scale = dpi_scale;
@@ -4329,20 +4537,39 @@ mod win_popups {
                 st.hovered_btn = None;
                 st.bgra = bgra;
                 st.edit_style.apply(st.edit_hwnd, theme, dpi_scale);
+                if !was_visible {
+                    st.anim.begin(target, slide_y);
+                } else {
+                    st.anim.cancel();
+                }
                 st.edit_hwnd
             });
 
             apply_popup_dwm(self.find_hwnd, theme);
-            unsafe {
-                let _ = SetWindowPos(
+            if !was_visible {
+                apply_reveal_start(
                     self.find_hwnd,
                     Some(HWND_TOP),
-                    x,
-                    y,
-                    bw,
-                    bh,
+                    target,
+                    slide_y,
                     SWP_SHOWWINDOW,
                 );
+            } else {
+                stop_reveal_timer(self.find_hwnd);
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(self.find_hwnd, COLORREF(0), 255, LWA_ALPHA);
+                    let _ = SetWindowPos(
+                        self.find_hwnd,
+                        Some(HWND_TOP),
+                        x,
+                        y,
+                        bw,
+                        bh,
+                        SWP_SHOWWINDOW,
+                    );
+                }
+            }
+            unsafe {
                 let _ = ShowWindow(self.find_hwnd, SW_SHOW);
                 if let Some(eh) = edit_hwnd {
                     let _ = SetWindowPos(
@@ -4385,7 +4612,9 @@ mod win_popups {
             if self.destroyed.get() {
                 return;
             }
+            stop_reveal_timer(self.find_hwnd);
             with_state::<FindBarState, _>(self.find_hwnd, |st| {
+                st.anim.cancel();
                 st.suppress_en_change = true;
                 unsafe {
                     let _ = SetWindowTextW(st.edit_hwnd, &HSTRING::from(""));
@@ -4444,6 +4673,7 @@ mod win_popups {
                 st.edit_style.destroy(st.edit_hwnd);
             });
             for hwnd in [self.hover_hwnd, self.popover_hwnd, self.find_hwnd] {
+                stop_reveal_timer(hwnd);
                 if unsafe { IsWindow(Some(hwnd)).as_bool() } {
                     unsafe {
                         let _ = DestroyWindow(hwnd);
@@ -4603,7 +4833,15 @@ mod win_popups {
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }
+            WM_TIMER => {
+                if wparam.0 == TIMER_ID_POPUP_ANIM {
+                    let step = with_state::<HoverState, _>(hwnd, |st| st.anim.step()).flatten();
+                    apply_reveal_step(hwnd, step);
+                }
+                LRESULT(0)
+            }
             WM_NCDESTROY => {
+                stop_reveal_timer(hwnd);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<HoverState>;
                 if !ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -4645,6 +4883,7 @@ mod win_popups {
                             }
                             st.data = None;
                             st.hovered_idx = None;
+                            st.anim.cancel();
                             st.open_flag.set(false);
                             true
                         } else {
@@ -4653,6 +4892,7 @@ mod win_popups {
                     })
                     .unwrap_or(false);
                     if should_hide {
+                        stop_reveal_timer(hwnd);
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
                 }
@@ -4814,6 +5054,7 @@ mod win_popups {
                         st.kind = None;
                         st.data = None;
                         st.hovered_idx = None;
+                        st.anim.cancel();
                         st.open_flag.set(false);
                         let _ = st.action_tx.send(PopupAction::Dismiss);
                         (st.wake_ui)();
@@ -4821,13 +5062,22 @@ mod win_popups {
                     })
                     .unwrap_or(false);
                     if should_hide {
+                        stop_reveal_timer(hwnd);
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            WM_TIMER => {
+                if wparam.0 == TIMER_ID_POPUP_ANIM {
+                    let step = with_state::<PopoverState, _>(hwnd, |st| st.anim.step()).flatten();
+                    apply_reveal_step(hwnd, step);
+                }
+                LRESULT(0)
+            }
             WM_NCDESTROY => {
+                stop_reveal_timer(hwnd);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<PopoverState>;
                 if !ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -5009,7 +5259,15 @@ mod win_popups {
                 });
                 LRESULT(0)
             }
+            WM_TIMER => {
+                if wparam.0 == TIMER_ID_POPUP_ANIM {
+                    let step = with_state::<FindBarState, _>(hwnd, |st| st.anim.step()).flatten();
+                    apply_reveal_step(hwnd, step);
+                }
+                LRESULT(0)
+            }
             WM_NCDESTROY => {
+                stop_reveal_timer(hwnd);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<FindBarState>;
                 if !ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

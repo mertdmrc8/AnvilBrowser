@@ -9,8 +9,8 @@ const TOP_TAB_MAX_WIDTH_LOGICAL: i32 = 210;
 pub(crate) const TOP_TAB_HEIGHT_LOGICAL: i32 = 30;
 const TOP_TAB_GAP_LOGICAL: i32 = 4;
 const TOP_TAB_NEW_BTN_SIZE_LOGICAL: i32 = 28;
-const RAIL_COLLAPSED_WIDTH_LOGICAL: i32 = 48;
-const RAIL_EXPANDED_WIDTH_LOGICAL: i32 = 190;
+pub(crate) const RAIL_COLLAPSED_WIDTH_LOGICAL: i32 = 48;
+pub(crate) const RAIL_EXPANDED_WIDTH_LOGICAL: i32 = 190;
 const CANVAS_PAD_LOGICAL: i32 = 6;
 const SPLIT_GAP_LOGICAL: i32 = 6;
 const URL_MAX_WIDTH_LOGICAL: i32 = 560;
@@ -73,6 +73,7 @@ pub struct LayoutOptions {
     pub show_ram_pill: bool,
     pub show_workspaces: bool,
     pub show_passwords_btn: bool,
+    pub sidebar_width_override_logical: Option<i32>,
 }
 
 impl Default for LayoutOptions {
@@ -83,6 +84,7 @@ impl Default for LayoutOptions {
             show_ram_pill: true,
             show_workspaces: true,
             show_passwords_btn: false,
+            sidebar_width_override_logical: None,
         }
     }
 }
@@ -311,14 +313,14 @@ pub fn compute_layout_with_options(
     let top_bar = Rect::new(0, 0, w, top_bar_h);
     let top_items = layout_top_bar(top_bar, dpi_scale, options);
 
-    let desired_rail_w = scale_px(
-        if sidebar_expanded {
-            RAIL_EXPANDED_WIDTH_LOGICAL
-        } else {
-            RAIL_COLLAPSED_WIDTH_LOGICAL
-        },
-        dpi_scale,
-    );
+    let target_rail_logical = if let Some(override_w) = options.sidebar_width_override_logical {
+        override_w.clamp(RAIL_COLLAPSED_WIDTH_LOGICAL, 220)
+    } else if sidebar_expanded {
+        RAIL_EXPANDED_WIDTH_LOGICAL
+    } else {
+        RAIL_COLLAPSED_WIDTH_LOGICAL
+    };
+    let desired_rail_w = scale_px(target_rail_logical, dpi_scale);
     let rail_w = desired_rail_w.min(w);
     let rail_h = h.saturating_sub(top_bar.bottom());
     let left_rail = Rect::new(0, top_bar.bottom(), rail_w, rail_h);
@@ -326,6 +328,7 @@ pub fn compute_layout_with_options(
         left_rail,
         dpi_scale,
         sidebar_expanded,
+        target_rail_logical,
         tab_ids,
         tab_scroll_offset,
         workspace_ids,
@@ -1325,15 +1328,18 @@ struct LeftRailItems {
     max_tab_scroll: i32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_left_rail(
     left_rail: Rect,
     dpi_scale: f32,
     sidebar_expanded: bool,
+    rail_logical_w: i32,
     tab_ids: &[TabId],
     tab_scroll_offset: i32,
     workspace_ids: &[WorkspaceId],
     show_workspaces: bool,
 ) -> LeftRailItems {
+    let rail_wide_enough = sidebar_expanded && rail_logical_w >= 130;
     let mut out = LeftRailItems {
         tab_list_clip: Rect::ZERO,
         tab_rects: Vec::with_capacity(tab_ids.len()),
@@ -1385,7 +1391,7 @@ fn layout_left_rail(
     };
 
     if show_workspaces && !workspace_ids.is_empty() && max_ws_budget > 0 {
-        if sidebar_expanded {
+        if rail_wide_enough {
             let min_pill_w = scale_px(50, dpi_scale).max(1);
             let cols = ((content_w + ws_gap) / (min_pill_w + ws_gap)).clamp(1, 3) as usize;
             let pill_w = ((content_w - ((cols as i32) - 1) * ws_gap) / (cols as i32)).max(1);
@@ -1464,7 +1470,7 @@ fn layout_left_rail(
         let raw_y = (out.tab_list_clip.y as i64) + (idx as i64) * stride - scroll;
         let tab_rect = clip_vertical(out.tab_list_clip, raw_y, row_h);
         let close_rect =
-            if sidebar_expanded && !tab_rect.is_empty() && tab_rect.w >= close_size + 2 * close_pad
+            if rail_wide_enough && !tab_rect.is_empty() && tab_rect.w >= close_size + 2 * close_pad
             {
                 let raw_close_y = raw_y + ((row_h - close_size) / 2) as i64;
                 let clipped_v = clip_vertical(tab_rect, raw_close_y, close_size);
@@ -2158,6 +2164,7 @@ mod tests {
                 show_ram_pill: true,
                 show_workspaces: true,
                 show_passwords_btn: false,
+                sidebar_width_override_logical: None,
             },
         );
         assert_layout_invariants(&no_home);
@@ -2182,6 +2189,7 @@ mod tests {
                 show_ram_pill: false,
                 show_workspaces: true,
                 show_passwords_btn: false,
+                sidebar_width_override_logical: None,
             },
         );
         assert_layout_invariants(&no_ram);
@@ -2206,6 +2214,7 @@ mod tests {
                 show_ram_pill: true,
                 show_workspaces: false,
                 show_passwords_btn: false,
+                sidebar_width_override_logical: None,
             },
         );
         assert_layout_invariants(&no_ws);
@@ -2230,6 +2239,7 @@ mod tests {
                 show_ram_pill: false,
                 show_workspaces: false,
                 show_passwords_btn: true,
+                sidebar_width_override_logical: None,
             },
         );
         assert_layout_invariants(&minimal);
@@ -2252,6 +2262,7 @@ mod tests {
             show_ram_pill: true,
             show_workspaces: true,
             show_passwords_btn: true,
+            sidebar_width_override_logical: None,
         };
 
         let layout = compute_layout_with_options(
@@ -2389,5 +2400,92 @@ mod tests {
                 assert_eq!(l.win_close_btn.right(), l.top_tab_strip.right());
             }
         }
+    }
+
+    #[test]
+    fn sidebar_width_override_interpolates_clamps_and_guards_close_buttons() {
+        let tabs = [1u64, 2, 3];
+        let workspaces = [1u64, 2, 3];
+
+        // Mid-slide at 90 logical px: rail width is 90, close buttons suppressed (< 130).
+        let mid_opts = LayoutOptions {
+            sidebar_width_override_logical: Some(90),
+            ..LayoutOptions::default()
+        };
+        let mid = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            true,
+            false,
+            None,
+            &tabs,
+            0,
+            &workspaces,
+            mid_opts,
+        );
+        assert_layout_invariants(&mid);
+        assert_eq!(mid.left_rail.w, 90);
+        for &(_, _, close_r) in &mid.tab_rects {
+            assert_eq!(close_r, Rect::ZERO);
+        }
+
+        // At 130 logical px: close buttons appear cleanly without overlapping icons.
+        let wide_opts = LayoutOptions {
+            sidebar_width_override_logical: Some(130),
+            ..LayoutOptions::default()
+        };
+        let wide = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            true,
+            false,
+            None,
+            &tabs,
+            0,
+            &workspaces,
+            wide_opts,
+        );
+        assert_layout_invariants(&wide);
+        assert_eq!(wide.left_rail.w, 130);
+        for &(_, _, close_r) in &wide.tab_rects {
+            assert!(!close_r.is_empty());
+        }
+
+        // Clamping: below 48 clamps to 48, above 220 clamps to 220.
+        let lo = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            true,
+            false,
+            None,
+            &tabs,
+            0,
+            &workspaces,
+            LayoutOptions {
+                sidebar_width_override_logical: Some(10),
+                ..LayoutOptions::default()
+            },
+        );
+        assert_eq!(lo.left_rail.w, 48);
+
+        let hi = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            true,
+            false,
+            None,
+            &tabs,
+            0,
+            &workspaces,
+            LayoutOptions {
+                sidebar_width_override_logical: Some(999),
+                ..LayoutOptions::default()
+            },
+        );
+        assert_eq!(hi.left_rail.w, 220);
     }
 }

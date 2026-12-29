@@ -11,6 +11,7 @@ use crate::session::{
     NavHistory, SplitPane, TabId, TabLifecycleState, TabState, Workspace, WorkspaceId,
 };
 use crate::theme::{Color, ThemeTokens};
+use crate::ui::anim::ChromeMotionSnapshot;
 use crate::ui::icons::{IconCache, IconId};
 use crate::ui::layout::{
     scale_px, ChromeLayout, HitTarget, Rect, NEW_TAB_HEIGHT_LOGICAL, TAB_ROW_HEIGHT_LOGICAL,
@@ -52,6 +53,7 @@ pub struct ChromeRenderState<'a> {
     pub hovered_target: HitTarget,
     pub sidebar_expanded: bool,
     pub is_private: bool,
+    pub motion: ChromeMotionSnapshot,
 }
 
 fn sample_tabs() -> &'static [TabState] {
@@ -222,6 +224,7 @@ impl<'a> ChromeRenderState<'a> {
             hovered_target: HitTarget::None,
             sidebar_expanded: layout.left_rail.w > 80,
             is_private: false,
+            motion: ChromeMotionSnapshot::default(),
         }
     }
 }
@@ -639,6 +642,25 @@ fn scale_alpha(c: Color, factor: f32) -> Color {
     Color::rgba(c.r, c.g, c.b, a)
 }
 
+fn effective_url_focus_alpha(state: &ChromeRenderState<'_>) -> f32 {
+    if state.url_edit_active && state.motion.url_focus_alpha <= 0.001 {
+        1.0
+    } else {
+        state.motion.url_focus_alpha.clamp(0.0, 1.0)
+    }
+}
+
+fn mix_color_alpha(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let ch = |x: u8, y: u8| -> u8 {
+        (x as f32 * inv + y as f32 * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color::rgba(ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b), ch(a.a, b.a))
+}
+
 fn pill_sheen(base: Color, pal: &ChromePalette, lift: f32) -> (Color, Color) {
     if !pal.is_glass {
         return (base, base);
@@ -724,11 +746,12 @@ fn draw_canvas_frame(
                 grip_w,
                 grip_h,
             );
+            let grip_muted = Color::rgba(theme.muted_fg.r, theme.muted_fg.g, theme.muted_fg.b, 0x73)
+                .opaque_over(pal.surface_eff);
             let grip_color = if state.hovered_target == HitTarget::SplitDivider {
-                theme.accent
+                mix_color(grip_muted, theme.accent, state.motion.hover_alpha)
             } else {
-                Color::rgba(theme.muted_fg.r, theme.muted_fg.g, theme.muted_fg.b, 0x73)
-                    .opaque_over(pal.surface_eff)
+                grip_muted
             };
             draw_rounded_rect(pm, grip, grip_w as f32 * 0.5, Some(grip_color), None);
         }
@@ -796,6 +819,7 @@ fn draw_top_bar(
     let top = layout.top_bar;
     let icon_sz = scale_px(15, dpi).max(1) as u32;
     let ctrl_r = theme.ctrl_radius * dpi;
+    let hover_a = state.motion.hover_alpha.clamp(0.0, 1.0);
 
     if pal.is_glass {
         fill_rect_linear_v(pm, top, pal.bar_bg_top, pal.bar_bg_bot);
@@ -840,6 +864,7 @@ fn draw_top_bar(
         icon_sz,
         state.hovered_target == HitTarget::SidebarToggle,
         state.sidebar_expanded,
+        hover_a,
         theme,
         pal,
         ctrl_r,
@@ -853,6 +878,7 @@ fn draw_top_bar(
         icon_sz,
         state.hovered_target == HitTarget::Back,
         false,
+        hover_a,
         theme,
         pal,
         ctrl_r,
@@ -866,6 +892,7 @@ fn draw_top_bar(
         icon_sz,
         state.hovered_target == HitTarget::Forward,
         false,
+        hover_a,
         theme,
         pal,
         ctrl_r,
@@ -879,6 +906,7 @@ fn draw_top_bar(
         icon_sz,
         state.hovered_target == HitTarget::Reload,
         false,
+        hover_a,
         theme,
         pal,
         ctrl_r,
@@ -892,6 +920,7 @@ fn draw_top_bar(
         icon_sz,
         state.hovered_target == HitTarget::Home,
         false,
+        hover_a,
         theme,
         pal,
         ctrl_r,
@@ -925,14 +954,24 @@ fn draw_top_bar(
             let (fill, border, icon_tint) = if is_active {
                 (pal.accent_soft_eff, pal.accent_border_eff, theme.accent)
             } else if is_hovered {
-                (pal.hover_eff, pal.border_eff, theme.fg)
+                (
+                    mix_color(pal.input_bg_eff, pal.hover_eff, hover_a),
+                    pal.border_eff,
+                    mix_color(theme.muted_fg, theme.fg, hover_a),
+                )
             } else {
                 (pal.input_bg_eff, pal.border_eff, theme.muted_fg)
             };
             let (fill_top, fill_bot) = pill_sheen(fill, pal, if is_active { 0.09 } else { 0.05 });
             let spec = scale_alpha(
                 pal.specular_top,
-                if is_active { 1.0 } else if is_hovered { 0.78 } else { 0.45 },
+                if is_active {
+                    1.0
+                } else if is_hovered {
+                    0.45 + (0.78 - 0.45) * hover_a
+                } else {
+                    0.45
+                },
             );
             draw_glass_pill(pm, ws_rect, ctrl_r, fill_top, fill_bot, spec, border, 1.0);
             let ws_name = state
@@ -957,6 +996,7 @@ fn draw_top_bar(
         icon_sz,
         state.hovered_target == HitTarget::SplitToggle,
         split_active,
+        hover_a,
         theme,
         pal,
         ctrl_r,
@@ -968,17 +1008,21 @@ fn draw_top_bar(
     if !layout.ram_btn.is_empty() {
         let hovered = state.hovered_target == HitTarget::RamPill;
         let fill = if hovered {
-            pal.hover_eff
+            mix_color(pal.input_bg_eff, pal.hover_eff, hover_a)
         } else {
             pal.input_bg_eff
         };
-        let (fill_top, fill_bot) = pill_sheen(fill, pal, if hovered { 0.08 } else { 0.05 });
+        let (fill_top, fill_bot) =
+            pill_sheen(fill, pal, if hovered { 0.05 + 0.03 * hover_a } else { 0.05 });
         let border = if hovered {
-            pal.accent_border_eff
+            mix_color(pal.border_eff, pal.accent_border_eff, hover_a)
         } else {
             pal.border_eff
         };
-        let spec = scale_alpha(pal.specular_top, if hovered { 0.95 } else { 0.65 });
+        let spec = scale_alpha(
+            pal.specular_top,
+            if hovered { 0.65 + 0.30 * hover_a } else { 0.65 },
+        );
         draw_glass_pill(
             pm,
             layout.ram_btn,
@@ -990,7 +1034,11 @@ fn draw_top_bar(
             1.0,
         );
         let ram_label = format!("{} MB", state.ram_mb);
-        let fg = if hovered { theme.fg } else { theme.muted_fg };
+        let fg = if hovered {
+            mix_color(theme.muted_fg, theme.fg, hover_a)
+        } else {
+            theme.muted_fg
+        };
         text.draw_line(
             pm,
             &ram_label,
@@ -1013,6 +1061,7 @@ fn draw_top_bar(
             icon_sz,
             state.hovered_target == HitTarget::Settings,
             false,
+            hover_a,
             theme,
             pal,
             ctrl_r,
@@ -1029,6 +1078,7 @@ fn draw_top_bar(
         icon_sz,
         state.hovered_target == HitTarget::Menu,
         false,
+        hover_a,
         theme,
         pal,
         ctrl_r,
@@ -1046,6 +1096,7 @@ fn draw_top_bar(
             win_icon_sz,
             state.hovered_target == HitTarget::WinMin,
             false,
+            hover_a,
             theme,
             pal,
             top,
@@ -1058,6 +1109,7 @@ fn draw_top_bar(
             win_icon_sz,
             state.hovered_target == HitTarget::WinMax,
             false,
+            hover_a,
             theme,
             pal,
             top,
@@ -1070,6 +1122,7 @@ fn draw_top_bar(
             win_icon_sz,
             state.hovered_target == HitTarget::WinClose,
             true,
+            hover_a,
             theme,
             pal,
             top,
@@ -1098,6 +1151,7 @@ fn draw_passwords_button(
         icon_sz,
         hovered,
         has_matches,
+        state.motion.hover_alpha.clamp(0.0, 1.0),
         theme,
         pal,
         theme.ctrl_radius * dpi,
@@ -1185,6 +1239,8 @@ fn draw_top_tab_strip(
     fill_rect(pm, sep, pal.border_eff);
 
     let split_active = is_split_active(layout);
+    let hover_a = state.motion.hover_alpha.clamp(0.0, 1.0);
+    let gliding_indicator_x = state.motion.active_tab_indicator_pos;
     let clip = layout.tab_list_clip;
     if !clip.is_empty() {
         let icon_sz = scale_px(14, dpi).max(1) as u32;
@@ -1199,6 +1255,8 @@ fn draw_top_tab_strip(
                 inferred_tab_w = tr.w;
             }
         }
+
+        let mut primary_indicator_meta: Option<(i32, i32)> = None;
 
         for &(tab_id, raw_tab_rect, raw_close_rect) in &layout.tab_rects {
             let tab_rect = intersect_rect(raw_tab_rect, clip);
@@ -1243,7 +1301,9 @@ fn draw_top_tab_strip(
                 let bar_h = scale_px(2, dpi).max(2);
                 let inset = scale_px(8, dpi).min(unclipped_tab.w / 4);
                 let bar_w = (unclipped_tab.w - 2 * inset).max(0);
-                if bar_w > 0 {
+                if is_primary_active && gliding_indicator_x.is_some() {
+                    primary_indicator_meta = Some((unclipped_tab.y + 1, bar_w));
+                } else if bar_w > 0 {
                     let accent_bar = Rect::new(
                         unclipped_tab.x + inset,
                         unclipped_tab.y + 1,
@@ -1277,16 +1337,16 @@ fn draw_top_tab_strip(
                 }
             } else if is_hovered {
                 let (fill_top, fill_bot) = pill_sheen(pal.hover_eff, pal, 0.06);
-                let spec = scale_alpha(pal.specular_top, 0.72);
+                let spec = scale_alpha(pal.specular_top, 0.72 * hover_a);
                 if pal.is_glass {
                     draw_glass_pill_clipped(
                         pm,
                         unclipped_tab,
                         ctrl_r,
-                        fill_top,
-                        fill_bot,
+                        scale_alpha(fill_top, hover_a),
+                        scale_alpha(fill_bot, hover_a),
                         spec,
-                        pal.border_eff,
+                        scale_alpha(pal.border_eff, hover_a),
                         1.0,
                         clip,
                     );
@@ -1295,7 +1355,7 @@ fn draw_top_tab_strip(
                         pm,
                         unclipped_tab,
                         ctrl_r,
-                        Some(pal.hover_eff),
+                        Some(scale_alpha(pal.hover_eff, hover_a)),
                         None,
                         clip,
                     );
@@ -1409,7 +1469,7 @@ fn draw_top_tab_strip(
                         pm,
                         unclipped_close,
                         4.0 * dpi,
-                        Some(pal.hover_eff),
+                        Some(scale_alpha(pal.hover_eff, hover_a)),
                         None,
                         clip,
                     );
@@ -1417,7 +1477,7 @@ fn draw_top_tab_strip(
                 let cx = unclipped_close.x + (unclipped_close.w - close_icon_sz as i32) / 2;
                 let cy = unclipped_close.y + (unclipped_close.h - close_icon_sz as i32) / 2;
                 let close_tint = if is_close_hovered {
-                    theme.fg
+                    mix_color(theme.muted_fg, theme.fg, hover_a)
                 } else {
                     theme.muted_fg
                 };
@@ -1434,6 +1494,42 @@ fn draw_top_tab_strip(
                 );
             }
         }
+
+        if let (Some(ind_cx), Some((bar_y, bar_w))) =
+            (gliding_indicator_x, primary_indicator_meta)
+        {
+            if bar_w > 0 {
+                let bar_h = scale_px(2, dpi).max(2);
+                let min_x = clip.x;
+                let max_x = (clip.right() - bar_w).max(min_x);
+                let bar_x = (ind_cx.round() as i32 - bar_w / 2).clamp(min_x, max_x);
+                let accent_bar = Rect::new(bar_x, bar_y, bar_w.min(clip.w), bar_h);
+                if pal.is_glass {
+                    let glow_bar = Rect::new(
+                        accent_bar.x - 1,
+                        accent_bar.y,
+                        accent_bar.w + 2,
+                        accent_bar.h + scale_px(2, dpi).max(2),
+                    );
+                    draw_rounded_rect_clipped(
+                        pm,
+                        glow_bar,
+                        glow_bar.h as f32 * 0.5,
+                        Some(scale_alpha(pal.accent, 0.28)),
+                        None,
+                        clip,
+                    );
+                }
+                draw_rounded_rect_clipped(
+                    pm,
+                    accent_bar,
+                    bar_h as f32 * 0.5,
+                    Some(theme.accent),
+                    None,
+                    clip,
+                );
+            }
+        }
     }
 
     // New tab (+) button right after last tab (or pinned at right edge of clip when overflowing).
@@ -1445,6 +1541,7 @@ fn draw_top_tab_strip(
         plus_icon_sz,
         state.hovered_target == HitTarget::NewTab,
         false,
+        hover_a,
         theme,
         pal,
         ctrl_r,
@@ -1461,6 +1558,7 @@ fn draw_top_tab_strip(
         win_icon_sz,
         state.hovered_target == HitTarget::WinMin,
         false,
+        hover_a,
         theme,
         pal,
         strip,
@@ -1473,6 +1571,7 @@ fn draw_top_tab_strip(
         win_icon_sz,
         state.hovered_target == HitTarget::WinMax,
         false,
+        hover_a,
         theme,
         pal,
         strip,
@@ -1485,6 +1584,7 @@ fn draw_top_tab_strip(
         win_icon_sz,
         state.hovered_target == HitTarget::WinClose,
         true,
+        hover_a,
         theme,
         pal,
         strip,
@@ -1504,9 +1604,23 @@ fn draw_url_box(
     let theme = state.theme;
     let radius = theme.url_radius * dpi;
     let (fill_top, fill_bot) = pill_sheen(pal.input_bg_eff, pal, 0.045);
+    let hover_a = state.motion.hover_alpha.clamp(0.0, 1.0);
+    let focus_a = effective_url_focus_alpha(state);
 
-    if state.url_edit_active {
-        // Luminous 2-ring accent glass focus halo (outer soft glow + inner crisp 1.5px accent border).
+    let hovered = state.hovered_target == HitTarget::UrlBox;
+    let rest_border = if hovered {
+        mix_color(pal.border_eff, pal.accent_border_eff, hover_a)
+    } else {
+        pal.border_eff
+    };
+    let rest_spec_alpha = if hovered {
+        0.72 + (0.92 - 0.72) * hover_a
+    } else {
+        0.72
+    };
+
+    if focus_a > 0.005 {
+        // Luminous 2-ring accent glass focus halo (outer soft glow + inner crisp accent border).
         let halo_pad = scale_px(2, dpi).max(1);
         let halo_rect = Rect::new(
             rect.x - halo_pad,
@@ -1515,7 +1629,10 @@ fn draw_url_box(
             rect.h + halo_pad * 2,
         );
         let halo_stroke = (
-            scale_alpha(theme.accent, if pal.is_glass { 0.34 } else { 0.26 }),
+            scale_alpha(
+                theme.accent,
+                (if pal.is_glass { 0.34 } else { 0.26 }) * focus_a,
+            ),
             (2.5 * dpi).max(2.0),
         );
         draw_rounded_rect_clipped(
@@ -1526,25 +1643,33 @@ fn draw_url_box(
             Some(halo_stroke),
             state.layout.top_bar,
         );
+        let stroke_w = 1.0 + ((1.5 * dpi).max(1.0) - 1.0) * focus_a;
+        let inner_border = mix_color_alpha(rest_border, theme.accent, focus_a);
+        let inner_spec = scale_alpha(
+            pal.specular_top,
+            rest_spec_alpha + (0.88 - rest_spec_alpha) * focus_a,
+        );
         draw_glass_pill(
             pm,
             rect,
             radius,
             fill_top,
             fill_bot,
-            scale_alpha(pal.specular_top, 0.88),
-            theme.accent,
-            (1.5 * dpi).max(1.0),
+            inner_spec,
+            inner_border,
+            stroke_w,
         );
     } else {
-        let hovered = state.hovered_target == HitTarget::UrlBox;
-        let border = if hovered {
-            pal.accent_border_eff
-        } else {
-            pal.border_eff
-        };
-        let spec = scale_alpha(pal.specular_top, if hovered { 0.92 } else { 0.72 });
-        draw_glass_pill(pm, rect, radius, fill_top, fill_bot, spec, border, 1.0);
+        draw_glass_pill(
+            pm,
+            rect,
+            radius,
+            fill_top,
+            fill_bot,
+            scale_alpha(pal.specular_top, rest_spec_alpha),
+            rest_border,
+            1.0,
+        );
     }
 
     let pad_x = scale_px(9, dpi);
@@ -1634,6 +1759,7 @@ fn draw_shield_pill(
     let theme = state.theme;
     let active = state.adblock_enabled && !state.adblock_paused_on_site;
     let hovered = state.hovered_target == HitTarget::Shield;
+    let hover_a = state.motion.hover_alpha.clamp(0.0, 1.0);
     let (fill, border, icon_tint, text_color) = if active {
         (
             pal.accent_soft_eff,
@@ -1644,7 +1770,7 @@ fn draw_shield_pill(
     } else {
         (
             if hovered {
-                pal.hover_eff
+                mix_color(pal.input_bg_eff, pal.hover_eff, hover_a)
             } else {
                 pal.input_bg_eff
             },
@@ -1659,7 +1785,7 @@ fn draw_shield_pill(
         if active {
             0.09
         } else if hovered {
-            0.07
+            0.045 + 0.025 * hover_a
         } else {
             0.045
         },
@@ -1669,7 +1795,7 @@ fn draw_shield_pill(
         if active {
             1.0
         } else if hovered {
-            0.80
+            0.60 + 0.20 * hover_a
         } else {
             0.60
         },
@@ -1754,6 +1880,9 @@ fn draw_left_rail(
 
     // Strictly clip all tab rows and NewTab button inside `tab_list_clip`.
     let split_active = is_split_active(layout);
+    let hover_a = state.motion.hover_alpha.clamp(0.0, 1.0);
+    let label_a = state.motion.sidebar_label_alpha.clamp(0.0, 1.0);
+    let gliding_indicator_y = state.motion.active_tab_indicator_pos;
     let clip = layout.tab_list_clip;
     if !clip.is_empty() {
         let icon_sz = scale_px(15, dpi).max(1) as u32;
@@ -1762,6 +1891,7 @@ fn draw_left_rail(
         let full_tab_h = scale_px(TAB_ROW_HEIGHT_LOGICAL, dpi).max(1);
         let full_new_tab_h = scale_px(NEW_TAB_HEIGHT_LOGICAL, dpi).max(1);
         let full_close_sz = scale_px(18, dpi).max(1);
+        let mut has_primary_visible = false;
 
         for &(tab_id, raw_tab_rect, raw_close_rect) in &layout.tab_rects {
             let tab_rect = intersect_rect(raw_tab_rect, clip);
@@ -1811,39 +1941,43 @@ fn draw_left_rail(
                         clip,
                     );
                 }
-                let bar_h = (unclipped_tab.h - scale_px(10, dpi))
-                    .max(4)
-                    .min(unclipped_tab.h);
-                let accent_bar = Rect::new(
-                    unclipped_tab.x,
-                    unclipped_tab.y + (unclipped_tab.h - bar_h) / 2,
-                    bar_w.min(unclipped_tab.w),
-                    bar_h,
-                );
-                if pal.is_glass && is_primary_active {
-                    let glow_bar = Rect::new(
-                        accent_bar.x,
-                        accent_bar.y - 1,
-                        accent_bar.w + scale_px(2, dpi).max(2),
-                        accent_bar.h + 2,
+                if is_primary_active && gliding_indicator_y.is_some() {
+                    has_primary_visible = true;
+                } else {
+                    let bar_h = (unclipped_tab.h - scale_px(10, dpi))
+                        .max(4)
+                        .min(unclipped_tab.h);
+                    let accent_bar = Rect::new(
+                        unclipped_tab.x,
+                        unclipped_tab.y + (unclipped_tab.h - bar_h) / 2,
+                        bar_w.min(unclipped_tab.w),
+                        bar_h,
                     );
+                    if pal.is_glass && is_primary_active {
+                        let glow_bar = Rect::new(
+                            accent_bar.x,
+                            accent_bar.y - 1,
+                            accent_bar.w + scale_px(2, dpi).max(2),
+                            accent_bar.h + 2,
+                        );
+                        draw_rounded_rect_clipped(
+                            pm,
+                            glow_bar,
+                            glow_bar.w as f32 * 0.5,
+                            Some(scale_alpha(pal.accent, 0.28)),
+                            None,
+                            clip,
+                        );
+                    }
                     draw_rounded_rect_clipped(
                         pm,
-                        glow_bar,
-                        glow_bar.w as f32 * 0.5,
-                        Some(scale_alpha(pal.accent, 0.28)),
+                        accent_bar,
+                        bar_w as f32 * 0.5,
+                        Some(theme.accent),
                         None,
                         clip,
                     );
                 }
-                draw_rounded_rect_clipped(
-                    pm,
-                    accent_bar,
-                    bar_w as f32 * 0.5,
-                    Some(theme.accent),
-                    None,
-                    clip,
-                );
             } else if is_hovered {
                 if pal.is_glass {
                     let (fill_top, fill_bot) = pill_sheen(pal.hover_eff, pal, 0.06);
@@ -1851,10 +1985,10 @@ fn draw_left_rail(
                         pm,
                         unclipped_tab,
                         ctrl_r,
-                        fill_top,
-                        fill_bot,
-                        scale_alpha(pal.specular_top, 0.72),
-                        pal.border_eff,
+                        scale_alpha(fill_top, hover_a),
+                        scale_alpha(fill_bot, hover_a),
+                        scale_alpha(pal.specular_top, 0.72 * hover_a),
+                        scale_alpha(pal.border_eff, hover_a),
                         1.0,
                         clip,
                     );
@@ -1863,7 +1997,7 @@ fn draw_left_rail(
                         pm,
                         unclipped_tab,
                         ctrl_r,
-                        Some(pal.hover_eff),
+                        Some(scale_alpha(pal.hover_eff, hover_a)),
                         None,
                         clip,
                     );
@@ -1953,7 +2087,7 @@ fn draw_left_rail(
                 };
                 let title_x = ix + icon_sz as i32 + scale_px(7, dpi);
                 let title_w = (title_right - title_x).max(0);
-                if title_w > 0 {
+                if title_w > 0 && label_a > 0.01 {
                     let title = tab.map_or("", |t| t.title.as_str());
                     let base_fg = if is_active { theme.fg } else { theme.muted_fg };
                     let text_color = if is_sleeping {
@@ -1968,7 +2102,7 @@ fn draw_left_rail(
                         title,
                         title_rect,
                         11.5 * dpi,
-                        text_color,
+                        scale_alpha(text_color, label_a),
                         false,
                         is_primary_active,
                         TextAlign::Left,
@@ -1988,7 +2122,7 @@ fn draw_left_rail(
                             pm,
                             unclipped_close,
                             4.0 * dpi,
-                            Some(pal.hover_eff),
+                            Some(scale_alpha(pal.hover_eff, hover_a)),
                             None,
                             clip,
                         );
@@ -1996,7 +2130,7 @@ fn draw_left_rail(
                     let cx = unclipped_close.x + (unclipped_close.w - close_icon_sz as i32) / 2;
                     let cy = unclipped_close.y + (unclipped_close.h - close_icon_sz as i32) / 2;
                     let close_tint = if is_close_hovered {
-                        theme.fg
+                        mix_color(theme.muted_fg, theme.fg, hover_a)
                     } else {
                         theme.muted_fg
                     };
@@ -2015,6 +2149,40 @@ fn draw_left_rail(
             }
         }
 
+        if let Some(ind_cy) = gliding_indicator_y {
+            if has_primary_visible {
+                let glide_h = scale_px(18, dpi).max(6).min(clip.h);
+                let min_y = clip.y;
+                let max_y = (clip.bottom() - glide_h).max(min_y);
+                let bar_y = (ind_cy.round() as i32 - glide_h / 2).clamp(min_y, max_y);
+                let accent_bar = Rect::new(clip.x, bar_y, bar_w.min(clip.w), glide_h);
+                if pal.is_glass {
+                    let glow_bar = Rect::new(
+                        accent_bar.x,
+                        accent_bar.y - 1,
+                        accent_bar.w + scale_px(2, dpi).max(2),
+                        accent_bar.h + 2,
+                    );
+                    draw_rounded_rect_clipped(
+                        pm,
+                        glow_bar,
+                        glow_bar.w as f32 * 0.5,
+                        Some(scale_alpha(pal.accent, 0.28)),
+                        None,
+                        clip,
+                    );
+                }
+                draw_rounded_rect_clipped(
+                    pm,
+                    accent_bar,
+                    bar_w as f32 * 0.5,
+                    Some(theme.accent),
+                    None,
+                    clip,
+                );
+            }
+        }
+
         // NewTab button clipped strictly inside `tab_list_clip`.
         let new_tab_rect = intersect_rect(layout.new_tab_btn, clip);
         if !new_tab_rect.is_empty() {
@@ -2025,19 +2193,23 @@ fn draw_left_rail(
                     pm,
                     unclipped_new_tab,
                     ctrl_r,
-                    Some(pal.hover_eff),
-                    Some((pal.border_eff, 1.0)),
+                    Some(scale_alpha(pal.hover_eff, hover_a)),
+                    Some((scale_alpha(pal.border_eff, hover_a), 1.0)),
                     clip,
                 );
             }
-            let plus_tint = if hovered { theme.fg } else { theme.muted_fg };
+            let plus_tint = if hovered {
+                mix_color(theme.muted_fg, theme.fg, hover_a)
+            } else {
+                theme.muted_fg
+            };
             if state.sidebar_expanded && unclipped_new_tab.w >= scale_px(90, dpi) {
                 let ix = unclipped_new_tab.x + scale_px(9, dpi);
                 let iy = unclipped_new_tab.y + (unclipped_new_tab.h - icon_sz as i32) / 2;
                 draw_icon(pm, icons, IconId::Plus, icon_sz, plus_tint, ix, iy, clip, 1.0);
                 let lx = ix + icon_sz as i32 + scale_px(7, dpi);
                 let lw = (unclipped_new_tab.right() - scale_px(8, dpi) - lx).max(0);
-                if lw > 0 {
+                if lw > 0 && label_a > 0.01 {
                     let label_rect =
                         Rect::new(lx, unclipped_new_tab.y, lw, unclipped_new_tab.h);
                     text.draw_line(
@@ -2045,7 +2217,7 @@ fn draw_left_rail(
                         "Yeni Sekme",
                         label_rect,
                         11.5 * dpi,
-                        plus_tint,
+                        scale_alpha(plus_tint, label_a),
                         false,
                         false,
                         TextAlign::Left,
@@ -2075,7 +2247,12 @@ fn draw_left_rail(
                 theme.fg,
             )
         } else if is_hovered {
-            (pal.hover_eff, pal.border_eff, theme.fg, theme.fg)
+            (
+                mix_color(pal.input_bg_eff, pal.hover_eff, hover_a),
+                pal.border_eff,
+                mix_color(theme.muted_fg, theme.fg, hover_a),
+                mix_color(theme.muted_fg, theme.fg, hover_a),
+            )
         } else {
             (
                 pal.input_bg_eff,
@@ -2090,7 +2267,7 @@ fn draw_left_rail(
             if is_active {
                 0.095
             } else if is_hovered {
-                0.06
+                0.04 + 0.02 * hover_a
             } else {
                 0.04
             },
@@ -2100,7 +2277,7 @@ fn draw_left_rail(
             if is_active {
                 1.0
             } else if is_hovered {
-                0.78
+                0.45 + (0.78 - 0.45) * hover_a
             } else {
                 0.45
             },
@@ -2126,14 +2303,14 @@ fn draw_left_rail(
             draw_icon(pm, icons, ws_icon, ws_icon_sz, icon_tint, ix, iy, ws_rect, 1.0);
             let tx = ix + ws_icon_sz as i32 + gap;
             let tw = (ws_rect.right() - pad_x - tx).max(0);
-            if tw > 0 {
+            if tw > 0 && label_a > 0.01 {
                 let text_rect = Rect::new(tx, ws_rect.y, tw, ws_rect.h);
                 text.draw_line(
                     pm,
                     label,
                     text_rect,
                     9.5 * dpi,
-                    fg,
+                    scale_alpha(fg, label_a),
                     false,
                     is_active,
                     TextAlign::Left,
@@ -2151,25 +2328,29 @@ fn draw_left_rail(
     if !layout.settings_btn.is_empty() {
         let srect = layout.settings_btn;
         let hovered = state.hovered_target == HitTarget::Settings;
-    if hovered {
-        if pal.is_glass {
-            let (ft, fb) = pill_sheen(pal.hover_eff, pal, 0.065);
-            draw_glass_pill_clipped(
-                pm,
-                srect,
-                ctrl_r,
-                ft,
-                fb,
-                scale_alpha(pal.specular_top, 0.72),
-                pal.border_eff,
-                1.0,
-                rail,
-            );
-        } else {
-            draw_rounded_rect(pm, srect, ctrl_r, Some(pal.hover_eff), None);
+        if hovered {
+            if pal.is_glass {
+                let (ft, fb) = pill_sheen(pal.hover_eff, pal, 0.065);
+                draw_glass_pill_clipped(
+                    pm,
+                    srect,
+                    ctrl_r,
+                    scale_alpha(ft, hover_a),
+                    scale_alpha(fb, hover_a),
+                    scale_alpha(pal.specular_top, 0.72 * hover_a),
+                    scale_alpha(pal.border_eff, hover_a),
+                    1.0,
+                    rail,
+                );
+            } else {
+                draw_rounded_rect(pm, srect, ctrl_r, Some(scale_alpha(pal.hover_eff, hover_a)), None);
+            }
         }
-    }
-        let tint = if hovered { theme.fg } else { theme.muted_fg };
+        let tint = if hovered {
+            mix_color(theme.muted_fg, theme.fg, hover_a)
+        } else {
+            theme.muted_fg
+        };
         let icon_sz = scale_px(15, dpi).max(1) as u32;
         if state.sidebar_expanded && srect.w >= scale_px(90, dpi) {
             let ix = srect.x + scale_px(9, dpi);
@@ -2177,14 +2358,14 @@ fn draw_left_rail(
             draw_icon(pm, icons, IconId::Settings, icon_sz, tint, ix, iy, rail, 1.0);
             let lx = ix + icon_sz as i32 + scale_px(7, dpi);
             let lw = (srect.right() - scale_px(8, dpi) - lx).max(0);
-            if lw > 0 {
+            if lw > 0 && label_a > 0.01 {
                 let label_rect = Rect::new(lx, srect.y, lw, srect.h);
                 text.draw_line(
                     pm,
                     "Ayarlar",
                     label_rect,
                     11.5 * dpi,
-                    tint,
+                    scale_alpha(tint, label_a),
                     false,
                     false,
                     TextAlign::Left,
@@ -2207,6 +2388,7 @@ fn draw_icon_button(
     icon_sz: u32,
     hovered: bool,
     active: bool,
+    hover_alpha: f32,
     theme: &ThemeTokens,
     pal: &ChromePalette,
     radius: f32,
@@ -2216,6 +2398,7 @@ fn draw_icon_button(
     if rect.is_empty() {
         return;
     }
+    let ha = hover_alpha.clamp(0.0, 1.0);
     if active {
         let (fill_top, fill_bot) = pill_sheen(pal.accent_soft_eff, pal, 0.09);
         draw_glass_pill(
@@ -2235,20 +2418,20 @@ fn draw_icon_button(
                 pm,
                 rect,
                 radius,
-                fill_top,
-                fill_bot,
-                scale_alpha(pal.specular_top, 0.78),
-                pal.border_eff,
+                scale_alpha(fill_top, ha),
+                scale_alpha(fill_bot, ha),
+                scale_alpha(pal.specular_top, 0.78 * ha),
+                scale_alpha(pal.border_eff, ha),
                 1.0,
             );
         } else {
-            draw_rounded_rect(pm, rect, radius, Some(pal.hover_eff), None);
+            draw_rounded_rect(pm, rect, radius, Some(scale_alpha(pal.hover_eff, ha)), None);
         }
     }
     let tint = if active {
         theme.accent
     } else if hovered {
-        theme.fg
+        mix_color(theme.muted_fg, theme.fg, ha)
     } else {
         theme.muted_fg
     };
@@ -2265,6 +2448,7 @@ fn draw_window_button(
     icon_sz: u32,
     hovered: bool,
     is_close: bool,
+    hover_alpha: f32,
     theme: &ThemeTokens,
     pal: &ChromePalette,
     clip: Rect,
@@ -2273,18 +2457,19 @@ fn draw_window_button(
     if rect.is_empty() {
         return;
     }
+    let ha = hover_alpha.clamp(0.0, 1.0);
     if hovered {
         let bg = if is_close {
             WIN_CLOSE_HOVER_RED
         } else {
             pal.hover_eff
         };
-        fill_rect(pm, rect, bg);
+        fill_rect(pm, rect, scale_alpha(bg, ha));
     }
     let tint = if hovered && is_close {
-        WIN_CLOSE_HOVER_FG
+        mix_color(theme.muted_fg, WIN_CLOSE_HOVER_FG, ha)
     } else if hovered {
-        theme.fg
+        mix_color(theme.muted_fg, theme.fg, ha)
     } else {
         theme.muted_fg
     };
@@ -3667,6 +3852,7 @@ mod tests {
             show_ram_pill: true,
             show_workspaces: true,
             show_passwords_btn: true,
+            sidebar_width_override_logical: None,
         };
         let layout = compute_layout_with_options(
             1280,
@@ -3789,5 +3975,64 @@ mod tests {
                 theme.name
             );
         }
+    }
+
+    #[test]
+    fn chrome_motion_snapshot_modulates_hover_focus_indicator_and_labels() {
+        let mut renderer = ChromeRenderer::new();
+        let theme = theme_by_id(ThemeId::LiquidGlass);
+        let tab_ids = [1u64, 2, 3];
+        let ws_ids = [1u64, 2, 3];
+        let layout = compute_layout(1280, 720, 1.0, true, false, None, &tab_ids, 0, &ws_ids);
+
+        // Gliding active tab indicator moves accent bar vertically to requested center Y.
+        let mut glide = ChromeRenderState::sample(theme, &layout);
+        glide.active_tab_id = 1;
+        glide.motion.active_tab_indicator_pos = Some((layout.tab_rects[2].1.y + 17) as f32);
+        let glide_buf = renderer.render_to_bgra(1280, 720, &glide).to_vec();
+        let px = |buf: &[u8], x: i32, y: i32| {
+            let o = (y as usize * 1280 + x as usize) * 4;
+            [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]
+        };
+        let bar_x = layout.tab_list_clip.x + 1;
+        let bar_y_tab3 = layout.tab_rects[2].1.y + 17;
+        assert_eq!(
+            px(&glide_buf, bar_x, bar_y_tab3),
+            [theme.accent.b, theme.accent.g, theme.accent.r, 255]
+        );
+
+        // Hover alpha modulates hovered button pixels smoothly between 0.0 and 1.0.
+        let mut h0 = ChromeRenderState::sample(theme, &layout);
+        h0.hovered_target = HitTarget::Reload;
+        h0.motion.hover_alpha = 0.0;
+        let b_h0 = renderer.render_to_bgra(1280, 720, &h0).to_vec();
+
+        let mut h1 = ChromeRenderState::sample(theme, &layout);
+        h1.hovered_target = HitTarget::Reload;
+        h1.motion.hover_alpha = 1.0;
+        let b_h1 = renderer.render_to_bgra(1280, 720, &h1).to_vec();
+        assert_ne!(b_h0, b_h1);
+
+        // Sidebar label alpha = 0 hides expanded tab titles cleanly.
+        let mut l0 = ChromeRenderState::sample(theme, &layout);
+        l0.motion.sidebar_label_alpha = 0.0;
+        let b_l0 = renderer.render_to_bgra(1280, 720, &l0).to_vec();
+        let mut l1 = ChromeRenderState::sample(theme, &layout);
+        l1.motion.sidebar_label_alpha = 1.0;
+        let b_l1 = renderer.render_to_bgra(1280, 720, &l1).to_vec();
+        assert_ne!(b_l0, b_l1);
+
+        // Mid URL focus alpha renders softer halo than full 1.0.
+        let mut f_mid = ChromeRenderState::sample(theme, &layout);
+        f_mid.url_edit_active = true;
+        f_mid.motion.url_focus_alpha = 0.35;
+        let b_fmid = renderer.render_to_bgra(1280, 720, &f_mid).to_vec();
+        let mut f_full = ChromeRenderState::sample(theme, &layout);
+        f_full.url_edit_active = true;
+        f_full.motion.url_focus_alpha = 1.0;
+        let b_ffull = renderer.render_to_bgra(1280, 720, &f_full).to_vec();
+        let hx = layout.url_box.x + layout.url_box.w / 2;
+        let hy = layout.url_box.y - 2;
+        assert_ne!(px(&b_fmid, hx, hy), px(&b_ffull, hx, hy));
     }
 }

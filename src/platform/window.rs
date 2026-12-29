@@ -262,7 +262,7 @@ mod win_window {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver};
     use std::sync::{Arc, RwLock};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     use windows::Win32::Foundation::{
         COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, S_FALSE, S_OK, WPARAM,
@@ -324,6 +324,7 @@ mod win_window {
     };
     use crate::storage::{fold_tr_unicode, AutocompleteKind, BrowserDb};
     use crate::theme::{theme_by_id, Color, ThemeId, ThemeTokens};
+    use crate::ui::anim::ChromeMotionState;
     use crate::ui::layout::{
         compute_layout_with_options, hit_test, scale_px, split_ratio_from_x, ChromeLayout,
         HitTarget, LayoutOptions, Rect, TAB_ROW_HEIGHT_LOGICAL,
@@ -347,8 +348,10 @@ mod win_window {
     const URL_EDIT_CTRL_ID: usize = 1001;
     const TIMER_ID_MAINTENANCE: usize = 1;
     const TIMER_ID_HOVER_PREVIEW: usize = 2;
+    const TIMER_ID_ANIM: usize = 3;
     const MAINTENANCE_INTERVAL_MS: u32 = 2000;
     const HOVER_PREVIEW_DELAY_MS: u32 = 80;
+    const ANIM_FRAME_MS: u32 = 16;
 
     const WM_APP_WEBVIEW_WAKE: u32 = WM_APP + 1;
     const WM_APP_URL_SUBMIT: u32 = WM_APP + 2;
@@ -603,6 +606,8 @@ mod win_window {
         HideAllPopups,
         PickCsvAndImport,
         PickDownloadDir,
+        StartAnimTimer,
+        StopAnimTimer,
         DestroyMainWindow,
     }
 
@@ -663,6 +668,9 @@ mod win_window {
         ram_mb: u64,
         pending_nav_dir: HashMap<TabId, i8>,
         download_rows: HashMap<u64, DownloadTrack>,
+        motion: ChromeMotionState,
+        anim_timer_running: bool,
+        last_anim_tick: Instant,
         deferred_ops: Vec<DeferredWinOp>,
     }
 
@@ -782,6 +790,7 @@ mod win_window {
                 show_ram_pill: settings.show_ram_pill,
                 show_workspaces: settings.show_workspaces,
                 show_passwords_btn: !is_private,
+                sidebar_width_override_logical: None,
             };
             let layout = compute_layout_with_options(
                 client_w,
@@ -796,6 +805,7 @@ mod win_window {
                 layout_opts,
             );
 
+            let sidebar_expanded = settings.sidebar_expanded;
             let ram_mb = measure_browser_tree_ram_mb(&[std::process::id()]);
             let mut app = Self {
                 hwnd,
@@ -854,21 +864,90 @@ mod win_window {
                 ram_mb,
                 pending_nav_dir: HashMap::new(),
                 download_rows: HashMap::new(),
+                motion: ChromeMotionState::new(sidebar_expanded),
+                anim_timer_running: false,
+                last_anim_tick: Instant::now(),
                 deferred_ops: Vec::new(),
             };
             app.sync_url_display();
             app.refresh_password_match_cache();
             app.load_cached_favicons_for_active_workspace();
+            app.sync_active_tab_indicator_target(false);
             app
         }
 
         fn layout_options(&self) -> LayoutOptions {
+            let sidebar_width_override_logical = if self.motion.sidebar_progress.is_active() {
+                Some(self.motion.sidebar_width_logical())
+            } else {
+                None
+            };
             LayoutOptions {
                 tab_bar_position: self.settings.tab_bar_position,
                 show_home_button: self.settings.show_home_button,
                 show_ram_pill: self.settings.show_ram_pill,
                 show_workspaces: self.settings.show_workspaces,
                 show_passwords_btn: !self.is_private,
+                sidebar_width_override_logical,
+            }
+        }
+
+        fn ensure_anim_timer(&mut self) {
+            if self.motion.is_animating() && !self.anim_timer_running {
+                self.anim_timer_running = true;
+                self.last_anim_tick = Instant::now();
+                self.deferred_ops.push(DeferredWinOp::StartAnimTimer);
+            }
+        }
+
+        fn sync_active_tab_indicator_target(&mut self, animate: bool) {
+            let focused_id = self.session.focused_tab_id();
+            let Some((_, tab_r, _)) = self
+                .layout
+                .tab_rects
+                .iter()
+                .find(|(id, r, _)| *id == focused_id && !r.is_empty())
+            else {
+                return;
+            };
+            let target = if self.layout.is_top_tabs {
+                tab_r.x as f32 + tab_r.w as f32 * 0.5
+            } else {
+                tab_r.y as f32 + tab_r.h as f32 * 0.5
+            };
+            if animate {
+                self.motion
+                    .set_active_tab_target(target, ChromeMotionState::ACTIVE_TAB_DURATION_SECS);
+                self.ensure_anim_timer();
+            } else {
+                self.motion.snap_active_tab_pos(target);
+            }
+        }
+
+        fn on_anim_timer(&mut self) {
+            let now = Instant::now();
+            let dt = now
+                .saturating_duration_since(self.last_anim_tick)
+                .as_secs_f32()
+                .clamp(0.001, 0.05);
+            self.last_anim_tick = now;
+
+            let step = self.motion.step(dt);
+            if step.scroll_changed {
+                self.tab_scroll_offset = self.motion.tab_scroll.value().round() as i32;
+            }
+            if step.layout_changed {
+                self.sync_layout_and_views();
+                if step.scroll_changed {
+                    self.sync_active_tab_indicator_target(false);
+                }
+            }
+            if step.changed || step.layout_changed {
+                self.invalidate();
+            }
+            if !self.motion.is_animating() {
+                self.anim_timer_running = false;
+                self.deferred_ops.push(DeferredWinOp::StopAnimTimer);
             }
         }
 
@@ -1082,6 +1161,9 @@ mod win_window {
             let clamped_scroll = self.tab_scroll_offset.clamp(0, probe.max_tab_scroll);
             let scroll_changed = clamped_scroll != self.tab_scroll_offset;
             self.tab_scroll_offset = clamped_scroll;
+            if !self.motion.tab_scroll.is_active() {
+                self.motion.tab_scroll.snap(clamped_scroll as f32);
+            }
             self.layout = if scroll_changed {
                 compute_layout_with_options(
                     self.client_w,
@@ -1246,6 +1328,11 @@ mod win_window {
                 };
 
             let ws = self.session.active_workspace();
+            let render_sidebar_expanded = if self.motion.sidebar_progress.is_active() {
+                self.motion.sidebar_progress.value() > 0.15
+            } else {
+                self.settings.sidebar_expanded
+            };
             let state = ChromeRenderState {
                 theme: self.theme(),
                 layout: &self.layout,
@@ -1265,8 +1352,9 @@ mod win_window {
                 adblock_enabled: self.settings.adblock_enabled,
                 ram_mb: self.ram_mb,
                 hovered_target: self.hovered_target,
-                sidebar_expanded: self.settings.sidebar_expanded,
+                sidebar_expanded: render_sidebar_expanded,
                 is_private: self.is_private,
+                motion: self.motion.snapshot(self.url_edit_active),
             };
 
             let bgra = self.renderer.render_to_bgra(w, h, &state);
@@ -1412,6 +1500,13 @@ mod win_window {
                 })
                 .unwrap_or_default();
             self.url_edit_active = true;
+            if self.motion.url_focus_alpha.value() < 0.05 {
+                self.motion.url_focus_alpha.snap(0.08);
+            }
+            self.motion
+                .url_focus_alpha
+                .set_target(1.0, ChromeMotionState::URL_FOCUS_DURATION_SECS);
+            self.ensure_anim_timer();
             self.deferred_ops.push(DeferredWinOp::ShowAndFocusUrlEdit(
                 edit_rect,
                 Some(initial_text),
@@ -1424,6 +1519,10 @@ mod win_window {
                 return;
             }
             self.url_edit_active = false;
+            self.motion
+                .url_focus_alpha
+                .set_target(0.0, ChromeMotionState::URL_FOCUS_DURATION_SECS);
+            self.ensure_anim_timer();
             if matches!(self.last_popover_kind, Some(PopupKind::Autocomplete)) {
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
@@ -1446,6 +1545,10 @@ mod win_window {
                 return;
             }
             self.url_edit_active = false;
+            self.motion
+                .url_focus_alpha
+                .set_target(0.0, ChromeMotionState::URL_FOCUS_DURATION_SECS);
+            self.ensure_anim_timer();
             self.dismiss_popups();
 
             let target_url = resolve_omnibox(&raw, self.settings.search_engine);
@@ -1474,6 +1577,7 @@ mod win_window {
                 }
             }
             self.sync_layout_and_views();
+            self.sync_active_tab_indicator_target(true);
             self.ensure_visible_tabs_mounted();
             self.sync_url_display();
             self.refresh_password_match_cache();
@@ -1495,6 +1599,7 @@ mod win_window {
                 let _ = std::fs::remove_file(path);
             }
             self.sync_layout_and_views();
+            self.sync_active_tab_indicator_target(true);
             self.ensure_visible_tabs_mounted();
             self.sync_url_display();
             self.refresh_password_match_cache();
@@ -1520,6 +1625,7 @@ mod win_window {
                 }
             }
             self.sync_layout_and_views();
+            self.sync_active_tab_indicator_target(true);
             self.ensure_visible_tabs_mounted();
             self.sync_url_display();
             self.refresh_password_match_cache();
@@ -1544,6 +1650,7 @@ mod win_window {
                 }
             }
             self.sync_layout_and_views();
+            self.sync_active_tab_indicator_target(true);
             self.ensure_visible_tabs_mounted();
             self.sync_url_display();
             self.refresh_password_match_cache();
@@ -1604,8 +1711,10 @@ mod win_window {
                 }
             }
             self.tab_scroll_offset = 0;
+            self.motion.tab_scroll.snap(0.0);
             self.dismiss_popups();
             self.sync_layout_and_views();
+            self.sync_active_tab_indicator_target(false);
             self.load_cached_favicons_for_active_workspace();
             self.ensure_visible_tabs_mounted();
             self.sync_url_display();
@@ -1616,6 +1725,15 @@ mod win_window {
         fn toggle_sidebar(&mut self) {
             self.settings.sidebar_expanded = !self.settings.sidebar_expanded;
             self.save_settings_if_normal();
+            self.motion.sidebar_progress.set_target(
+                if self.settings.sidebar_expanded {
+                    1.0
+                } else {
+                    0.0
+                },
+                ChromeMotionState::SIDEBAR_DURATION_SECS,
+            );
+            self.ensure_anim_timer();
             self.sync_layout_and_views();
             self.invalidate();
         }
@@ -1766,6 +1884,7 @@ mod win_window {
             }
             self.apply_dwm_attributes();
             self.sync_layout_and_views();
+            self.sync_active_tab_indicator_target(false);
             self.invalidate();
         }
 
@@ -2617,14 +2736,21 @@ mod win_window {
                 PopupAction::SetTabBarPosition(pos) => {
                     self.settings.tab_bar_position = pos;
                     self.tab_scroll_offset = 0;
+                    self.motion.tab_scroll.snap(0.0);
                     self.save_settings_if_normal();
                     self.sync_layout_and_views();
+                    self.sync_active_tab_indicator_target(false);
                     self.invalidate();
                     self.refresh_settings_popover();
                 }
                 PopupAction::SetSidebarExpanded(expanded) => {
                     self.settings.sidebar_expanded = expanded;
                     self.save_settings_if_normal();
+                    self.motion.sidebar_progress.set_target(
+                        if expanded { 1.0 } else { 0.0 },
+                        ChromeMotionState::SIDEBAR_DURATION_SECS,
+                    );
+                    self.ensure_anim_timer();
                     self.sync_layout_and_views();
                     self.invalidate();
                     self.refresh_settings_popover();
@@ -3646,6 +3772,7 @@ mod win_window {
                                 if from_idx != to_idx {
                                     self.session.reorder_tab(from_idx, to_idx);
                                     self.sync_layout_and_views();
+                                    self.sync_active_tab_indicator_target(false);
                                     self.invalidate();
                                 }
                             }
@@ -3659,6 +3786,15 @@ mod win_window {
             let target = hit_test(&self.layout, x, y);
             if target != self.hovered_target {
                 self.hovered_target = target;
+                if target != HitTarget::None && target != HitTarget::DragArea {
+                    self.motion.hover_alpha.snap(0.15);
+                    self.motion
+                        .hover_alpha
+                        .set_target(1.0, ChromeMotionState::HOVER_DURATION_SECS);
+                    self.ensure_anim_timer();
+                } else {
+                    self.motion.hover_alpha.snap(1.0);
+                }
                 self.invalidate();
             }
 
@@ -3692,6 +3828,7 @@ mod win_window {
             let mut dirty = false;
             if self.hovered_target != HitTarget::None {
                 self.hovered_target = HitTarget::None;
+                self.motion.hover_alpha.snap(1.0);
                 dirty = true;
             }
             if self.hovered_preview_tab.take().is_some() {
@@ -3836,16 +3973,25 @@ mod win_window {
                 scale_px(TAB_ROW_HEIGHT_LOGICAL, self.dpi_scale).max(1)
             };
             let scroll_delta = -((delta as i64 * step as i64) / 120) as i32;
-            let next = (self.tab_scroll_offset.saturating_add(scroll_delta))
-                .clamp(0, self.layout.max_tab_scroll);
-            if next != self.tab_scroll_offset {
-                self.tab_scroll_offset = next;
+            let base = if self.motion.tab_scroll.is_active() {
+                self.motion.tab_scroll.target().round() as i32
+            } else {
+                self.tab_scroll_offset
+            };
+            let next = (base.saturating_add(scroll_delta)).clamp(0, self.layout.max_tab_scroll);
+            if next != base || (!self.motion.tab_scroll.is_active() && next != self.tab_scroll_offset)
+            {
+                if !self.motion.tab_scroll.is_active() {
+                    self.motion.tab_scroll.snap(self.tab_scroll_offset as f32);
+                }
+                self.motion
+                    .tab_scroll
+                    .set_target(next as f32, ChromeMotionState::TAB_SCROLL_DURATION_SECS);
+                self.ensure_anim_timer();
                 self.pending_hover = None;
                 self.hovered_preview_tab = None;
                 self.hovered_tooltip_target = HitTarget::None;
                 self.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
-                self.sync_layout_and_views();
-                self.invalidate();
             }
         }
 
@@ -3855,9 +4001,11 @@ mod win_window {
 
         fn shutdown_resources(&mut self) {
             self.window_alive.store(false, Ordering::Release);
+            self.anim_timer_running = false;
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_ID_MAINTENANCE);
                 let _ = KillTimer(Some(self.hwnd), TIMER_ID_HOVER_PREVIEW);
+                let _ = KillTimer(Some(self.hwnd), TIMER_ID_ANIM);
             }
             self.webview.close_all();
         }
@@ -4456,6 +4604,12 @@ mod win_window {
                         }
                     }
                 }
+                DeferredWinOp::StartAnimTimer => unsafe {
+                    SetTimer(Some(hwnd), TIMER_ID_ANIM, ANIM_FRAME_MS, None);
+                },
+                DeferredWinOp::StopAnimTimer => unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_ID_ANIM);
+                },
                 DeferredWinOp::DestroyMainWindow => unsafe {
                     let _ = DestroyWindow(hwnd);
                 },
@@ -4617,6 +4771,9 @@ mod win_window {
                         app.client_h = h;
                         app.dismiss_popups();
                         app.sync_layout_and_views();
+                        let scroll_snap = app.tab_scroll_offset as f32;
+                        app.motion.tab_scroll.snap(scroll_snap);
+                        app.sync_active_tab_indicator_target(false);
                         app.invalidate();
                         ctx.fullscreen_flag.set(app.is_fullscreen());
                         app.take_deferred_ops()
@@ -4653,6 +4810,9 @@ mod win_window {
                             .apply(app.url_edit, app.theme(), new_scale);
                         app.dismiss_popups();
                         app.sync_layout_and_views();
+                        let scroll_snap = app.tab_scroll_offset as f32;
+                        app.motion.tab_scroll.snap(scroll_snap);
+                        app.sync_active_tab_indicator_target(false);
                         app.invalidate();
                         app.take_deferred_ops()
                     } else {
@@ -4826,6 +4986,17 @@ mod win_window {
                     if let Some(ops) = with_ctx(hwnd, |ctx| {
                         if let Ok(mut app) = ctx.app.try_borrow_mut() {
                             app.show_pending_hover_preview();
+                            app.take_deferred_ops()
+                        } else {
+                            Vec::new()
+                        }
+                    }) {
+                        run_deferred_ops(hwnd, ops);
+                    }
+                } else if wparam.0 == TIMER_ID_ANIM {
+                    if let Some(ops) = with_ctx(hwnd, |ctx| {
+                        if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                            app.on_anim_timer();
                             app.take_deferred_ops()
                         } else {
                             Vec::new()
