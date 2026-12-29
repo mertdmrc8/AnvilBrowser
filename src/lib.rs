@@ -1,6 +1,8 @@
 pub mod adblock_engine;
 pub mod config;
 pub mod lifecycle;
+pub mod memory;
+pub mod platform;
 pub mod session;
 pub mod storage;
 pub mod theme;
