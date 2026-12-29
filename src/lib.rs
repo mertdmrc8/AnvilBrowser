@@ -7,4 +7,5 @@ pub mod session;
 pub mod storage;
 pub mod theme;
 pub mod ui;
+pub mod updater;
 pub mod url_input;

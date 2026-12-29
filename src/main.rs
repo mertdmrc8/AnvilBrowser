@@ -2,6 +2,9 @@
 
 fn main() {
     let is_private = std::env::args().skip(1).any(|arg| arg == "--private");
+    if !is_private {
+        anvil_browser::updater::cleanup_old_binary();
+    }
     if let Err(err) = anvil_browser::platform::window::run_browser_window(is_private) {
         report_startup_error(&err);
         std::process::exit(1);

@@ -53,6 +53,8 @@ pub enum PopupAction {
     ToggleAdblockSite(String),
     ToggleAdblockGlobal,
     RefreshAdblockLists,
+    CheckForUpdates,
+    InstallUpdate,
     SleepAllInactive,
     TogglePinTab(TabId),
     SleepTabNow(TabId),
@@ -106,6 +108,9 @@ pub struct PopoverData {
     pub adblock_paused_on_site: bool,
     pub adblock_refresh_status: Option<String>,
     pub adblock_refreshing: bool,
+    pub update_status_text: String,
+    pub update_available_version: Option<String>,
+    pub update_busy: bool,
     pub is_bookmarked: bool,
     pub ram_mb: u64,
     pub active_tab_count: usize,
@@ -333,25 +338,19 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
             (s(256), s(16 + rows * 32 + 18))
         }
         PopupKind::SettingsDrawer => {
-            let mut h = 40; // header
-            h += 18 + 4 * 46 + 3 * 6 + 10; // 8 themes 2x4 grid
-            h += 18 + 30 + 10; // search engine
-            h += 18 + 30 + 10; // auto sleep
-            let show_add = !data.is_private
-                && !data.current_domain.is_empty()
-                && !data.settings.never_sleep_domains.contains(&data.current_domain);
-            let chip_rows = if data.settings.never_sleep_domains.is_empty() && !show_add {
-                0
-            } else {
-                let chip_count = data
-                    .settings
-                    .never_sleep_domains
-                    .len()
-                    .min(MAX_NEVER_SLEEP_CHIPS);
-                chip_count.div_ceil(2).max(1)
-            };
-            h += 18 + (chip_rows as i32) * 26 + if chip_rows > 0 { 10 } else { 6 };
-            h += 18 + 34 + if data.adblock_refresh_status.is_some() { 20 } else { 6 } + 10;
+            let mut h = 34; // header
+            h += 15 + 4 * 40 + 3 * 4 + 7; // 8 themes 2x4 grid
+            h += 15 + 24 + 7; // search engine
+            h += 15 + 24 + 7; // auto sleep
+            let chip_rows = data
+                .settings
+                .never_sleep_domains
+                .len()
+                .min(MAX_NEVER_SLEEP_CHIPS)
+                .div_ceil(2) as i32;
+            h += 19 + chip_rows * 24 + 5;
+            h += 15 + if data.adblock_refresh_status.is_some() { 46 } else { 28 } + 7;
+            h += 15 + 26 + 10; // update section
             (s(356), s(h))
         }
         PopupKind::LibraryDrawer(_) => (s(364), s(386)),
@@ -669,9 +668,9 @@ fn build_popover_regions(
         }
 
         PopupKind::SettingsDrawer => {
-            let mut y = s(10);
+            let mut y = s(8);
             regions.push(HitRegion {
-                rect: Rect::new(pad, y, inner_w - s(28), s(24)),
+                rect: Rect::new(pad, y, inner_w - s(28), s(22)),
                 action: None,
                 kind: RegionKind::StaticLabel {
                     text: "Ayarlar".to_string(),
@@ -683,31 +682,31 @@ fn build_popover_regions(
                 },
             });
             regions.push(HitRegion {
-                rect: Rect::new(pad + inner_w - s(24), y, s(24), s(24)),
+                rect: Rect::new(pad + inner_w - s(22), y, s(22), s(22)),
                 action: Some(PopupAction::Dismiss),
                 kind: RegionKind::IconButton {
                     icon: IconId::Close,
                 },
             });
-            y += s(30);
+            y += s(26);
 
             // Section 1: 8 themes in a 2x4 grid.
             regions.push(HitRegion {
-                rect: Rect::new(pad, y, inner_w, s(16)),
+                rect: Rect::new(pad, y, inner_w, s(14)),
                 action: None,
                 kind: RegionKind::StaticLabel {
                     text: "TEMA".to_string(),
-                    font_logical: 10,
+                    font_logical: 9,
                     bold: true,
                     mono: false,
                     muted: true,
                     align: TextAlign::Left,
                 },
             });
-            y += s(18);
-            let gap = s(6);
+            y += s(15);
+            let gap = s(4);
             let tile_w = (inner_w - gap) / 2;
-            let tile_h = s(46);
+            let tile_h = s(40);
             for (idx, theme_tok) in all_themes().iter().enumerate() {
                 let col = (idx % 2) as i32;
                 let row = (idx / 2) as i32;
@@ -723,22 +722,22 @@ fn build_popover_regions(
                     },
                 });
             }
-            y += 4 * tile_h + 3 * gap + s(10);
+            y += 4 * tile_h + 3 * gap + s(7);
 
             // Section 2: Search engine chips.
             regions.push(HitRegion {
-                rect: Rect::new(pad, y, inner_w, s(16)),
+                rect: Rect::new(pad, y, inner_w, s(14)),
                 action: None,
                 kind: RegionKind::StaticLabel {
                     text: "ARAMA MOTORU".to_string(),
-                    font_logical: 10,
+                    font_logical: 9,
                     bold: true,
                     mono: false,
                     muted: true,
                     align: TextAlign::Left,
                 },
             });
-            y += s(18);
+            y += s(15);
             let engines = [
                 SearchEngine::Google,
                 SearchEngine::DuckDuckGo,
@@ -750,7 +749,7 @@ fn build_popover_regions(
             for (idx, eng) in engines.into_iter().enumerate() {
                 let x = pad + idx as i32 * (chip_w + chip_gap);
                 regions.push(HitRegion {
-                    rect: Rect::new(x, y, chip_w, s(26)),
+                    rect: Rect::new(x, y, chip_w, s(24)),
                     action: Some(PopupAction::SetSearchEngine(eng)),
                     kind: RegionKind::PillButton {
                         label: eng.name().to_string(),
@@ -760,22 +759,22 @@ fn build_popover_regions(
                     },
                 });
             }
-            y += s(36);
+            y += s(31);
 
             // Section 3: Auto-sleep timeout.
             regions.push(HitRegion {
-                rect: Rect::new(pad, y, inner_w, s(16)),
+                rect: Rect::new(pad, y, inner_w, s(14)),
                 action: None,
                 kind: RegionKind::StaticLabel {
                     text: "OTOMATİK UYKU".to_string(),
-                    font_logical: 10,
+                    font_logical: 9,
                     bold: true,
                     mono: false,
                     muted: true,
                     align: TextAlign::Left,
                 },
             });
-            y += s(18);
+            y += s(15);
             for (idx, (mins, label)) in [
                 (5u32, "5 dk"),
                 (10, "10 dk"),
@@ -787,7 +786,7 @@ fn build_popover_regions(
             {
                 let x = pad + idx as i32 * (chip_w + chip_gap);
                 regions.push(HitRegion {
-                    rect: Rect::new(x, y, chip_w, s(26)),
+                    rect: Rect::new(x, y, chip_w, s(24)),
                     action: Some(PopupAction::SetAutoSleepMinutes(mins)),
                     kind: RegionKind::PillButton {
                         label: label.to_string(),
@@ -797,18 +796,18 @@ fn build_popover_regions(
                     },
                 });
             }
-            y += s(36);
+            y += s(31);
 
             // Section 4: Never-sleep domains.
             let can_protect_current = !data.is_private
                 && !data.current_domain.is_empty()
                 && !data.settings.never_sleep_domains.contains(&data.current_domain);
             regions.push(HitRegion {
-                rect: Rect::new(pad, y, inner_w - s(110), s(16)),
+                rect: Rect::new(pad, y, inner_w - s(110), s(14)),
                 action: None,
                 kind: RegionKind::StaticLabel {
                     text: "ASLA UYUTMA".to_string(),
-                    font_logical: 10,
+                    font_logical: 9,
                     bold: true,
                     mono: false,
                     muted: true,
@@ -817,7 +816,7 @@ fn build_popover_regions(
             });
             if can_protect_current {
                 regions.push(HitRegion {
-                    rect: Rect::new(pad + inner_w - s(104), y - s(3), s(104), s(20)),
+                    rect: Rect::new(pad + inner_w - s(104), y - s(2), s(104), s(18)),
                     action: Some(PopupAction::AddNeverSleepDomain(
                         data.current_domain.clone(),
                     )),
@@ -829,7 +828,7 @@ fn build_popover_regions(
                     },
                 });
             }
-            y += s(18);
+            y += s(19);
             let dom_list: Vec<&String> = data
                 .settings
                 .never_sleep_domains
@@ -838,7 +837,7 @@ fn build_popover_regions(
                 .collect();
             if !dom_list.is_empty() {
                 let d_w = (inner_w - gap) / 2;
-                let d_h = s(22);
+                let d_h = s(20);
                 for (idx, dom) in dom_list.iter().enumerate() {
                     let col = (idx % 2) as i32;
                     let row = (idx / 2) as i32;
@@ -854,32 +853,32 @@ fn build_popover_regions(
                         },
                     });
                 }
-                y += dom_list.len().div_ceil(2) as i32 * s(26) + s(6);
+                y += dom_list.len().div_ceil(2) as i32 * s(24) + s(5);
             } else {
-                y += s(6);
+                y += s(5);
             }
 
             // Section 5: Online adblock list refresh (background thread).
             regions.push(HitRegion {
-                rect: Rect::new(pad, y, inner_w, s(16)),
+                rect: Rect::new(pad, y, inner_w, s(14)),
                 action: None,
                 kind: RegionKind::StaticLabel {
                     text: "REKLAM ENGELLEYİCİ".to_string(),
-                    font_logical: 10,
+                    font_logical: 9,
                     bold: true,
                     mono: false,
                     muted: true,
                     align: TextAlign::Left,
                 },
             });
-            y += s(18);
+            y += s(15);
             let refresh_label = if data.adblock_refreshing {
                 "Güncelleniyor..."
             } else {
                 "Filtre Listelerini Güncelle"
             };
             regions.push(HitRegion {
-                rect: Rect::new(pad, y, inner_w, s(32)),
+                rect: Rect::new(pad, y, inner_w, s(28)),
                 action: (!data.adblock_refreshing).then_some(PopupAction::RefreshAdblockLists),
                 kind: RegionKind::PillButton {
                     label: refresh_label.to_string(),
@@ -890,7 +889,7 @@ fn build_popover_regions(
             });
             if let Some(ref msg) = data.adblock_refresh_status {
                 regions.push(HitRegion {
-                    rect: Rect::new(pad, y + s(36), inner_w, s(18)),
+                    rect: Rect::new(pad, y + s(30), inner_w, s(16)),
                     action: None,
                     kind: RegionKind::StaticLabel {
                         text: msg.clone(),
@@ -901,7 +900,82 @@ fn build_popover_regions(
                         align: TextAlign::Left,
                     },
                 });
+                y += s(46) + s(7);
+            } else {
+                y += s(28) + s(7);
             }
+
+            // Section 6: GitHub Releases auto-update.
+            regions.push(HitRegion {
+                rect: Rect::new(pad, y, inner_w, s(14)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: format!("GÜNCELLEME (v{})", crate::updater::CURRENT_VERSION),
+                    font_logical: 9,
+                    bold: true,
+                    mono: false,
+                    muted: true,
+                    align: TextAlign::Left,
+                },
+            });
+            y += s(15);
+            let btn_w = if data.update_available_version.is_some() {
+                s(116)
+            } else {
+                s(92)
+            };
+            let status_w = (inner_w - btn_w - s(8)).max(60);
+            let status_text = if data.update_status_text.is_empty() {
+                format!("Sürüm v{}", crate::updater::CURRENT_VERSION)
+            } else {
+                data.update_status_text.clone()
+            };
+            regions.push(HitRegion {
+                rect: Rect::new(pad, y, status_w, s(26)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: status_text,
+                    font_logical: 10,
+                    bold: false,
+                    mono: false,
+                    muted: data.update_available_version.is_none(),
+                    align: TextAlign::Left,
+                },
+            });
+            let (btn_label, btn_action, btn_primary) =
+                if let Some(ref ver) = data.update_available_version {
+                    let lbl = if data.update_busy {
+                        "İndiriliyor...".to_string()
+                    } else {
+                        format!("v{ver} Kur")
+                    };
+                    (
+                        lbl,
+                        (!data.update_busy).then_some(PopupAction::InstallUpdate),
+                        true,
+                    )
+                } else {
+                    let lbl = if data.update_busy {
+                        "Kontrol...".to_string()
+                    } else {
+                        "Denetle".to_string()
+                    };
+                    (
+                        lbl,
+                        (!data.update_busy).then_some(PopupAction::CheckForUpdates),
+                        false,
+                    )
+                };
+            regions.push(HitRegion {
+                rect: Rect::new(pad + inner_w - btn_w, y, btn_w, s(26)),
+                action: btn_action,
+                kind: RegionKind::PillButton {
+                    label: btn_label,
+                    active: data.update_available_version.is_some() && !data.update_busy,
+                    primary: btn_primary,
+                    disabled: data.update_busy,
+                },
+            });
         }
 
         PopupKind::LibraryDrawer(active_tab) => {
@@ -1640,7 +1714,7 @@ pub fn render_popover_bgra(
 
                     // 4-color swatch bar.
                     let sw_pad = scale_px(7, dpi);
-                    let sw_h = scale_px(11, dpi);
+                    let sw_h = scale_px(10, dpi);
                     let sw_w = scale_px(18, dpi);
                     let sw_gap = scale_px(2, dpi);
                     let sw_fb = if tok.is_dark { Color::hex(0x000000) } else { Color::hex(0xFFFFFF) };
@@ -1654,7 +1728,7 @@ pub fn render_popover_bgra(
                     for (si, sw_c) in swatches.into_iter().enumerate() {
                         let sr = Rect::new(
                             r.x + sw_pad + si as i32 * (sw_w + sw_gap),
-                            r.y + scale_px(7, dpi),
+                            r.y + scale_px(5, dpi),
                             sw_w,
                             sw_h,
                         );
@@ -1665,17 +1739,17 @@ pub fn render_popover_bgra(
                         draw_checkmark(
                             &mut pm,
                             r.right() - scale_px(14, dpi),
-                            r.y + scale_px(12, dpi),
-                            scale_px(10, dpi) as f32,
+                            r.y + scale_px(10, dpi),
+                            scale_px(9, dpi) as f32,
                             theme.accent,
                         );
                     }
 
                     let name_r = Rect::new(
                         r.x + sw_pad,
-                        r.y + scale_px(23, dpi),
+                        r.y + scale_px(19, dpi),
                         (r.w - 2 * sw_pad).max(1),
-                        scale_px(18, dpi),
+                        scale_px(16, dpi),
                     );
                     renderer.draw_text_line(
                         &mut pm,
@@ -3450,6 +3524,9 @@ mod tests {
             adblock_paused_on_site: false,
             adblock_refresh_status: None,
             adblock_refreshing: false,
+            update_status_text: "Güncel sürümü kullanıyorsunuz".to_string(),
+            update_available_version: None,
+            update_busy: false,
             is_bookmarked: false,
             ram_mb: 152,
             active_tab_count: 1,
@@ -3733,6 +3810,53 @@ mod tests {
         );
         assert_eq!(buf.len(), (sw * sh * 4) as usize);
         assert!(buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn settings_drawer_hit_tests_check_and_install_update_actions() {
+        let mut data = sample_popover_data();
+        let idle_actions = collect_actions_for(&PopupKind::SettingsDrawer, &data, 1.0);
+        assert!(idle_actions.contains(&PopupAction::CheckForUpdates));
+        assert!(!idle_actions.contains(&PopupAction::InstallUpdate));
+
+        data.update_busy = true;
+        let busy_actions = collect_actions_for(&PopupKind::SettingsDrawer, &data, 1.0);
+        assert!(!busy_actions.contains(&PopupAction::CheckForUpdates));
+        assert!(!busy_actions.contains(&PopupAction::InstallUpdate));
+
+        data.update_busy = false;
+        data.update_available_version = Some("0.2.0".to_string());
+        data.update_status_text = "Yeni sürüm hazır: v0.2.0".to_string();
+        let avail_actions = collect_actions_for(&PopupKind::SettingsDrawer, &data, 1.0);
+        assert!(avail_actions.contains(&PopupAction::InstallUpdate));
+        assert!(!avail_actions.contains(&PopupAction::CheckForUpdates));
+
+        // Max height stays compact for 1366x768 @ 125% DPI and all regions stay inside bounds with no overlap.
+        data.settings.never_sleep_domains = ["a.com", "b.com", "c.com", "d.com"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        data.adblock_refresh_status = Some("Güncellendi (54000 kural)".to_string());
+        let (w, h) = popover_preferred_size(&PopupKind::SettingsDrawer, &data, 1.0);
+        assert!(h <= 545, "SettingsDrawer height {h} exceeds 545 logical px");
+        let regions = build_popover_regions(&PopupKind::SettingsDrawer, &data, w, h, 1.0);
+        for (i, a) in regions.iter().enumerate() {
+            assert!(
+                a.rect.x >= 0 && a.rect.y >= 0 && a.rect.right() <= w && a.rect.bottom() <= h,
+                "region {i} {:?} overflows {w}x{h}",
+                a.rect
+            );
+            for (j, b) in regions.iter().enumerate().skip(i + 1) {
+                let overlap_x = a.rect.x.max(b.rect.x) < a.rect.right().min(b.rect.right());
+                let overlap_y = a.rect.y.max(b.rect.y) < a.rect.bottom().min(b.rect.bottom());
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "regions {i} {:?} and {j} {:?} overlap",
+                    a.rect,
+                    b.rect
+                );
+            }
+        }
     }
 
     #[test]
