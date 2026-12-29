@@ -150,12 +150,6 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-
         if path.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -166,25 +160,36 @@ impl Settings {
         let json = serde_json::to_string_pretty(self)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let file_stem = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("settings.json");
-
-        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let tmp_path = write_unique_temp_file(
-            parent,
-            file_stem,
-            nanos,
-            &TEMP_COUNTER,
-            json.as_bytes(),
-        )?;
-        replace_file_atomically(&tmp_path, path)
+        atomic_write_bytes(path, json.as_bytes())
     }
+}
+
+pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    if path.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination path is a directory",
+        ));
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("atomic.tmp");
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tmp_path = write_unique_temp_file(parent, file_stem, nanos, &TEMP_COUNTER, data)?;
+    replace_file_atomically(&tmp_path, path)
 }
 
 fn write_unique_temp_file(
