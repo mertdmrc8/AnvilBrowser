@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::adblock_engine::AdblockService;
-use crate::session::NavHistory;
+use crate::session::{NavHistory, SplitPane, SplitState, TabId};
 use crate::ui::layout::{scale_px, Rect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +54,18 @@ const VK_F11: u16 = 0x7A;
 const VK_F12: u16 = 0x7B;
 const VK_OEM_PLUS: u16 = 0xBB;
 const VK_OEM_MINUS: u16 = 0xBD;
+
+/// Returns which split pane contains `tab_id`, if any.
+pub(crate) fn split_pane_for_tab(split: Option<SplitState>, tab_id: TabId) -> Option<SplitPane> {
+    let s = split?;
+    if s.left == tab_id {
+        Some(SplitPane::Left)
+    } else if s.right == tab_id {
+        Some(SplitPane::Right)
+    } else {
+        None
+    }
+}
 
 /// Maps a Win32 virtual-key code and modifier state to a browser shortcut action.
 ///
@@ -282,20 +294,20 @@ mod win_window {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
         GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW,
-        IsChild, IsWindow, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-        RegisterClassExW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
-        SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS, GWL_STYLE,
-        GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-        HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE,
-        MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SHOW_WINDOW_CMD, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
-        SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_APP,
-        WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
-        WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY,
-        WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN,
-        WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_MAXIMIZEBOX,
-        WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        IsChild, IsWindow, IsZoomed, KillTimer, LoadCursorW, LoadImageW, PostMessageW,
+        PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
+        SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+        CS_DBLCLKS, GWL_STYLE, GWLP_USERDATA, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+        HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND,
+        IDC_IBEAM, IDC_SIZEWE, IMAGE_ICON, LR_DEFAULTCOLOR, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
+        SHOW_WINDOW_CMD, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WINDOWPLACEMENT,
+        WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
+        WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+        WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+        WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+        WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
     use windows_core::{w, HSTRING, PCWSTR};
 
@@ -322,8 +334,8 @@ mod win_window {
 
     use super::{
         apply_pending_nav_direction, compute_url_edit_rect, should_consume_escape,
-        should_intercept_webview_accelerator, shortcut_to_action, toggle_adblock_paused_domain,
-        BrowserAction,
+        should_intercept_webview_accelerator, shortcut_to_action, split_pane_for_tab,
+        toggle_adblock_paused_domain, BrowserAction,
     };
 
     const MAIN_CLASS_NAME: PCWSTR = w!("AnvilBrowserMainWindow");
@@ -2329,6 +2341,16 @@ mod win_window {
                         }
                         needs_paint = true;
                     }
+                    WebViewEvent::TabFocused(tab_id) => {
+                        let split = self.session.active_workspace().split;
+                        if let Some(pane) = split_pane_for_tab(split, tab_id) {
+                            if split.is_some_and(|s| s.focused != pane) {
+                                self.session.focus_split_pane(pane);
+                                self.sync_url_display();
+                                needs_paint = true;
+                            }
+                        }
+                    }
                     WebViewEvent::TitleChanged(tab_id, title) => {
                         if let Some(tab) = self.session.tab_mut(tab_id) {
                             if !title.trim().is_empty() {
@@ -2471,7 +2493,9 @@ mod win_window {
                         if !is_visible {
                             if let Some(tab) = self.session.tab_mut(tab_id) {
                                 tab.lifecycle = TabLifecycleState::Sleeping;
-                                tab.scroll_y = scroll_y;
+                                if let Some(y) = scroll_y {
+                                    tab.scroll_y = y;
+                                }
                                 if let Some(path) = preview_path {
                                     tab.preview_path = Some(path.to_string_lossy().to_string());
                                 }
@@ -2770,6 +2794,21 @@ mod win_window {
         }
     }
 
+    pub(crate) fn load_app_icon(hinst: HINSTANCE, cx: i32, cy: i32) -> HICON {
+        unsafe {
+            LoadImageW(
+                Some(hinst),
+                PCWSTR(std::ptr::without_provenance::<u16>(1)),
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR,
+            )
+        }
+        .map(|handle| HICON(handle.0))
+        .unwrap_or_default()
+    }
+
     pub fn run_browser_window(is_private: bool) -> Result<(), String> {
         let _com = ComGuard::init_sta()?;
 
@@ -2786,6 +2825,8 @@ mod win_window {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(main_wnd_proc),
             hInstance: hinst,
+            hIcon: load_app_icon(hinst, 32, 32),
+            hIconSm: load_app_icon(hinst, 16, 16),
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
             lpszClassName: MAIN_CLASS_NAME,
             ..Default::default()
@@ -2976,8 +3017,12 @@ mod win_window {
             || unsafe { IsChild(main_hwnd, target).as_bool() }
             || with_ctx(main_hwnd, |ctx| {
                 let raw = target.0 as isize;
-                raw == ctx.popup_host.popover_hwnd_raw()
-                    || raw == ctx.popup_host.find_hwnd_raw()
+                let popover_raw = ctx.popup_host.popover_hwnd_raw();
+                let find_raw = ctx.popup_host.find_hwnd_raw();
+                (popover_raw != 0 && raw == popover_raw)
+                    || (find_raw != 0
+                        && (raw == find_raw
+                            || unsafe { IsChild(HWND(find_raw as *mut _), target).as_bool() }))
             })
             .unwrap_or(false);
         if !is_owned_target {
@@ -3872,6 +3917,9 @@ mod win_window {
 }
 
 #[cfg(windows)]
+pub(crate) use win_window::load_app_icon;
+
+#[cfg(windows)]
 pub fn run_browser_window(is_private: bool) -> Result<(), String> {
     win_window::run_browser_window(is_private)
 }
@@ -4167,5 +4215,19 @@ mod tests {
         paused.clear();
         toggle_adblock_paused_domain(&mut paused, "https://www.com/", "www.com");
         assert!(paused.contains("www.com"));
+    }
+
+    #[test]
+    fn split_pane_for_tab_matches_left_right_or_none() {
+        let split = Some(SplitState {
+            left: 10,
+            right: 20,
+            ratio: 0.5,
+            focused: SplitPane::Left,
+        });
+        assert_eq!(split_pane_for_tab(split, 10), Some(SplitPane::Left));
+        assert_eq!(split_pane_for_tab(split, 20), Some(SplitPane::Right));
+        assert_eq!(split_pane_for_tab(split, 30), None);
+        assert_eq!(split_pane_for_tab(None, 10), None);
     }
 }

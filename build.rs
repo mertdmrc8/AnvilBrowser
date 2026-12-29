@@ -1,11 +1,13 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::SystemTime;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");
+    println!("cargo:rerun-if-changed=installer/anvilbrowser.ico");
     println!("cargo:rerun-if-env-changed=CARGO_HOME");
     println!("cargo:rerun-if-env-changed=USERPROFILE");
 
@@ -64,6 +66,62 @@ fn main() {
             )
         });
     }
+
+    embed_windows_icon(&out_dir, &target_arch);
+}
+
+fn embed_windows_icon(out_dir: &Path, target_arch: &str) {
+    let Some(manifest_dir) = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let ico_path = manifest_dir.join("installer").join("anvilbrowser.ico");
+    if !ico_path.is_file() {
+        return;
+    }
+
+    let ico_escaped = ico_path
+        .to_string_lossy()
+        .replace('\\', "/");
+    let rc_path = out_dir.join("anvilbrowser.rc");
+    let res_obj_path = out_dir.join("anvilbrowser_res.o");
+    let rc_content = format!("1 ICON \"{ico_escaped}\"\n");
+    fs::write(&rc_path, rc_content).unwrap_or_else(|err| {
+        panic!("Failed to write {}: {err}", rc_path.display())
+    });
+
+    let mut cmd = Command::new("windres");
+    cmd.arg("-i")
+        .arg(&rc_path)
+        .arg("-o")
+        .arg(&res_obj_path)
+        .arg("-O")
+        .arg("coff");
+    match target_arch {
+        "x86_64" => {
+            cmd.arg("-F").arg("pe-x86-64");
+        }
+        "x86" => {
+            cmd.arg("-F").arg("pe-i386");
+        }
+        _ => {}
+    }
+
+    let output = cmd.output().unwrap_or_else(|err| {
+        panic!(
+            "Failed to run windres to embed {}: {err}",
+            ico_path.display()
+        )
+    });
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        panic!(
+            "windres failed (exit {:?}) embedding {}: {stderr}",
+            output.status.code(),
+            ico_path.display()
+        );
+    }
+
+    println!("cargo:rustc-link-arg-bins={}", res_obj_path.display());
 }
 
 fn find_profile_dir(out_dir: &Path) -> Option<PathBuf> {

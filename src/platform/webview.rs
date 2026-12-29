@@ -20,6 +20,7 @@ pub enum WebViewEvent {
     EnvironmentFailed(String),
     TabReady(TabId),
     TabFailed(TabId, String),
+    TabFocused(TabId),
     TitleChanged(TabId, String),
     UrlChanged(TabId, String),
     NavigationCompleted(TabId),
@@ -46,7 +47,7 @@ pub enum WebViewEvent {
     TabSlept {
         tab_id: TabId,
         preview_path: Option<PathBuf>,
-        scroll_y: f64,
+        scroll_y: Option<f64>,
     },
 }
 
@@ -183,13 +184,20 @@ pub(crate) fn classify_document_request<'a>(
 
 #[cfg(any(windows, test))]
 fn urls_equivalent(a: &str, b: &str) -> bool {
-    if a == b {
+    let at = a.trim();
+    let bt = b.trim();
+    if at == bt {
         return true;
     }
-    match (Url::parse(a.trim()), Url::parse(b.trim())) {
+    match (Url::parse(at), Url::parse(bt)) {
         (Ok(ua), Ok(ub)) => ua == ub,
         _ => false,
     }
+}
+
+#[cfg(any(windows, test))]
+fn should_navigate_on_wake(current_url: &str, target_url: &str) -> bool {
+    !target_url.is_empty() && !urls_equivalent(current_url, target_url)
 }
 
 fn is_exact_or_subdomain(host: &str, domain: &str) -> bool {
@@ -226,7 +234,8 @@ mod win_host {
         CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, DOMContentLoadedEventHandler,
         DocumentTitleChangedEventHandler, DownloadStartingEventHandler,
-        ExecuteScriptCompletedHandler, IsDocumentPlayingAudioChangedEventHandler,
+        ExecuteScriptCompletedHandler, FocusChangedEventHandler,
+        IsDocumentPlayingAudioChangedEventHandler,
         NavigationCompletedEventHandler, NavigationStartingEventHandler,
         NewWindowRequestedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
         WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
@@ -240,8 +249,8 @@ mod win_host {
     use windows::Win32::UI::Shell::SHCreateMemStream;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
-        IsWindow, RegisterClassW, SetWindowLongPtrW, CW_USEDEFAULT, GWLP_USERDATA,
-        WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_NCDESTROY, WM_SIZE, WNDCLASSW,
+        IsWindow, RegisterClassExW, SetWindowLongPtrW, CW_USEDEFAULT, GWLP_USERDATA,
+        WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_NCDESTROY, WM_SIZE, WNDCLASSEXW,
         WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
     use windows_core::{w, BOOL, HSTRING, Interface, PCWSTR, PWSTR};
@@ -254,7 +263,7 @@ mod win_host {
     use super::{
         build_cosmetic_inject_js, build_find_js, classify_document_request,
         is_oauth_or_popup_request, is_safe_popup_or_tab_uri, map_resource_context,
-        resize_preview_jpeg, WebViewEvent,
+        resize_preview_jpeg, should_navigate_on_wake, WebViewEvent,
     };
 
     const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -314,12 +323,13 @@ mod win_host {
         op_id: u64,
         scroll_done: bool,
         preview_done: bool,
-        scroll_y: f64,
+        scroll_y: Option<f64>,
         preview_path: Option<PathBuf>,
     }
 
     struct TabTokens {
         accelerator: i64,
+        got_focus: i64,
         title: i64,
         source: i64,
         nav_starting: i64,
@@ -365,7 +375,7 @@ mod win_host {
         SleepScrollDone {
             tab_id: TabId,
             op_id: u64,
-            scroll_y: f64,
+            scroll_y: Option<f64>,
         },
         PopupReady {
             popup_id: u64,
@@ -519,10 +529,10 @@ mod win_host {
                 apply_bounds(&tab.controller, bounds);
                 apply_zoom(&tab.controller, safe_zoom);
                 set_controller_visibility_and_memory(&tab.controller, &tab.webview, true, false);
-                let will_navigate = !url.is_empty() && read_webview_source(&tab.webview) != url;
-                tab.pending_scroll_restore
-                    .set(if will_navigate { safe_scroll } else { None });
+                let current_url = read_webview_source(&tab.webview);
+                let will_navigate = should_navigate_on_wake(&current_url, &url);
                 if will_navigate {
+                    tab.pending_scroll_restore.set(safe_scroll);
                     navigate_webview(&tab.webview, &url);
                 }
                 return;
@@ -608,7 +618,7 @@ mod win_host {
                 self.emit_event(WebViewEvent::TabSlept {
                     tab_id,
                     preview_path: None,
-                    scroll_y: 0.0,
+                    scroll_y: None,
                 });
                 return;
             }
@@ -618,7 +628,7 @@ mod win_host {
                 self.emit_event(WebViewEvent::TabSlept {
                     tab_id,
                     preview_path: None,
-                    scroll_y: 0.0,
+                    scroll_y: None,
                 });
                 return;
             }
@@ -627,7 +637,7 @@ mod win_host {
                 self.emit_event(WebViewEvent::TabSlept {
                     tab_id,
                     preview_path: None,
-                    scroll_y: 0.0,
+                    scroll_y: None,
                 });
                 return;
             };
@@ -647,7 +657,7 @@ mod win_host {
                 op_id,
                 scroll_done: false,
                 preview_done: false,
-                scroll_y: 0.0,
+                scroll_y: None,
                 preview_path: None,
             });
 
@@ -664,11 +674,12 @@ mod win_host {
                         serde_json::from_str::<f64>(&result_json)
                             .ok()
                             .filter(|v| v.is_finite() && *v >= 0.0)
-                            .unwrap_or(0.0)
                     } else {
-                        0.0
+                        None
                     };
-                    let _ = tx_scroll.send(WebViewEvent::ScrollCaptured(tab_id, scroll_y));
+                    if let Some(y) = scroll_y {
+                        let _ = tx_scroll.send(WebViewEvent::ScrollCaptured(tab_id, y));
+                    }
                     if let Some(dropped) = push_internal(
                         &weak_q_scroll,
                         &wake_scroll,
@@ -1506,6 +1517,20 @@ mod win_host {
             }
         }
 
+        let mut got_focus_token = 0i64;
+        {
+            let tx = event_tx.clone();
+            let wake = Arc::clone(wake_ui);
+            let handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
+                let _ = tx.send(WebViewEvent::TabFocused(tab_id));
+                wake();
+                Ok(())
+            }));
+            unsafe {
+                let _ = controller.add_GotFocus(&handler, &mut got_focus_token);
+            }
+        }
+
         let pending_main_nav: PendingMainNav = Rc::new(RefCell::new(None));
 
         let mut nav_starting_token = 0i64;
@@ -1961,6 +1986,7 @@ mod win_host {
 
         TabTokens {
             accelerator: accelerator_token,
+            got_focus: got_focus_token,
             title: title_token,
             source: source_token,
             nav_starting: nav_starting_token,
@@ -1980,6 +2006,7 @@ mod win_host {
             let _ = tab
                 .controller
                 .remove_AcceleratorKeyPressed(tab.tokens.accelerator);
+            let _ = tab.controller.remove_GotFocus(tab.tokens.got_focus);
             let _ = tab.webview.remove_DocumentTitleChanged(tab.tokens.title);
             let _ = tab.webview.remove_SourceChanged(tab.tokens.source);
             let _ = tab
@@ -2278,14 +2305,19 @@ mod win_host {
         let hmod = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
         let hinst = HINSTANCE(hmod.0);
         POPUP_CLASS_ONCE.call_once(|| {
-            let wc = WNDCLASSW {
+            let hicon_large = crate::platform::window::load_app_icon(hinst, 32, 32);
+            let hicon_small = crate::platform::window::load_app_icon(hinst, 16, 16);
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(popup_wnd_proc),
                 hInstance: hinst,
+                hIcon: hicon_large,
+                hIconSm: hicon_small,
                 lpszClassName: POPUP_CLASS_NAME,
                 ..Default::default()
             };
             unsafe {
-                let _ = RegisterClassW(&wc);
+                let _ = RegisterClassExW(&wc);
             }
         });
         hinst
@@ -2613,6 +2645,18 @@ mod tests {
         assert_eq!(map_resource_context(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER.0), "other");
     }
 
+    #[test]
+    fn should_navigate_on_wake_uses_url_equivalence() {
+        assert!(!should_navigate_on_wake("https://example.com/", "https://example.com"));
+        assert!(!should_navigate_on_wake("https://example.com", "https://example.com/"));
+        assert!(!should_navigate_on_wake("https://example.com/page", ""));
+        assert!(should_navigate_on_wake("", "https://example.com/"));
+        assert!(should_navigate_on_wake(
+            "https://example.com/a",
+            "https://example.com/b"
+        ));
+    }
+
     #[cfg(windows)]
     #[test]
     fn webview_manager_sleep_uninitialized_tab_emits_tab_slept() {
@@ -2647,7 +2691,7 @@ mod tests {
             } => {
                 assert_eq!(tab_id, 42);
                 assert_eq!(preview_path, None);
-                assert_eq!(scroll_y, 0.0);
+                assert_eq!(scroll_y, None);
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -2660,7 +2704,7 @@ mod tests {
             Ok(WebViewEvent::TabSlept {
                 tab_id: 43,
                 preview_path: None,
-                ..
+                scroll_y: None,
             })
         ));
 
@@ -2668,7 +2712,11 @@ mod tests {
         mgr.prepare_and_sleep_tab(999, Some(PathBuf::from("unused.jpg")));
         assert!(matches!(
             rx.try_recv(),
-            Ok(WebViewEvent::TabSlept { tab_id: 999, .. })
+            Ok(WebViewEvent::TabSlept {
+                tab_id: 999,
+                scroll_y: None,
+                ..
+            })
         ));
     }
 }

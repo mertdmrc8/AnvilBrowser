@@ -11,7 +11,7 @@
 #define MyAppExeName "AnvilBrowser.exe"
 
 [Setup]
-AppId={{BC62C329-58B9-4CF7-8D80-063DE8A24C3E}}
+AppId={{BC62C329-58B9-4CF7-8D80-063DE8A24C3E}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}

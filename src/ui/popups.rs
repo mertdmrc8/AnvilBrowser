@@ -1418,7 +1418,7 @@ pub fn render_hover_preview_card(
         let (pill_bg, pill_border, pill_fg) = if data.is_sleeping {
             (input_bg, pop_border, theme.muted_fg)
         } else {
-            (accent_soft, accent_border, theme.accent)
+            (accent_soft, accent_border, theme.fg)
         };
         draw_rounded_rect(
             &mut pm,
@@ -1574,7 +1574,7 @@ pub fn render_popover_bgra(
                         (
                             if hovered { accent_border } else { accent_soft },
                             accent_border,
-                            theme.accent,
+                            theme.fg,
                         )
                     } else if *primary {
                         (
@@ -3733,5 +3733,37 @@ mod tests {
         );
         assert_eq!(buf.len(), (sw * sh * 4) as usize);
         assert!(buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn active_pill_labels_meet_wcag_aa_contrast_across_all_eight_themes() {
+        use crate::theme::contrast_ratio;
+
+        let backdrops = [Color::hex(0x000000), Color::hex(0xFFFFFF)];
+        for theme in all_themes() {
+            for backdrop in backdrops {
+                let base_bg = theme.bg.opaque_over(backdrop);
+                let pop_bg = theme.pop_bg.opaque_over(base_bg);
+                let accent_soft = theme.accent_soft.opaque_over(pop_bg);
+                let accent_border = theme.accent_border.opaque_over(pop_bg);
+
+                let soft_ratio = contrast_ratio(theme.fg, accent_soft);
+                assert!(
+                    soft_ratio >= 4.5,
+                    "{} active pill fg/accent_soft over {} contrast {:.2} < 4.5",
+                    theme.name,
+                    backdrop.to_hex_rgb(),
+                    soft_ratio
+                );
+                let border_ratio = contrast_ratio(theme.fg, accent_border);
+                assert!(
+                    border_ratio >= 4.5,
+                    "{} active pill fg/accent_border over {} contrast {:.2} < 4.5",
+                    theme.name,
+                    backdrop.to_hex_rgb(),
+                    border_ratio
+                );
+            }
+        }
     }
 }
