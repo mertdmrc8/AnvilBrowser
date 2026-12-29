@@ -3898,7 +3898,12 @@ mod win_window {
                         } else if !self.layout.menu_btn.is_empty() {
                             self.layout.menu_btn
                         } else {
-                            Rect::new(self.client_w - 40, 36, 32, 28)
+                            Rect::new(
+                                (self.client_w - 48).max(8),
+                                36.min((self.client_h - 32).max(8)),
+                                32,
+                                28,
+                            )
                         };
                         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
                         self.last_settings_anchor = screen_rect;
@@ -4726,6 +4731,14 @@ mod win_window {
                     dpi_scale,
                 } => {
                     popup_host.hide_hover_preview();
+                    if !matches!(kind, PopupKind::Autocomplete)
+                        && !popup_host.has_open_interactive_popup()
+                        && unsafe { IsWindow(Some(hwnd)).as_bool() }
+                    {
+                        unsafe {
+                            let _ = SetFocus(Some(hwnd));
+                        }
+                    }
                     popup_host.show_popover(
                         kind,
                         screen_rect,

@@ -213,9 +213,14 @@ fn is_http_or_https_url(url: &str) -> bool {
 }
 
 #[cfg(any(windows, test))]
-fn update_home_flag_on_nav_starting(uri: &str, pending_home_load: bool) -> (bool, bool) {
-    if uri.trim().eq_ignore_ascii_case("about:blank") && pending_home_load {
-        (true, false)
+fn update_home_flag_on_nav_starting(
+    uri: &str,
+    current_is_home: bool,
+    pending_home_load: bool,
+) -> (bool, bool) {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        (current_is_home || pending_home_load, false)
     } else {
         (false, false)
     }
@@ -1444,6 +1449,9 @@ mod win_host {
         general_autofill: bool,
     ) {
         if let Ok(settings) = unsafe { webview.Settings() } {
+            unsafe {
+                let _ = settings.SetIsWebMessageEnabled(true);
+            }
             if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
                 unsafe {
                     let _ = settings4.SetIsPasswordAutosaveEnabled(password_autosave);
@@ -1733,8 +1741,11 @@ mod win_host {
                     let mut uri_raw = PWSTR::null();
                     if unsafe { args.Uri(&mut uri_raw) }.is_ok() {
                         let uri = take_pwstr(uri_raw);
-                        let (next_is_home, next_pending) =
-                            update_home_flag_on_nav_starting(&uri, pending_home_for_nav.get());
+                        let (next_is_home, next_pending) = update_home_flag_on_nav_starting(
+                            &uri,
+                            is_home_for_nav.get(),
+                            pending_home_for_nav.get(),
+                        );
                         is_home_for_nav.set(next_is_home);
                         pending_home_for_nav.set(next_pending);
                         *pending_nav.borrow_mut() = Some(uri);
@@ -3005,18 +3016,31 @@ mod tests {
         assert!(!is_http_or_https_url("anvil://home"));
         assert!(!is_http_or_https_url(""));
 
-        // Internal NavigateToString about:blank consumes pending_home_load and stays home.
+        // Initial empty/about:blank navigation and NavigateToString's second about:blank
+        // both keep is_home_page = true while consuming pending_home_load.
         assert_eq!(
-            update_home_flag_on_nav_starting("about:blank", true),
+            update_home_flag_on_nav_starting("about:blank", true, true),
             (true, false)
         );
         assert_eq!(
-            update_home_flag_on_nav_starting("ABOUT:BLANK", true),
+            update_home_flag_on_nav_starting("about:blank", true, false),
             (true, false)
         );
-        // External/unsolicited about:blank and all other schemes reset is_home_page.
         assert_eq!(
-            update_home_flag_on_nav_starting("about:blank", false),
+            update_home_flag_on_nav_starting("ABOUT:BLANK", false, true),
+            (true, false)
+        );
+        assert_eq!(
+            update_home_flag_on_nav_starting("", true, false),
+            (true, false)
+        );
+        // Once on an external page (is_home_page == false), about:blank stays false.
+        assert_eq!(
+            update_home_flag_on_nav_starting("about:blank", false, false),
+            (false, false)
+        );
+        assert_eq!(
+            update_home_flag_on_nav_starting("", false, false),
             (false, false)
         );
         for other in [
@@ -3027,16 +3051,31 @@ mod tests {
             "blob:https://example.com/123",
         ] {
             assert_eq!(
-                update_home_flag_on_nav_starting(other, true),
+                update_home_flag_on_nav_starting(other, true, true),
                 (false, false),
                 "uri={other}"
             );
             assert_eq!(
-                update_home_flag_on_nav_starting(other, false),
+                update_home_flag_on_nav_starting(other, true, false),
+                (false, false),
+                "uri={other}"
+            );
+            assert_eq!(
+                update_home_flag_on_nav_starting(other, false, false),
                 (false, false),
                 "uri={other}"
             );
         }
+        // Double about:blank during initial home load stays home; navigating to https resets it;
+        // subsequent about:blank stays false.
+        let (h1, p1) = update_home_flag_on_nav_starting("about:blank", true, true);
+        assert_eq!((h1, p1), (true, false));
+        let (h2, p2) = update_home_flag_on_nav_starting("about:blank", h1, p1);
+        assert_eq!((h2, p2), (true, false));
+        let (h3, p3) = update_home_flag_on_nav_starting("https://example.com/", h2, p2);
+        assert_eq!((h3, p3), (false, false));
+        let (h4, p4) = update_home_flag_on_nav_starting("about:blank", h3, p3);
+        assert_eq!((h4, p4), (false, false));
     }
 
     #[cfg(windows)]
