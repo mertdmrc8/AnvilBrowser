@@ -10,7 +10,9 @@ use crate::session::{
 };
 use crate::theme::{Color, ThemeTokens};
 use crate::ui::icons::{IconCache, IconId};
-use crate::ui::layout::{scale_px, ChromeLayout, HitTarget, Rect};
+use crate::ui::layout::{
+    scale_px, ChromeLayout, HitTarget, Rect, NEW_TAB_HEIGHT_LOGICAL, TAB_ROW_HEIGHT_LOGICAL,
+};
 
 const WIN_CLOSE_HOVER_RED: Color = Color::hex(0xEF4444);
 const WIN_CLOSE_HOVER_FG: Color = Color::hex(0xFFFFFF);
@@ -204,7 +206,7 @@ impl TextPainter {
         }
 
         let font_size = if font_size_px.is_finite() {
-            font_size_px.max(6.0)
+            font_size_px.clamp(6.0, 256.0)
         } else {
             12.0
         };
@@ -263,6 +265,7 @@ impl TextPainter {
                         blend_mask_glyph(data, pm_w, gx, gy, gw, gh, &image.data, color, eff_clip);
                     }
                     SwashContent::Color => {
+                        let premultiplied = is_color_outline_source(&image.source);
                         blend_color_glyph(
                             data,
                             pm_w,
@@ -272,6 +275,7 @@ impl TextPainter {
                             gh,
                             &image.data,
                             color.a,
+                            premultiplied,
                             eff_clip,
                         );
                     }
@@ -462,6 +466,10 @@ struct ChromePalette {
     input_bg_eff: Color,
 }
 
+fn is_split_active(layout: &ChromeLayout) -> bool {
+    layout.secondary_webview.is_some_and(|r| !r.is_empty())
+}
+
 fn draw_canvas_frame(
     pm: &mut tiny_skia::PixmapMut<'_>,
     state: &ChromeRenderState<'_>,
@@ -476,19 +484,39 @@ fn draw_canvas_frame(
         fill_rect(pm, layout.canvas_outer, pal.surface_eff);
     }
 
-    let is_split = layout.secondary_webview.is_some();
+    let split_active = is_split_active(layout);
     let focused_pane = state.split_focused_pane.unwrap_or(SplitPane::Left);
     let radius = if in_chrome { theme.canvas_radius * dpi } else { 0.0 };
 
     if !layout.primary_webview.is_empty() {
-        let is_focused = is_split && focused_pane == SplitPane::Left;
-        draw_viewport_frame(pm, layout.primary_webview, radius, pal, theme.accent, is_focused, in_chrome, dpi);
+        let is_focused = split_active && focused_pane == SplitPane::Left;
+        draw_viewport_frame(
+            pm,
+            layout.primary_webview,
+            layout.canvas_outer,
+            radius,
+            pal,
+            theme.accent,
+            is_focused,
+            in_chrome,
+            dpi,
+        );
     }
 
     if let Some(secondary) = layout.secondary_webview {
         if !secondary.is_empty() {
             let is_focused = focused_pane == SplitPane::Right;
-            draw_viewport_frame(pm, secondary, radius, pal, theme.accent, is_focused, in_chrome, dpi);
+            draw_viewport_frame(
+                pm,
+                secondary,
+                layout.canvas_outer,
+                radius,
+                pal,
+                theme.accent,
+                is_focused,
+                in_chrome,
+                dpi,
+            );
         }
     }
 
@@ -517,6 +545,7 @@ fn draw_canvas_frame(
 fn draw_viewport_frame(
     pm: &mut tiny_skia::PixmapMut<'_>,
     viewport: Rect,
+    canvas_outer: Rect,
     radius: f32,
     pal: &ChromePalette,
     accent: Color,
@@ -528,19 +557,33 @@ fn draw_viewport_frame(
         fill_rect(pm, viewport, pal.base_bg);
         return;
     }
+    draw_rounded_rect(pm, viewport, radius, Some(pal.base_bg), None);
+
+    // Stroke the 1 px viewport border outside `viewport` inside the 6 px gutter
+    // so the live child WebView2 HWND never occludes the border or split outline.
     let border_color = if is_focused_split {
         pal.accent_border_eff
     } else {
         pal.border_eff
     };
-    draw_rounded_rect(pm, viewport, radius, Some(pal.base_bg), Some((border_color, 1.0)));
+    let outer_raw = Rect::new(
+        viewport.x.saturating_sub(1),
+        viewport.y.saturating_sub(1),
+        viewport.w.saturating_add(2),
+        viewport.h.saturating_add(2),
+    );
+    let outer = intersect_rect(outer_raw, canvas_outer);
+    if !outer.is_empty() {
+        draw_rounded_rect(pm, outer, radius + 1.0, None, Some((border_color, 1.0)));
+    }
 
     if is_focused_split {
         let bar_h = scale_px(2, dpi).max(2);
         let inset = scale_px(10, dpi).min(viewport.w / 4);
         let bar_w = (viewport.w - 2 * inset).max(0);
         if bar_w > 0 {
-            let bar = Rect::new(viewport.x + inset, (viewport.y - bar_h).max(0), bar_w, bar_h);
+            let bar_y = (viewport.y - 1 - bar_h).max(canvas_outer.y);
+            let bar = Rect::new(viewport.x + inset, bar_y, bar_w, bar_h);
             draw_rounded_rect(pm, bar, bar_h as f32 * 0.5, Some(accent), None);
         }
     }
@@ -629,13 +672,14 @@ fn draw_top_bar(
     }
 
     // Split View toggle button.
+    let split_active = is_split_active(layout);
     draw_icon_button(
         pm,
         layout.split_btn,
         IconId::Split,
         icon_sz,
         state.hovered_target == HitTarget::SplitToggle,
-        state.split_focused_pane.is_some(),
+        split_active,
         theme,
         pal,
         ctrl_r,
@@ -859,7 +903,7 @@ fn draw_shield_pill(
     );
 
     let icon_sz = scale_px(13, dpi).max(1) as u32;
-    let pad_x = scale_px(6, dpi);
+    let pad_x = scale_px(5, dpi);
     let ix = rect.x + pad_x;
     let iy = rect.y + (rect.h - icon_sz as i32) / 2;
     draw_icon(pm, icons, IconId::Shield, icon_sz, icon_tint, ix, iy, rect, 1.0);
@@ -905,24 +949,30 @@ fn draw_left_rail(
     fill_rect(pm, sep, pal.border_eff);
 
     // Strictly clip all tab rows and NewTab button inside `tab_list_clip`.
+    let split_active = is_split_active(layout);
     let clip = layout.tab_list_clip;
     if !clip.is_empty() {
         let icon_sz = scale_px(15, dpi).max(1) as u32;
         let close_icon_sz = scale_px(12, dpi).max(1) as u32;
         let bar_w = scale_px(3, dpi).max(2);
+        let full_tab_h = scale_px(TAB_ROW_HEIGHT_LOGICAL, dpi).max(1);
+        let full_new_tab_h = scale_px(NEW_TAB_HEIGHT_LOGICAL, dpi).max(1);
+        let full_close_sz = scale_px(18, dpi).max(1);
 
         for &(tab_id, raw_tab_rect, raw_close_rect) in &layout.tab_rects {
             let tab_rect = intersect_rect(raw_tab_rect, clip);
             if tab_rect.is_empty() {
                 continue;
             }
+            // Reconstruct full unclipped row geometry so partially scrolled rows slide smoothly
+            // behind `tab_list_clip` without squishing pills, icons, or text.
+            let unclipped_tab = unclipped_row_rect(tab_rect, clip, full_tab_h);
             let close_rect = intersect_rect(raw_close_rect, tab_rect);
             let tab = state.tabs.iter().find(|t| t.id == tab_id);
             let lifecycle = tab.map_or(TabLifecycleState::BackgroundLive, |t| t.lifecycle);
             let is_sleeping = lifecycle == TabLifecycleState::Sleeping;
             let is_primary_active = tab_id == state.active_tab_id;
-            let is_visible_in_split =
-                state.split_focused_pane.is_some() && lifecycle == TabLifecycleState::Active;
+            let is_visible_in_split = split_active && lifecycle == TabLifecycleState::Active;
             let is_active = is_primary_active || is_visible_in_split;
             let is_close_hovered = state.hovered_target == HitTarget::TabClose(tab_id);
             let is_hovered =
@@ -934,23 +984,40 @@ fn draw_left_rail(
                 } else {
                     pal.border_eff
                 };
-                draw_rounded_rect(
+                draw_rounded_rect_clipped(
                     pm,
-                    tab_rect,
+                    unclipped_tab,
                     ctrl_r,
                     Some(pal.tab_active_eff),
                     Some((border, 1.0)),
+                    clip,
                 );
-                let bar_h = (tab_rect.h - scale_px(10, dpi)).max(4).min(tab_rect.h);
+                let bar_h = (unclipped_tab.h - scale_px(10, dpi))
+                    .max(4)
+                    .min(unclipped_tab.h);
                 let accent_bar = Rect::new(
-                    tab_rect.x,
-                    tab_rect.y + (tab_rect.h - bar_h) / 2,
-                    bar_w.min(tab_rect.w),
+                    unclipped_tab.x,
+                    unclipped_tab.y + (unclipped_tab.h - bar_h) / 2,
+                    bar_w.min(unclipped_tab.w),
                     bar_h,
                 );
-                draw_rounded_rect(pm, accent_bar, bar_w as f32 * 0.5, Some(theme.accent), None);
+                draw_rounded_rect_clipped(
+                    pm,
+                    accent_bar,
+                    bar_w as f32 * 0.5,
+                    Some(theme.accent),
+                    None,
+                    clip,
+                );
             } else if is_hovered {
-                draw_rounded_rect(pm, tab_rect, ctrl_r, Some(pal.hover_eff), None);
+                draw_rounded_rect_clipped(
+                    pm,
+                    unclipped_tab,
+                    ctrl_r,
+                    Some(pal.hover_eff),
+                    None,
+                    clip,
+                );
             }
 
             let tab_icon = match tab {
@@ -969,8 +1036,8 @@ fn draw_left_rail(
 
             if state.sidebar_expanded {
                 let pad_x = scale_px(9, dpi);
-                let ix = tab_rect.x + pad_x;
-                let iy = tab_rect.y + (tab_rect.h - icon_sz as i32) / 2;
+                let ix = unclipped_tab.x + pad_x;
+                let iy = unclipped_tab.y + (unclipped_tab.h - icon_sz as i32) / 2;
                 draw_icon(pm, icons, tab_icon, icon_sz, icon_tint, ix, iy, clip, opacity);
 
                 let show_close =
@@ -978,7 +1045,7 @@ fn draw_left_rail(
                 let title_right = if show_close {
                     close_rect.x - scale_px(4, dpi)
                 } else {
-                    tab_rect.right() - scale_px(8, dpi)
+                    unclipped_tab.right() - scale_px(8, dpi)
                 };
                 let title_x = ix + icon_sz as i32 + scale_px(7, dpi);
                 let title_w = (title_right - title_x).max(0);
@@ -991,7 +1058,7 @@ fn draw_left_rail(
                     } else {
                         base_fg
                     };
-                    let title_rect = Rect::new(title_x, tab_rect.y, title_w, tab_rect.h);
+                    let title_rect = Rect::new(title_x, unclipped_tab.y, title_w, unclipped_tab.h);
                     text.draw_line(
                         pm,
                         title,
@@ -1006,11 +1073,24 @@ fn draw_left_rail(
                 }
 
                 if show_close {
+                    let unclipped_close = Rect::new(
+                        close_rect.x,
+                        unclipped_tab.y + (unclipped_tab.h - full_close_sz) / 2,
+                        close_rect.w,
+                        full_close_sz,
+                    );
                     if is_close_hovered {
-                        draw_rounded_rect(pm, close_rect, 4.0 * dpi, Some(pal.hover_eff), None);
+                        draw_rounded_rect_clipped(
+                            pm,
+                            unclipped_close,
+                            4.0 * dpi,
+                            Some(pal.hover_eff),
+                            None,
+                            clip,
+                        );
                     }
-                    let cx = close_rect.x + (close_rect.w - close_icon_sz as i32) / 2;
-                    let cy = close_rect.y + (close_rect.h - close_icon_sz as i32) / 2;
+                    let cx = unclipped_close.x + (unclipped_close.w - close_icon_sz as i32) / 2;
+                    let cy = unclipped_close.y + (unclipped_close.h - close_icon_sz as i32) / 2;
                     let close_tint = if is_close_hovered {
                         theme.fg
                     } else {
@@ -1029,8 +1109,8 @@ fn draw_left_rail(
                     );
                 }
             } else {
-                let ix = tab_rect.x + (tab_rect.w - icon_sz as i32) / 2;
-                let iy = tab_rect.y + (tab_rect.h - icon_sz as i32) / 2;
+                let ix = unclipped_tab.x + (unclipped_tab.w - icon_sz as i32) / 2;
+                let iy = unclipped_tab.y + (unclipped_tab.h - icon_sz as i32) / 2;
                 draw_icon(pm, icons, tab_icon, icon_sz, icon_tint, ix, iy, clip, opacity);
             }
         }
@@ -1038,19 +1118,28 @@ fn draw_left_rail(
         // NewTab button clipped strictly inside `tab_list_clip`.
         let new_tab_rect = intersect_rect(layout.new_tab_btn, clip);
         if !new_tab_rect.is_empty() {
+            let unclipped_new_tab = unclipped_row_rect(new_tab_rect, clip, full_new_tab_h);
             let hovered = state.hovered_target == HitTarget::NewTab;
             if hovered {
-                draw_rounded_rect(pm, new_tab_rect, ctrl_r, Some(pal.hover_eff), Some((pal.border_eff, 1.0)));
+                draw_rounded_rect_clipped(
+                    pm,
+                    unclipped_new_tab,
+                    ctrl_r,
+                    Some(pal.hover_eff),
+                    Some((pal.border_eff, 1.0)),
+                    clip,
+                );
             }
             let plus_tint = if hovered { theme.fg } else { theme.muted_fg };
-            if state.sidebar_expanded && new_tab_rect.w >= scale_px(90, dpi) {
-                let ix = new_tab_rect.x + scale_px(9, dpi);
-                let iy = new_tab_rect.y + (new_tab_rect.h - icon_sz as i32) / 2;
+            if state.sidebar_expanded && unclipped_new_tab.w >= scale_px(90, dpi) {
+                let ix = unclipped_new_tab.x + scale_px(9, dpi);
+                let iy = unclipped_new_tab.y + (unclipped_new_tab.h - icon_sz as i32) / 2;
                 draw_icon(pm, icons, IconId::Plus, icon_sz, plus_tint, ix, iy, clip, 1.0);
                 let lx = ix + icon_sz as i32 + scale_px(7, dpi);
-                let lw = (new_tab_rect.right() - scale_px(8, dpi) - lx).max(0);
+                let lw = (unclipped_new_tab.right() - scale_px(8, dpi) - lx).max(0);
                 if lw > 0 {
-                    let label_rect = Rect::new(lx, new_tab_rect.y, lw, new_tab_rect.h);
+                    let label_rect =
+                        Rect::new(lx, unclipped_new_tab.y, lw, unclipped_new_tab.h);
                     text.draw_line(
                         pm,
                         "Yeni Sekme",
@@ -1064,8 +1153,8 @@ fn draw_left_rail(
                     );
                 }
             } else {
-                let ix = new_tab_rect.x + (new_tab_rect.w - icon_sz as i32) / 2;
-                let iy = new_tab_rect.y + (new_tab_rect.h - icon_sz as i32) / 2;
+                let ix = unclipped_new_tab.x + (unclipped_new_tab.w - icon_sz as i32) / 2;
+                let iy = unclipped_new_tab.y + (unclipped_new_tab.h - icon_sz as i32) / 2;
                 draw_icon(pm, icons, IconId::Plus, icon_sz, plus_tint, ix, iy, clip, 1.0);
             }
         }
@@ -1232,6 +1321,80 @@ fn draw_icon(
 ) {
     if let Some(icon_pm) = icons.get_pixmap(id, size_px, tint) {
         blit_pixmap_clipped(pm, icon_pm, dst_x, dst_y, clip, opacity);
+    }
+}
+
+fn unclipped_row_rect(clipped: Rect, clip: Rect, full_h: i32) -> Rect {
+    if clipped.h >= full_h {
+        return clipped;
+    }
+    let y = if clipped.y == clip.y && clipped.bottom() < clip.bottom() {
+        clipped.bottom() - full_h
+    } else {
+        clipped.y
+    };
+    Rect::new(clipped.x, y, clipped.w, full_h)
+}
+
+fn draw_rounded_rect_clipped(
+    pixmap: &mut tiny_skia::PixmapMut<'_>,
+    rect: Rect,
+    radius: f32,
+    fill: Option<Color>,
+    stroke: Option<(Color, f32)>,
+    clip: Rect,
+) {
+    if rect.is_empty() || clip.is_empty() {
+        return;
+    }
+    if rect.x >= clip.x
+        && rect.y >= clip.y
+        && rect.right() <= clip.right()
+        && rect.bottom() <= clip.bottom()
+    {
+        draw_rounded_rect(pixmap, rect, radius, fill, stroke);
+        return;
+    }
+    let pm_rect = Rect::new(0, 0, pixmap.width() as i32, pixmap.height() as i32);
+    let visible = intersect_rect(intersect_rect(rect, clip), pm_rect);
+    if visible.is_empty() {
+        return;
+    }
+    let Some(mut tmp) = tiny_skia::Pixmap::new(rect.w as u32, rect.h as u32) else {
+        return;
+    };
+    // Seed `tmp` with visible destination pixels so tiny-skia blends identically
+    // to an unclipped draw (zero edge fringe, zero LSB drift), then copy back only `visible`.
+    let pm_w = pixmap.width() as usize;
+    let tmp_w = rect.w as usize;
+    let row_bytes = visible.w as usize * 4;
+    let tx = (visible.x - rect.x) as usize;
+    {
+        let src_pm = pixmap.data_mut();
+        let dst_tmp = tmp.data_mut();
+        for y in visible.y..visible.bottom() {
+            let ty = (y - rect.y) as usize;
+            let src_off = (y as usize * pm_w + visible.x as usize) * 4;
+            let dst_off = (ty * tmp_w + tx) * 4;
+            dst_tmp[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&src_pm[src_off..src_off + row_bytes]);
+        }
+    }
+    draw_rounded_rect(
+        &mut tmp.as_mut(),
+        Rect::new(0, 0, rect.w, rect.h),
+        radius,
+        fill,
+        stroke,
+    );
+    let src_tmp = tmp.data();
+    let dst_pm = pixmap.data_mut();
+    for y in visible.y..visible.bottom() {
+        let ty = (y - rect.y) as usize;
+        let src_off = (ty * tmp_w + tx) * 4;
+        let dst_off = (y as usize * pm_w + visible.x as usize) * 4;
+        dst_pm[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&src_tmp[src_off..src_off + row_bytes]);
     }
 }
 
@@ -1472,6 +1635,35 @@ fn blend_mask_glyph(
     }
 }
 
+fn is_color_outline_source(source: &impl std::fmt::Debug) -> bool {
+    use std::fmt::Write;
+    struct PrefixMatch<'a> {
+        target: &'a [u8],
+        pos: usize,
+        matched: bool,
+    }
+    impl Write for PrefixMatch<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            for b in s.bytes() {
+                if self.pos < self.target.len() {
+                    if b != self.target[self.pos] {
+                        self.matched = false;
+                    }
+                    self.pos += 1;
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut matcher = PrefixMatch {
+        target: b"ColorOutline(",
+        pos: 0,
+        matched: true,
+    };
+    let _ = write!(&mut matcher, "{source:?}");
+    matcher.matched && matcher.pos >= matcher.target.len()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn blend_color_glyph(
     dst_data: &mut [u8],
@@ -1482,6 +1674,7 @@ fn blend_color_glyph(
     gh: i32,
     rgba: &[u8],
     tint_alpha: u8,
+    premultiplied: bool,
     clip: Rect,
 ) {
     let glyph_rect = Rect::new(gx, gy, gw, gh);
@@ -1504,9 +1697,21 @@ fn blend_color_glyph(
             if sa == 0 {
                 continue;
             }
-            let sr = ((src[0] as u32 * sa + 127) / 255) as u8;
-            let sg = ((src[1] as u32 * sa + 127) / 255) as u8;
-            let sb = ((src[2] as u32 * sa + 127) / 255) as u8;
+            // swash ColorOutline layers are already premultiplied RGBA; only scale by tint_alpha.
+            // Straight-RGBA bitmap sources must be premultiplied by `sa`.
+            let (sr, sg, sb) = if premultiplied {
+                (
+                    (((src[0] as u32 * base_a + 127) / 255).min(sa)) as u8,
+                    (((src[1] as u32 * base_a + 127) / 255).min(sa)) as u8,
+                    (((src[2] as u32 * base_a + 127) / 255).min(sa)) as u8,
+                )
+            } else {
+                (
+                    ((src[0] as u32 * sa + 127) / 255) as u8,
+                    ((src[1] as u32 * sa + 127) / 255) as u8,
+                    ((src[2] as u32 * sa + 127) / 255) as u8,
+                )
+            };
             let off = (y as usize * stride + x as usize) * 4;
             if let Some(dst) = dst_data.get_mut(off..off + 4) {
                 blend_premul_over(dst, [sr, sg, sb, sa as u8]);
@@ -1630,10 +1835,14 @@ fn intersect_rect(a: Rect, b: Rect) -> Rect {
 }
 
 fn format_shield_count(count: u32) -> String {
-    if count >= 10_000 {
-        format!("{}k", count / 1000)
+    if count >= 10_000_000 {
+        "9M+".to_string()
+    } else if count >= 1_000_000 {
+        format!("{}M", count / 1_000_000)
+    } else if count >= 10_000 {
+        format!("{}k", count / 1_000)
     } else if count >= 1_000 {
-        format!("{}.{}k", count / 1000, (count % 1000) / 100)
+        format!("{}.{}k", count / 1_000, (count % 1_000) / 100)
     } else {
         count.to_string()
     }
@@ -1801,5 +2010,191 @@ mod tests {
         assert_eq!(format_shield_count(999), "999");
         assert_eq!(format_shield_count(1_250), "1.2k");
         assert_eq!(format_shield_count(12_345), "12k");
+        assert_eq!(format_shield_count(1_500_000), "1M");
+        assert_eq!(format_shield_count(9_999_999), "9M");
+        assert_eq!(format_shield_count(10_000_000), "9M+");
+        assert_eq!(format_shield_count(u32::MAX), "9M+");
+    }
+
+    #[test]
+    fn regression_viewport_border_and_split_outline_render_outside_webview_rect() {
+        let mut renderer = ChromeRenderer::new();
+        let theme = theme_by_id(ThemeId::OledCarbon);
+        let tab_ids = [1u64, 2, 3];
+        let ws_ids = [1u64, 2, 3];
+        let layout = compute_layout(1280, 720, 1.0, true, false, Some(0.5), &tab_ids, 0, &ws_ids);
+        let mut state = ChromeRenderState::sample(theme, &layout);
+        state.split_focused_pane = Some(SplitPane::Left);
+        let buf = renderer.render_to_bgra(1280, 720, &state);
+        let px_at = |x: i32, y: i32| -> [u8; 4] {
+            let off = (y as usize * 1280 + x as usize) * 4;
+            [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+        };
+        let to_bgra = |c: Color| -> [u8; 4] { [c.b, c.g, c.r, c.a] };
+
+        let surface_bgra = to_bgra(theme.surface);
+        let p = layout.primary_webview;
+        let mid_x = p.x + p.w / 2;
+        let mid_y = p.y + p.h / 2;
+
+        // 1 px border outside all 4 edges must be painted in the 6 px gutter (not surface).
+        assert_ne!(px_at(p.x - 1, mid_y), surface_bgra, "left border missing");
+        assert_ne!(px_at(p.right(), mid_y), surface_bgra, "right border missing");
+        assert_ne!(px_at(mid_x, p.y - 1), surface_bgra, "top border missing");
+        assert_ne!(px_at(mid_x, p.bottom()), surface_bgra, "bottom border missing");
+
+        // Focused Split View accent bar sits cleanly above the top border in the gutter.
+        assert_eq!(
+            px_at(mid_x, p.y - 2),
+            to_bgra(theme.accent),
+            "focused split top indicator must sit outside viewport"
+        );
+    }
+
+    #[test]
+    fn regression_shield_pill_renders_k_and_m_counts_in_widened_slot() {
+        let mut renderer = ChromeRenderer::new();
+        let theme = theme_by_id(ThemeId::MidnightShield);
+        let tab_ids = [1u64, 2, 3];
+        let ws_ids = [1u64, 2, 3];
+        let layout = compute_layout(1280, 720, 1.0, true, false, None, &tab_ids, 0, &ws_ids);
+        assert_eq!(layout.shield_btn.w, 58);
+
+        let mut base_state = ChromeRenderState::sample(theme, &layout);
+        base_state.shield_count = 0;
+        let frame_0 = renderer.render_to_bgra(1280, 720, &base_state).to_vec();
+
+        let mut k_state = ChromeRenderState::sample(theme, &layout);
+        k_state.shield_count = 1_250;
+        let frame_k = renderer.render_to_bgra(1280, 720, &k_state).to_vec();
+
+        let mut m_state = ChromeRenderState::sample(theme, &layout);
+        m_state.shield_count = 1_500_000;
+        let frame_m = renderer.render_to_bgra(1280, 720, &m_state).to_vec();
+
+        assert_ne!(frame_0, frame_k);
+        assert_ne!(frame_k, frame_m);
+    }
+
+    #[test]
+    fn regression_blend_color_glyph_respects_premultiplied_vs_straight_rgba() {
+        let clip = Rect::new(0, 0, 4, 4);
+        #[derive(Debug)]
+        #[allow(dead_code)]
+        enum MockSource {
+            ColorOutline(u16),
+            ColorBitmap(u16),
+            Outline,
+        }
+        assert!(is_color_outline_source(&MockSource::ColorOutline(0)));
+        assert!(!is_color_outline_source(&MockSource::ColorBitmap(0)));
+        assert!(!is_color_outline_source(&MockSource::Outline));
+
+        // Premultiplied source: [128, 0, 0, 128] over opaque black should stay R=128 (no double premul!).
+        let mut dst_premul = [0u8, 0, 0, 255];
+        blend_color_glyph(&mut dst_premul, 1, 0, 0, 1, 1, &[128, 0, 0, 128], 255, true, clip);
+        assert_eq!(dst_premul, [128, 0, 0, 255]);
+
+        // Straight-RGBA bitmap source: [255, 0, 0, 128] over opaque black should premultiply to R=128.
+        let mut dst_straight = [0u8, 0, 0, 255];
+        blend_color_glyph(
+            &mut dst_straight,
+            1,
+            0,
+            0,
+            1,
+            1,
+            &[255, 0, 0, 128],
+            255,
+            false,
+            clip,
+        );
+        assert_eq!(dst_straight, [128, 0, 0, 255]);
+    }
+
+    #[test]
+    fn regression_partially_scrolled_tab_slides_cleanly_without_squishing() {
+        let mut renderer = ChromeRenderer::new();
+        let theme = theme_by_id(ThemeId::OledCarbon);
+        let tab_ids: Vec<TabId> = (1..=20).collect();
+        let ws_ids = [1u64, 2, 3];
+
+        // Unscrolled reference frame (tab 1 fully visible).
+        let layout_full =
+            compute_layout(1024, 360, 1.0, true, false, None, &tab_ids, 0, &ws_ids);
+        let mut state_full = ChromeRenderState::sample(theme, &layout_full);
+        state_full.active_tab_id = 1;
+        let buf_full = renderer.render_to_bgra(1024, 360, &state_full).to_vec();
+
+        // Scrolled by 17 px (half a 34 px tab row): tab 1 shows its bottom 17 px at clip.y.
+        let layout_half =
+            compute_layout(1024, 360, 1.0, true, false, None, &tab_ids, 17, &ws_ids);
+        let mut state_half = ChromeRenderState::sample(theme, &layout_half);
+        state_half.active_tab_id = 1;
+        let buf_half = renderer.render_to_bgra(1024, 360, &state_half).to_vec();
+
+        let clip = layout_half.tab_list_clip;
+        let row_bytes = clip.w as usize * 4;
+        // Compare bottom 17 rows of full tab 1 against top 17 rows of scrolled tab_list_clip.
+        for dy in 0..17i32 {
+            let full_y = (clip.y + 17 + dy) as usize;
+            let half_y = (clip.y + dy) as usize;
+            let full_off = (full_y * 1024 + clip.x as usize) * 4;
+            let half_off = (half_y * 1024 + clip.x as usize) * 4;
+            assert_eq!(
+                &buf_half[half_off..half_off + row_bytes],
+                &buf_full[full_off..full_off + row_bytes],
+                "scrolled tab row dy={dy} squished/shifted instead of sliding"
+            );
+        }
+
+        // Above clip.y inside left_rail must remain untouched surface color (no bleed).
+        let surface_bgra = [theme.surface.b, theme.surface.g, theme.surface.r, 255];
+        let above_y = (clip.y - 1) as usize;
+        for x in clip.x..clip.right() {
+            let off = (above_y * 1024 + x as usize) * 4;
+            assert_eq!(&buf_half[off..off + 4], &surface_bgra);
+        }
+    }
+
+    #[test]
+    fn regression_split_state_unified_with_layout_and_font_size_clamps() {
+        let mut renderer = ChromeRenderer::new();
+        let theme = theme_by_id(ThemeId::NordicTeal);
+        let tab_ids = [1u64, 2, 3];
+        let ws_ids = [1u64, 2, 3];
+        let layout_single =
+            compute_layout(1024, 640, 1.0, true, false, None, &tab_ids, 0, &ws_ids);
+
+        let mut s_none = ChromeRenderState::sample(theme, &layout_single);
+        s_none.split_focused_pane = None;
+        let frame_none = renderer.render_to_bgra(1024, 640, &s_none).to_vec();
+
+        let mut s_stale_split = ChromeRenderState::sample(theme, &layout_single);
+        s_stale_split.split_focused_pane = Some(SplitPane::Left);
+        let frame_stale = renderer.render_to_bgra(1024, 640, &s_stale_split);
+
+        assert_eq!(
+            frame_none.as_slice(),
+            frame_stale,
+            "stale split_focused_pane with secondary_webview=None must not highlight SplitToggle or split tabs"
+        );
+
+        // Extreme/non-finite font sizes clamp safely to 6.0..=256.0 without panicking.
+        let mut scratch = tiny_skia::Pixmap::new(64, 32).unwrap();
+        let rect = Rect::new(0, 0, 64, 32);
+        for size in [0.0f32, -10.0, f32::NAN, f32::INFINITY, 10_000.0] {
+            renderer.draw_text_line(
+                &mut scratch.as_mut(),
+                "Test",
+                rect,
+                size,
+                theme.fg,
+                false,
+                false,
+                TextAlign::Left,
+                rect,
+            );
+        }
     }
 }

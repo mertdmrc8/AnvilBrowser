@@ -6,9 +6,9 @@ const RAIL_EXPANDED_WIDTH_LOGICAL: i32 = 190;
 const CANVAS_PAD_LOGICAL: i32 = 6;
 const SPLIT_GAP_LOGICAL: i32 = 6;
 const URL_MAX_WIDTH_LOGICAL: i32 = 560;
-const TAB_ROW_HEIGHT_LOGICAL: i32 = 34;
+pub(crate) const TAB_ROW_HEIGHT_LOGICAL: i32 = 34;
 const TAB_ROW_GAP_LOGICAL: i32 = 4;
-const NEW_TAB_HEIGHT_LOGICAL: i32 = 32;
+pub(crate) const NEW_TAB_HEIGHT_LOGICAL: i32 = 32;
 const MIN_SPLIT_RATIO: f32 = 0.30;
 const MAX_SPLIT_RATIO: f32 = 0.70;
 const DEFAULT_SPLIT_RATIO: f32 = 0.50;
@@ -384,7 +384,7 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32) -> TopBarItems {
 
     let w = top_bar.w;
     let sq = scale_px(28, dpi_scale);
-    let shield_w = scale_px(48, dpi_scale);
+    let shield_w = scale_px(58, dpi_scale);
     let ram_w = scale_px(58, dpi_scale);
     let win_w = scale_px(34, dpi_scale);
 
