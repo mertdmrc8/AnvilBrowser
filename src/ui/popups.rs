@@ -822,7 +822,7 @@ fn build_popover_regions_with_scroll(
             push_row(
                 &mut regions,
                 &mut y,
-                IconId::Back,
+                IconId::Download,
                 "İndirmeler",
                 "",
                 PopupAction::OpenLibrary(LibraryTab::Downloads),
@@ -2226,7 +2226,7 @@ fn build_popover_regions_with_scroll(
                                 rect: Rect::new(s(8), y, width - s(16), row_h),
                                 action: None,
                                 kind: RegionKind::ListRow {
-                                    icon: IconId::Back,
+                                    icon: IconId::Download,
                                     title: dl.filename.clone(),
                                     subtitle: dl.dest_path.clone(),
                                     badge: Some(status_tr.to_string()),

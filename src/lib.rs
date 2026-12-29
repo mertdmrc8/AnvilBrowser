@@ -2,6 +2,7 @@ pub mod adblock_engine;
 pub mod chrome_import;
 pub mod config;
 pub mod home_page;
+pub mod internal_pages;
 pub mod lifecycle;
 pub mod memory;
 pub mod passwords;

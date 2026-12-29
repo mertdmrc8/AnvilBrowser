@@ -388,7 +388,9 @@ mod win_window {
         AutocompleteEntry, HoverPreviewData, LibraryTab, PasswordSummary, PopoverData, PopupAction,
         PopupHost, PopupKind, SettingsCategory,
     };
-    use crate::ui::renderer::{decode_favicon_pixmap, ChromeRenderState, ChromeRenderer};
+    use crate::ui::renderer::{
+        decode_favicon_pixmap, tab_favicon_slot_px, ChromeRenderState, ChromeRenderer,
+    };
     use crate::updater::{self, ReleaseInfo, UpdateEvent};
     use crate::url_input::{extract_domain, resolve_omnibox};
 
@@ -853,7 +855,7 @@ mod win_window {
                 show_ram_pill: settings.show_ram_pill,
                 show_workspaces: settings.show_workspaces,
                 show_passwords_btn: !is_private,
-                sidebar_width_override_logical: None,
+                ..LayoutOptions::default()
             };
             let layout = compute_layout_with_options(
                 client_w,
@@ -954,6 +956,7 @@ mod win_window {
                 show_workspaces: self.settings.show_workspaces,
                 show_passwords_btn: !self.is_private,
                 sidebar_width_override_logical,
+                ..LayoutOptions::default()
             }
         }
 
@@ -1052,7 +1055,7 @@ mod win_window {
                 self.tab_favicons.remove(&tab_id);
                 return;
             }
-            let icon_px = scale_px(16, self.dpi_scale).max(12) as u32;
+            let icon_px = tab_favicon_slot_px(self.dpi_scale);
             if let Some(pm) = decode_favicon_pixmap(&bytes, icon_px) {
                 self.tab_favicons.insert(tab_id, pm);
             } else {
@@ -1239,7 +1242,7 @@ mod win_window {
                 &tab_ids,
                 self.tab_scroll_offset,
                 &ws_ids,
-                opts,
+                opts.clone(),
             );
             let clamped_scroll = self.tab_scroll_offset.clamp(0, probe.max_tab_scroll);
             let scroll_changed = clamped_scroll != self.tab_scroll_offset;
@@ -1437,6 +1440,19 @@ mod win_window {
                 sidebar_expanded: render_sidebar_expanded,
                 is_private: self.is_private,
                 motion: motion_snap,
+                can_go_back: true,
+                can_go_forward: true,
+                is_loading: false,
+                loading_progress: 0.0,
+                tls_error: false,
+                status_text: "",
+                zoom_percent: self.settings.default_zoom_percent,
+                active_downloads_count: 0,
+                download_progress_pct: None,
+                game_flow_mode: self.settings.game_flow_mode,
+                split_titles: None,
+                tab_scroll_offset: self.tab_scroll_offset,
+                transparent_glass_backdrop: false,
             };
 
             let bgra = self.renderer.render_to_bgra(w, h, &state);
@@ -3823,7 +3839,7 @@ mod win_window {
                                     && url != "about:blank"
                                     && favicon_source_matches_tab(&source_url, &url)
                                 {
-                                    let icon_px = scale_px(16, self.dpi_scale).max(12) as u32;
+                                    let icon_px = tab_favicon_slot_px(self.dpi_scale);
                                     if let Some(pm) = decode_favicon_pixmap(&png_bytes, icon_px) {
                                         self.tab_favicons.insert(tab_id, pm);
                                         needs_paint = true;
@@ -3934,6 +3950,11 @@ mod win_window {
                             self.refresh_open_home_tabs();
                         }
                     }
+                    HomeBridgeMessage::OpenNewTab { url } => {
+                        self.open_new_tab(url);
+                    }
+                    HomeBridgeMessage::EditBookmark { .. }
+                    | HomeBridgeMessage::ReorderBookmarks { .. } => {}
                     HomeBridgeMessage::OpenSettings => {
                         let anchor = if !self.layout.settings_btn.is_empty() {
                             self.layout.settings_btn
@@ -4228,6 +4249,13 @@ mod win_window {
                     }
                     self.dismiss_popups();
                 }
+                HitTarget::TabMute(_)
+                | HitTarget::ZoomPill
+                | HitTarget::Downloads
+                | HitTarget::GameMode
+                | HitTarget::SplitCloseLeft
+                | HitTarget::SplitCloseRight
+                | HitTarget::SplitSwap => {}
             }
         }
 
@@ -5084,7 +5112,14 @@ mod win_window {
                                 | HitTarget::WinMax
                                 | HitTarget::WinClose
                                 | HitTarget::Tab(_)
+                                | HitTarget::TabMute(_)
                                 | HitTarget::TabClose(_)
+                                | HitTarget::ZoomPill
+                                | HitTarget::Downloads
+                                | HitTarget::GameMode
+                                | HitTarget::SplitCloseLeft
+                                | HitTarget::SplitCloseRight
+                                | HitTarget::SplitSwap
                                 | HitTarget::NewTab
                                 | HitTarget::Workspace(_)
                                 | HitTarget::Settings

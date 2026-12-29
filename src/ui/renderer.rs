@@ -24,6 +24,14 @@ const PRIVATE_BADGE_BG: Color = Color::rgba(0x8B, 0x5C, 0xF6, 0x26);
 const PRIVATE_BADGE_BORDER: Color = Color::rgba(0x8B, 0x5C, 0xF6, 0x80);
 const SLEEP_OPACITY: f32 = 0.50;
 const ROUNDED_CORNER_KAPPA: f32 = 0.552_284_8;
+const MAX_TEXT_CACHE_ENTRIES: usize = 384;
+const MAX_TEXT_CACHE_STRING_BYTES: usize = 256;
+const MAX_TEXT_CACHE_PIXELS: usize = 2048 * 128;
+
+/// Canonical pixel slot size for tab favicons in both Left Rail and Top Tabs.
+pub fn tab_favicon_slot_px(dpi_scale: f32) -> u32 {
+    scale_px(16, dpi_scale).max(12) as u32
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextAlign {
@@ -54,6 +62,19 @@ pub struct ChromeRenderState<'a> {
     pub sidebar_expanded: bool,
     pub is_private: bool,
     pub motion: ChromeMotionSnapshot,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub is_loading: bool,
+    pub loading_progress: f32,
+    pub tls_error: bool,
+    pub status_text: &'a str,
+    pub zoom_percent: u16,
+    pub active_downloads_count: usize,
+    pub download_progress_pct: Option<u8>,
+    pub game_flow_mode: bool,
+    pub split_titles: Option<(&'a str, &'a str)>,
+    pub tab_scroll_offset: i32,
+    pub transparent_glass_backdrop: bool,
 }
 
 fn sample_tabs() -> &'static [TabState] {
@@ -240,8 +261,42 @@ impl<'a> ChromeRenderState<'a> {
             sidebar_expanded: layout.left_rail.w > 80,
             is_private: false,
             motion: ChromeMotionSnapshot::default(),
+            can_go_back: true,
+            can_go_forward: true,
+            is_loading: false,
+            loading_progress: 0.0,
+            tls_error: false,
+            status_text: "",
+            zoom_percent: 100,
+            active_downloads_count: 0,
+            download_progress_pct: None,
+            game_flow_mode: false,
+            split_titles: None,
+            tab_scroll_offset: 0,
+            transparent_glass_backdrop: false,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TextCacheKey {
+    text: String,
+    font_px_tenths: u32,
+    bold: bool,
+    mono: bool,
+    max_width: i32,
+    color_or_mask_key: u32,
+}
+
+struct CachedTextMask {
+    width: i32,
+    height: i32,
+    offset_x: i32,
+    offset_y: i32,
+    line_w: f32,
+    line_height: f32,
+    line_y: f32,
+    coverage: Vec<u8>,
 }
 
 struct TextPainter {
@@ -250,6 +305,11 @@ struct TextPainter {
     buffer: Buffer,
     ui_family_name: Option<&'static str>,
     mono_family_name: Option<&'static str>,
+    cache: HashMap<TextCacheKey, CachedTextMask>,
+    #[cfg(test)]
+    cache_hits: usize,
+    #[cfg(test)]
+    cache_misses: usize,
 }
 
 impl TextPainter {
@@ -264,6 +324,11 @@ impl TextPainter {
             buffer,
             ui_family_name,
             mono_family_name,
+            cache: HashMap::new(),
+            #[cfg(test)]
+            cache_hits: 0,
+            #[cfg(test)]
+            cache_misses: 0,
         }
     }
 
@@ -294,6 +359,40 @@ impl TextPainter {
         } else {
             12.0
         };
+        let font_px_tenths = (font_size * 10.0).round() as u32;
+        let can_cache = text.len() <= MAX_TEXT_CACHE_STRING_BYTES;
+        let cache_key = if can_cache {
+            Some(TextCacheKey {
+                text: text.to_string(),
+                font_px_tenths,
+                bold,
+                mono: monospace,
+                max_width: rect.w,
+                color_or_mask_key: 0,
+            })
+        } else {
+            None
+        };
+
+        let pm_w = pixmap.width() as i32;
+        let data = pixmap.data_mut();
+
+        if let Some(ref key) = cache_key {
+            if let Some(cached) = self.cache.get(key) {
+                #[cfg(test)]
+                {
+                    self.cache_hits += 1;
+                }
+                blit_cached_text_mask(data, pm_w, cached, rect, align, color, eff_clip);
+                return;
+            }
+        }
+
+        #[cfg(test)]
+        {
+            self.cache_misses += 1;
+        }
+
         let line_height = (font_size * 1.25).max(8.0);
         let family = if monospace {
             self.mono_family_name
@@ -315,10 +414,22 @@ impl TextPainter {
             .set_text(text, &attrs, Shaping::Advanced, Some(Align::Left));
         self.buffer.shape_until_scroll(&mut self.font_system, false);
 
-        let pm_w = pixmap.width() as i32;
-        let data = pixmap.data_mut();
-
         if let Some(run) = self.buffer.layout_runs().next() {
+            let mut has_color_glyph = false;
+            struct MaskGlyphPiece {
+                lx: i32,
+                ly: i32,
+                w: i32,
+                h: i32,
+                is_subpixel: bool,
+                data: Vec<u8>,
+            }
+            let mut mask_pieces: Vec<MaskGlyphPiece> = Vec::new();
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+
             let origin_x = match align {
                 TextAlign::Left => rect.x as f32,
                 TextAlign::Center => rect.x as f32 + (rect.w as f32 - run.line_w) * 0.5,
@@ -327,6 +438,122 @@ impl TextPainter {
             let line_top = rect.y as f32 + (rect.h as f32 - run.line_height) * 0.5;
             let baseline_y = line_top + run.line_y;
 
+            if can_cache {
+                for glyph in run.glyphs {
+                    let phys_local = glyph.physical((0.0, 0.0), 1.0);
+                    let Some(image) = self
+                        .swash_cache
+                        .get_image(&mut self.font_system, phys_local.cache_key)
+                        .as_ref()
+                    else {
+                        continue;
+                    };
+                    let gw = image.placement.width as i32;
+                    let gh = image.placement.height as i32;
+                    if gw <= 0 || gh <= 0 {
+                        continue;
+                    }
+                    match image.content {
+                        SwashContent::Color => {
+                            has_color_glyph = true;
+                            break;
+                        }
+                        SwashContent::Mask => {
+                            let lx = phys_local.x + image.placement.left;
+                            let ly = phys_local.y - image.placement.top;
+                            min_x = min_x.min(lx);
+                            min_y = min_y.min(ly);
+                            max_x = max_x.max(lx + gw);
+                            max_y = max_y.max(ly + gh);
+                            mask_pieces.push(MaskGlyphPiece {
+                                lx,
+                                ly,
+                                w: gw,
+                                h: gh,
+                                is_subpixel: false,
+                                data: image.data.clone(),
+                            });
+                        }
+                        SwashContent::SubpixelMask => {
+                            let lx = phys_local.x + image.placement.left;
+                            let ly = phys_local.y - image.placement.top;
+                            min_x = min_x.min(lx);
+                            min_y = min_y.min(ly);
+                            max_x = max_x.max(lx + gw);
+                            max_y = max_y.max(ly + gh);
+                            mask_pieces.push(MaskGlyphPiece {
+                                lx,
+                                ly,
+                                w: gw,
+                                h: gh,
+                                is_subpixel: true,
+                                data: image.data.clone(),
+                            });
+                        }
+                    }
+                }
+            } else {
+                has_color_glyph = true;
+            }
+
+            if !has_color_glyph && min_x < max_x && min_y < max_y {
+                let bw = max_x - min_x;
+                let bh = max_y - min_y;
+                if let Some(area) = (bw as usize).checked_mul(bh as usize) {
+                    if area <= MAX_TEXT_CACHE_PIXELS {
+                        let mut coverage = vec![0u8; area];
+                        for piece in mask_pieces {
+                            let pw = piece.w as usize;
+                            for py in 0..piece.h {
+                                let dy = (piece.ly - min_y + py) as usize;
+                                for px in 0..piece.w {
+                                    let dx = (piece.lx - min_x + px) as usize;
+                                    let cov = if piece.is_subpixel {
+                                        let off = (py as usize * pw + px as usize) * 4;
+                                        piece
+                                            .data
+                                            .get(off..off + 3)
+                                            .map_or(0, |rgb| {
+                                                ((rgb[0] as u32 + rgb[1] as u32 + rgb[2] as u32) / 3)
+                                                    as u8
+                                            })
+                                    } else {
+                                        piece
+                                            .data
+                                            .get(py as usize * pw + px as usize)
+                                            .copied()
+                                            .unwrap_or(0)
+                                    };
+                                    let idx = dy * bw as usize + dx;
+                                    if cov > coverage[idx] {
+                                        coverage[idx] = cov;
+                                    }
+                                }
+                            }
+                        }
+                        let mask = CachedTextMask {
+                            width: bw,
+                            height: bh,
+                            offset_x: min_x,
+                            offset_y: min_y,
+                            line_w: run.line_w,
+                            line_height: run.line_height,
+                            line_y: run.line_y,
+                            coverage,
+                        };
+                        blit_cached_text_mask(data, pm_w, &mask, rect, align, color, eff_clip);
+                        if let Some(key) = cache_key {
+                            if self.cache.len() >= MAX_TEXT_CACHE_ENTRIES {
+                                self.cache.clear();
+                            }
+                            self.cache.insert(key, mask);
+                        }
+                        return;
+                    }
+                }
+            }
+
+            // Fallback path for color glyphs, uncached long strings, or empty runs.
             for glyph in run.glyphs {
                 let phys = glyph.physical((origin_x, baseline_y), 1.0);
                 let Some(image) = self
@@ -364,7 +591,6 @@ impl TextPainter {
                         );
                     }
                     SwashContent::SubpixelMask => {
-                        // Treat 4-byte RGBA subpixel mask conservatively as average coverage.
                         blend_subpixel_glyph(
                             data,
                             pm_w,
@@ -381,6 +607,37 @@ impl TextPainter {
             }
         }
     }
+}
+
+fn blit_cached_text_mask(
+    data: &mut [u8],
+    pm_w: i32,
+    mask: &CachedTextMask,
+    rect: Rect,
+    align: TextAlign,
+    color: Color,
+    eff_clip: Rect,
+) {
+    let origin_x = match align {
+        TextAlign::Left => rect.x as f32,
+        TextAlign::Center => rect.x as f32 + (rect.w as f32 - mask.line_w) * 0.5,
+        TextAlign::Right => rect.right() as f32 - mask.line_w,
+    };
+    let line_top = rect.y as f32 + (rect.h as f32 - mask.line_height) * 0.5;
+    let baseline_y = line_top + mask.line_y;
+    let gx = origin_x.round() as i32 + mask.offset_x;
+    let gy = baseline_y.round() as i32 + mask.offset_y;
+    blend_mask_glyph(
+        data,
+        pm_w,
+        gx,
+        gy,
+        mask.width,
+        mask.height,
+        &mask.coverage,
+        color,
+        eff_clip,
+    );
 }
 
 fn pick_font_family(font_system: &FontSystem, candidates: &[&'static str]) -> Option<&'static str> {
@@ -465,15 +722,26 @@ impl ChromeRenderer {
             1.0
         };
 
-        // Mica Backdrop Contrast Invariant: paint opaque theme.bg across the entire frame first
-        // before compositing surface, input_bg, tab_active, or hover layers.
+        // Mica Backdrop Contrast Invariant: paint opaque theme.bg across the entire frame
+        // unless genuine Windows 11 DWM glass translucency is explicitly enabled.
         let fallback_backdrop = if theme.is_dark {
             Color::hex(0x000000)
         } else {
             Color::hex(0xFFFFFF)
         };
         let base_bg = theme.bg.opaque_over(fallback_backdrop);
-        pm.fill(to_skia_color(base_bg));
+        let use_transparent_glass = state.transparent_glass_backdrop && theme.uses_mica;
+        let glass_alpha: u8 = if use_transparent_glass {
+            if theme.is_dark { 188 } else { 216 }
+        } else {
+            0xFF
+        };
+
+        if use_transparent_glass {
+            pm.fill(tiny_skia::Color::TRANSPARENT);
+        } else {
+            pm.fill(to_skia_color(base_bg));
+        }
 
         let surface_eff = theme.surface.opaque_over(base_bg);
         let border_eff = theme.border.opaque_over(surface_eff);
@@ -482,8 +750,13 @@ impl ChromeRenderer {
         let accent_soft_eff = theme.accent_soft.opaque_over(surface_eff);
         let accent_border_eff = theme.accent_border.opaque_over(surface_eff);
         let input_bg_eff = theme.input_bg.opaque_over(base_bg);
-        let (bar_bg_top, bar_bg_bot, rail_bg_top, rail_bg_bot) =
+        let (bar_top_opaque, bar_bot_opaque, rail_top_opaque, rail_bot_opaque) =
             compute_chrome_surfaces(theme, base_bg, surface_eff);
+        let with_glass_a = |c: Color| Color::rgba(c.r, c.g, c.b, glass_alpha);
+        let bar_bg_top = with_glass_a(bar_top_opaque);
+        let bar_bg_bot = with_glass_a(bar_bot_opaque);
+        let rail_bg_top = with_glass_a(rail_top_opaque);
+        let rail_bg_bot = with_glass_a(rail_bot_opaque);
 
         let palette = ChromePalette {
             base_bg,
@@ -502,12 +775,21 @@ impl ChromeRenderer {
             ambient_glow: theme.ambient_glow(),
             secondary_glow: theme.secondary_glow(),
             is_glass: theme.uses_mica,
+            use_transparent_glass,
+            glass_alpha,
             is_dark: theme.is_dark,
             accent: theme.accent,
             accent_fg: theme.accent_fg(),
         };
 
-        draw_canvas_frame(&mut pm, state, &palette, dpi);
+        draw_canvas_frame(
+            &mut pm,
+            state,
+            &palette,
+            dpi,
+            &mut self.icons,
+            &mut self.text,
+        );
 
         if layout.is_top_tabs && !layout.top_tab_strip.is_empty() {
             draw_top_tab_strip(
@@ -538,6 +820,11 @@ impl ChromeRenderer {
                 &mut self.icons,
                 &mut self.text,
             );
+        }
+
+        // Hover link preview pill anchored at bottom-left of primary viewport.
+        if !state.status_text.trim().is_empty() && !layout.primary_webview.is_empty() {
+            draw_hover_link_pill(&mut pm, state, &palette, dpi, &mut self.text);
         }
 
         copy_rgba_to_bgra(pixmap.data(), &mut self.bgra_buf);
@@ -594,6 +881,8 @@ struct ChromePalette {
     ambient_glow: Color,
     secondary_glow: Color,
     is_glass: bool,
+    use_transparent_glass: bool,
+    glass_alpha: u8,
     is_dark: bool,
     accent: Color,
     accent_fg: Color,
@@ -708,6 +997,8 @@ fn draw_canvas_frame(
     state: &ChromeRenderState<'_>,
     pal: &ChromePalette,
     dpi: f32,
+    icons: &mut IconCache,
+    text: &mut TextPainter,
 ) {
     let layout = state.layout;
     let theme = state.theme;
@@ -716,7 +1007,17 @@ fn draw_canvas_frame(
         || !layout.top_tab_strip.is_empty();
 
     if in_chrome && !layout.canvas_outer.is_empty() {
-        fill_rect(pm, layout.canvas_outer, pal.surface_eff);
+        let gutter_fill = if pal.use_transparent_glass {
+            Color::rgba(
+                pal.surface_eff.r,
+                pal.surface_eff.g,
+                pal.surface_eff.b,
+                pal.glass_alpha,
+            )
+        } else {
+            pal.surface_eff
+        };
+        fill_rect(pm, layout.canvas_outer, gutter_fill);
     }
 
     let split_active = is_split_active(layout);
@@ -755,6 +1056,10 @@ fn draw_canvas_frame(
         }
     }
 
+    if split_active {
+        draw_split_headers(pm, state, pal, dpi, focused_pane, icons, text);
+    }
+
     if let Some(divider) = layout.split_divider {
         if !divider.is_empty() {
             let grip_w = scale_px(3, dpi).min(divider.w).max(1);
@@ -774,6 +1079,186 @@ fn draw_canvas_frame(
             };
             draw_rounded_rect(pm, grip, grip_w as f32 * 0.5, Some(grip_color), None);
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_split_headers(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    state: &ChromeRenderState<'_>,
+    pal: &ChromePalette,
+    dpi: f32,
+    focused_pane: SplitPane,
+    icons: &mut IconCache,
+    text: &mut TextPainter,
+) {
+    let layout = state.layout;
+    let theme = state.theme;
+    let hover_a = state.motion.hover_alpha.clamp(0.0, 1.0);
+    let ctrl_r = (theme.ctrl_radius * dpi).min(6.0 * dpi);
+    let btn_icon_sz = scale_px(11, dpi).max(1) as u32;
+    let (left_title, right_title) = state.split_titles.unwrap_or(("Sol Panel", "Sağ Panel"));
+
+    for (hdr, title, is_focused, close_r, close_target, swap_r_opt) in [
+        (
+            layout.split_left_header,
+            left_title,
+            focused_pane == SplitPane::Left,
+            layout.split_left_close,
+            HitTarget::SplitCloseLeft,
+            Some(layout.split_swap_btn),
+        ),
+        (
+            layout.split_right_header,
+            right_title,
+            focused_pane == SplitPane::Right,
+            layout.split_right_close,
+            HitTarget::SplitCloseRight,
+            None,
+        ),
+    ] {
+        if hdr.is_empty() {
+            continue;
+        }
+        let bg = if is_focused {
+            pal.tab_active_eff
+        } else {
+            pal.input_bg_eff
+        };
+        let (ft, fb) = pill_sheen(bg, pal, if is_focused { 0.08 } else { 0.04 });
+        fill_rect_linear_v(pm, hdr, ft, fb);
+        draw_hline_clipped(
+            pm,
+            hdr.x,
+            hdr.right(),
+            hdr.bottom() - 1,
+            if is_focused {
+                pal.accent_border_eff
+            } else {
+                pal.border_eff
+            },
+            hdr,
+        );
+        if is_focused {
+            let ind_h = scale_px(2, dpi).max(2);
+            let ind = Rect::new(hdr.x, hdr.y, hdr.w, ind_h.min(hdr.h));
+            fill_rect(pm, ind, theme.accent);
+        }
+
+        let mut right_limit = hdr.right() - scale_px(6, dpi);
+        if !close_r.is_empty() {
+            draw_icon_button(
+                pm,
+                close_r,
+                IconId::Close,
+                btn_icon_sz,
+                state.hovered_target == close_target,
+                false,
+                hover_a,
+                theme,
+                pal,
+                ctrl_r,
+                hdr,
+                icons,
+            );
+            right_limit = close_r.x - scale_px(4, dpi);
+        }
+        if let Some(swap_r) = swap_r_opt {
+            if !swap_r.is_empty() {
+                draw_icon_button(
+                    pm,
+                    swap_r,
+                    IconId::Split,
+                    btn_icon_sz,
+                    state.hovered_target == HitTarget::SplitSwap,
+                    false,
+                    hover_a,
+                    theme,
+                    pal,
+                    ctrl_r,
+                    hdr,
+                    icons,
+                );
+                right_limit = swap_r.x - scale_px(4, dpi);
+            }
+        }
+
+        let tx = hdr.x + scale_px(8, dpi);
+        let tw = (right_limit - tx).max(0);
+        if tw > 0 {
+            let title_rect = Rect::new(tx, hdr.y, tw, hdr.h);
+            let fg = if is_focused { theme.fg } else { theme.muted_fg };
+            text.draw_line(
+                pm,
+                title,
+                title_rect,
+                10.5 * dpi,
+                fg,
+                false,
+                is_focused,
+                TextAlign::Left,
+                title_rect,
+            );
+        }
+    }
+}
+
+fn draw_hover_link_pill(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    state: &ChromeRenderState<'_>,
+    pal: &ChromePalette,
+    dpi: f32,
+    text: &mut TextPainter,
+) {
+    let vp = state.layout.primary_webview;
+    let theme = state.theme;
+    let msg = state.status_text.trim();
+    if msg.is_empty() || vp.w < scale_px(80, dpi) || vp.h < scale_px(40, dpi) {
+        return;
+    }
+    let pad_outer = scale_px(8, dpi);
+    let pill_h = scale_px(24, dpi).min((vp.h - pad_outer * 2).max(16));
+    let char_est = (msg.chars().count().min(80) as f32 * 6.5 + 22.0) * dpi;
+    let max_w = (vp.w * 3 / 5).min(scale_px(480, dpi)).max(scale_px(64, dpi));
+    let pill_w = (char_est.ceil() as i32).clamp(scale_px(64, dpi), max_w).min(vp.w - pad_outer * 2);
+    if pill_w <= 0 || pill_h <= 0 {
+        return;
+    }
+    let pill_rect = Rect::new(
+        vp.x + pad_outer,
+        vp.bottom() - pad_outer - pill_h,
+        pill_w,
+        pill_h,
+    );
+    let (ft, fb) = pill_sheen(pal.surface_eff, pal, 0.08);
+    let glass_a = if theme.is_dark { 232 } else { 240 };
+    let ft_a = Color::rgba(ft.r, ft.g, ft.b, glass_a);
+    let fb_a = Color::rgba(fb.r, fb.g, fb.b, glass_a);
+    draw_glass_pill(
+        pm,
+        pill_rect,
+        (theme.ctrl_radius * dpi).min(pill_h as f32 * 0.5),
+        ft_a,
+        fb_a,
+        scale_alpha(pal.specular_top, 0.85),
+        pal.border_eff,
+        1.0,
+    );
+    let tx = pill_rect.x + scale_px(9, dpi);
+    let tw = (pill_rect.w - scale_px(18, dpi)).max(0);
+    if tw > 0 {
+        let tr = Rect::new(tx, pill_rect.y, tw, pill_rect.h);
+        text.draw_line(
+            pm,
+            msg,
+            tr,
+            10.5 * dpi,
+            theme.fg,
+            true,
+            false,
+            TextAlign::Left,
+            tr,
+        );
     }
 }
 
@@ -843,21 +1328,23 @@ fn draw_top_bar(
     if pal.is_glass {
         fill_rect_linear_v(pm, top, pal.bar_bg_top, pal.bar_bg_bot);
         let glow_r = (top.w as f32 * 0.42).max(160.0);
-        fill_radial_glow(
+        fill_radial_glow_mode(
             pm,
             top,
             top.x as f32 + top.w as f32 * 0.16,
             top.y as f32 - 4.0,
             glow_r,
             scale_alpha(pal.ambient_glow, 0.55),
+            pal.use_transparent_glass,
         );
-        fill_radial_glow(
+        fill_radial_glow_mode(
             pm,
             top,
             top.x as f32 + top.w as f32 * 0.58,
             top.y as f32 - 6.0,
             glow_r * 0.85,
             scale_alpha(pal.secondary_glow, 0.45),
+            pal.use_transparent_glass,
         );
         if !layout.is_top_tabs {
             draw_hline_clipped(
@@ -875,6 +1362,28 @@ fn draw_top_bar(
     let sep = Rect::new(top.x, top.bottom() - 1, top.w, 1);
     fill_rect(pm, sep, pal.border_eff);
 
+    // Glowing 2px accent loading progress bar along the bottom edge of top_bar.
+    if state.is_loading && top.w > 0 && top.h > 0 {
+        let prog = if state.loading_progress.is_finite() {
+            state.loading_progress.clamp(0.05, 1.0)
+        } else {
+            0.35
+        };
+        let bar_w = ((top.w as f32) * prog).round().clamp(1.0, top.w as f32) as i32;
+        let bar_h = scale_px(2, dpi).max(2).min(top.h);
+        let glow_h = (bar_h + scale_px(2, dpi)).min(top.h);
+        fill_rect(
+            pm,
+            Rect::new(top.x, top.bottom() - glow_h, bar_w, glow_h),
+            scale_alpha(theme.accent, 0.28),
+        );
+        fill_rect(
+            pm,
+            Rect::new(top.x, top.bottom() - bar_h, bar_w, bar_h),
+            theme.accent,
+        );
+    }
+
     // Left navigation icon buttons.
     draw_icon_button(
         pm,
@@ -890,13 +1399,14 @@ fn draw_top_bar(
         top,
         icons,
     );
-    draw_icon_button(
+    draw_icon_button_ex(
         pm,
         layout.back_btn,
         IconId::Back,
         icon_sz,
         state.hovered_target == HitTarget::Back,
         false,
+        state.can_go_back,
         hover_a,
         theme,
         pal,
@@ -904,13 +1414,14 @@ fn draw_top_bar(
         top,
         icons,
     );
-    draw_icon_button(
+    draw_icon_button_ex(
         pm,
         layout.forward_btn,
         IconId::Forward,
         icon_sz,
         state.hovered_target == HitTarget::Forward,
         false,
+        state.can_go_forward,
         hover_a,
         theme,
         pal,
@@ -921,7 +1432,11 @@ fn draw_top_bar(
     draw_icon_button(
         pm,
         layout.reload_btn,
-        IconId::Reload,
+        if state.is_loading {
+            IconId::Stop
+        } else {
+            IconId::Reload
+        },
         icon_sz,
         state.hovered_target == HitTarget::Reload,
         false,
@@ -957,9 +1472,37 @@ fn draw_top_bar(
         draw_shield_pill(pm, state, pal, dpi, icons, text);
     }
 
+    // Zoom pill.
+    if !layout.zoom_btn.is_empty() {
+        draw_zoom_pill(pm, state, pal, dpi, text);
+    }
+
     // Password vault key button (with subtle accent highlight & match badge when matches > 0).
     if !layout.passwords_btn.is_empty() {
         draw_passwords_button(pm, state, pal, dpi, icons, text);
+    }
+
+    // Downloads button with progress indicator / badge.
+    if !layout.downloads_btn.is_empty() {
+        draw_downloads_button(pm, state, pal, dpi, icons, text);
+    }
+
+    // Game / Flow focus mode bolt button.
+    if !layout.game_mode_btn.is_empty() {
+        draw_icon_button(
+            pm,
+            layout.game_mode_btn,
+            IconId::Bolt,
+            icon_sz,
+            state.hovered_target == HitTarget::GameMode,
+            state.game_flow_mode,
+            hover_a,
+            theme,
+            pal,
+            ctrl_r,
+            top,
+            icons,
+        );
     }
 
     // Workspace icon buttons in Row 2 when using classic top tabs.
@@ -1150,6 +1693,122 @@ fn draw_top_bar(
     }
 }
 
+fn draw_zoom_pill(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    state: &ChromeRenderState<'_>,
+    pal: &ChromePalette,
+    dpi: f32,
+    text: &mut TextPainter,
+) {
+    let rect = state.layout.zoom_btn;
+    let theme = state.theme;
+    let hovered = state.hovered_target == HitTarget::ZoomPill;
+    let is_custom = state.zoom_percent != 100;
+    let hover_a = state.motion.hover_alpha.clamp(0.0, 1.0);
+    let fill = if is_custom {
+        pal.accent_soft_eff
+    } else if hovered {
+        mix_color(pal.input_bg_eff, pal.hover_eff, hover_a)
+    } else {
+        pal.input_bg_eff
+    };
+    let (ft, fb) = pill_sheen(fill, pal, if is_custom { 0.08 } else { 0.045 });
+    let border = if is_custom || hovered {
+        pal.accent_border_eff
+    } else {
+        pal.border_eff
+    };
+    draw_glass_pill(
+        pm,
+        rect,
+        theme.ctrl_radius * dpi,
+        ft,
+        fb,
+        scale_alpha(pal.specular_top, if is_custom { 0.9 } else { 0.65 }),
+        border,
+        1.0,
+    );
+    let label = format!("{}%", state.zoom_percent.clamp(25, 500));
+    let fg = if is_custom || hovered {
+        theme.fg
+    } else {
+        theme.muted_fg
+    };
+    text.draw_line(pm, &label, rect, 9.5 * dpi, fg, true, is_custom, TextAlign::Center, rect);
+}
+
+fn draw_downloads_button(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    state: &ChromeRenderState<'_>,
+    pal: &ChromePalette,
+    dpi: f32,
+    icons: &mut IconCache,
+    text: &mut TextPainter,
+) {
+    let rect = state.layout.downloads_btn;
+    let theme = state.theme;
+    let active = state.active_downloads_count > 0;
+    let hovered = state.hovered_target == HitTarget::Downloads;
+    let icon_sz = scale_px(14, dpi).max(1) as u32;
+    draw_icon_button(
+        pm,
+        rect,
+        IconId::Download,
+        icon_sz,
+        hovered,
+        active,
+        state.motion.hover_alpha.clamp(0.0, 1.0),
+        theme,
+        pal,
+        theme.ctrl_radius * dpi,
+        state.layout.top_bar,
+        icons,
+    );
+    if active {
+        if let Some(pct) = state.download_progress_pct {
+            let pad = scale_px(4, dpi);
+            let track_w = (rect.w - 2 * pad).max(4);
+            let track_h = scale_px(2, dpi).max(2);
+            let track_y = (rect.bottom() - pad).max(rect.y);
+            let track = Rect::new(rect.x + pad, track_y, track_w, track_h);
+            fill_rect(pm, track, pal.border_eff);
+            let fill_w = ((track_w as f32) * (pct.min(100) as f32 / 100.0))
+                .round()
+                .clamp(1.0, track_w as f32) as i32;
+            fill_rect(pm, Rect::new(track.x, track.y, fill_w, track.h), theme.accent);
+        }
+        let label = if state.active_downloads_count > 9 {
+            "9+".to_string()
+        } else {
+            state.active_downloads_count.to_string()
+        };
+        let badge_h = scale_px(11, dpi).max(9);
+        let badge_w = if label.len() > 1 {
+            scale_px(14, dpi).max(badge_h)
+        } else {
+            badge_h
+        };
+        let badge = Rect::new(
+            (rect.right() - badge_w + 1).max(rect.x),
+            rect.y,
+            badge_w.min(rect.w),
+            badge_h.min(rect.h),
+        );
+        draw_rounded_rect(pm, badge, badge.h as f32 * 0.5, Some(theme.accent), None);
+        text.draw_line(
+            pm,
+            &label,
+            badge,
+            7.5 * dpi,
+            pal.accent_fg,
+            true,
+            true,
+            TextAlign::Center,
+            rect,
+        );
+    }
+}
+
 fn draw_passwords_button(
     pm: &mut tiny_skia::PixmapMut<'_>,
     state: &ChromeRenderState<'_>,
@@ -1227,21 +1886,23 @@ fn draw_top_tab_strip(
     if pal.is_glass {
         fill_rect_linear_v(pm, strip, pal.bar_bg_top, pal.bar_bg_bot);
         let glow_r = (strip.w as f32 * 0.40).max(160.0);
-        fill_radial_glow(
+        fill_radial_glow_mode(
             pm,
             strip,
             strip.x as f32 + strip.w as f32 * 0.14,
             strip.y as f32 - 2.0,
             glow_r,
             scale_alpha(pal.ambient_glow, 0.58),
+            pal.use_transparent_glass,
         );
-        fill_radial_glow(
+        fill_radial_glow_mode(
             pm,
             strip,
             strip.x as f32 + strip.w as f32 * 0.52,
             strip.y as f32 - 6.0,
             glow_r * 0.80,
             scale_alpha(pal.secondary_glow, 0.42),
+            pal.use_transparent_glass,
         );
         draw_hline_clipped(
             pm,
@@ -1262,8 +1923,10 @@ fn draw_top_tab_strip(
     let gliding_indicator_x = state.motion.active_tab_indicator_pos;
     let clip = layout.tab_list_clip;
     if !clip.is_empty() {
-        let icon_sz = scale_px(14, dpi).max(1) as u32;
+        let fav_sz = tab_favicon_slot_px(dpi);
+        let icon_sz = fav_sz;
         let close_icon_sz = scale_px(11, dpi).max(1) as u32;
+        let mute_icon_sz = scale_px(11, dpi).max(1) as u32;
         let full_tab_h = scale_px(TOP_TAB_HEIGHT_LOGICAL, dpi).max(1);
         let full_close_sz = scale_px(16, dpi).max(1);
         let full_tab_w = scale_px(116, dpi).max(1);
@@ -1445,15 +2108,26 @@ fn draw_top_tab_strip(
                 );
             }
 
+            let mute_rect = layout
+                .tab_mute_rects
+                .iter()
+                .find(|&&(id, _)| id == tab_id)
+                .map_or(Rect::ZERO, |&(_, r)| intersect_rect(r, tab_rect));
+            let is_mute_hovered = state.hovered_target == HitTarget::TabMute(tab_id);
+            let show_mute = !mute_rect.is_empty()
+                && tab.is_some_and(|t| t.muted || t.playing_audio);
+
             let show_close =
-                !close_rect.is_empty() && (is_primary_active || is_hovered || is_close_hovered);
+                !close_rect.is_empty() && (is_primary_active || is_hovered || is_close_hovered || is_mute_hovered);
             let unclipped_close = Rect::new(
                 unclipped_tab.right() - scale_px(6, dpi) - full_close_sz,
                 unclipped_tab.y + (unclipped_tab.h - full_close_sz) / 2,
                 full_close_sz,
                 full_close_sz,
             );
-            let title_right = if show_close {
+            let title_right = if show_mute {
+                mute_rect.x - scale_px(4, dpi)
+            } else if show_close {
                 unclipped_close.x - scale_px(4, dpi)
             } else {
                 unclipped_tab.right() - scale_px(8, dpi)
@@ -1479,6 +2153,38 @@ fn draw_top_tab_strip(
                     is_primary_active,
                     TextAlign::Left,
                     clip,
+                );
+            }
+
+            if show_mute {
+                let is_muted = tab.is_some_and(|t| t.muted);
+                if is_mute_hovered {
+                    draw_rounded_rect_clipped(
+                        pm,
+                        mute_rect,
+                        mute_rect.h as f32 * 0.5,
+                        Some(scale_alpha(pal.hover_eff, hover_a)),
+                        None,
+                        clip,
+                    );
+                }
+                let mute_tint = if is_muted {
+                    WIN_CLOSE_HOVER_RED
+                } else {
+                    theme.accent
+                };
+                let mx = mute_rect.x + (mute_rect.w - mute_icon_sz as i32) / 2;
+                let my = mute_rect.y + (mute_rect.h - mute_icon_sz as i32) / 2;
+                draw_icon(
+                    pm,
+                    icons,
+                    if is_muted { IconId::Mute } else { IconId::Audio },
+                    mute_icon_sz,
+                    mute_tint,
+                    mx,
+                    my,
+                    clip,
+                    1.0,
                 );
             }
 
@@ -1546,6 +2252,33 @@ fn draw_top_tab_strip(
                     Some(theme.accent),
                     None,
                     clip,
+                );
+            }
+        }
+        // Horizontal overflow fade masks for Top Tabs.
+        if layout.max_tab_scroll > 0 {
+            let fade_w = scale_px(22, dpi).min(clip.w / 3);
+            let edge_color = if pal.is_glass {
+                pal.bar_bg_top
+            } else {
+                pal.base_bg
+            };
+            if state.tab_scroll_offset > 0 && fade_w > 0 {
+                fill_rect_linear_h_mode(
+                    pm,
+                    Rect::new(clip.x, clip.y, fade_w, clip.h),
+                    edge_color,
+                    Color::rgba(edge_color.r, edge_color.g, edge_color.b, 0),
+                    pal.use_transparent_glass,
+                );
+            }
+            if state.tab_scroll_offset < layout.max_tab_scroll && fade_w > 0 {
+                fill_rect_linear_h_mode(
+                    pm,
+                    Rect::new(clip.right() - fade_w, clip.y, fade_w, clip.h),
+                    Color::rgba(edge_color.r, edge_color.g, edge_color.b, 0),
+                    edge_color,
+                    pal.use_transparent_glass,
                 );
             }
         }
@@ -1693,12 +2426,14 @@ fn draw_url_box(
 
     let pad_x = scale_px(9, dpi);
     let icon_sz = scale_px(13, dpi).max(1) as u32;
-    let icon_id = if state.is_https {
+    let icon_id = if state.tls_error || state.is_https {
         IconId::Lock
     } else {
         IconId::Globe
     };
-    let icon_tint = if state.is_https {
+    let icon_tint = if state.tls_error {
+        WIN_CLOSE_HOVER_RED
+    } else if state.is_https {
         theme.accent
     } else {
         theme.muted_fg
@@ -1875,21 +2610,23 @@ fn draw_left_rail(
     if pal.is_glass {
         fill_rect_linear_v(pm, rail, pal.rail_bg_top, pal.rail_bg_bot);
         let top_glow_r = (rail.w as f32 * 2.2).max(140.0);
-        fill_radial_glow(
+        fill_radial_glow_mode(
             pm,
             rail,
             rail.x as f32 + rail.w as f32 * 0.35,
             rail.y as f32 + 28.0,
             top_glow_r,
             scale_alpha(pal.ambient_glow, 0.48),
+            pal.use_transparent_glass,
         );
-        fill_radial_glow(
+        fill_radial_glow_mode(
             pm,
             rail,
             rail.x as f32 + rail.w as f32 * 0.55,
             rail.bottom() as f32 - 36.0,
             top_glow_r * 0.85,
             scale_alpha(pal.secondary_glow, 0.38),
+            pal.use_transparent_glass,
         );
     } else {
         fill_rect(pm, rail, pal.surface_eff);
@@ -1897,18 +2634,18 @@ fn draw_left_rail(
     let sep = Rect::new(rail.right() - 1, rail.y, 1, rail.h);
     fill_rect(pm, sep, pal.border_eff);
 
-    // Strictly clip all tab rows and NewTab button inside `tab_list_clip`.
+    // Strictly clip all tab rows inside `tab_list_clip`.
     let split_active = is_split_active(layout);
     let hover_a = state.motion.hover_alpha.clamp(0.0, 1.0);
     let label_a = state.motion.sidebar_label_alpha.clamp(0.0, 1.0);
     let gliding_indicator_y = state.motion.active_tab_indicator_pos;
+    let icon_sz = tab_favicon_slot_px(dpi);
     let clip = layout.tab_list_clip;
     if !clip.is_empty() {
-        let icon_sz = scale_px(15, dpi).max(1) as u32;
         let close_icon_sz = scale_px(12, dpi).max(1) as u32;
+        let mute_icon_sz = scale_px(11, dpi).max(1) as u32;
         let bar_w = scale_px(3, dpi).max(2);
         let full_tab_h = scale_px(TAB_ROW_HEIGHT_LOGICAL, dpi).max(1);
-        let full_new_tab_h = scale_px(NEW_TAB_HEIGHT_LOGICAL, dpi).max(1);
         let full_close_sz = scale_px(18, dpi).max(1);
         let mut has_primary_visible = false;
 
@@ -2096,10 +2833,21 @@ fn draw_left_rail(
                 );
             }
 
+            let mute_rect = layout
+                .tab_mute_rects
+                .iter()
+                .find(|&&(id, _)| id == tab_id)
+                .map_or(Rect::ZERO, |&(_, r)| intersect_rect(r, tab_rect));
+            let is_mute_hovered = state.hovered_target == HitTarget::TabMute(tab_id);
+            let show_mute = !mute_rect.is_empty()
+                && tab.is_some_and(|t| t.muted || t.playing_audio);
+
             if state.sidebar_expanded {
                 let show_close =
-                    !close_rect.is_empty() && (is_primary_active || is_hovered || is_close_hovered);
-                let title_right = if show_close {
+                    !close_rect.is_empty() && (is_primary_active || is_hovered || is_close_hovered || is_mute_hovered);
+                let title_right = if show_mute {
+                    mute_rect.x - scale_px(4, dpi)
+                } else if show_close {
                     close_rect.x - scale_px(4, dpi)
                 } else {
                     unclipped_tab.right() - scale_px(8, dpi)
@@ -2126,6 +2874,38 @@ fn draw_left_rail(
                         is_primary_active,
                         TextAlign::Left,
                         clip,
+                    );
+                }
+
+                if show_mute {
+                    let is_muted = tab.is_some_and(|t| t.muted);
+                    if is_mute_hovered {
+                        draw_rounded_rect_clipped(
+                            pm,
+                            mute_rect,
+                            mute_rect.h as f32 * 0.5,
+                            Some(scale_alpha(pal.hover_eff, hover_a)),
+                            None,
+                            clip,
+                        );
+                    }
+                    let mute_tint = if is_muted {
+                        WIN_CLOSE_HOVER_RED
+                    } else {
+                        theme.accent
+                    };
+                    let mx = mute_rect.x + (mute_rect.w - mute_icon_sz as i32) / 2;
+                    let my = mute_rect.y + (mute_rect.h - mute_icon_sz as i32) / 2;
+                    draw_icon(
+                        pm,
+                        icons,
+                        if is_muted { IconId::Mute } else { IconId::Audio },
+                        mute_icon_sz,
+                        mute_tint,
+                        mx,
+                        my,
+                        clip,
+                        1.0,
                     );
                 }
 
@@ -2165,6 +2945,41 @@ fn draw_left_rail(
                         1.0,
                     );
                 }
+            } else if show_mute {
+                let is_muted = tab.is_some_and(|t| t.muted);
+                let badge_bg = if is_mute_hovered {
+                    pal.hover_eff
+                } else if is_active {
+                    pal.tab_active_eff
+                } else {
+                    pal.surface_eff
+                };
+                draw_rounded_rect_clipped(
+                    pm,
+                    mute_rect,
+                    mute_rect.h as f32 * 0.5,
+                    Some(badge_bg),
+                    Some((pal.border_eff, 1.0)),
+                    clip,
+                );
+                let mute_tint = if is_muted {
+                    WIN_CLOSE_HOVER_RED
+                } else {
+                    theme.accent
+                };
+                let mx = mute_rect.x + (mute_rect.w - mute_icon_sz as i32) / 2;
+                let my = mute_rect.y + (mute_rect.h - mute_icon_sz as i32) / 2;
+                draw_icon(
+                    pm,
+                    icons,
+                    if is_muted { IconId::Mute } else { IconId::Audio },
+                    mute_icon_sz,
+                    mute_tint,
+                    mx,
+                    my,
+                    clip,
+                    1.0,
+                );
             }
         }
 
@@ -2202,52 +3017,93 @@ fn draw_left_rail(
             }
         }
 
-        // NewTab button clipped strictly inside `tab_list_clip`.
-        let new_tab_rect = intersect_rect(layout.new_tab_btn, clip);
-        if !new_tab_rect.is_empty() {
-            let unclipped_new_tab = unclipped_row_rect(new_tab_rect, clip, full_new_tab_h);
-            let hovered = state.hovered_target == HitTarget::NewTab;
-            if hovered {
-                draw_rounded_rect_clipped(
+        // Subtle vertical overflow fade masks at top/bottom of `tab_list_clip`.
+        if layout.max_tab_scroll > 0 {
+            let fade_h = scale_px(18, dpi).min(clip.h / 3);
+            if state.tab_scroll_offset > 0 && fade_h > 0 {
+                let top_c = pal.rail_bg_top;
+                fill_rect_linear_v_mode(
                     pm,
-                    unclipped_new_tab,
-                    ctrl_r,
-                    Some(scale_alpha(pal.hover_eff, hover_a)),
-                    Some((scale_alpha(pal.border_eff, hover_a), 1.0)),
-                    clip,
+                    Rect::new(clip.x, clip.y, clip.w, fade_h),
+                    top_c,
+                    Color::rgba(top_c.r, top_c.g, top_c.b, 0),
+                    pal.use_transparent_glass,
                 );
             }
-            let plus_tint = if hovered {
-                mix_color(theme.muted_fg, theme.fg, hover_a)
-            } else {
-                theme.muted_fg
-            };
-            if state.sidebar_expanded && unclipped_new_tab.w >= scale_px(90, dpi) {
-                let ix = unclipped_new_tab.x + scale_px(9, dpi);
-                let iy = unclipped_new_tab.y + (unclipped_new_tab.h - icon_sz as i32) / 2;
-                draw_icon(pm, icons, IconId::Plus, icon_sz, plus_tint, ix, iy, clip, 1.0);
-                let lx = ix + icon_sz as i32 + scale_px(7, dpi);
-                let lw = (unclipped_new_tab.right() - scale_px(8, dpi) - lx).max(0);
-                if lw > 0 && label_a > 0.01 {
-                    let label_rect =
-                        Rect::new(lx, unclipped_new_tab.y, lw, unclipped_new_tab.h);
-                    text.draw_line(
-                        pm,
-                        "Yeni Sekme",
-                        label_rect,
-                        11.5 * dpi,
-                        scale_alpha(plus_tint, label_a),
-                        false,
-                        false,
-                        TextAlign::Left,
-                        clip,
-                    );
-                }
-            } else {
-                let ix = unclipped_new_tab.x + (unclipped_new_tab.w - icon_sz as i32) / 2;
-                let iy = unclipped_new_tab.y + (unclipped_new_tab.h - icon_sz as i32) / 2;
-                draw_icon(pm, icons, IconId::Plus, icon_sz, plus_tint, ix, iy, clip, 1.0);
+            if state.tab_scroll_offset < layout.max_tab_scroll && fade_h > 0 {
+                let bot_c = pal.rail_bg_bot;
+                fill_rect_linear_v_mode(
+                    pm,
+                    Rect::new(clip.x, clip.bottom() - fade_h, clip.w, fade_h),
+                    Color::rgba(bot_c.r, bot_c.g, bot_c.b, 0),
+                    bot_c,
+                    pal.use_transparent_glass,
+                );
             }
+        }
+    }
+
+    // Pinned `+ Yeni Sekme` button directly below `tab_list_clip` (never scrolls off-screen).
+    let new_tab_rect = intersect_rect(layout.new_tab_btn, rail);
+    if !new_tab_rect.is_empty() {
+        let full_new_tab_h = scale_px(NEW_TAB_HEIGHT_LOGICAL, dpi).max(1);
+        let unclipped_new_tab = Rect::new(
+            new_tab_rect.x,
+            new_tab_rect.y,
+            new_tab_rect.w,
+            new_tab_rect.h.max(full_new_tab_h.min(rail.bottom() - new_tab_rect.y)),
+        );
+        if layout.max_tab_scroll > 0 && new_tab_rect.y > rail.y {
+            draw_hline_clipped(
+                pm,
+                new_tab_rect.x,
+                new_tab_rect.right(),
+                new_tab_rect.y - 1,
+                scale_alpha(pal.border_eff, 0.75),
+                rail,
+            );
+        }
+        let hovered = state.hovered_target == HitTarget::NewTab;
+        if hovered {
+            draw_rounded_rect_clipped(
+                pm,
+                unclipped_new_tab,
+                ctrl_r,
+                Some(scale_alpha(pal.hover_eff, hover_a)),
+                Some((scale_alpha(pal.border_eff, hover_a), 1.0)),
+                rail,
+            );
+        }
+        let plus_tint = if hovered {
+            mix_color(theme.muted_fg, theme.fg, hover_a)
+        } else {
+            theme.muted_fg
+        };
+        if state.sidebar_expanded && unclipped_new_tab.w >= scale_px(90, dpi) {
+            let ix = unclipped_new_tab.x + scale_px(9, dpi);
+            let iy = unclipped_new_tab.y + (unclipped_new_tab.h - icon_sz as i32) / 2;
+            draw_icon(pm, icons, IconId::Plus, icon_sz, plus_tint, ix, iy, rail, 1.0);
+            let lx = ix + icon_sz as i32 + scale_px(7, dpi);
+            let lw = (unclipped_new_tab.right() - scale_px(8, dpi) - lx).max(0);
+            if lw > 0 && label_a > 0.01 {
+                let label_rect =
+                    Rect::new(lx, unclipped_new_tab.y, lw, unclipped_new_tab.h);
+                text.draw_line(
+                    pm,
+                    "Yeni Sekme",
+                    label_rect,
+                    11.5 * dpi,
+                    scale_alpha(plus_tint, label_a),
+                    false,
+                    false,
+                    TextAlign::Left,
+                    rail,
+                );
+            }
+        } else {
+            let ix = unclipped_new_tab.x + (unclipped_new_tab.w - icon_sz as i32) / 2;
+            let iy = unclipped_new_tab.y + (unclipped_new_tab.h - icon_sz as i32) / 2;
+            draw_icon(pm, icons, IconId::Plus, icon_sz, plus_tint, ix, iy, rail, 1.0);
         }
     }
 
@@ -2414,11 +3270,44 @@ fn draw_icon_button(
     clip: Rect,
     icons: &mut IconCache,
 ) {
+    draw_icon_button_ex(
+        pm,
+        rect,
+        icon_id,
+        icon_sz,
+        hovered,
+        active,
+        true,
+        hover_alpha,
+        theme,
+        pal,
+        radius,
+        clip,
+        icons,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_button_ex(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    rect: Rect,
+    icon_id: IconId,
+    icon_sz: u32,
+    hovered: bool,
+    active: bool,
+    enabled: bool,
+    hover_alpha: f32,
+    theme: &ThemeTokens,
+    pal: &ChromePalette,
+    radius: f32,
+    clip: Rect,
+    icons: &mut IconCache,
+) {
     if rect.is_empty() {
         return;
     }
     let ha = hover_alpha.clamp(0.0, 1.0);
-    if active {
+    if enabled && active {
         let (fill_top, fill_bot) = pill_sheen(pal.accent_soft_eff, pal, 0.09);
         draw_glass_pill(
             pm,
@@ -2430,7 +3319,7 @@ fn draw_icon_button(
             pal.accent_border_eff,
             1.0,
         );
-    } else if hovered {
+    } else if enabled && hovered {
         if pal.is_glass {
             let (fill_top, fill_bot) = pill_sheen(pal.hover_eff, pal, 0.065);
             draw_glass_pill(
@@ -2447,16 +3336,19 @@ fn draw_icon_button(
             draw_rounded_rect(pm, rect, radius, Some(scale_alpha(pal.hover_eff, ha)), None);
         }
     }
-    let tint = if active {
+    let tint = if !enabled {
+        theme.muted_fg
+    } else if active {
         theme.accent
     } else if hovered {
         mix_color(theme.muted_fg, theme.fg, ha)
     } else {
         theme.muted_fg
     };
+    let opacity = if enabled { 1.0 } else { 0.35 };
     let ix = rect.x + (rect.w - icon_sz as i32) / 2;
     let iy = rect.y + (rect.h - icon_sz as i32) / 2;
-    draw_icon(pm, icons, icon_id, icon_sz, tint, ix, iy, clip, 1.0);
+    draw_icon(pm, icons, icon_id, icon_sz, tint, ix, iy, clip, opacity);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2745,10 +3637,20 @@ fn fill_rect_linear_v(
     top_color: Color,
     bot_color: Color,
 ) {
+    fill_rect_linear_v_mode(pm, rect, top_color, bot_color, false);
+}
+
+fn fill_rect_linear_v_mode(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    rect: Rect,
+    top_color: Color,
+    bot_color: Color,
+    source_atop: bool,
+) {
     if rect.is_empty() || (top_color.a == 0 && bot_color.a == 0) {
         return;
     }
-    if top_color == bot_color {
+    if !source_atop && top_color == bot_color {
         fill_rect(pm, rect, top_color);
         return;
     }
@@ -2773,18 +3675,64 @@ fn fill_rect_linear_v(
     let paint = tiny_skia::Paint {
         shader,
         anti_alias: false,
+        blend_mode: if source_atop {
+            tiny_skia::BlendMode::SourceAtop
+        } else {
+            tiny_skia::BlendMode::SourceOver
+        },
         ..tiny_skia::Paint::default()
     };
     pm.fill_rect(skia_rect, &paint, tiny_skia::Transform::identity(), None);
 }
 
-fn fill_radial_glow(
+fn fill_rect_linear_h_mode(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    rect: Rect,
+    left_color: Color,
+    right_color: Color,
+    source_atop: bool,
+) {
+    if rect.is_empty() || (left_color.a == 0 && right_color.a == 0) {
+        return;
+    }
+    let Some(skia_rect) =
+        tiny_skia::Rect::from_xywh(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32)
+    else {
+        return;
+    };
+    let Some(shader) = tiny_skia::LinearGradient::new(
+        tiny_skia::Point::from_xy(rect.x as f32, rect.y as f32),
+        tiny_skia::Point::from_xy(rect.right() as f32, rect.y as f32),
+        vec![
+            tiny_skia::GradientStop::new(0.0, to_skia_color(left_color)),
+            tiny_skia::GradientStop::new(1.0, to_skia_color(right_color)),
+        ],
+        tiny_skia::SpreadMode::Pad,
+        tiny_skia::Transform::identity(),
+    ) else {
+        return;
+    };
+    let paint = tiny_skia::Paint {
+        shader,
+        anti_alias: false,
+        blend_mode: if source_atop {
+            tiny_skia::BlendMode::SourceAtop
+        } else {
+            tiny_skia::BlendMode::SourceOver
+        },
+        ..tiny_skia::Paint::default()
+    };
+    pm.fill_rect(skia_rect, &paint, tiny_skia::Transform::identity(), None);
+}
+
+fn fill_radial_glow_mode(
     pm: &mut tiny_skia::PixmapMut<'_>,
     clip_rect: Rect,
     cx: f32,
     cy: f32,
     radius: f32,
     inner_color: Color,
+    source_atop: bool,
 ) {
     if clip_rect.is_empty() || inner_color.a == 0 || !radius.is_finite() || radius <= 1.0 {
         return;
@@ -2815,6 +3763,11 @@ fn fill_radial_glow(
     let paint = tiny_skia::Paint {
         shader,
         anti_alias: false,
+        blend_mode: if source_atop {
+            tiny_skia::BlendMode::SourceAtop
+        } else {
+            tiny_skia::BlendMode::SourceOver
+        },
         ..tiny_skia::Paint::default()
     };
     pm.fill_rect(skia_rect, &paint, tiny_skia::Transform::identity(), None);
@@ -3567,9 +4520,15 @@ mod tests {
         assert_ne!(px_at(mid_x, p.y - 1), surface_bgra, "top border missing");
         assert_ne!(px_at(mid_x, p.bottom()), surface_bgra, "bottom border missing");
 
-        // Focused Split View accent bar sits cleanly above the top border in the gutter.
+        // Focused Split View accent bar sits cleanly along the top edge of the pane header
+        // (or directly above the viewport border when headers are collapsed).
+        let indicator_y = if !layout.split_left_header.is_empty() {
+            layout.split_left_header.y
+        } else {
+            p.y - 2
+        };
         assert_eq!(
-            px_at(mid_x, p.y - 2),
+            px_at(mid_x, indicator_y),
             to_bgra(theme.accent),
             "focused split top indicator must sit outside viewport"
         );
@@ -3876,7 +4835,7 @@ mod tests {
             show_ram_pill: true,
             show_workspaces: true,
             show_passwords_btn: true,
-            sidebar_width_override_logical: None,
+            ..LayoutOptions::default()
         };
         let layout = compute_layout_with_options(
             1280,
@@ -3888,7 +4847,7 @@ mod tests {
             &tab_ids,
             0,
             &ws_ids,
-            opts,
+            opts.clone(),
         );
         assert!(layout.is_top_tabs);
 
@@ -4058,5 +5017,129 @@ mod tests {
         let hx = layout.url_box.x + layout.url_box.w / 2;
         let hy = layout.url_box.y - 2;
         assert_ne!(px(&b_fmid, hx, hy), px(&b_ffull, hx, hy));
+    }
+
+    #[test]
+    fn wave3_text_cache_glass_alpha_and_new_chrome_indicators() {
+        use crate::ui::layout::{compute_layout_with_options, LayoutOptions};
+
+        assert_eq!(tab_favicon_slot_px(1.0), 16);
+        assert_eq!(tab_favicon_slot_px(1.5), 24);
+        assert_eq!(tab_favicon_slot_px(0.5), 16);
+
+        let mut renderer = ChromeRenderer::new();
+        let tab_ids = [1u64, 2, 3];
+        let ws_ids = [1u64, 2, 3];
+        let opts = LayoutOptions {
+            show_zoom_pill: true,
+            show_downloads_btn: true,
+            show_game_mode_btn: true,
+            show_passwords_btn: true,
+            audio_tab_ids: vec![2],
+            ..LayoutOptions::default()
+        };
+        let layout = compute_layout_with_options(
+            1440,
+            800,
+            1.0,
+            true,
+            false,
+            Some(0.5),
+            &tab_ids,
+            0,
+            &ws_ids,
+            opts,
+        );
+
+        // Text shaping cache hits on repeated draw and respects MAX_TEXT_CACHE_ENTRIES cap.
+        let theme = theme_by_id(ThemeId::LiquidGlass);
+        let mut s = ChromeRenderState::sample(theme, &layout);
+        let _ = renderer.render_to_bgra(1440, 800, &s);
+        let misses_after_first = renderer.text.cache_misses;
+        let _ = renderer.render_to_bgra(1440, 800, &s);
+        assert!(renderer.text.cache_hits > 0, "expected text cache hits on second frame");
+        assert_eq!(renderer.text.cache_misses, misses_after_first);
+        assert!(renderer.text.cache.len() <= MAX_TEXT_CACHE_ENTRIES);
+
+        let mut scratch = tiny_skia::Pixmap::new(80, 24).unwrap();
+        let tr = Rect::new(0, 0, 80, 24);
+        for i in 0..(MAX_TEXT_CACHE_ENTRIES + 32) {
+            renderer.draw_text_line(
+                &mut scratch.as_mut(),
+                &format!("CacheTest{i}"),
+                tr,
+                11.0,
+                theme.fg,
+                false,
+                false,
+                TextAlign::Left,
+                tr,
+            );
+        }
+        assert!(renderer.text.cache.len() <= MAX_TEXT_CACHE_ENTRIES);
+
+        // Real Windows 11 translucent glass alpha on chrome while webview stays opaque (255).
+        s.transparent_glass_backdrop = true;
+        let glass_dark = renderer.render_to_bgra(1440, 800, &s).to_vec();
+        let top_gap_x = layout.home_btn.right() + 2;
+        let top_gap_y = layout.top_bar.y + 4;
+        assert_eq!(glass_dark[((top_gap_y as usize * 1440 + top_gap_x as usize) * 4) + 3], 188);
+        let vp_cx = layout.primary_webview.x + layout.primary_webview.w / 2;
+        let vp_cy = layout.primary_webview.y + layout.primary_webview.h / 2;
+        assert_eq!(glass_dark[((vp_cy as usize * 1440 + vp_cx as usize) * 4) + 3], 255);
+
+        let light_glass = theme_by_id(ThemeId::FrostedGlass);
+        let mut s_light = ChromeRenderState::sample(light_glass, &layout);
+        s_light.transparent_glass_backdrop = true;
+        let glass_light = renderer.render_to_bgra(1440, 800, &s_light).to_vec();
+        assert_eq!(glass_light[((top_gap_y as usize * 1440 + top_gap_x as usize) * 4) + 3], 216);
+
+        // Indicators: loading bar + Stop icon, TLS red lock, disabled Back/Forward, hover link pill,
+        // Zoom pill, Downloads progress, Game mode active, split headers, muted audio tab.
+        let base = renderer.render_to_bgra(1440, 800, &ChromeRenderState::sample(theme, &layout)).to_vec();
+        let mut tabs_muted = sample_tabs().to_vec();
+        tabs_muted[1].muted = true;
+        let mut ind = ChromeRenderState::sample(theme, &layout);
+        ind.tabs = &tabs_muted;
+        ind.can_go_back = false;
+        ind.can_go_forward = false;
+        ind.is_loading = true;
+        ind.loading_progress = 0.6;
+        ind.tls_error = true;
+        ind.status_text = "https://doc.rust-lang.org/std/";
+        ind.zoom_percent = 125;
+        ind.active_downloads_count = 2;
+        ind.download_progress_pct = Some(65);
+        ind.game_flow_mode = true;
+        ind.split_titles = Some(("Sol Sekme", "Sağ Sekme"));
+        let ind_buf = renderer.render_to_bgra(1440, 800, &ind).to_vec();
+
+        let rect_differs = |r: Rect| -> bool {
+            for y in r.y..r.bottom() {
+                for x in r.x..r.right() {
+                    let o = (y as usize * 1440 + x as usize) * 4;
+                    if base[o..o + 4] != ind_buf[o..o + 4] {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        assert!(rect_differs(layout.back_btn), "disabled back btn must dim");
+        assert!(rect_differs(layout.reload_btn), "loading must show Stop icon");
+        assert!(rect_differs(layout.url_box), "tls_error must tint lock red");
+        assert!(rect_differs(layout.zoom_btn), "zoom_percent != 100 must render differently");
+        assert!(rect_differs(layout.downloads_btn), "active downloads must render progress/badge");
+        assert!(rect_differs(layout.game_mode_btn), "game_flow_mode must highlight bolt");
+        assert!(rect_differs(layout.split_left_header), "split_titles must render pane title");
+        let &(_, mute_r) = layout.tab_mute_rects.iter().find(|&&(id, _)| id == 2).unwrap();
+        assert!(rect_differs(mute_r), "muted tab must render red mute icon");
+        let bottom_left_vp = Rect::new(
+            layout.primary_webview.x,
+            layout.primary_webview.bottom() - 40,
+            240,
+            40,
+        );
+        assert!(rect_differs(bottom_left_vp), "status_text must render hover link preview pill");
     }
 }
