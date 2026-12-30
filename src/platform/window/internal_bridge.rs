@@ -736,29 +736,28 @@ impl BrowserApp {
             InternalPageMessage::ImportChromeBookmarksAuto => {
                 if !self.is_private {
                     let profiles = chrome_import::detect_all_chrome_profiles();
-                    if let Some(profile) = profiles
-                        .iter()
-                        .find(|p| p.has_bookmarks)
-                        .or_else(|| profiles.first())
-                    {
-                        let (items, found_any, bm_warnings) =
+                    let bm_profiles: Vec<&chrome_import::ChromeProfileDir> =
+                        profiles.iter().filter(|p| p.has_bookmarks).collect();
+                    let mut chosen: Option<(&chrome_import::ChromeProfileDir, Vec<chrome_import::ImportedBookmark>)> = None;
+                    let mut warnings = Vec::new();
+                    let mut found_any = false;
+                    for profile in &bm_profiles {
+                        let (items, read_any, bm_warnings) =
                             chrome_import::import_bookmarks_from_profile(profile);
-                        if !found_any {
-                            self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
-                                title: "Yer İmi İçe Aktarma".to_string(),
-                                text: "Bilgisayarda otomatik Chrome/Edge yer imleri dosyası bulunamadı. 'HTML İçe Aktar' düğmesini kullanabilirsiniz.".to_string(),
-                                is_error: false,
-                            });
-                        } else if items.is_empty() && !bm_warnings.is_empty() {
-                            self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
-                                title: "Yer İmi İçe Aktarma".to_string(),
-                                text: format!(
-                                    "Chrome/Edge yer imleri okunamadı:\n{}",
-                                    bm_warnings.join("\n")
-                                ),
-                                is_error: false,
-                            });
-                        } else if let Some(ref db) = self.db {
+                        if read_any {
+                            found_any = true;
+                        }
+                        if !items.is_empty() {
+                            chosen = Some((profile, items));
+                            break;
+                        }
+                        for w in bm_warnings {
+                            warnings.push(format!("{} ({}): {w}", profile.browser_name, profile.profile_name));
+                        }
+                    }
+
+                    if let Some((profile, items)) = chosen {
+                        if let Some(ref db) = self.db {
                             match db.import_bookmarks(&items, now_ms as i64) {
                                 Ok((ins, upd)) => {
                                     self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
@@ -782,10 +781,33 @@ impl BrowserApp {
                             self.refresh_open_home_tabs();
                             self.invalidate();
                         }
-                    } else {
+                    } else if found_any && !warnings.is_empty() {
                         self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
                             title: "Yer İmi İçe Aktarma".to_string(),
-                            text: "Bilgisayarda otomatik Chrome/Edge yer imleri dosyası bulunamadı. 'HTML İçe Aktar' düğmesini kullanabilirsiniz.".to_string(),
+                            text: format!(
+                                "Bulunan yer imi dosyaları okunamadı:\n{}",
+                                warnings.join("\n")
+                            ),
+                            is_error: false,
+                        });
+                    } else {
+                        let detail = if profiles.is_empty() {
+                            "Bilgisayarda otomatik Chromium tarayıcı profili (Chrome, Edge, Brave, Vivaldi, Chromium, Yandex, Opera, Opera GX) bulunamadı.".to_string()
+                        } else {
+                            let list = profiles
+                                .iter()
+                                .map(|p| format!("• {}", p.display_label()))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            format!(
+                                "Taranan profillerde yer imi dosyası (Bookmarks / Account Bookmarks) bulunamadı:\n{list}"
+                            )
+                        };
+                        self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                            title: "Yer İmi İçe Aktarma".to_string(),
+                            text: format!(
+                                "{detail}\n\nTarayıcınızdan HTML olarak dışa aktarabilir (Ctrl+Shift+O → Yer İmlerini Dışa Aktar) veya 'HTML İçe Aktar' düğmesiyle doğrudan Bookmarks JSON / HTML dosyasını seçebilirsiniz."
+                            ),
                             is_error: false,
                         });
                     }
