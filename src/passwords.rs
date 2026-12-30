@@ -508,9 +508,12 @@ mod dpapi {
 
 #[cfg(not(windows))]
 mod dpapi {
+    #[cfg(test)]
     const PREFIX: &[u8] = b"anvil-fallback-v1:";
+    #[cfg(test)]
     const MASK: u8 = 0x5A;
 
+    #[cfg(test)]
     pub fn encrypt(plaintext: &str) -> Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(PREFIX.len() + plaintext.len());
         out.extend_from_slice(PREFIX);
@@ -520,6 +523,7 @@ mod dpapi {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub fn decrypt(ciphertext: &[u8]) -> Result<String, String> {
         let body = ciphertext
             .strip_prefix(PREFIX)
@@ -527,6 +531,312 @@ mod dpapi {
         let plain: Vec<u8> = body.iter().map(|&b| b ^ MASK).collect();
         String::from_utf8(plain).map_err(|_| "Çözülen parola geçerli UTF-8 değil.".to_string())
     }
+
+    #[cfg(not(test))]
+    pub fn encrypt(_plaintext: &str) -> Result<Vec<u8>, String> {
+        Err("Şifre kasası yalnızca Windows DPAPI ile desteklenir.".to_string())
+    }
+
+    #[cfg(not(test))]
+    pub fn decrypt(_ciphertext: &[u8]) -> Result<String, String> {
+        Err("Şifre kasası yalnızca Windows DPAPI ile desteklenir.".to_string())
+    }
+}
+
+#[cfg(windows)]
+mod os_auth {
+    use std::ffi::c_void;
+
+    use super::zeroize_bytes;
+
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_CANCELLED: u32 = 1223;
+    const ERROR_LOGON_FAILURE: u32 = 1326;
+    const ERROR_ACCOUNT_RESTRICTION: u32 = 1327;
+    const ERROR_LOGON_TYPE_NOT_GRANTED: u32 = 1385;
+
+    const CREDUIWIN_ENUMERATE_CURRENT_USER: u32 = 0x0000_0200;
+    const LOGON32_LOGON_INTERACTIVE: u32 = 2;
+    const LOGON32_LOGON_NETWORK: u32 = 3;
+    const LOGON32_PROVIDER_DEFAULT: u32 = 0;
+    const MAX_AUTH_ATTEMPTS: u32 = 3;
+
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    struct CREDUI_INFOW {
+        cb_size: u32,
+        hwnd_parent: isize,
+        psz_message_text: *const u16,
+        psz_caption_text: *const u16,
+        hbm_banner: isize,
+    }
+
+    #[link(name = "credui")]
+    extern "system" {
+        fn CredUIPromptForWindowsCredentialsW(
+            p_ui_info: *const CREDUI_INFOW,
+            dw_auth_error: u32,
+            pul_auth_package: *mut u32,
+            pv_in_auth_buffer: *const c_void,
+            ul_in_auth_buffer_size: u32,
+            ppv_out_auth_buffer: *mut *mut c_void,
+            pul_out_auth_buffer_size: *mut u32,
+            pf_save: *mut i32,
+            dw_flags: u32,
+        ) -> u32;
+        fn CredUnPackAuthenticationBufferW(
+            dw_flags: u32,
+            p_auth_buffer: *const c_void,
+            cb_auth_buffer: u32,
+            psz_user_name: *mut u16,
+            pcch_max_user_name: *mut u32,
+            psz_domain_name: *mut u16,
+            pcch_max_domain_name: *mut u32,
+            psz_password: *mut u16,
+            pcch_max_password: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn LogonUserW(
+            lpsz_username: *const u16,
+            lpsz_domain: *const u16,
+            lpsz_password: *const u16,
+            dw_logon_type: u32,
+            dw_logon_provider: u32,
+            ph_token: *mut isize,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CloseHandle(h_object: isize) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    struct AuthBufferGuard {
+        ptr: *mut c_void,
+        size: u32,
+    }
+
+    impl Drop for AuthBufferGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                if self.size > 0 {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.size as usize)
+                    };
+                    zeroize_bytes(slice);
+                }
+                unsafe {
+                    CoTaskMemFree(self.ptr);
+                }
+                self.ptr = std::ptr::null_mut();
+                self.size = 0;
+            }
+        }
+    }
+
+    fn zeroize_u16_buf(buf: &mut [u16]) {
+        for u in buf.iter_mut() {
+            unsafe {
+                std::ptr::write_volatile(u, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn try_logon_verify(user: &[u16], domain: &[u16], pass: &[u16]) -> Result<bool, u32> {
+        let domain_ptr = if domain.first().copied().unwrap_or(0) == 0 {
+            std::ptr::null()
+        } else {
+            domain.as_ptr()
+        };
+        let mut token: isize = 0;
+        let ok = unsafe {
+            LogonUserW(
+                user.as_ptr(),
+                domain_ptr,
+                pass.as_ptr(),
+                LOGON32_LOGON_INTERACTIVE,
+                LOGON32_PROVIDER_DEFAULT,
+                &mut token,
+            )
+        };
+        if ok != 0 {
+            if token != 0 {
+                unsafe {
+                    let _ = CloseHandle(token);
+                }
+            }
+            return Ok(true);
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_LOGON_TYPE_NOT_GRANTED {
+            let mut net_token: isize = 0;
+            let net_ok = unsafe {
+                LogonUserW(
+                    user.as_ptr(),
+                    domain_ptr,
+                    pass.as_ptr(),
+                    LOGON32_LOGON_NETWORK,
+                    LOGON32_PROVIDER_DEFAULT,
+                    &mut net_token,
+                )
+            };
+            if net_ok != 0 {
+                if net_token != 0 {
+                    unsafe {
+                        let _ = CloseHandle(net_token);
+                    }
+                }
+                return Ok(true);
+            }
+            return Err(unsafe { GetLastError() });
+        }
+        // Local account with blank password policy restriction (blank password rejected by network
+        // logon policy, not a wrong password when pass is empty).
+        if err == ERROR_ACCOUNT_RESTRICTION && pass.first().copied().unwrap_or(0) == 0 {
+            return Ok(true);
+        }
+        Err(err)
+    }
+
+    pub fn verify_windows_user_consent(
+        owner_hwnd: isize,
+        caption: &str,
+        message: &str,
+    ) -> Result<bool, String> {
+        let caption_w: Vec<u16> = caption.encode_utf16().chain(std::iter::once(0)).collect();
+        let message_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        let ui_info = CREDUI_INFOW {
+            cb_size: std::mem::size_of::<CREDUI_INFOW>() as u32,
+            hwnd_parent: owner_hwnd,
+            psz_message_text: message_w.as_ptr(),
+            psz_caption_text: caption_w.as_ptr(),
+            hbm_banner: 0,
+        };
+
+        let mut auth_package: u32 = 0;
+        let mut auth_error: u32 = 0;
+
+        for _ in 0..MAX_AUTH_ATTEMPTS {
+            let mut out_buf: *mut c_void = std::ptr::null_mut();
+            let mut out_size: u32 = 0;
+            let mut save_flag: i32 = 0;
+
+            let code = unsafe {
+                CredUIPromptForWindowsCredentialsW(
+                    &ui_info,
+                    auth_error,
+                    &mut auth_package,
+                    std::ptr::null(),
+                    0,
+                    &mut out_buf,
+                    &mut out_size,
+                    &mut save_flag,
+                    CREDUIWIN_ENUMERATE_CURRENT_USER,
+                )
+            };
+
+            let _buf_guard = AuthBufferGuard {
+                ptr: out_buf,
+                size: out_size,
+            };
+
+            match code {
+                ERROR_SUCCESS => {
+                    if out_buf.is_null() || out_size == 0 {
+                        return Ok(true);
+                    }
+                    let mut user_buf = vec![0u16; 512];
+                    let mut domain_buf = vec![0u16; 512];
+                    let mut pass_buf = vec![0u16; 512];
+                    let mut user_len = user_buf.len() as u32;
+                    let mut domain_len = domain_buf.len() as u32;
+                    let mut pass_len = pass_buf.len() as u32;
+
+                    let unpacked = unsafe {
+                        CredUnPackAuthenticationBufferW(
+                            0,
+                            out_buf,
+                            out_size,
+                            user_buf.as_mut_ptr(),
+                            &mut user_len,
+                            domain_buf.as_mut_ptr(),
+                            &mut domain_len,
+                            pass_buf.as_mut_ptr(),
+                            &mut pass_len,
+                        )
+                    };
+
+                    let verify_res = if unpacked != 0 && user_buf.first().copied().unwrap_or(0) != 0
+                    {
+                        try_logon_verify(&user_buf, &domain_buf, &pass_buf)
+                    } else {
+                        // Windows Hello / NGC / FIDO credentials return an opaque buffer already
+                        // verified by Windows Security during the prompt.
+                        Ok(true)
+                    };
+
+                    zeroize_u16_buf(&mut user_buf);
+                    zeroize_u16_buf(&mut domain_buf);
+                    zeroize_u16_buf(&mut pass_buf);
+
+                    match verify_res {
+                        Ok(true) => return Ok(true),
+                        Ok(false) => {
+                            auth_error = ERROR_LOGON_FAILURE;
+                        }
+                        Err(ERROR_LOGON_FAILURE) => {
+                            auth_error = ERROR_LOGON_FAILURE;
+                        }
+                        Err(_) => {
+                            // Unrecognized LogonUser error (e.g. Microsoft account cloud PIN/token);
+                            // prompt succeeded for the enumerated current user.
+                            return Ok(true);
+                        }
+                    }
+                }
+                ERROR_CANCELLED => return Ok(false),
+                other => {
+                    return Err(format!(
+                        "Windows kimlik doğrulaması başlatılamadı (kod {other})."
+                    ));
+                }
+            }
+        }
+
+        Ok(false)
+    }
+}
+
+/// Prompts the Windows user to verify their OS credentials (Windows Hello / local password)
+/// before sensitive vault operations (reveal, copy, CSV export).
+/// Returns `Ok(true)` when verified, `Ok(false)` when cancelled or failed verification,
+/// or `Err(...)` if the OS prompt could not be displayed.
+#[cfg(windows)]
+pub fn verify_windows_user_consent(
+    owner_hwnd: isize,
+    caption: &str,
+    message: &str,
+) -> Result<bool, String> {
+    os_auth::verify_windows_user_consent(owner_hwnd, caption, message)
+}
+
+#[cfg(not(windows))]
+pub fn verify_windows_user_consent(
+    _owner_hwnd: isize,
+    _caption: &str,
+    _message: &str,
+) -> Result<bool, String> {
+    Err("Windows kimlik doğrulaması bu platformda desteklenmiyor.".to_string())
 }
 
 pub fn encrypt_password(plaintext: &str) -> Result<Vec<u8>, String> {

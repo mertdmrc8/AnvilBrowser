@@ -64,6 +64,8 @@ pub(super) const FIND_EDIT_SUBCLASS_ID: usize = 2;
 pub(super) const PALETTE_EDIT_CTRL_ID: usize = 2002;
 pub(super) const PALETTE_EDIT_SUBCLASS_ID: usize = 3;
 pub(super) const TIMER_ID_POPUP_ANIM: usize = 10;
+pub(super) const TIMER_ID_FIND_DEBOUNCE: usize = 11;
+pub(super) const FIND_DEBOUNCE_MS: u32 = 120;
 pub(super) const POPUP_ANIM_FRAME_MS: u32 = 16;
 pub(super) const POPUP_ANIM_DURATION_MS: u64 = 135;
 pub(super) const POPUP_START_ALPHA: u8 = 20;
@@ -179,6 +181,12 @@ pub(super) fn apply_reveal_step(hwnd: HWND, step: Option<(u8, Rect, bool)>) {
 pub(super) fn stop_reveal_timer(hwnd: HWND) {
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_ID_POPUP_ANIM);
+    }
+}
+
+pub(super) fn stop_find_debounce_timer(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_ID_FIND_DEBOUNCE);
     }
 }
 
@@ -417,6 +425,7 @@ pub(super) struct FindBarState {
     pub(super) last_query_nonempty: bool,
     pub(super) tracking_leave: bool,
     pub(super) suppress_en_change: bool,
+    pub(super) debounce_pending: bool,
     pub(super) bgra: Vec<u8>,
     pub(super) anim: PopupRevealAnim,
     pub(super) action_tx: Sender<PopupAction>,
@@ -689,6 +698,7 @@ impl PopupHost {
             last_query_nonempty: false,
             tracking_leave: false,
             suppress_en_change: false,
+            debounce_pending: false,
             bgra: Vec::new(),
             anim: PopupRevealAnim::inactive(),
             action_tx,
@@ -1736,8 +1746,10 @@ impl PopupHost {
             return;
         }
         stop_reveal_timer(self.find_hwnd);
+        stop_find_debounce_timer(self.find_hwnd);
         with_state::<FindBarState, _>(self.find_hwnd, |st| {
             st.anim.cancel();
+            st.debounce_pending = false;
             st.match_current = 0;
             st.match_total = 0;
             st.last_query_nonempty = false;
@@ -1810,6 +1822,9 @@ impl PopupHost {
             self.status_hwnd,
         ] {
             stop_reveal_timer(hwnd);
+            if hwnd == self.find_hwnd {
+                stop_find_debounce_timer(hwnd);
+            }
             if unsafe { IsWindow(Some(hwnd)).as_bool() } {
                 unsafe {
                     let _ = DestroyWindow(hwnd);

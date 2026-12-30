@@ -1343,8 +1343,8 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
     let status = data
         .status_message
         .filter(|s| !s.trim().is_empty())
-        .map(|s| format!(r#"<div class="status-banner">{}</div>"#, escape_html(s)))
-        .unwrap_or_default();
+        .map(|s| format!(r#"<div class="status-banner" id="pwStatusBanner">{}</div>"#, escape_html(s)))
+        .unwrap_or_else(|| r#"<div class="status-banner" id="pwStatusBanner" hidden></div>"#.to_string());
     let priv_dis = if data.is_private { " disabled" } else { "" };
     let import_all_dis = if data.is_private || data.chrome_all_importing {
         " disabled"
@@ -1472,6 +1472,11 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
     if(el)el.textContent="••••••••";
     const btn=document.querySelector('[data-act="reveal"][data-id="'+id+'"]');
     if(btn){btn.setAttribute("data-revealed","0");btn.textContent="Göster";}
+  };
+  window.__anvilShowStatus=(msg)=>{
+    const el=document.getElementById("pwStatusBanner");
+    if(!el)return;
+    if(msg&&String(msg).trim()){el.textContent=String(msg);el.hidden=false;}else{el.textContent="";el.hidden=true;}
   };
   window.__anvilRevealPassword=(id,plain)=>{
     const el=document.getElementById("pw-val-"+id);
@@ -1712,6 +1717,23 @@ pub fn render_history_html(data: &HistoryPageData<'_>) -> String {
     html
 }
 
+/// Formats a byte count adaptively in B / KB / MB / GB units for `anvil://downloads`.
+pub fn format_download_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 pub fn render_downloads_html(data: &DownloadsPageData<'_>) -> String {
     let mut html = String::with_capacity(18 * 1024);
     write_page_head(
@@ -1742,6 +1764,15 @@ pub fn render_downloads_html(data: &DownloadsPageData<'_>) -> String {
   </header>
   {priv_banner}
   {status}
+  <div class="toolbar">
+    <input id="dlSearch" class="inp grow" type="search" placeholder="Dosya adı ara...">
+    <div class="filter-chips" id="dlFilters" role="tablist" aria-label="İndirme durumu filtresi">
+      <button type="button" class="filter-chip active" data-dl-filter="all" aria-pressed="true">Tümü</button>
+      <button type="button" class="filter-chip" data-dl-filter="active" aria-pressed="false">Aktif</button>
+      <button type="button" class="filter-chip" data-dl-filter="completed" aria-pressed="false">Tamamlanan</button>
+      <button type="button" class="filter-chip" data-dl-filter="interrupted" aria-pressed="false">Kesintili</button>
+    </div>
+  </div>
   <div class="panel list" id="dlList">
 "#
     );
@@ -1754,11 +1785,24 @@ pub fn render_downloads_html(data: &DownloadsPageData<'_>) -> String {
             let esc_dest = escape_html(&d.dest_path);
             let esc_time = escape_html(&d.created_label);
             let pct = d.progress_percent.map(|p| p.min(100));
+            let is_active_dl = d.status == "in_progress" || d.status == "paused";
             let size_label = match d.total_bytes {
-                Some(total) if total > 0 => {
-                    format!("{:.1} / {:.1} MB", d.bytes_received as f64 / 1_048_576.0, total as f64 / 1_048_576.0)
+                Some(total) if total > 0 && is_active_dl => {
+                    format!(
+                        "{} / {}",
+                        format_download_bytes(d.bytes_received),
+                        format_download_bytes(total)
+                    )
                 }
-                _ => format!("{:.1} MB", d.bytes_received as f64 / 1_048_576.0),
+                Some(total) if total > 0 && d.bytes_received == 0 => {
+                    format_download_bytes(total)
+                }
+                _ => format_download_bytes(d.bytes_received),
+            };
+            let filter_group = match d.status.as_str() {
+                "in_progress" | "paused" => "active",
+                "completed" => "completed",
+                _ => "interrupted",
             };
             let status_tr = match d.status.as_str() {
                 "in_progress" => "İndiriliyor",
@@ -1770,7 +1814,7 @@ pub fn render_downloads_html(data: &DownloadsPageData<'_>) -> String {
             let esc_status = escape_html(status_tr);
             let _ = write!(
                 html,
-                r#"    <div class="entry" data-dl-id="{id}">
+                r#"    <div class="entry" data-dl-id="{id}" data-dl-name="{esc_name}" data-dl-status="{filter_group}">
       <div class="grow">
         <div class="entry-title">{esc_name} <span class="pill-badge">{esc_status}</span></div>
         <div class="entry-sub mono">{esc_dest}</div>
@@ -1778,7 +1822,7 @@ pub fn render_downloads_html(data: &DownloadsPageData<'_>) -> String {
 "#,
                 id = d.id
             );
-            if d.status == "in_progress" || d.status == "paused" {
+            if is_active_dl {
                 let width_pct = pct.unwrap_or(0);
                 let _ = writeln!(
                     html,
@@ -1818,10 +1862,11 @@ pub fn render_downloads_html(data: &DownloadsPageData<'_>) -> String {
             }
             html.push_str("</div></div>\n");
         }
+        html.push_str(r#"    <div class="empty-msg" id="dlFilterEmpty" hidden>Filtreyle eşleşen indirme yok.</div>"#);
     }
 
     html.push_str(
-        r#"  </div>
+        r##"  </div>
 </div>
 <script>
 (function(){
@@ -1831,6 +1876,42 @@ pub fn render_downloads_html(data: &DownloadsPageData<'_>) -> String {
   window.addEventListener("scroll",saveScroll,{passive:true});
   if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",restoreScroll);else restoreScroll();
   const post=(m)=>{saveScroll();try{window.chrome.webview.postMessage(JSON.stringify(m));}catch(_){}};
+  const fmtBytes=(n)=>{
+    const b=Math.max(0,Number(n||0));
+    if(b>=1073741824)return (b/1073741824).toFixed(2)+" GB";
+    if(b>=1048576)return (b/1048576).toFixed(1)+" MB";
+    if(b>=1024)return (b/1024).toFixed(1)+" KB";
+    return Math.round(b)+" B";
+  };
+  let activeFilter="all";
+  const sr=document.getElementById("dlSearch");
+  const applyDlFilter=()=>{
+    const q=(sr?sr.value:"").trim().toLocaleLowerCase("tr-TR");
+    let visible=0;
+    document.querySelectorAll("#dlList .entry").forEach((el)=>{
+      const name=(el.getAttribute("data-dl-name")||"").toLocaleLowerCase("tr-TR");
+      const st=el.getAttribute("data-dl-status")||"";
+      const okName=!q||name.includes(q);
+      const okStatus=activeFilter==="all"||st===activeFilter;
+      el.hidden=!(okName&&okStatus);
+      if(!el.hidden)visible++;
+    });
+    const empty=document.getElementById("dlFilterEmpty");
+    if(empty)empty.hidden=visible>0;
+  };
+  if(sr)sr.addEventListener("input",applyDlFilter);
+  const fl=document.getElementById("dlFilters");
+  if(fl)fl.addEventListener("click",(e)=>{
+    const b=e.target.closest("[data-dl-filter]");
+    if(!b)return;
+    activeFilter=b.getAttribute("data-dl-filter")||"all";
+    fl.querySelectorAll("[data-dl-filter]").forEach((btn)=>{
+      const on=btn===b;
+      btn.classList.toggle("active",on);
+      btn.setAttribute("aria-pressed",on?"true":"false");
+    });
+    applyDlFilter();
+  });
   window.__anvilUpdateDownloadProgress=(id,pct,receivedBytes,totalBytes)=>{
     const row=document.querySelector('.entry[data-dl-id="'+id+'"]');
     if(!row)return;
@@ -1840,9 +1921,9 @@ pub fn render_downloads_html(data: &DownloadsPageData<'_>) -> String {
     }
     const sizeEl=row.querySelector('.dl-size');
     if(sizeEl){
-      const recv=(Number(receivedBytes||0)/1048576).toFixed(1);
+      const recv=fmtBytes(receivedBytes);
       const tot=Number(totalBytes||0);
-      sizeEl.textContent=tot>0?(recv+" / "+(tot/1048576).toFixed(1)+" MB"):(recv+" MB");
+      sizeEl.textContent=tot>0?(recv+" / "+fmtBytes(tot)):recv;
     }
   };
   const cl=document.getElementById("clearDlBtn");
@@ -1865,7 +1946,7 @@ pub fn render_downloads_html(data: &DownloadsPageData<'_>) -> String {
 </script>
 </body>
 </html>
-"#,
+"##,
     );
     html
 }
@@ -2126,6 +2207,12 @@ const INTERNAL_LIST_CSS: &str = r#"
 .hdr h1{font-size:22px;font-weight:600;letter-spacing:-0.02em;}
 .sub{font-size:12.5px;color:var(--muted);margin-top:2px;}
 .toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
+.filter-chips{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;}
+.filter-chip{padding:5px 11px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--muted);font-size:12px;font-weight:500;cursor:pointer;transition:border-color calc(150ms * var(--anim-scale)) ease,background calc(150ms * var(--anim-scale)) ease,color calc(150ms * var(--anim-scale)) ease;}
+.filter-chip:hover{color:var(--fg);border-color:var(--accent-border);background:var(--hover);}
+.filter-chip.active{color:var(--fg);background:var(--accent-soft);border-color:var(--accent-border);font-weight:600;}
+.status-banner[hidden]{display:none;}
+.empty-msg[hidden]{display:none;}
 .clear-panel{gap:10px;}
 .chk{display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;}
 .form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}
@@ -2516,6 +2603,17 @@ mod tests {
         assert!(dl_html.contains("window.__anvilUpdateDownloadProgress"));
         assert!(dl_html.contains("data-dl-id=\"9\""));
         assert!(dl_html.contains("Emin misiniz?"));
+        assert!(dl_html.contains(r#"id="dlSearch""#));
+        assert!(dl_html.contains(r#"data-dl-filter="all""#));
+        assert!(dl_html.contains(r#"data-dl-filter="active""#));
+        assert!(dl_html.contains(r#"data-dl-filter="completed""#));
+        assert!(dl_html.contains(r#"data-dl-filter="interrupted""#));
+        assert!(dl_html.contains("1.2 KB / 9.8 KB"));
+        assert_eq!(format_download_bytes(0), "0 B");
+        assert_eq!(format_download_bytes(512), "512 B");
+        assert_eq!(format_download_bytes(1536), "1.5 KB");
+        assert_eq!(format_download_bytes(2_621_440), "2.5 MB");
+        assert_eq!(format_download_bytes(2_147_483_648), "2.00 GB");
 
         let hist_html = render_history_html(&HistoryPageData {
             theme,

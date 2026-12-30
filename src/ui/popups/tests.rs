@@ -78,6 +78,8 @@ fn sample_popover_data() -> PopoverData {
             dest_path: "C:\\Downloads\\file.zip".to_string(),
             status: "completed".to_string(),
             created_ms: 3000,
+            bytes_received: 1_048_576,
+            total_bytes: Some(1_048_576),
         }],
         autocomplete_items: vec![
             AutocompleteEntry {

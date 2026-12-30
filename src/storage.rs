@@ -42,6 +42,8 @@ pub struct DownloadEntry {
     pub dest_path: String,
     pub status: String,
     pub created_ms: i64,
+    pub bytes_received: i64,
+    pub total_bytes: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +131,9 @@ impl BrowserDb {
                 filename TEXT NOT NULL,
                 dest_path TEXT NOT NULL,
                 status TEXT NOT NULL,
-                created_ms INTEGER NOT NULL
+                created_ms INTEGER NOT NULL,
+                bytes_received INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_downloads_created
                 ON downloads(created_ms DESC);
@@ -167,6 +171,7 @@ impl BrowserDb {
         )?;
         ensure_bookmarks_group_column(&conn)?;
         ensure_bookmarks_sort_order_column(&conn)?;
+        ensure_downloads_size_columns(&conn)?;
         Ok(Self { conn })
     }
 
@@ -617,6 +622,22 @@ impl BrowserDb {
         Ok(())
     }
 
+    pub fn update_download_progress(
+        &self,
+        id: i64,
+        bytes_received: i64,
+        total_bytes: Option<i64>,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE downloads
+             SET bytes_received = ?1,
+                 total_bytes = COALESCE(?2, total_bytes)
+             WHERE id = ?3",
+            params![bytes_received.max(0), total_bytes.filter(|&t| t > 0), id],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_download(&self, id: i64) -> Result<bool, rusqlite::Error> {
         let deleted = self
             .conn
@@ -701,7 +722,7 @@ impl BrowserDb {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(
-            "SELECT id, url, filename, dest_path, status, created_ms
+            "SELECT id, url, filename, dest_path, status, created_ms, bytes_received, total_bytes
              FROM downloads
              ORDER BY created_ms DESC, id DESC
              LIMIT ?1",
@@ -714,6 +735,8 @@ impl BrowserDb {
                 dest_path: row.get(3)?,
                 status: row.get(4)?,
                 created_ms: row.get(5)?,
+                bytes_received: row.get(6)?,
+                total_bytes: row.get(7)?,
             })
         })?;
         rows.collect()
@@ -1387,6 +1410,23 @@ fn ensure_bookmarks_sort_order_column(conn: &Connection) -> Result<(), rusqlite:
             "ALTER TABLE bookmarks ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
+    }
+    Ok(())
+}
+
+fn ensure_downloads_size_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare("PRAGMA table_info(downloads)")?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|col| col == "bytes_received") {
+        conn.execute(
+            "ALTER TABLE downloads ADD COLUMN bytes_received INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !columns.iter().any(|col| col == "total_bytes") {
+        conn.execute("ALTER TABLE downloads ADD COLUMN total_bytes INTEGER", [])?;
     }
     Ok(())
 }
@@ -2407,5 +2447,50 @@ mod tests {
             .unwrap();
         assert_eq!(remaining_hidden, 0);
         assert_eq!(remaining_order, 0);
+    }
+
+    #[test]
+    fn wave1_downloads_size_columns_persist_and_migrate_legacy_schema() {
+        // Fresh DB persists bytes_received and total_bytes via update_download_progress.
+        let db = BrowserDb::open_in_memory().unwrap();
+        let id = db
+            .record_download("https://e/app.zip", "app.zip", "C:\\app.zip", "in_progress", 1000)
+            .unwrap();
+        db.update_download_progress(id, 4096, Some(8192)).unwrap();
+        db.update_download_details(id, "app.zip", "C:\\app.zip", "completed")
+            .unwrap();
+        let rows = db.list_downloads(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].bytes_received, 4096);
+        assert_eq!(rows[0].total_bytes, Some(8192));
+
+        // Passing None for total_bytes preserves previously recorded total_bytes.
+        db.update_download_progress(id, 8192, None).unwrap();
+        let rows2 = db.list_downloads(10).unwrap();
+        assert_eq!(rows2[0].bytes_received, 8192);
+        assert_eq!(rows2[0].total_bytes, Some(8192));
+
+        // Legacy table without bytes_received / total_bytes migrates idempotently.
+        let legacy_conn = Connection::open_in_memory().unwrap();
+        legacy_conn
+            .execute_batch(
+                "CREATE TABLE downloads (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    dest_path TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL
+                );
+                INSERT INTO downloads (url, filename, dest_path, status, created_ms)
+                VALUES ('https://legacy/f.bin', 'f.bin', 'C:\\f.bin', 'completed', 500);",
+            )
+            .unwrap();
+        let migrated = BrowserDb::init_with_conn(legacy_conn).unwrap();
+        let mrows = migrated.list_downloads(10).unwrap();
+        assert_eq!(mrows.len(), 1);
+        assert_eq!(mrows[0].filename, "f.bin");
+        assert_eq!(mrows[0].bytes_received, 0);
+        assert_eq!(mrows[0].total_bytes, None);
     }
 }

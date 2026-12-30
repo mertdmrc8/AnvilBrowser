@@ -500,9 +500,16 @@ impl BrowserApp {
         });
     }
 
-    pub(super) fn run_find_in_tab(&mut self, tab_id: TabId, query: &str, forward: bool, case_sensitive: bool) {
+    pub(super) fn run_find_in_tab(
+        &mut self,
+        tab_id: TabId,
+        query: &str,
+        forward: bool,
+        case_sensitive: bool,
+        is_incremental: bool,
+    ) {
         self.webview
-            .find_in_page_counted(tab_id, query, !forward, case_sensitive);
+            .find_in_page_counted(tab_id, query, !forward, case_sensitive, is_incremental);
     }
 
     pub(super) fn trigger_find_step(&mut self, forward: bool) {
@@ -519,7 +526,7 @@ impl BrowserApp {
         })
         .unwrap_or_default();
         if !query.is_empty() {
-            self.run_find_in_tab(focused, &query, forward, cs);
+            self.run_find_in_tab(focused, &query, forward, cs, false);
         }
     }
 
@@ -1354,10 +1361,14 @@ impl BrowserApp {
             PopupAction::TogglePasswordAutosave => {
                 self.settings.password_autosave_enabled =
                     !self.settings.password_autosave_enabled;
-                self.webview.apply_autofill_settings(
-                    self.settings.password_autosave_enabled,
-                    self.settings.general_autofill_enabled,
-                );
+                if self.is_private {
+                    self.webview.apply_autofill_settings(false, false);
+                } else {
+                    self.webview.apply_autofill_settings(
+                        self.settings.password_autosave_enabled,
+                        self.settings.general_autofill_enabled,
+                    );
+                }
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
@@ -1365,10 +1376,14 @@ impl BrowserApp {
             PopupAction::ToggleGeneralAutofill => {
                 self.settings.general_autofill_enabled =
                     !self.settings.general_autofill_enabled;
-                self.webview.apply_autofill_settings(
-                    self.settings.password_autosave_enabled,
-                    self.settings.general_autofill_enabled,
-                );
+                if self.is_private {
+                    self.webview.apply_autofill_settings(false, false);
+                } else {
+                    self.webview.apply_autofill_settings(
+                        self.settings.password_autosave_enabled,
+                        self.settings.general_autofill_enabled,
+                    );
+                }
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
@@ -1449,29 +1464,17 @@ impl BrowserApp {
             }
             PopupAction::CopyPassword(id) => {
                 if !self.is_private {
-                    let focused = self.session.focused_tab_id();
-                    let current_url = self
-                        .session
-                        .tab(focused)
-                        .map(|t| t.url.clone())
-                        .unwrap_or_default();
-                    if let Some(rec) = self
-                        .db
-                        .as_ref()
-                        .and_then(|db| db.find_passwords_for_url(&current_url).ok())
-                        .and_then(|rows| rows.into_iter().find(|r| r.id == id))
-                    {
-                        if let Ok(mut plain) = passwords::decrypt_password(&rec.password_blob) {
-                            if copy_text_to_clipboard_sensitive(self.hwnd, &plain) {
-                                self.last_copied_pw_sha256 =
-                                    Some(updater::sha256_hex(plain.as_bytes()));
-                                self.deferred_ops.push(DeferredWinOp::ArmClipboardClearTimer);
-                            }
-                            zeroize_string(&mut plain);
-                        }
+                    let action = VaultGatedAction::CopyPassword {
+                        tab_id: None,
+                        id,
+                        from_popover: true,
+                    };
+                    if self.is_vault_unlocked() {
+                        self.execute_vault_gated_action(action);
+                    } else {
+                        self.deferred_ops.push(DeferredWinOp::VerifyVaultAndRun(action));
                     }
                 }
-                self.refresh_passwords_popover();
             }
             PopupAction::RemoveAdblockPausedDomain(domain) => {
                 self.settings.adblock_paused_domains.remove(&domain);
@@ -1812,11 +1815,15 @@ impl BrowserApp {
                     }
                 }
             }
-            PopupAction::FindQuery { query, forward } => {
+            PopupAction::FindQuery {
+                query,
+                forward,
+                is_incremental,
+            } => {
                 let focused = self.session.focused_tab_id();
                 let cs = with_ctx(self.hwnd, |ctx| ctx.popup_host.find_case_sensitive())
                     .unwrap_or(false);
-                self.run_find_in_tab(focused, &query, forward, cs);
+                self.run_find_in_tab(focused, &query, forward, cs, is_incremental);
             }
             PopupAction::FindToggleCase => {
                 let focused = self.session.focused_tab_id();
@@ -1824,7 +1831,7 @@ impl BrowserApp {
                     with_ctx(self.hwnd, |ctx| ctx.popup_host.toggle_find_case_sensitive())
                         .unwrap_or_default();
                 if !query.is_empty() {
-                    self.run_find_in_tab(focused, &query, true, cs);
+                    self.run_find_in_tab(focused, &query, true, cs, true);
                 }
             }
             PopupAction::CloseFindBar => self.close_find_bar(),
@@ -2121,14 +2128,24 @@ impl BrowserApp {
                 }
                 let file_exists =
                     !d.dest_path.is_empty() && std::path::Path::new(&d.dest_path).exists();
+                let mut bytes_received = d.bytes_received.max(0) as u64;
+                let mut total_bytes = d.total_bytes.filter(|&t| t > 0).map(|t| t as u64);
+                if bytes_received == 0 && d.status == "completed" && file_exists {
+                    if let Ok(meta) = std::fs::metadata(&d.dest_path) {
+                        bytes_received = meta.len();
+                        if total_bytes.is_none() && bytes_received > 0 {
+                            total_bytes = Some(bytes_received);
+                        }
+                    }
+                }
                 items.push(DownloadFlyoutItem {
                     db_id: Some(d.id),
                     download_id: None,
                     filename: d.filename,
                     status: d.status,
                     progress_percent: None,
-                    bytes_received: 0,
-                    total_bytes: None,
+                    bytes_received,
+                    total_bytes,
                     dest_path: d.dest_path,
                     file_exists,
                 });
@@ -2392,12 +2409,7 @@ impl BrowserApp {
     }
 
     pub(crate) fn on_find_bar_requested(&mut self) {
-        let target_vp = match self.session.active_workspace().split {
-            Some(split) if split.focused == crate::session::SplitPane::Right => {
-                self.layout.secondary_webview.unwrap_or(self.layout.primary_webview)
-            }
-            _ => self.layout.primary_webview,
-        };
+        let target_vp = self.focused_webview_rect();
         if target_vp.is_empty() {
             return;
         }

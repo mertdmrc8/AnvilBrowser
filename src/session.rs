@@ -451,7 +451,9 @@ impl BrowserSession {
         clone_tab.zoom_factor = source.zoom_factor;
 
         let ws = &mut self.workspaces[ws_idx];
-        ws.tabs.insert(tab_idx + 1, clone_tab);
+        let pinned_count = ws.tabs.iter().filter(|t| t.pinned).count();
+        let insert_idx = (tab_idx + 1).max(pinned_count).min(ws.tabs.len());
+        ws.tabs.insert(insert_idx, clone_tab);
         if is_active_ws {
             if let Some(mut split) = ws.split {
                 let replaced = match split.focused {
@@ -541,9 +543,15 @@ impl BrowserSession {
         if from_idx >= len || to_idx >= len {
             return false;
         }
-        if from_idx != to_idx {
+        let pinned_count = ws.tabs.iter().filter(|t| t.pinned).count();
+        let clamped_to = if ws.tabs[from_idx].pinned {
+            to_idx.min(pinned_count.saturating_sub(1))
+        } else {
+            to_idx.max(pinned_count).min(len - 1)
+        };
+        if from_idx != clamped_to {
             let tab = ws.tabs.remove(from_idx);
-            ws.tabs.insert(to_idx, tab);
+            ws.tabs.insert(clamped_to, tab);
         }
         true
     }
@@ -788,7 +796,13 @@ impl BrowserSession {
             tab.lifecycle = TabLifecycleState::BackgroundLive;
             tab.last_active_epoch_ms = now_ms;
         }
-        self.workspaces[dst_idx].tabs.push(tab);
+        let dst_ws = &mut self.workspaces[dst_idx];
+        if tab.pinned {
+            let pinned_count = dst_ws.tabs.iter().filter(|t| t.pinned).count();
+            dst_ws.tabs.insert(pinned_count, tab);
+        } else {
+            dst_ws.tabs.push(tab);
+        }
         true
     }
 
@@ -818,6 +832,51 @@ impl BrowserSession {
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         session.sanitize_cold_start(now_ms);
         Ok(session)
+    }
+
+    /// Loads workspace definitions (IDs, names, badges, active workspace) from `path` when
+    /// available, replacing every workspace's tabs with a clean startup tab (`start_url` on the
+    /// active workspace, `DEFAULT_NEW_TAB_URL` sleeping on inactive workspaces). Falls back to
+    /// `new_default` when `path` is missing or invalid.
+    pub fn load_workspaces_fresh_start(
+        path: &Path,
+        start_url: &str,
+        default_zoom: f64,
+        now_ms: u64,
+    ) -> Self {
+        let safe_zoom = sanitize_zoom_factor(default_zoom);
+        let mut session = Self::load_cold_start(path, now_ms)
+            .unwrap_or_else(|_| Self::new_default(now_ms));
+        session.closed_tabs.clear();
+        let active_ws_id = session.active_workspace;
+        let mut next_tab_id: TabId = 1;
+        for ws in &mut session.workspaces {
+            let is_active = ws.id == active_ws_id;
+            let tab_id = next_tab_id;
+            next_tab_id = next_tab_id.saturating_add(1);
+            let url = if is_active {
+                start_url.to_string()
+            } else {
+                DEFAULT_NEW_TAB_URL.to_string()
+            };
+            let title_override = if url == HOME_PAGE_URL {
+                Some(DEFAULT_NEW_TAB_TITLE.to_string())
+            } else {
+                None
+            };
+            let lifecycle = if is_active {
+                TabLifecycleState::Active
+            } else {
+                TabLifecycleState::Sleeping
+            };
+            let mut tab = build_tab(tab_id, url, title_override, false, lifecycle, now_ms);
+            tab.zoom_factor = safe_zoom;
+            ws.tabs = vec![tab];
+            ws.active_tab = tab_id;
+            ws.split = None;
+        }
+        session.next_tab_id = next_tab_id;
+        session
     }
 
     fn alloc_tab_id(&mut self) -> TabId {
@@ -1154,7 +1213,12 @@ fn place_opened_tab_in_workspace(
     now_ms: u64,
 ) {
     let tab_id = tab.id;
-    ws.tabs.push(tab);
+    if tab.pinned {
+        let pinned_count = ws.tabs.iter().filter(|t| t.pinned).count();
+        ws.tabs.insert(pinned_count, tab);
+    } else {
+        ws.tabs.push(tab);
+    }
 
     if let Some(mut split) = ws.split {
         let replaced = match split.focused {
@@ -2147,5 +2211,111 @@ mod tests {
         s.close_tab(t2, 140);
         assert!(s.can_reopen_closed_tab());
         assert!(s.reopen_closed_tab(150).is_some());
+    }
+
+    #[test]
+    fn wave1_pinned_first_invariant_enforced_across_reorder_reopen_move_and_duplicate() {
+        let mut s = BrowserSession::new_default(100);
+        let t1 = s.focused_tab_id();
+        let t2 = s.open_tab("https://two.example/", 110);
+        let t3 = s.open_tab("https://three.example/", 120);
+        let t4 = s.open_tab("https://four.example/", 130);
+
+        assert!(s.toggle_pin(t2));
+        assert!(s.toggle_pin(t4));
+        // Order: [t2(P), t4(P), t1, t3]
+        let ids = |sess: &BrowserSession| -> Vec<TabId> {
+            sess.active_workspace().tabs.iter().map(|t| t.id).collect()
+        };
+        assert_eq!(ids(&s), vec![t2, t4, t1, t3]);
+
+        // Dragging pinned tab t2 past unpinned zone clamps to end of pinned zone (index 1).
+        assert!(s.reorder_tab(0, 3));
+        assert_eq!(ids(&s), vec![t4, t2, t1, t3]);
+
+        // Dragging unpinned tab t3 into pinned zone (index 0) clamps to start of unpinned zone (index 2).
+        assert!(s.reorder_tab(3, 0));
+        assert_eq!(ids(&s), vec![t4, t2, t3, t1]);
+
+        // Duplicating a pinned tab inserts the unpinned clone at/after pinned_count.
+        let dup = s.duplicate_tab(t4, 140).expect("duplicate pinned");
+        assert!(!s.tab(dup).unwrap().pinned);
+        let order = ids(&s);
+        assert_eq!(&order[..2], &[t4, t2]);
+        assert_eq!(order[2], dup);
+
+        // Closing and reopening a pinned tab places it at pinned_count (before unpinned tabs).
+        s.close_tab(t2, 150);
+        let reopened = s.reopen_closed_tab(160).expect("reopen pinned");
+        assert!(s.tab(reopened).unwrap().pinned);
+        let order_after_reopen = ids(&s);
+        assert_eq!(&order_after_reopen[..2], &[t4, reopened]);
+
+        // Moving a pinned tab to another workspace with existing unpinned tabs inserts it at front.
+        let ws2_id = s.workspaces()[1].id;
+        assert!(s.move_tab_to_workspace(reopened, ws2_id, 170));
+        let ws2 = s.workspaces().iter().find(|w| w.id == ws2_id).unwrap();
+        assert_eq!(ws2.tabs[0].id, reopened);
+        assert!(ws2.tabs[0].pinned);
+        assert!(!ws2.tabs[1].pinned);
+    }
+
+    #[test]
+    fn wave1_load_workspaces_fresh_start_preserves_custom_workspaces_with_clean_tabs() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "anvil_ws_fresh_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+
+        let mut s = BrowserSession::new_default(100);
+        let custom_ws = s.add_workspace("Kodlama", 110);
+        s.rename_workspace(s.workspaces()[0].id, "Ana");
+        s.switch_workspace(custom_ws, 120);
+        let _ = s.open_tab("https://docs.rs/", 130);
+        let _ = s.toggle_split_view(140);
+        s.save(&path).unwrap();
+
+        let fresh = BrowserSession::load_workspaces_fresh_start(
+            &path,
+            "https://example.org/home",
+            1.2,
+            2_000,
+        );
+        assert_eq!(fresh.workspaces().len(), 4);
+        assert_eq!(fresh.workspaces()[0].name, "Ana");
+        assert_eq!(fresh.workspaces()[3].name, "Kodlama");
+        assert_eq!(fresh.workspaces()[3].id, custom_ws);
+        assert_eq!(fresh.active_workspace_id(), custom_ws);
+        assert!(fresh.active_workspace().split.is_none());
+        assert_eq!(fresh.active_workspace().tabs.len(), 1);
+        let active_tab = fresh.tab(fresh.focused_tab_id()).unwrap();
+        assert_eq!(active_tab.url, "https://example.org/home");
+        assert!((active_tab.zoom_factor - 1.2).abs() < 0.001);
+        assert_eq!(active_tab.lifecycle, TabLifecycleState::Active);
+        for ws in fresh.workspaces() {
+            assert_eq!(ws.tabs.len(), 1);
+            if ws.id != custom_ws {
+                assert_eq!(ws.tabs[0].lifecycle, TabLifecycleState::Sleeping);
+                assert_eq!(ws.tabs[0].url, DEFAULT_NEW_TAB_URL);
+            }
+        }
+
+        // Missing file falls back gracefully to default 3 workspaces with start_url.
+        let missing = dir.join("nonexistent.json");
+        let fallback =
+            BrowserSession::load_workspaces_fresh_start(&missing, "https://fallback.test/", 1.0, 3_000);
+        assert_eq!(fallback.workspaces().len(), 3);
+        assert_eq!(
+            fallback.tab(fallback.focused_tab_id()).unwrap().url,
+            "https://fallback.test/"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -99,6 +99,9 @@ impl BrowserApp {
                             TabLifecycleState::BackgroundLive
                         };
                     }
+                    if tab_id == self.session.focused_tab_id() {
+                        self.focus_active_webview_if_unobscured();
+                    }
                     needs_paint = true;
                 }
                 WebViewEvent::TabFailed(tab_id, _err) => {
@@ -167,6 +170,9 @@ impl BrowserApp {
                         self.pending_nav_dir.remove(&tab_id);
                     }
                     if let Some(ref u) = changed_url {
+                        if u.as_str() != old_url.as_str() {
+                            self.session_dirty = true;
+                        }
                         let _ = self.apply_site_zoom_if_host_changed(tab_id, &old_url, u);
                     }
                     if let Some(route) = rerender_route {
@@ -323,10 +329,18 @@ impl BrowserApp {
                     needs_paint = true;
                 }
                 WebViewEvent::AudioStateChanged(tab_id, playing) => {
-                    if let Some(tab) = self.session.tab_mut(tab_id) {
-                        tab.playing_audio = playing;
+                    let changed = self.session.tab_mut(tab_id).is_some_and(|tab| {
+                        if tab.playing_audio != playing {
+                            tab.playing_audio = playing;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if changed {
+                        self.sync_layout_and_views();
+                        needs_paint = true;
                     }
-                    needs_paint = true;
                 }
                 WebViewEvent::FullscreenChanged(tab_id, entering) => {
                     if self.session.visible_tab_ids().contains(&tab_id)
@@ -376,10 +390,21 @@ impl BrowserApp {
                     state,
                 } => {
                     let is_active = state == "in_progress" || state == "paused";
-                    let mut db_row_id = self
-                        .download_rows
-                        .get(&download_id)
-                        .and_then(|t| t.db_row_id);
+                    let prev_track = self.download_rows.get(&download_id);
+                    let mut db_row_id = prev_track.and_then(|t| t.db_row_id);
+                    let mut tracked_received = prev_track.map(|p| p.bytes_received).unwrap_or(0);
+                    let mut tracked_total = prev_track.and_then(|p| p.total_bytes);
+                    if state == "completed" {
+                        if let Ok(meta) = std::fs::metadata(&dest_path) {
+                            let file_len = meta.len();
+                            if file_len > 0 && (tracked_received == 0 || tracked_received < file_len) {
+                                tracked_received = file_len;
+                            }
+                            if tracked_total.is_none() && file_len > 0 {
+                                tracked_total = Some(file_len);
+                            }
+                        }
+                    }
                     if !self.is_private {
                         if let Some(ref db) = self.db {
                             if let Some(row_id) = db_row_id {
@@ -389,6 +414,13 @@ impl BrowserApp {
                                     &dest_path,
                                     &state,
                                 );
+                                if !is_active || state == "paused" {
+                                    let _ = db.update_download_progress(
+                                        row_id,
+                                        tracked_received as i64,
+                                        tracked_total.map(|t| t as i64),
+                                    );
+                                }
                             } else if let Ok(row_id) = db.record_download(
                                 &url,
                                 &filename,
@@ -397,12 +429,18 @@ impl BrowserApp {
                                 now_ms as i64,
                             ) {
                                 db_row_id = Some(row_id);
+                                if tracked_received > 0 || tracked_total.is_some() {
+                                    let _ = db.update_download_progress(
+                                        row_id,
+                                        tracked_received as i64,
+                                        tracked_total.map(|t| t as i64),
+                                    );
+                                }
                             }
                         }
                     }
                     if is_active {
                         self.has_any_downloads = true;
-                        let prev = self.download_rows.get(&download_id);
                         self.download_rows.insert(
                             download_id,
                             DownloadTrack {
@@ -412,8 +450,8 @@ impl BrowserApp {
                                 dest_path: dest_path.clone(),
                                 status: state.clone(),
                                 in_progress: true,
-                                bytes_received: prev.map(|p| p.bytes_received).unwrap_or(0),
-                                total_bytes: prev.and_then(|p| p.total_bytes),
+                                bytes_received: tracked_received,
+                                total_bytes: tracked_total,
                             },
                         );
                     } else {
@@ -473,14 +511,7 @@ impl BrowserApp {
                         self.last_popover_kind = Some(kind.clone());
                         let data = self.build_popover_data(None, Vec::new(), false, false);
                         let (pref_w, pref_h) = popover_preferred_size(&kind, &data, self.dpi_scale);
-                        let vp = match self.session.active_workspace().split {
-                            Some(split) if split.focused == SplitPane::Right => {
-                                self.layout
-                                    .secondary_webview
-                                    .unwrap_or(self.layout.primary_webview)
-                            }
-                            _ => self.layout.primary_webview,
-                        };
+                        let vp = self.focused_webview_rect();
                         let target_vp = if !vp.is_empty() {
                             vp
                         } else {
@@ -669,7 +700,14 @@ impl BrowserApp {
         for (req_id, tab_id, origin, permission) in incoming_permissions {
             self.enqueue_permission_request(req_id, tab_id, origin, permission);
         }
-        if let Some((_, entering)) = pending_fs {
+        if let Some((fs_tab_id, entering)) = pending_fs {
+            if entering {
+                self.html_fullscreen_tab = Some(fs_tab_id);
+            } else if self.html_fullscreen_tab.is_none()
+                || self.html_fullscreen_tab == Some(fs_tab_id)
+            {
+                self.html_fullscreen_tab = None;
+            }
             self.set_fullscreen_state(self.user_fullscreen, entering);
         }
         for action in pending_actions {
@@ -1237,6 +1275,7 @@ impl BrowserApp {
     }
 
     pub(super) fn on_maintenance_timer(&mut self) {
+        self.drain_webview_events();
         self.drain_chrome_all_import();
         let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
         let wants_ram = !self.settings.game_flow_mode
@@ -1537,7 +1576,7 @@ impl BrowserApp {
             HitTarget::NewTab => {
                 let url = self.settings.resolved_new_tab_url();
                 let focus = url == HOME_PAGE_URL || url == "about:blank";
-                self.open_new_tab(url);
+                self.open_new_tab_ex(url, !focus);
                 if focus {
                     self.focus_url_bar_with_options(true, Some(String::new()));
                 } else if self.url_edit_active {
@@ -1612,9 +1651,13 @@ impl BrowserApp {
     }
 
     pub(super) fn on_left_button_up(&mut self) {
+        let was_dragging_split = self.dragging_split;
         let had_capture = self.dragging_split || self.tab_drag.is_some();
         self.dragging_split = false;
         self.tab_drag = None;
+        if was_dragging_split {
+            self.session_dirty = true;
+        }
         if had_capture {
             unsafe {
                 let _ = ReleaseCapture();
@@ -1713,9 +1756,13 @@ impl BrowserApp {
         self.window_alive.store(false, Ordering::Release);
         self.update_cancel.store(true, Ordering::Release);
         self.anim_timer_running = false;
+        self.vault_unlocked_until = None;
         self.active_permission_request = None;
         self.pending_permission_queue.clear();
         self.private_completed_downloads.clear();
+        if let Some(hash) = self.last_copied_pw_sha256.take() {
+            clear_clipboard_if_matches_sha256(self.hwnd, &hash);
+        }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_MAINTENANCE);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_HOVER_PREVIEW);

@@ -15,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, IsChild, IsWindow, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW,
+    GetWindowTextLengthW, GetWindowTextW, IsChild, IsWindow, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW,
     ShowWindow, GWLP_USERDATA, HTTRANSPARENT,
     MA_NOACTIVATE,
     SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT,
@@ -624,13 +624,23 @@ pub(super) unsafe extern "system" fn find_wnd_proc(
             let ctrl_id = wparam.0 & 0xFFFF;
             let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
             if ctrl_id == FIND_EDIT_CTRL_ID && notify == EN_CHANGE {
-                let dirty = with_state::<FindBarState, _>(hwnd, |st| {
+                let outcome = with_state::<FindBarState, _>(hwnd, |st| {
                     if !st.suppress_en_change {
                         let query = read_hwnd_text(st.edit_hwnd);
-                        st.last_query_nonempty = !query.is_empty();
-                        if query.is_empty() {
+                        let is_empty = query.is_empty();
+                        st.last_query_nonempty = !is_empty;
+                        if is_empty {
                             st.match_current = 0;
                             st.match_total = 0;
+                            st.debounce_pending = false;
+                            let _ = st.action_tx.send(PopupAction::FindQuery {
+                                query,
+                                forward: true,
+                                is_incremental: true,
+                            });
+                            (st.wake_ui)();
+                        } else {
+                            st.debounce_pending = true;
                         }
                         let text = st.match_text();
                         render_find_bar_bgra_ex_into(
@@ -643,17 +653,17 @@ pub(super) unsafe extern "system" fn find_wnd_proc(
                             &text,
                             &mut st.bgra,
                         );
-                        let _ = st.action_tx.send(PopupAction::FindQuery {
-                            query,
-                            forward: true,
-                        });
-                        (st.wake_ui)();
-                        return true;
+                        return Some(!is_empty);
                     }
-                    false
+                    None
                 })
-                .unwrap_or(false);
-                if dirty {
+                .flatten();
+                if let Some(arm_debounce) = outcome {
+                    if arm_debounce {
+                        let _ = SetTimer(Some(hwnd), TIMER_ID_FIND_DEBOUNCE, FIND_DEBOUNCE_MS, None);
+                    } else {
+                        stop_find_debounce_timer(hwnd);
+                    }
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
@@ -739,7 +749,9 @@ pub(super) unsafe extern "system" fn find_wnd_proc(
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             if vk == 0x1B {
+                stop_find_debounce_timer(hwnd);
                 let _ = with_state::<FindBarState, _>(hwnd, |st| {
+                    st.debounce_pending = false;
                     let _ = st.action_tx.send(PopupAction::CloseFindBar);
                     (st.wake_ui)();
                 });
@@ -747,11 +759,14 @@ pub(super) unsafe extern "system" fn find_wnd_proc(
             }
             if vk == 0x0D {
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                stop_find_debounce_timer(hwnd);
                 let _ = with_state::<FindBarState, _>(hwnd, |st| {
+                    st.debounce_pending = false;
                     let query = read_hwnd_text(st.edit_hwnd);
                     let _ = st.action_tx.send(PopupAction::FindQuery {
                         query,
                         forward: !shift,
+                        is_incremental: false,
                     });
                     (st.wake_ui)();
                 });
@@ -766,26 +781,36 @@ pub(super) unsafe extern "system" fn find_wnd_proc(
                 let (_, _, case_r, prev_r, next_r, close_r) =
                     compute_find_bar_controls(st.width as i32, st.height as i32, st.dpi_scale);
                 if case_r.contains(x, y) {
+                    stop_find_debounce_timer(hwnd);
+                    st.debounce_pending = false;
                     let _ = st.action_tx.send(PopupAction::FindToggleCase);
                     (st.wake_ui)();
                     let _ = SetFocus(Some(st.edit_hwnd));
                 } else if prev_r.contains(x, y) {
+                    stop_find_debounce_timer(hwnd);
+                    st.debounce_pending = false;
                     let query = read_hwnd_text(st.edit_hwnd);
                     let _ = st.action_tx.send(PopupAction::FindQuery {
                         query,
                         forward: false,
+                        is_incremental: false,
                     });
                     (st.wake_ui)();
                     let _ = SetFocus(Some(st.edit_hwnd));
                 } else if next_r.contains(x, y) {
+                    stop_find_debounce_timer(hwnd);
+                    st.debounce_pending = false;
                     let query = read_hwnd_text(st.edit_hwnd);
                     let _ = st.action_tx.send(PopupAction::FindQuery {
                         query,
                         forward: true,
+                        is_incremental: false,
                     });
                     (st.wake_ui)();
                     let _ = SetFocus(Some(st.edit_hwnd));
                 } else if close_r.contains(x, y) {
+                    stop_find_debounce_timer(hwnd);
+                    st.debounce_pending = false;
                     let _ = st.action_tx.send(PopupAction::CloseFindBar);
                     (st.wake_ui)();
                 }
@@ -796,11 +821,26 @@ pub(super) unsafe extern "system" fn find_wnd_proc(
             if wparam.0 == TIMER_ID_POPUP_ANIM {
                 let step = with_state::<FindBarState, _>(hwnd, |st| st.anim.step()).flatten();
                 apply_reveal_step(hwnd, step);
+            } else if wparam.0 == TIMER_ID_FIND_DEBOUNCE {
+                stop_find_debounce_timer(hwnd);
+                let _ = with_state::<FindBarState, _>(hwnd, |st| {
+                    if st.debounce_pending {
+                        st.debounce_pending = false;
+                        let query = read_hwnd_text(st.edit_hwnd);
+                        let _ = st.action_tx.send(PopupAction::FindQuery {
+                            query,
+                            forward: true,
+                            is_incremental: true,
+                        });
+                        (st.wake_ui)();
+                    }
+                });
             }
             LRESULT(0)
         }
         WM_NCDESTROY => {
             stop_reveal_timer(hwnd);
+            stop_find_debounce_timer(hwnd);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<FindBarState>;
             if !ptr.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -904,18 +944,23 @@ pub(super) unsafe extern "system" fn find_edit_subclass_proc(
             let alt = GetKeyState(VK_MENU.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             if vk == 0x0D {
+                stop_find_debounce_timer(find_hwnd);
                 let _ = with_state::<FindBarState, _>(find_hwnd, |st| {
+                    st.debounce_pending = false;
                     let query = read_hwnd_text(hwnd);
                     let _ = st.action_tx.send(PopupAction::FindQuery {
                         query,
                         forward: !shift,
+                        is_incremental: false,
                     });
                     (st.wake_ui)();
                 });
                 return LRESULT(0);
             }
             if vk == 0x1B {
+                stop_find_debounce_timer(find_hwnd);
                 let _ = with_state::<FindBarState, _>(find_hwnd, |st| {
+                    st.debounce_pending = false;
                     let _ = st.action_tx.send(PopupAction::CloseFindBar);
                     (st.wake_ui)();
                 });

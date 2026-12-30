@@ -12,12 +12,10 @@ use crate::internal_pages::{
     HistoryPageEntry, InternalPageMessage, PasswordPageEntry, PasswordsPageData, SettingsPageData,
     SitePermissionEntry, UpdateBannerState, WorkspaceSummary,
 };
-use crate::passwords::{self};
 use crate::session::{
     TabId, TabLifecycleState,
 };
 use crate::ui::popups::{PopupAction, PopupKind};
-use crate::updater::{self};
 use crate::url_input::extract_domain;
 
 
@@ -389,8 +387,20 @@ impl BrowserApp {
                                 .download_rows
                                 .values()
                                 .find(|t| t.db_row_id == Some(d.id));
-                            let bytes_received = live.map(|l| l.bytes_received).unwrap_or(0);
-                            let total_bytes = live.and_then(|l| l.total_bytes);
+                            let mut bytes_received = live
+                                .map(|l| l.bytes_received)
+                                .unwrap_or_else(|| d.bytes_received.max(0) as u64);
+                            let mut total_bytes = live
+                                .and_then(|l| l.total_bytes)
+                                .or_else(|| d.total_bytes.filter(|&t| t > 0).map(|t| t as u64));
+                            if bytes_received == 0 && d.status == "completed" {
+                                if let Ok(meta) = std::fs::metadata(&d.dest_path) {
+                                    bytes_received = meta.len();
+                                    if total_bytes.is_none() && bytes_received > 0 {
+                                        total_bytes = Some(bytes_received);
+                                    }
+                                }
+                            }
                             let progress_percent =
                                 total_bytes.filter(|&tot| tot > 0).map(|tot| {
                                     ((bytes_received.saturating_mul(100)) / tot).min(100) as u8
@@ -636,17 +646,25 @@ impl BrowserApp {
                     }
                     "password_autosave_enabled" => {
                         self.settings.password_autosave_enabled = value;
-                        self.webview.apply_autofill_settings(
-                            self.settings.password_autosave_enabled,
-                            self.settings.general_autofill_enabled,
-                        );
+                        if self.is_private {
+                            self.webview.apply_autofill_settings(false, false);
+                        } else {
+                            self.webview.apply_autofill_settings(
+                                self.settings.password_autosave_enabled,
+                                self.settings.general_autofill_enabled,
+                            );
+                        }
                     }
                     "general_autofill_enabled" => {
                         self.settings.general_autofill_enabled = value;
-                        self.webview.apply_autofill_settings(
-                            self.settings.password_autosave_enabled,
-                            self.settings.general_autofill_enabled,
-                        );
+                        if self.is_private {
+                            self.webview.apply_autofill_settings(false, false);
+                        } else {
+                            self.webview.apply_autofill_settings(
+                                self.settings.password_autosave_enabled,
+                                self.settings.general_autofill_enabled,
+                            );
+                        }
                     }
                     "clear_history_on_exit" => self.settings.clear_history_on_exit = value,
                     "confirm_close_multiple_tabs" => {
@@ -674,16 +692,40 @@ impl BrowserApp {
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             InternalPageMessage::DeleteWorkspace { id } => {
-                let deleted_tab_ids: Vec<TabId> = self
+                let deleted_tabs: Vec<(TabId, Option<String>)> = self
                     .session
                     .workspaces()
                     .iter()
                     .find(|w| w.id == id)
-                    .map(|w| w.tabs.iter().map(|t| t.id).collect())
+                    .map(|w| {
+                        w.tabs
+                            .iter()
+                            .map(|t| (t.id, t.preview_path.clone()))
+                            .collect()
+                    })
                     .unwrap_or_default();
+                let deleted_tab_ids: Vec<TabId> = deleted_tabs.iter().map(|(tid, _)| *tid).collect();
                 if self.session.delete_workspace(id, now_ms) {
-                    for &tid in &deleted_tab_ids {
+                    let mut interrupted_any = false;
+                    for (tid, preview_path) in &deleted_tabs {
+                        let tid = *tid;
+                        for track in self.download_rows.values() {
+                            if track.tab_id == tid && track.in_progress {
+                                interrupted_any = true;
+                                if !self.is_private {
+                                    if let (Some(ref db), Some(row_id)) = (&self.db, track.db_row_id) {
+                                        let _ = db.update_download_progress(
+                                            row_id,
+                                            track.bytes_received as i64,
+                                            track.total_bytes.map(|t| t as i64),
+                                        );
+                                        let _ = db.update_download_status(row_id, "interrupted");
+                                    }
+                                }
+                            }
+                        }
                         self.sleep.cancel_grace(tid);
+                        self.webview.cancel_downloads_for_tab(tid);
                         self.webview.close_tab(tid);
                         self.loaded_home_tabs.remove(&tid);
                         self.tab_favicons.remove(&tid);
@@ -692,12 +734,19 @@ impl BrowserApp {
                         self.tab_loading_progress.remove(&tid);
                         self.pending_nav_dir.remove(&tid);
                         self.download_rows.retain(|_, track| track.tab_id != tid);
+                        if let Some(path) = preview_path {
+                            let _ = std::fs::remove_file(path);
+                        }
                     }
                     self.session_dirty = true;
                     self.sync_layout_and_views();
                     self.ensure_visible_tabs_mounted();
                     self.load_cached_favicons_for_active_workspace();
                     self.sync_url_display();
+                    if interrupted_any {
+                        self.refresh_downloads_popover_if_open();
+                        self.refresh_open_internal_tabs(Some(DOWNLOADS_PAGE_URL));
+                    }
                     self.invalidate();
                     self.clear_pending_permissions_for_tabs(&deleted_tab_ids);
                 }
@@ -935,50 +984,25 @@ impl BrowserApp {
                     .and_then(|t| canonical_internal_url(&t.url))
                     == Some(PASSWORDS_PAGE_URL);
                 if !self.is_private && on_passwords_route {
-                    if let Some(rec) = self
-                        .db
-                        .as_ref()
-                        .and_then(|db| db.get_password_by_id(id).ok())
-                        .flatten()
-                    {
-                        if let Ok(mut plain) = passwords::decrypt_password(&rec.password_blob) {
-                            let mut json_pw = serde_json::to_string(&plain)
-                                .unwrap_or_else(|_| "\"\"".to_string())
-                                .replace("</", "<\\/");
-                            let mut js = format!(
-                                "window.__anvilRevealPassword&&window.__anvilRevealPassword({id},{json_pw});"
-                            );
-                            if self
-                                .session
-                                .tab(tab_id)
-                                .and_then(|t| canonical_internal_url(&t.url))
-                                == Some(PASSWORDS_PAGE_URL)
-                            {
-                                self.webview.execute_script(tab_id, &js);
-                            }
-                            zeroize_string(&mut js);
-                            zeroize_string(&mut json_pw);
-                            zeroize_string(&mut plain);
-                        }
+                    let action = VaultGatedAction::RevealPassword { tab_id, id };
+                    if self.is_vault_unlocked() {
+                        self.execute_vault_gated_action(action);
+                    } else {
+                        self.deferred_ops.push(DeferredWinOp::VerifyVaultAndRun(action));
                     }
                 }
             }
             InternalPageMessage::CopyPassword { id } => {
                 if !self.is_private {
-                    if let Some(rec) = self
-                        .db
-                        .as_ref()
-                        .and_then(|db| db.get_password_by_id(id).ok())
-                        .flatten()
-                    {
-                        if let Ok(mut plain) = passwords::decrypt_password(&rec.password_blob) {
-                            if copy_text_to_clipboard_sensitive(self.hwnd, &plain) {
-                                self.last_copied_pw_sha256 =
-                                    Some(updater::sha256_hex(plain.as_bytes()));
-                                self.deferred_ops.push(DeferredWinOp::ArmClipboardClearTimer);
-                            }
-                            zeroize_string(&mut plain);
-                        }
+                    let action = VaultGatedAction::CopyPassword {
+                        tab_id: Some(tab_id),
+                        id,
+                        from_popover: false,
+                    };
+                    if self.is_vault_unlocked() {
+                        self.execute_vault_gated_action(action);
+                    } else {
+                        self.deferred_ops.push(DeferredWinOp::VerifyVaultAndRun(action));
                     }
                 }
             }
@@ -1004,7 +1028,13 @@ impl BrowserApp {
             }
             InternalPageMessage::ExportPasswordsCsv => {
                 if !self.is_private {
-                    self.deferred_ops.push(DeferredWinOp::ExportPasswordsCsv);
+                    if self.is_vault_unlocked() {
+                        self.deferred_ops.push(DeferredWinOp::ExportPasswordsCsv);
+                    } else {
+                        self.deferred_ops.push(DeferredWinOp::VerifyVaultAndRun(
+                            VaultGatedAction::ExportPasswordsCsv,
+                        ));
+                    }
                 }
             }
             InternalPageMessage::ClearAllPasswords => {

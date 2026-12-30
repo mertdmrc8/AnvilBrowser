@@ -30,18 +30,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
     GetMessageW, GetWindowLongPtrW,
     IsChild, IsIconic, IsWindow, IsZoomed, KillTimer, LoadCursorW,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    MessageBoxW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
     SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, CS_DBLCLKS, GWL_STYLE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_OK, MB_YESNO, MINMAXINFO, MSG,
-    NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    NCCALCSIZE_PARAMS, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
     SW_SHOW, SW_SHOWMAXIMIZED, WINDOW_EX_STYLE, WM_ACTIVATEAPP,
     WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CTLCOLOREDIT, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN,
+    WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN,
     WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
     WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -201,7 +201,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
     .map_err(|err| format!("CreateWindowExW main window failed: {err}"))?;
 
     let dpi = unsafe { GetDpiForWindow(hwnd) };
-    let dpi_scale = if dpi == 0 {
+    let mut dpi_scale = if dpi == 0 {
         1.0
     } else {
         (dpi as f32 / 96.0).clamp(1.0, 4.0)
@@ -262,6 +262,39 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
             restored.h,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+    }
+
+    // Re-query DPI after moving onto the target (possibly secondary) monitor so initial layout
+    // and native EDIT font metrics match that monitor's actual scale factor.
+    let post_dpi = unsafe { GetDpiForWindow(hwnd) };
+    let post_scale = if post_dpi == 0 {
+        dpi_scale
+    } else {
+        (post_dpi as f32 / 96.0).clamp(1.0, 4.0)
+    };
+    if (post_scale - dpi_scale).abs() > 0.001 {
+        dpi_scale = post_scale;
+        let recomputed = compute_restored_window_rect(
+            saved_geom,
+            mon_rect,
+            scale_px(DEFAULT_WIN_WIDTH_LOGICAL, dpi_scale),
+            scale_px(DEFAULT_WIN_HEIGHT_LOGICAL, dpi_scale),
+            scale_px(MIN_WIN_WIDTH_LOGICAL, dpi_scale),
+            scale_px(MIN_WIN_HEIGHT_LOGICAL, dpi_scale),
+        );
+        if recomputed != restored {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    recomputed.x,
+                    recomputed.y,
+                    recomputed.w,
+                    recomputed.h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
     }
 
     let mut client = RECT::default();
@@ -358,6 +391,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         glass_active,
         fullscreen_flag: Cell::new(false),
         close_confirm_open: Cell::new(false),
+        shutting_down: Cell::new(false),
         suppress_en_change: Cell::new(false),
         pending_url_submit: RefCell::new(None),
         dpi_scale: Cell::new(dpi_scale),
@@ -903,6 +937,67 @@ pub(super) fn exec_deferred_ops(
                     }
                 }
             }
+            DeferredWinOp::VerifyVaultAndRun(action) => {
+                let (caption, message) = match action {
+                    VaultGatedAction::RevealPassword { .. } => (
+                        "AnvilBrowser Şifre Kasası",
+                        "Kayıtlı şifreyi görüntülemek için Windows kimliğinizi doğrulayın.",
+                    ),
+                    VaultGatedAction::CopyPassword { .. } => (
+                        "AnvilBrowser Şifre Kasası",
+                        "Kayıtlı şifreyi kopyalamak için Windows kimliğinizi doğrulayın.",
+                    ),
+                    VaultGatedAction::ExportPasswordsCsv => (
+                        "AnvilBrowser Şifre Kasası",
+                        "Şifreleri CSV olarak dışa aktarmak için Windows kimliğinizi doğrulayın.",
+                    ),
+                };
+                match passwords::verify_windows_user_consent(hwnd.0 as isize, caption, message) {
+                    Ok(true) => {
+                        let next_ops = with_ctx(hwnd, |ctx| {
+                            if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                                app.mark_vault_unlocked();
+                                app.execute_vault_gated_action(action);
+                                app.take_deferred_ops()
+                            } else {
+                                Vec::new()
+                            }
+                        });
+                        if let Some(nops) = next_ops {
+                            exec_deferred_ops(hwnd, url_edit, popup_host, nops);
+                        }
+                    }
+                    Ok(false) => {
+                        let next_ops = with_ctx(hwnd, |ctx| {
+                            if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                                app.notify_vault_auth_failure(
+                                    &action,
+                                    "Windows kimlik doğrulaması iptal edildi veya doğrulanamadı.",
+                                );
+                                app.take_deferred_ops()
+                            } else {
+                                Vec::new()
+                            }
+                        });
+                        if let Some(nops) = next_ops {
+                            exec_deferred_ops(hwnd, url_edit, popup_host, nops);
+                        }
+                    }
+                    Err(err) => {
+                        let next_ops = with_ctx(hwnd, |ctx| {
+                            if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                                app.notify_vault_auth_failure(&action, &err);
+                                app.take_deferred_ops()
+                            } else {
+                                Vec::new()
+                            }
+                        });
+                        if let Some(nops) = next_ops {
+                            exec_deferred_ops(hwnd, url_edit, popup_host, nops);
+                        }
+                    }
+                }
+            }
             DeferredWinOp::ExportPasswordsCsv => {
                 let filter = "CSV Dosyaları (*.csv)|*.csv|Tüm Dosyalar (*.*)|*.*";
                 if let Some(dest) = passwords::save_file_dialog(
@@ -1368,7 +1463,7 @@ unsafe extern "system" fn main_wnd_proc(
                     let sa = app.settings_anchor_screen_rect();
                     app.last_settings_anchor = sa;
                     let pa = app.command_palette_anchor_screen_rect();
-                    let vp = client_rect_to_screen(hwnd, app.layout.primary_webview);
+                    let vp = client_rect_to_screen(hwnd, app.focused_webview_rect());
                     Some((ops, sa, pa, vp, app.settings.theme, app.dpi_scale))
                 } else {
                     None
@@ -1409,7 +1504,7 @@ unsafe extern "system" fn main_wnd_proc(
                     };
                     app.last_settings_anchor = sa;
                     let pa = app.command_palette_anchor_screen_rect();
-                    let vp = client_rect_to_screen(hwnd, app.layout.primary_webview);
+                    let vp = client_rect_to_screen(hwnd, app.focused_webview_rect());
                     Some((ops, sa, pa, vp, app.settings.theme, app.dpi_scale))
                 } else {
                     None
@@ -1975,6 +2070,7 @@ unsafe extern "system" fn main_wnd_proc(
                             if let Some(ref db) = app.db {
                                 let _ = db.clear_history();
                             }
+                            app.clear_disk_caches_best_effort();
                             app.webview.clear_browsing_data(false, false, true);
                         }
                         app.save_state_if_normal();
@@ -1985,9 +2081,11 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            let already_prompting =
-                with_ctx(hwnd, |ctx| ctx.close_confirm_open.get()).unwrap_or(false);
-            if already_prompting {
+            let skip_close = with_ctx(hwnd, |ctx| {
+                ctx.close_confirm_open.get() || ctx.shutting_down.get()
+            })
+            .unwrap_or(false);
+            if skip_close {
                 return LRESULT(0);
             }
             let close_info = with_ctx(hwnd, |ctx| {
@@ -2023,14 +2121,48 @@ unsafe extern "system" fn main_wnd_proc(
                     return LRESULT(0);
                 }
             }
-            if let Some(ops) = with_ctx(hwnd, |ctx| {
+            let _ = with_ctx(hwnd, |ctx| ctx.shutting_down.set(true));
+            let clear_done_flag = with_ctx(hwnd, |ctx| {
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
                     if !app.is_private && app.settings.clear_history_on_exit {
                         if let Some(ref db) = app.db {
                             let _ = db.clear_history();
                         }
-                        app.webview.clear_browsing_data(false, false, true);
+                        app.clear_disk_caches_best_effort();
+                        let done = Arc::new(AtomicBool::new(false));
+                        let started = app.webview.clear_browsing_data_with_completion(
+                            false,
+                            false,
+                            true,
+                            Some(Arc::clone(&done)),
+                        );
+                        if started {
+                            return Some(done);
+                        }
                     }
+                }
+                None
+            })
+            .flatten();
+            if let Some(done) = clear_done_flag {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                let mut pump_msg = MSG::default();
+                while !done.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    while PeekMessageW(&mut pump_msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        if pump_msg.message == WM_QUIT {
+                            PostQuitMessage(pump_msg.wParam.0 as i32);
+                            break;
+                        }
+                        let _ = TranslateMessage(&pump_msg);
+                        DispatchMessageW(&pump_msg);
+                    }
+                    if !done.load(Ordering::Acquire) {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            }
+            if let Some(ops) = with_ctx(hwnd, |ctx| {
+                if let Ok(mut app) = ctx.app.try_borrow_mut() {
                     app.save_state_if_normal();
                     app.shutdown_resources();
                     app.deferred_ops.push(DeferredWinOp::DestroyMainWindow);

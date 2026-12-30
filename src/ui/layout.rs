@@ -3150,4 +3150,54 @@ mod tests {
         );
         assert!(!compute_url_bookmark_btn(Rect::new(100, 5, 140, 26), 1.0, true).is_empty());
     }
+
+    #[test]
+    fn wave1_html_fullscreen_uses_full_window_and_audio_mute_rects_sync() {
+        let workspaces = [1u64, 2, 3];
+        // HTML5 fullscreen suppresses split view (split_ratio = None) and occupies full window.
+        let fs_html = compute_layout(1920, 1080, 1.0, true, true, None, &[1, 2], 0, &workspaces);
+        assert_eq!(fs_html.primary_webview, Rect::new(0, 0, 1920, 1080));
+        assert_eq!(fs_html.secondary_webview, None);
+        assert_eq!(fs_html.split_divider, None);
+        assert_eq!(fs_html.canvas_outer, Rect::new(0, 0, 1920, 1080));
+
+        // Tab mute rect appears immediately when audio_tab_ids includes tab 2 and vanishes when cleared.
+        let with_audio = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            true,
+            false,
+            None,
+            &[1, 2],
+            0,
+            &workspaces,
+            LayoutOptions {
+                audio_tab_ids: vec![2],
+                ..LayoutOptions::default()
+            },
+        );
+        assert_eq!(with_audio.tab_mute_rects.len(), 1);
+        assert_eq!(with_audio.tab_mute_rects[0].0, 2);
+        let (mx, my) = rect_center(with_audio.tab_mute_rects[0].1);
+        assert_eq!(hit_test(&with_audio, mx, my), HitTarget::TabMute(2));
+
+        let without_audio = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            true,
+            false,
+            None,
+            &[1, 2],
+            0,
+            &workspaces,
+            LayoutOptions {
+                audio_tab_ids: Vec::new(),
+                ..LayoutOptions::default()
+            },
+        );
+        assert!(without_audio.tab_mute_rects.is_empty());
+        assert_ne!(hit_test(&without_audio, mx, my), HitTarget::TabMute(2));
+    }
 }

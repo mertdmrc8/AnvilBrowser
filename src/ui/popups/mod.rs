@@ -346,7 +346,11 @@ pub enum PopupAction {
     },
     PermissionDismissed(u64),
     PopupHidden,
-    FindQuery { query: String, forward: bool },
+    FindQuery {
+        query: String,
+        forward: bool,
+        is_incremental: bool,
+    },
     FindToggleCase,
     CloseFindBar,
     SetAutoSleepMinutes(u32),

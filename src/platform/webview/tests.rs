@@ -775,13 +775,78 @@ fn about_blank_fragment_and_bidi_filename_and_find_count_parser() {
     );
     assert_eq!(parse_find_match_count_json("null"), None);
 
-    let js = build_find_count_js("anvil", false, false);
-    assert!(js.contains("createTreeWalker"));
-    assert!(js.contains("new Map()"));
-    assert!(js.contains("styleCache"));
-    assert!(js.contains("toLowerCase()"));
-    assert!(!js.contains("toLocaleLowerCase"));
-    assert!(js.contains("if(!document.body)"));
+    let js_step = build_find_count_js("anvil", false, false, false);
+    assert!(js_step.contains("createTreeWalker"));
+    assert!(js_step.contains("offsetParent===null"));
+    assert!(js_step.contains("hasAttribute(\"hidden\")"));
+    assert!(js_step.contains("maxNodes=15000"));
+    assert!(!js_step.contains("getComputedStyle"));
+    assert!(!js_step.contains("collapseToStart"));
+    assert!(js_step.contains("toLowerCase()"));
+    assert!(!js_step.contains("toLocaleLowerCase"));
+    assert!(js_step.contains("if(!document.body)"));
+
+    let js_inc = build_find_count_js("anvil", false, false, true);
+    assert!(js_inc.contains("collapseToStart()"));
+    assert!(!js_inc.contains("getComputedStyle"));
+}
+
+#[cfg(windows)]
+#[test]
+fn wave1_private_webview_manager_uses_isolated_temp_dir_and_cleans_up() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::sync::{Arc, RwLock};
+    use crate::adblock_engine::AdblockService;
+    use crate::config::AppPaths;
+
+    let base = std::env::temp_dir().join(format!("anvil_wv_priv_base_{}", std::process::id()));
+    let paths = AppPaths::from_base(base);
+    let normal_profile = paths.webview_profile_dir();
+
+    let (tx1, _rx1) = mpsc::channel();
+    let mgr_normal = WebViewManager::new(
+        paths.clone(),
+        false,
+        Arc::new(RwLock::new(AdblockService::from_rules_for_test(&[]))),
+        Arc::new(RwLock::new(std::collections::BTreeSet::new())),
+        Arc::new(AtomicBool::new(true)),
+        tx1,
+        Arc::new(|| {}),
+    );
+    assert_eq!(mgr_normal.resolved_user_data_dir(), normal_profile);
+
+    let (tx2, _rx2) = mpsc::channel();
+    let mut mgr_private = WebViewManager::new(
+        paths,
+        true,
+        Arc::new(RwLock::new(AdblockService::from_rules_for_test(&[]))),
+        Arc::new(RwLock::new(std::collections::BTreeSet::new())),
+        Arc::new(AtomicBool::new(true)),
+        tx2,
+        Arc::new(|| {}),
+    );
+    let priv_dir = mgr_private.resolved_user_data_dir();
+    assert_ne!(priv_dir, normal_profile);
+    assert!(
+        priv_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("AnvilBrowser_Private_")),
+        "unexpected private dir name: {priv_dir:?}"
+    );
+    std::fs::create_dir_all(&priv_dir).unwrap();
+    std::fs::write(priv_dir.join("marker.tmp"), b"1").unwrap();
+    assert!(priv_dir.exists());
+
+    // Clear with completion flag when no tabs exist marks done immediately and returns false.
+    let done = Arc::new(AtomicBool::new(false));
+    let started = mgr_private.clear_browsing_data_with_completion(false, false, true, Some(Arc::clone(&done)));
+    assert!(!started);
+    assert!(done.load(std::sync::atomic::Ordering::Acquire));
+
+    mgr_private.close_all();
+    assert!(!priv_dir.exists(), "private temp dir should be removed on close_all");
 }
 
 #[test]

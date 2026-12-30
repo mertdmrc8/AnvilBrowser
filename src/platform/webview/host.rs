@@ -49,6 +49,7 @@ use webview2_com::{
     take_pwstr,
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     CapturePreviewCompletedHandler,
+    ClearBrowsingDataCompletedHandler,
     CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler,
     ExecuteScriptCompletedHandler, WebResourceRequestedEventHandler,
@@ -404,6 +405,7 @@ pub(super) enum InternalMsg {
 pub struct WebViewManager {
     pub(super) paths: AppPaths,
     pub(super) is_private: bool,
+    pub(super) private_user_data_dir: Option<PathBuf>,
     pub(super) adblock_ctx: SharedAdblockContext,
     pub(super) event_tx: Sender<WebViewEvent>,
     pub(super) wake_ui: Arc<dyn Fn() + Send + Sync>,
@@ -445,9 +447,11 @@ impl WebViewManager {
         wake_ui: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let (preview_tx, preview_rx) = mpsc::channel();
+        let private_user_data_dir = is_private.then(make_private_user_data_dir);
         Self {
             paths,
             is_private,
+            private_user_data_dir,
             adblock_ctx: SharedAdblockContext {
                 adblock,
                 paused_domains,
@@ -490,11 +494,18 @@ impl WebViewManager {
         let _runtime_version = check_webview2_runtime_version().inspect_err(|err| {
             self.emit_event(WebViewEvent::EnvironmentFailed(err.clone()));
         })?;
-        self.paths
-            .ensure_dirs()
-            .map_err(|err| format!("failed to ensure browser directories: {err}"))?;
+        let user_data_path = if let Some(ref priv_dir) = self.private_user_data_dir {
+            std::fs::create_dir_all(priv_dir)
+                .map_err(|err| format!("failed to create private WebView2 folder: {err}"))?;
+            priv_dir.clone()
+        } else {
+            self.paths
+                .ensure_dirs()
+                .map_err(|err| format!("failed to ensure browser directories: {err}"))?;
+            self.paths.webview_profile_dir()
+        };
 
-        let user_data_dir = HSTRING::from(self.paths.webview_profile_dir().as_os_str());
+        let user_data_dir = HSTRING::from(user_data_path.as_os_str());
         let weak_q = Rc::downgrade(&self.internal_queue);
         let wake_ui = Arc::clone(&self.wake_ui);
 
@@ -986,6 +997,9 @@ impl WebViewManager {
             cancel_and_cleanup_download_entry(entry);
         }
         while self.preview_rx.try_recv().is_ok() {}
+        if let Some(ref priv_dir) = self.private_user_data_dir {
+            let _ = std::fs::remove_dir_all(priv_dir);
+        }
     }
 
     pub fn navigate(&mut self, tab_id: TabId, url: &str) {
@@ -1174,6 +1188,21 @@ impl WebViewManager {
         include_cache: bool,
         include_history: bool,
     ) {
+        let _ = self.clear_browsing_data_with_completion(
+            include_cookies,
+            include_cache,
+            include_history,
+            None,
+        );
+    }
+
+    pub fn clear_browsing_data_with_completion(
+        &mut self,
+        include_cookies: bool,
+        include_cache: bool,
+        include_history: bool,
+        done: Option<Arc<AtomicBool>>,
+    ) -> bool {
         let mut mask = 0i32;
         if include_cookies {
             mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES.0;
@@ -1192,13 +1221,20 @@ impl WebViewManager {
                 | COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY.0;
         }
         if mask == 0 {
-            return;
+            if let Some(flag) = done {
+                flag.store(true, Ordering::Release);
+            }
+            return false;
         }
         if let Some(tab) = self.tabs.values().next() {
-            clear_profile_browsing_data(&tab.webview, mask);
+            clear_profile_browsing_data(&tab.webview, mask, done)
         } else {
             let prev = self.pending_clear_data.unwrap_or(0);
             self.pending_clear_data = Some(prev | mask);
+            if let Some(flag) = done {
+                flag.store(true, Ordering::Release);
+            }
+            false
         }
     }
 
@@ -1294,6 +1330,13 @@ impl WebViewManager {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn resolved_user_data_dir(&self) -> PathBuf {
+        self.private_user_data_dir
+            .clone()
+            .unwrap_or_else(|| self.paths.webview_profile_dir())
     }
 
     pub fn go_back(&mut self, tab_id: TabId) -> bool {
@@ -1458,6 +1501,7 @@ impl WebViewManager {
         query: &str,
         backwards: bool,
         case_sensitive: bool,
+        is_incremental: bool,
     ) {
         if query.is_empty() {
             self.find_in_page(tab_id, "", true);
@@ -1471,7 +1515,7 @@ impl WebViewManager {
         let Some(tab) = self.tabs.get(&tab_id) else {
             return;
         };
-        let js = build_find_count_js(query, backwards, case_sensitive);
+        let js = build_find_count_js(query, backwards, case_sensitive, is_incremental);
         let script = HSTRING::from(js);
         let tx = self.event_tx.clone();
         let wake = Arc::clone(&self.wake_ui);
@@ -1849,7 +1893,7 @@ impl WebViewManager {
         apply_autofill_to_webview(&webview, pw_auto, gen_auto);
         apply_muted(&webview, req.muted);
         if let Some(mask) = self.pending_clear_data.take() {
-            clear_profile_browsing_data(&webview, mask);
+            let _ = clear_profile_browsing_data(&webview, mask, None);
         }
         refresh_doc_created_adblock_script(
             &webview,
@@ -2132,18 +2176,58 @@ pub(super) fn apply_default_background_color(
     }
 }
 
-pub(super) fn clear_profile_browsing_data(webview: &ICoreWebView2, mask: i32) {
+pub(super) fn make_private_user_data_dir() -> PathBuf {
+    static PRIVATE_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = PRIVATE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "AnvilBrowser_Private_{}_{}_{}",
+        std::process::id(),
+        nanos,
+        seq
+    ))
+}
+
+pub(super) fn clear_profile_browsing_data(
+    webview: &ICoreWebView2,
+    mask: i32,
+    done: Option<Arc<AtomicBool>>,
+) -> bool {
+    let finish = |flag: &Option<Arc<AtomicBool>>| {
+        if let Some(ref f) = flag {
+            f.store(true, Ordering::Release);
+        }
+    };
     let Ok(wv13) = webview.cast::<ICoreWebView2_13>() else {
-        return;
+        finish(&done);
+        return false;
     };
     let Ok(profile) = (unsafe { wv13.Profile() }) else {
-        return;
+        finish(&done);
+        return false;
     };
     let Ok(profile2) = profile.cast::<ICoreWebView2Profile2>() else {
-        return;
+        finish(&done);
+        return false;
     };
-    unsafe {
-        let _ = profile2.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS(mask), None);
+    if let Some(flag) = done {
+        let flag_cb = Arc::clone(&flag);
+        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |_hr| {
+            flag_cb.store(true, Ordering::Release);
+            Ok(())
+        }));
+        match unsafe { profile2.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS(mask), &handler) } {
+            Ok(()) => true,
+            Err(_) => {
+                flag.store(true, Ordering::Release);
+                false
+            }
+        }
+    } else {
+        unsafe { profile2.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS(mask), None) }.is_ok()
     }
 }
 
