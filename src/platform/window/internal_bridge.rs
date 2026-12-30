@@ -391,6 +391,28 @@ impl BrowserApp {
         self.refresh_open_internal_tabs(Some(HOME_PAGE_URL));
     }
 
+    pub(super) fn refresh_other_home_tabs(&mut self, exclude_tab_id: TabId) {
+        let targets: Vec<TabId> = self
+            .loaded_home_tabs
+            .iter()
+            .copied()
+            .filter(|&tid| {
+                if tid == exclude_tab_id {
+                    return false;
+                }
+                let Some(tab) = self.session.tab(tid) else {
+                    return false;
+                };
+                tab.lifecycle != TabLifecycleState::Sleeping
+                    && canonical_internal_url(&tab.url) == Some(HOME_PAGE_URL)
+            })
+            .collect();
+        for tid in targets {
+            let html = self.render_internal_page(HOME_PAGE_URL, tid);
+            self.webview.navigate_to_html(tid, &html);
+        }
+    }
+
     pub(super) fn refresh_open_internal_tabs(&mut self, only_route: Option<&str>) {
         let targets: Vec<(TabId, String)> = self
             .loaded_home_tabs

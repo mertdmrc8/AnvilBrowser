@@ -687,7 +687,7 @@ impl BrowserApp {
                         match res {
                             Some(Ok(_)) => {
                                 self.refresh_bookmark_state_cache();
-                                self.refresh_open_home_tabs();
+                                self.refresh_other_home_tabs(tab_id);
                                 needs_paint = true;
                             }
                             Some(Err(err)) => {
@@ -695,14 +695,20 @@ impl BrowserApp {
                                     tab_id,
                                     &format!("Yer imi silinemedi: {err}"),
                                 );
+                                self.refresh_open_home_tabs();
                             }
                             None => {
                                 self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                                self.refresh_open_home_tabs();
                             }
                         }
                     }
                 }
-                HomeBridgeMessage::MoveBookmarkGroup { url, group_name } => {
+                HomeBridgeMessage::MoveBookmarkGroup {
+                    url,
+                    group_name,
+                    no_reload,
+                } => {
                     if !self.is_private {
                         let res = self
                             .db
@@ -711,7 +717,11 @@ impl BrowserApp {
                         match res {
                             Some(Ok(_)) => {
                                 self.refresh_bookmark_state_cache();
-                                self.refresh_open_home_tabs();
+                                if no_reload {
+                                    self.refresh_other_home_tabs(tab_id);
+                                } else {
+                                    self.refresh_open_home_tabs();
+                                }
                                 needs_paint = true;
                             }
                             Some(Err(err)) => {
@@ -719,9 +729,11 @@ impl BrowserApp {
                                     tab_id,
                                     &format!("Yer imi taşınamadı: {err}"),
                                 );
+                                self.refresh_open_home_tabs();
                             }
                             None => {
                                 self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                                self.refresh_open_home_tabs();
                             }
                         }
                     }
@@ -773,7 +785,7 @@ impl BrowserApp {
                         match res {
                             Some(Ok(())) => {
                                 self.refresh_bookmark_state_cache();
-                                self.refresh_open_home_tabs();
+                                self.refresh_other_home_tabs(tab_id);
                                 needs_paint = true;
                             }
                             Some(Err(err)) => {
@@ -781,9 +793,59 @@ impl BrowserApp {
                                     tab_id,
                                     &format!("Sıralama kaydedilemedi: {err}"),
                                 );
+                                self.refresh_open_home_tabs();
                             }
                             None => {
                                 self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                                self.refresh_open_home_tabs();
+                            }
+                        }
+                    }
+                }
+                HomeBridgeMessage::RemoveTopSite { url } => {
+                    if !self.is_private {
+                        let res = self
+                            .db
+                            .as_ref()
+                            .map(|db| db.hide_speed_dial_domain(&url, now_ms as i64));
+                        match res {
+                            Some(Ok(_)) => {
+                                self.refresh_other_home_tabs(tab_id);
+                            }
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Hızlı erişim öğesi kaldırılamadı: {err}"),
+                                );
+                                self.refresh_open_home_tabs();
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                                self.refresh_open_home_tabs();
+                            }
+                        }
+                    }
+                }
+                HomeBridgeMessage::ReorderTopSites { ordered_urls } => {
+                    if !self.is_private {
+                        let res = self
+                            .db
+                            .as_ref()
+                            .map(|db| db.reorder_speed_dial_domains(&ordered_urls));
+                        match res {
+                            Some(Ok(())) => {
+                                self.refresh_other_home_tabs(tab_id);
+                            }
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Hızlı erişim sırası kaydedilemedi: {err}"),
+                                );
+                                self.refresh_open_home_tabs();
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                                self.refresh_open_home_tabs();
                             }
                         }
                     }

@@ -62,8 +62,16 @@ pub enum HomeBridgeMessage {
     MoveBookmarkGroup {
         url: String,
         group_name: String,
+        #[serde(default)]
+        no_reload: bool,
     },
     ReorderBookmarks {
+        ordered_urls: Vec<String>,
+    },
+    RemoveTopSite {
+        url: String,
+    },
+    ReorderTopSites {
         ordered_urls: Vec<String>,
     },
     OpenSettings,
@@ -196,27 +204,32 @@ pub fn parse_home_message(raw_json: &str) -> Option<HomeBridgeMessage> {
             let url = validate_http_url(&url)?;
             Some(HomeBridgeMessage::RemoveBookmark { url })
         }
-        HomeBridgeMessage::MoveBookmarkGroup { url, group_name } => {
+        HomeBridgeMessage::MoveBookmarkGroup {
+            url,
+            group_name,
+            no_reload,
+        } => {
             let url = validate_http_url(&url)?;
             let group_name = clean_group(&group_name);
-            Some(HomeBridgeMessage::MoveBookmarkGroup { url, group_name })
+            Some(HomeBridgeMessage::MoveBookmarkGroup {
+                url,
+                group_name,
+                no_reload,
+            })
         }
         HomeBridgeMessage::ReorderBookmarks { ordered_urls } => {
-            if ordered_urls.len() > MAX_REORDER_URLS {
-                return None;
-            }
-            let mut seen = HashSet::new();
-            let mut clean = Vec::with_capacity(ordered_urls.len());
-            for u in ordered_urls {
-                let valid = validate_http_url(&u)?;
-                if seen.insert(valid.clone()) {
-                    clean.push(valid);
-                }
-            }
-            if clean.is_empty() {
-                return None;
-            }
+            let clean = validate_reorder_urls(ordered_urls)?;
             Some(HomeBridgeMessage::ReorderBookmarks {
+                ordered_urls: clean,
+            })
+        }
+        HomeBridgeMessage::RemoveTopSite { url } => {
+            let url = validate_http_url(&url)?;
+            Some(HomeBridgeMessage::RemoveTopSite { url })
+        }
+        HomeBridgeMessage::ReorderTopSites { ordered_urls } => {
+            let clean = validate_reorder_urls(ordered_urls)?;
+            Some(HomeBridgeMessage::ReorderTopSites {
                 ordered_urls: clean,
             })
         }
@@ -336,8 +349,13 @@ pub fn render_home_html_with_top_sites(
     let groups_json = json_for_script_tag(&effective_groups);
     let esc_engine = escape_html(search_engine_name);
 
-    let danger_fg = if theme.is_dark { "#EF4444" } else { "#B91C1C" };
-    let mut html = String::with_capacity(16 * 1024);
+    let drag_shadow = if is_swiss {
+        "0 0 0 1px var(--accent)"
+    } else {
+        "0 18px 40px rgba(0, 0, 0, 0.34), 0 0 0 1px var(--accent)"
+    };
+    let danger_fg = if theme.is_dark { "#F87171" } else { "#B91C1C" };
+    let mut html = String::with_capacity(20 * 1024);
     let _ = write!(
         html,
         r#"<!DOCTYPE html>
@@ -348,7 +366,7 @@ pub fn render_home_html_with_top_sites(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none';">
 <title>AnvilBrowser — Anasayfa</title>
 <style>
-:root{{color-scheme:{color_scheme};--bg:{bg_css};--bg-base:{bg_base};--surface:{surface_css};--fg:{fg_css};--muted:{muted_fg_css};--border:{border_css};--input-bg:{input_bg_css};--hover:{hover_css};--hover-border:{hover_border};--accent:{accent_css};--accent-fg:{accent_fg_css};--accent-soft:{accent_soft_css};--accent-border:{accent_border_css};--danger-fg:{danger_fg};--spec-top:{spec_top_css};--glow-a:{glow_a_css};--glow-b:{glow_b_css};--sheen:{sheen_top};--glass:{glass_filter};--glass-sm:{glass_filter_sm};--spec-shadow:{spec_shadow};--shadow:{card_shadow};--shadow-hover:{card_shadow_hover};--backdrop-op:{backdrop_opacity};--url-r:{url_radius}px;--ctrl-r:{ctrl_radius}px;--card-r:{card_radius}px;--empty-r:{empty_radius}px;}}
+:root{{color-scheme:{color_scheme};--bg:{bg_css};--bg-base:{bg_base};--surface:{surface_css};--fg:{fg_css};--muted:{muted_fg_css};--border:{border_css};--input-bg:{input_bg_css};--hover:{hover_css};--hover-border:{hover_border};--accent:{accent_css};--accent-fg:{accent_fg_css};--accent-soft:{accent_soft_css};--accent-border:{accent_border_css};--danger-fg:{danger_fg};--spec-top:{spec_top_css};--glow-a:{glow_a_css};--glow-b:{glow_b_css};--sheen:{sheen_top};--glass:{glass_filter};--glass-sm:{glass_filter_sm};--spec-shadow:{spec_shadow};--shadow:{card_shadow};--shadow-hover:{card_shadow_hover};--drag-shadow:{drag_shadow};--backdrop-op:{backdrop_opacity};--url-r:{url_radius}px;--ctrl-r:{ctrl_radius}px;--card-r:{card_radius}px;--empty-r:{empty_radius}px;}}
 *{{box-sizing:border-box;margin:0;padding:0;}}
 ::-webkit-scrollbar{{width:8px;height:8px;}}
 ::-webkit-scrollbar-track{{background:transparent;}}
@@ -386,9 +404,14 @@ button,input,select{{font:inherit;color:inherit;}}
 .private-hint{{font-size:12px;color:var(--muted);}}
 .top-sites{{display:flex;flex-direction:column;gap:12px;}}
 .top-sites-grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:10px;}}
-.top-tile{{display:flex;flex-direction:column;align-items:center;gap:7px;padding:12px 8px;border-radius:var(--card-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--surface);box-shadow:var(--spec-shadow),var(--shadow);text-decoration:none;color:inherit;transition:border-color .16s ease,background .16s ease,transform .16s ease;}}
-.top-tile:hover,.top-tile:focus-visible{{transform:translateY(-2px);border-color:var(--hover-border);background:linear-gradient(180deg,var(--sheen),transparent 62%),var(--hover);outline:none;}}
+.top-tile{{position:relative;border-radius:var(--card-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--surface);box-shadow:var(--spec-shadow),var(--shadow);transition:border-color .16s ease,background .16s ease,box-shadow .16s ease,transform .16s ease,opacity .18s ease;}}
+.top-tile:hover,.top-tile:focus-within{{transform:translateY(-2px);border-color:var(--hover-border);background:linear-gradient(180deg,var(--sheen),transparent 62%),var(--hover);}}
+.top-tile-link{{display:flex;flex-direction:column;align-items:center;gap:7px;padding:12px 8px;border-radius:var(--card-r);text-decoration:none;color:inherit;width:100%;min-width:0;user-select:none;-webkit-user-select:none;}}
+.top-tile-link:focus-visible{{outline:none;}}
 .top-tile-title{{font-size:11.5px;font-weight:500;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--fg);}}
+.top-tile-rm{{position:absolute;top:6px;right:6px;width:20px;height:20px;border-radius:999px;border:1px solid var(--border);background:var(--input-bg);color:var(--fg);display:grid;place-items:center;cursor:pointer;opacity:0;pointer-events:none;transition:opacity .14s ease,border-color .14s ease,color .14s ease,background .14s ease;z-index:2;}}
+.top-tile:hover .top-tile-rm,.top-tile:focus-within .top-tile-rm{{opacity:1;pointer-events:auto;}}
+.top-tile-rm:hover,.top-tile-rm:focus-visible{{border-color:var(--danger-fg);background:var(--input-bg);color:var(--danger-fg);outline:none;}}
 .section-head{{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px;}}
 .section-title{{font-size:15px;font-weight:600;color:var(--fg);letter-spacing:-0.015em;}}
 .pills{{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1;justify-content:center;}}
@@ -412,13 +435,17 @@ button,input,select{{font:inherit;color:inherit;}}
 .group-chev{{width:14px;height:14px;color:var(--muted);transition:transform .16s ease;flex:none;}}
 .group-count{{font-size:11px;color:var(--muted);padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--surface);}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px;}}
-.card{{position:relative;border-radius:var(--card-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 54%),var(--surface);box-shadow:var(--spec-shadow),var(--shadow);transition:border-color .18s ease,background .18s ease,transform .18s ease,box-shadow .18s ease;}}
-.card.dragging{{opacity:.55;transform:scale(.98);}}
-.card.drag-over{{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft),var(--shadow);}}
+.card{{position:relative;border-radius:var(--card-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 54%),var(--surface);box-shadow:var(--spec-shadow),var(--shadow);transition:border-color .18s ease,background .18s ease,transform .18s ease,box-shadow .18s ease,opacity .18s ease;}}
 .card:hover,.card:focus-within{{transform:translateY(-2px);border-color:var(--hover-border);background:linear-gradient(180deg,var(--sheen),transparent 62%),var(--hover);box-shadow:var(--spec-shadow),var(--shadow-hover);}}
 .card:active{{transform:scale(.99);}}
+.drag-placeholder{{border-radius:var(--card-r);border:2px solid var(--accent-border);background:var(--accent-soft);opacity:.72;pointer-events:none;box-sizing:border-box;}}
+.is-dragging-float{{position:fixed!important;z-index:1000!important;pointer-events:none!important;margin:0!important;will-change:transform;border-color:var(--accent)!important;box-shadow:var(--drag-shadow)!important;transition:none!important;}}
+.is-dragging-float .card-actions,.is-dragging-float .top-tile-rm{{opacity:0!important;pointer-events:none!important;}}
+.is-removing{{pointer-events:none!important;opacity:0!important;transform:scale(.88)!important;transition:opacity 180ms cubic-bezier(.22,1,.36,1),transform 180ms cubic-bezier(.22,1,.36,1)!important;}}
+.top-tile.is-removing{{transform:scale(.82)!important;}}
+body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:none;}}
 .card-top{{position:relative;}}
-.card-link{{display:flex;align-items:center;gap:12px;padding:13px 14px;text-decoration:none;color:inherit;min-width:0;border-radius:var(--card-r);transition:padding-right .14s ease;}}
+.card-link{{display:flex;align-items:center;gap:12px;padding:13px 14px;text-decoration:none;color:inherit;min-width:0;border-radius:var(--card-r);transition:padding-right .14s ease;user-select:none;-webkit-user-select:none;}}
 .card:hover .card-link,.card:focus-within .card-link{{padding-right:134px;}}
 .card:has(.edit-box,.move-box) .card-link{{padding-right:14px;}}
 .ico-box{{width:38px;height:38px;border-radius:var(--ctrl-r);display:grid;place-items:center;flex:none;overflow:hidden;border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent),var(--input-bg);box-shadow:var(--spec-shadow);}}
@@ -591,15 +618,17 @@ button,input,select{{font:inherit;color:inherit;}}
           let esc_title = escape_html(title);
           let _ = write!(
               html,
-              r#"      <a class="top-tile" href="{esc_url}" data-nav="{esc_url}" title="{esc_title}">
-        <div class="ico-box">"#
+              r#"      <div class="top-tile" draggable="false" data-nav="{esc_url}">
+        <button type="button" class="top-tile-rm" data-rm-top="{esc_url}" title="Hızlı Erişim'den Kaldır" aria-label="Kaldır"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg></button>
+        <a class="top-tile-link" draggable="false" href="{esc_url}" data-nav="{esc_url}" title="{esc_title}">
+          <div class="ico-box">"#
           );
           if let Some(uri) = take_budgeted_favicon(
               site.favicon_data_uri.as_deref(),
               &mut favicon_budget_left,
           ) {
               let esc_uri = escape_html(uri);
-              let _ = write!(html, r#"<img src="{esc_uri}" alt="">"#);
+              let _ = write!(html, r#"<img draggable="false" src="{esc_uri}" alt="">"#);
           } else {
               let letter = monogram_char(title, &domain);
               let color = monogram_color(&domain);
@@ -612,8 +641,9 @@ button,input,select{{font:inherit;color:inherit;}}
           let _ = write!(
               html,
               r#"</div>
-        <span class="top-tile-title">{esc_title}</span>
-      </a>
+          <span class="top-tile-title">{esc_title}</span>
+        </a>
+      </div>
 "#
           );
       }
@@ -666,9 +696,9 @@ button,input,select{{font:inherit;color:inherit;}}
 
                 let _ = write!(
                     html,
-                    r#"          <div class="card" draggable="true" data-url="{esc_url}" data-title="{esc_title}" data-group="{esc_card_group}">
+                    r#"          <div class="card" draggable="false" data-url="{esc_url}" data-title="{esc_title}" data-group="{esc_card_group}">
             <div class="card-top">
-            <a class="card-link" href="{esc_url}" data-nav="{esc_url}">
+            <a class="card-link" draggable="false" href="{esc_url}" data-nav="{esc_url}">
               <div class="ico-box">"#
                 );
 
@@ -677,7 +707,7 @@ button,input,select{{font:inherit;color:inherit;}}
                     &mut favicon_budget_left,
                 ) {
                     let esc_uri = escape_html(uri);
-                    let _ = write!(html, r#"<img src="{esc_uri}" alt="">"#);
+                    let _ = write!(html, r#"<img draggable="false" src="{esc_uri}" alt="">"#);
                 } else {
                     let letter = monogram_char(display_title(card), display_domain(card));
                     let color = monogram_color(display_domain(card));
@@ -757,14 +787,128 @@ button,input,select{{font:inherit;color:inherit;}}
     if(afe)afe.hidden=true;
     document.querySelectorAll(".move-box,.edit-box").forEach((el)=>el.remove());
   }};
+  const reducedMotion=()=>Boolean(window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const clearFlipStyles=(el)=>{{
+    if(el._flipTimer){{clearTimeout(el._flipTimer);el._flipTimer=null;}}
+    el.style.transition="";
+    el.style.transform="";
+  }};
+  const animateFlip=(items,mutate)=>{{
+    const first=new Map();
+    items.forEach((el)=>{{
+      if(!el||el.classList.contains("is-dragging-float")||el.classList.contains("is-removing"))return;
+      first.set(el,el.getBoundingClientRect());
+    }});
+    mutate();
+    if(reducedMotion())return;
+    const moved=[];
+    first.forEach((fr,el)=>{{
+      if(!el.isConnected)return;
+      const lr=el.getBoundingClientRect();
+      const dx=fr.left-lr.left,dy=fr.top-lr.top;
+      if(Math.abs(dx)>0.5||Math.abs(dy)>0.5){{
+        if(el._flipTimer){{clearTimeout(el._flipTimer);el._flipTimer=null;}}
+        el.style.transition="none";
+        el.style.transform="translate3d("+dx+"px,"+dy+"px,0)";
+        moved.push(el);
+      }}
+    }});
+    if(moved.length===0)return;
+    void document.body.offsetHeight;
+    moved.forEach((el)=>{{
+      el.style.transition="transform 240ms cubic-bezier(0.22, 1, 0.36, 1)";
+      el.style.transform="translate3d(0, 0, 0)";
+      el._flipTimer=setTimeout(()=>clearFlipStyles(el),260);
+    }});
+  }};
+  const updateGroupCounts=()=>{{
+    document.querySelectorAll(".group-section").forEach((sec)=>{{
+      const cnt=sec.querySelector(".group-count");
+      if(cnt)cnt.textContent=String(sec.querySelectorAll(".card").length);
+    }});
+  }};
+  const removeGroupPill=(group)=>{{
+    if(group==="Genel")return;
+    document.querySelectorAll("#groupPills .pill").forEach((p)=>{{
+      if(p.getAttribute("data-group")===group)p.remove();
+    }});
+    const hasActive=document.querySelector("#groupPills .pill.active");
+    if(!hasActive){{
+      const allPill=document.querySelector('#groupPills .pill[data-group="*"]');
+      if(allPill)allPill.classList.add("active");
+      document.querySelectorAll(".group-section").forEach((sec)=>{{sec.hidden=false;}});
+    }}
+  }};
+  const renderEmptyBookmarks=()=>{{
+    const bmSec=document.querySelector('section[aria-label="Yer İmleri"]');
+    if(!bmSec||bmSec.querySelector(".empty"))return;
+    const empty=document.createElement("div");empty.className="empty";
+    const ico=document.createElement("div");ico.className="empty-ico";ico.setAttribute("aria-hidden","true");
+    const svgNS="http://www.w3.org/2000/svg";
+    const svg=document.createElementNS(svgNS,"svg");
+    svg.setAttribute("width","24");svg.setAttribute("height","24");svg.setAttribute("viewBox","0 0 24 24");
+    svg.setAttribute("fill","none");svg.setAttribute("stroke","currentColor");svg.setAttribute("stroke-width","1.8");
+    svg.setAttribute("stroke-linecap","round");svg.setAttribute("stroke-linejoin","round");
+    const path=document.createElementNS(svgNS,"path");
+    path.setAttribute("d","M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z");
+    svg.appendChild(path);ico.appendChild(svg);
+    const p=document.createElement("p");p.textContent="Sık kullandığınız siteleri gruplayarak buraya sabitleyin.";
+    const btn=document.createElement("button");btn.type="button";btn.className="btn btn-primary";btn.id="emptyAddBtn";btn.textContent="+ İlk Yer İmini Ekle";
+    btn.addEventListener("click",openAdd);
+    empty.appendChild(ico);empty.appendChild(p);empty.appendChild(btn);
+    bmSec.appendChild(empty);
+  }};
+  const pruneEmptySection=(sec)=>{{
+    if(!sec||sec.querySelectorAll(".card").length>0)return;
+    const group=sec.getAttribute("data-group")||"Genel";
+    sec.remove();
+    removeGroupPill(group);
+    const wrap=document.getElementById("groupsWrap");
+    if(wrap&&wrap.querySelectorAll(".card").length===0){{
+      wrap.remove();
+      const allPill=document.querySelector('#groupPills .pill[data-group="*"]');
+      if(allPill){{
+        document.querySelectorAll("#groupPills .pill").forEach((x)=>x.classList.toggle("active",x===allPill));
+      }}
+      renderEmptyBookmarks();
+    }}
+  }};
+  let suppressClickUntil=0;
+  let drag=null;
+  let settling=false;
+  const cleanupDragDom=(d)=>{{
+    if(d.placeholder&&d.placeholder.parentElement)d.placeholder.remove();
+    d.item.classList.remove("is-dragging-float");
+    d.item.style.left="";
+    d.item.style.top="";
+    d.item.style.width="";
+    d.item.style.height="";
+    d.item.style.transform="";
+    d.item.style.transition="";
+    document.body.classList.remove("anvil-dragging");
+    document.querySelectorAll(".group-section.drag-over").forEach((el)=>el.classList.remove("drag-over"));
+  }};
+  const cancelDrag=()=>{{
+    if(!drag)return;
+    const d=drag;drag=null;
+    if(!d.active)return;
+    if(d.origNext&&d.origNext.parentElement===d.origParent)d.origParent.insertBefore(d.item,d.origNext);
+    else if(d.origParent)d.origParent.appendChild(d.item);
+    cleanupDragDom(d);
+    updateGroupCounts();
+  }};
   document.addEventListener("keydown",(e)=>{{
     const tag=(e.target&&e.target.tagName)||"";
     const typing=tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT";
     if(e.key==="/"&&!typing&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&si){{
       e.preventDefault();si.focus();si.select();
     }}else if(e.key==="Escape"){{
+      if(drag&&drag.active){{e.preventDefault();cancelDrag();return;}}
       closeOverlays();
     }}
+  }});
+  document.addEventListener("dragstart",(e)=>{{
+    if(e.target&&e.target.closest&&e.target.closest(".top-tile,.card"))e.preventDefault();
   }});
   const tab=document.getElementById("toggleAddBtn"),eab=document.getElementById("emptyAddBtn"),cab=document.getElementById("cancelAddBtn");
   if(tab)tab.addEventListener("click",()=>{{if(af)af.hidden?openAdd():(af.hidden=true);}});
@@ -797,23 +941,41 @@ button,input,select{{font:inherit;color:inherit;}}
   const topWrap=document.getElementById("topSitesWrap");
   if(topWrap){{
     topWrap.addEventListener("click",(e)=>{{
-      const a=e.target.closest(".top-tile");
+      if(Date.now()<suppressClickUntil){{e.preventDefault();e.stopPropagation();return;}}
+      const rm=e.target.closest(".top-tile-rm");
+      if(rm){{
+        e.preventDefault();e.stopPropagation();
+        const url=rm.getAttribute("data-rm-top");
+        const tile=rm.closest(".top-tile");
+        if(!url||!tile||tile.classList.contains("is-removing"))return;
+        post({{type:"remove_top_site",url}});
+        tile.classList.add("is-removing");
+        const delay=reducedMotion()?0:185;
+        setTimeout(()=>{{
+          const grid=tile.parentElement;
+          const siblings=grid?Array.from(grid.querySelectorAll(".top-tile")).filter((el)=>el!==tile):[];
+          animateFlip(siblings,()=>{{tile.remove();}});
+          if(topWrap.querySelectorAll(".top-tile").length===0)topWrap.remove();
+        }},delay);
+        return;
+      }}
+      const a=e.target.closest(".top-tile-link,.top-tile");
       if(!a)return;
       e.preventDefault();
       openLink(a.getAttribute("data-nav"),e.ctrlKey||e.metaKey);
     }});
     topWrap.addEventListener("auxclick",(e)=>{{
-      if(e.button!==1)return;
-      const a=e.target.closest(".top-tile");
+      if(e.button!==1||Date.now()<suppressClickUntil)return;
+      const a=e.target.closest(".top-tile-link,.top-tile");
       if(!a)return;
       e.preventDefault();
       openLink(a.getAttribute("data-nav"),true);
     }});
   }}
   const gw=document.getElementById("groupsWrap");
-  let dragCard=null;
   if(gw){{
     gw.addEventListener("click",(e)=>{{
+      if(Date.now()<suppressClickUntil){{e.preventDefault();e.stopPropagation();return;}}
       const hdr=e.target.closest(".group-hdr");
       if(hdr){{
         const sec=hdr.closest(".group-section");
@@ -829,7 +991,21 @@ button,input,select{{font:inherit;color:inherit;}}
         const card=btn.closest(".card"),url=card&&card.getAttribute("data-url");
         if(!card||!url)return;
         const act=btn.getAttribute("data-act");
-        if(act==="remove"){{post({{type:"remove_bookmark",url}});return;}}
+        if(act==="remove"){{
+          if(card.classList.contains("is-removing"))return;
+          post({{type:"remove_bookmark",url}});
+          card.classList.add("is-removing");
+          const delay=reducedMotion()?0:185;
+          setTimeout(()=>{{
+            const grid=card.parentElement;
+            const sec=card.closest(".group-section");
+            const siblings=grid?Array.from(grid.querySelectorAll(".card")).filter((el)=>el!==card):[];
+            animateFlip(siblings,()=>{{card.remove();}});
+            updateGroupCounts();
+            pruneEmptySection(sec);
+          }},delay);
+          return;
+        }}
         if(act==="move"){{
           const ex=card.querySelector(".move-box");
           closeOverlays();
@@ -899,73 +1075,11 @@ button,input,select{{font:inherit;color:inherit;}}
       }}
     }});
     gw.addEventListener("auxclick",(e)=>{{
-      if(e.button!==1)return;
+      if(e.button!==1||Date.now()<suppressClickUntil)return;
       const a=e.target.closest(".card-link");
       if(!a)return;
       e.preventDefault();
       openLink(a.getAttribute("data-nav"),true);
-    }});
-    gw.addEventListener("dragstart",(e)=>{{
-      const c=e.target.closest(".card");
-      if(!c)return;
-      dragCard=c;c.classList.add("dragging");
-      if(e.dataTransfer){{e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("text/plain",c.getAttribute("data-url")||"");}}
-    }});
-    gw.addEventListener("dragover",(e)=>{{
-      if(!dragCard)return;
-      const targetCard=e.target.closest(".card");
-      const targetSec=e.target.closest(".group-section");
-      const srcGroup=dragCard.getAttribute("data-group")||"Genel";
-      if(targetCard&&targetCard!==dragCard&&targetCard.parentElement===dragCard.parentElement){{
-        e.preventDefault();
-        if(e.dataTransfer)e.dataTransfer.dropEffect="move";
-        gw.querySelectorAll(".group-section.drag-over").forEach((el)=>el.classList.remove("drag-over"));
-        targetCard.classList.add("drag-over");
-        return;
-      }}
-      if(targetSec&&(targetSec.getAttribute("data-group")||"Genel")!==srcGroup){{
-        e.preventDefault();
-        if(e.dataTransfer)e.dataTransfer.dropEffect="move";
-        gw.querySelectorAll(".card.drag-over").forEach((el)=>el.classList.remove("drag-over"));
-        targetSec.classList.add("drag-over");
-      }}
-    }});
-    gw.addEventListener("dragleave",(e)=>{{
-      const targetCard=e.target.closest(".card");
-      if(targetCard&&!targetCard.contains(e.relatedTarget))targetCard.classList.remove("drag-over");
-      const targetSec=e.target.closest(".group-section");
-      if(targetSec&&!targetSec.contains(e.relatedTarget))targetSec.classList.remove("drag-over");
-    }});
-    gw.addEventListener("drop",(e)=>{{
-      if(!dragCard)return;
-      const targetCard=e.target.closest(".card");
-      const targetSec=e.target.closest(".group-section");
-      const srcGroup=dragCard.getAttribute("data-group")||"Genel";
-      const srcUrl=dragCard.getAttribute("data-url")||"";
-      if(targetCard&&targetCard!==dragCard&&targetCard.parentElement===dragCard.parentElement){{
-        e.preventDefault();
-        targetCard.classList.remove("drag-over");
-        const grid=targetCard.parentElement;
-        const rect=targetCard.getBoundingClientRect();
-        if(e.clientX<rect.left+rect.width/2)grid.insertBefore(dragCard,targetCard);
-        else grid.insertBefore(dragCard,targetCard.nextSibling);
-        const urls=Array.from(gw.querySelectorAll(".card")).map((el)=>el.getAttribute("data-url")).filter(Boolean);
-        if(urls.length>0)post({{type:"reorder_bookmarks",ordered_urls:urls}});
-        return;
-      }}
-      if(targetSec){{
-        const destGroup=targetSec.getAttribute("data-group")||"Genel";
-        if(destGroup!==srcGroup&&srcUrl){{
-          e.preventDefault();
-          targetSec.classList.remove("drag-over");
-          post({{type:"move_bookmark_group",url:srcUrl,group_name:destGroup}});
-        }}
-      }}
-    }});
-    gw.addEventListener("dragend",()=>{{
-      if(dragCard)dragCard.classList.remove("dragging");
-      dragCard=null;
-      gw.querySelectorAll(".drag-over").forEach((el)=>el.classList.remove("drag-over"));
     }});
     gw.addEventListener("keydown",(e)=>{{
       const hdr=e.target.closest(".group-hdr");
@@ -974,6 +1088,181 @@ button,input,select{{font:inherit;color:inherit;}}
       }}
     }});
   }}
+  const onPointerDown=(e)=>{{
+    if(e.button!==0||drag||settling)return;
+    if(e.target.closest(".act-btn,.top-tile-rm,.edit-box,.move-box,input,select,button"))return;
+    const item=e.target.closest(".top-tile,.card");
+    if(!item||item.classList.contains("is-removing"))return;
+    drag={{
+      kind:item.classList.contains("top-tile")?"top":"card",
+      item,
+      pointerId:e.pointerId,
+      startX:e.clientX,
+      startY:e.clientY,
+      active:false,
+      placeholder:null,
+      rect:null,
+      origParent:null,
+      origNext:null,
+      origIndex:-1,
+      srcGroup:item.getAttribute("data-group")||"Genel",
+      lastSwapEl:null,
+      lastSwapAt:0,
+    }};
+  }};
+  const hitBox=(r,x,y)=>x>=r.left&&x<=r.right&&y>=r.top&&y<=r.bottom;
+  const onPointerMove=(e)=>{{
+    if(!drag||e.pointerId!==drag.pointerId)return;
+    const dx=e.clientX-drag.startX,dy=e.clientY-drag.startY;
+    if(!drag.active){{
+      if(Math.hypot(dx,dy)<6)return;
+      drag.active=true;
+      suppressClickUntil=Date.now()+300;
+      closeOverlays();
+      const item=drag.item;
+      const rect=item.getBoundingClientRect();
+      drag.rect=rect;
+      drag.origParent=item.parentElement;
+      drag.origNext=item.nextSibling;
+      drag.origIndex=Array.from(drag.origParent.children).indexOf(item);
+      const ph=document.createElement("div");
+      ph.className="drag-placeholder";
+      ph.style.width=rect.width+"px";
+      ph.style.height=rect.height+"px";
+      drag.origParent.insertBefore(ph,item);
+      drag.placeholder=ph;
+      item.style.left=rect.left+"px";
+      item.style.top=rect.top+"px";
+      item.style.width=rect.width+"px";
+      item.style.height=rect.height+"px";
+      document.body.appendChild(item);
+      item.classList.add("is-dragging-float");
+      document.body.classList.add("anvil-dragging");
+      try{{if(item.setPointerCapture)item.setPointerCapture(e.pointerId);}}catch(_){{}}
+    }}
+    const scale=reducedMotion()?1:1.035;
+    drag.item.style.transform="translate3d("+dx+"px,"+dy+"px,0) scale("+scale+")";
+    const now=Date.now();
+    if(drag.kind==="top"){{
+      const grid=drag.placeholder.parentElement;
+      if(!grid)return;
+      const tiles=Array.from(grid.querySelectorAll(".top-tile"));
+      const target=tiles.find((el)=>hitBox(el.getBoundingClientRect(),e.clientX,e.clientY));
+      if(!target||(target===drag.lastSwapEl&&now-drag.lastSwapAt<180))return;
+      const phIdx=Array.from(grid.children).indexOf(drag.placeholder);
+      const tIdx=Array.from(grid.children).indexOf(target);
+      animateFlip(tiles,()=>{{
+        if(phIdx<tIdx)grid.insertBefore(drag.placeholder,target.nextSibling);
+        else grid.insertBefore(drag.placeholder,target);
+      }});
+      drag.lastSwapEl=target;
+      drag.lastSwapAt=now;
+      return;
+    }}
+    const groupsEl=document.getElementById("groupsWrap");
+    if(!groupsEl)return;
+    const sections=Array.from(groupsEl.querySelectorAll(".group-section")).filter((sec)=>!sec.hidden);
+    const targetSec=sections.find((sec)=>hitBox(sec.getBoundingClientRect(),e.clientX,e.clientY));
+    const curPhSec=drag.placeholder.closest(".group-section");
+    sections.forEach((sec)=>sec.classList.toggle("drag-over",Boolean(targetSec&&sec===targetSec&&sec!==curPhSec)));
+    if(!targetSec)return;
+    if(targetSec.classList.contains("collapsed")){{
+      targetSec.classList.remove("collapsed");
+      const hdr=targetSec.querySelector(".group-hdr");
+      if(hdr)hdr.setAttribute("aria-expanded","true");
+    }}
+    const targetGrid=targetSec.querySelector(".grid");
+    if(!targetGrid)return;
+    const allCards=Array.from(groupsEl.querySelectorAll(".card"));
+    const gridCards=Array.from(targetGrid.querySelectorAll(".card"));
+    const targetCard=gridCards.find((el)=>hitBox(el.getBoundingClientRect(),e.clientX,e.clientY));
+    if(targetCard){{
+      if(targetCard===drag.lastSwapEl&&now-drag.lastSwapAt<180)return;
+      const sameGrid=drag.placeholder.parentElement===targetGrid;
+      const tr=targetCard.getBoundingClientRect();
+      animateFlip(allCards,()=>{{
+        if(sameGrid){{
+          const phIdx=Array.from(targetGrid.children).indexOf(drag.placeholder);
+          const tIdx=Array.from(targetGrid.children).indexOf(targetCard);
+          if(phIdx<tIdx)targetGrid.insertBefore(drag.placeholder,targetCard.nextSibling);
+          else targetGrid.insertBefore(drag.placeholder,targetCard);
+        }}else if(e.clientX<tr.left+tr.width/2){{
+          targetGrid.insertBefore(drag.placeholder,targetCard);
+        }}else{{
+          targetGrid.insertBefore(drag.placeholder,targetCard.nextSibling);
+        }}
+      }});
+      drag.lastSwapEl=targetCard;
+      drag.lastSwapAt=now;
+    }}else if(drag.placeholder.parentElement!==targetGrid){{
+      animateFlip(allCards,()=>{{targetGrid.appendChild(drag.placeholder);}});
+      drag.lastSwapEl=null;
+      drag.lastSwapAt=now;
+    }}
+  }};
+  const onPointerUp=(e)=>{{
+    if(!drag||e.pointerId!==drag.pointerId)return;
+    if(!drag.active){{drag=null;return;}}
+    suppressClickUntil=Date.now()+300;
+    const cur=drag;drag=null;settling=true;
+    const destRect=cur.placeholder.getBoundingClientRect();
+    const targetDx=destRect.left-cur.rect.left;
+    const targetDy=destRect.top-cur.rect.top;
+    let done=false;
+    const finalize=()=>{{
+      if(done)return;
+      done=true;
+      const phParent=cur.placeholder&&cur.placeholder.parentElement;
+      if(phParent)phParent.insertBefore(cur.item,cur.placeholder);
+      else if(cur.origParent)cur.origParent.appendChild(cur.item);
+      cleanupDragDom(cur);
+      settling=false;
+      if(cur.kind==="top"){{
+        const newIdx=Array.from(cur.origParent.children).indexOf(cur.item);
+        if(newIdx!==cur.origIndex){{
+          const wrap=document.getElementById("topSitesWrap");
+          const urls=wrap?Array.from(wrap.querySelectorAll(".top-tile")).map((el)=>el.getAttribute("data-nav")).filter(Boolean):[];
+          if(urls.length>0)post({{type:"reorder_top_sites",ordered_urls:urls}});
+        }}
+        return;
+      }}
+      const destSec=cur.item.closest(".group-section");
+      const destGroup=(destSec&&destSec.getAttribute("data-group"))||"Genel";
+      const srcUrl=cur.item.getAttribute("data-url")||"";
+      const newParent=cur.item.parentElement;
+      const newIdx=newParent?Array.from(newParent.children).indexOf(cur.item):-1;
+      const movedGroup=destGroup!==cur.srcGroup;
+      const movedOrder=movedGroup||newIdx!==cur.origIndex;
+      if(movedGroup&&srcUrl){{
+        cur.item.setAttribute("data-group",destGroup);
+        updateGroupCounts();
+        const srcSec=cur.origParent&&cur.origParent.closest(".group-section");
+        if(srcSec&&srcSec!==destSec)pruneEmptySection(srcSec);
+        post({{type:"move_bookmark_group",url:srcUrl,group_name:destGroup,no_reload:true}});
+      }}
+      if(movedOrder){{
+        const groupsEl=document.getElementById("groupsWrap");
+        const urls=groupsEl?Array.from(groupsEl.querySelectorAll(".card")).map((el)=>el.getAttribute("data-url")).filter(Boolean):[];
+        if(urls.length>0)post({{type:"reorder_bookmarks",ordered_urls:urls}});
+      }}
+    }};
+    if(reducedMotion()){{
+      finalize();
+      return;
+    }}
+    cur.item.style.transition="transform 180ms cubic-bezier(0.22, 1, 0.36, 1)";
+    cur.item.style.transform="translate3d("+targetDx+"px,"+targetDy+"px,0) scale(1)";
+    cur.item.addEventListener("transitionend",finalize,{{once:true}});
+    setTimeout(finalize,220);
+  }};
+  const onPointerCancel=(e)=>{{
+    if(!drag||e.pointerId!==drag.pointerId)return;
+    cancelDrag();
+  }};
+  document.addEventListener("pointerdown",onPointerDown);
+  window.addEventListener("pointermove",onPointerMove);
+  window.addEventListener("pointerup",onPointerUp);
+  window.addEventListener("pointercancel",onPointerCancel);
 }})();
 </script>
 </body>
@@ -1052,6 +1341,24 @@ fn clean_group(raw: &str) -> String {
     } else {
         trimmed.chars().take(64).collect()
     }
+}
+
+fn validate_reorder_urls(ordered_urls: Vec<String>) -> Option<Vec<String>> {
+    if ordered_urls.len() > MAX_REORDER_URLS {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut clean = Vec::with_capacity(ordered_urls.len());
+    for u in ordered_urls {
+        let valid = validate_http_url(&u)?;
+        if seen.insert(valid.clone()) {
+            clean.push(valid);
+        }
+    }
+    if clean.is_empty() {
+        return None;
+    }
+    Some(clean)
 }
 
 fn validate_http_url(raw: &str) -> Option<String> {
@@ -1261,7 +1568,40 @@ mod tests {
             Some(HomeBridgeMessage::MoveBookmarkGroup {
                 url: "https://docs.rs/".to_string(),
                 group_name: "Çalışma".to_string(),
+                no_reload: false,
             })
+        );
+        assert_eq!(
+            parse_home_message(
+                r#"{"type":"move_bookmark_group","url":"https://docs.rs/","group_name":"İş","no_reload":true}"#
+            ),
+            Some(HomeBridgeMessage::MoveBookmarkGroup {
+                url: "https://docs.rs/".to_string(),
+                group_name: "İş".to_string(),
+                no_reload: true,
+            })
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"remove_top_site","url":"https://www.rust-lang.org/"}"#),
+            Some(HomeBridgeMessage::RemoveTopSite {
+                url: "https://www.rust-lang.org/".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"remove_top_site","url":"javascript:alert(1)"}"#),
+            None
+        );
+        assert_eq!(
+            parse_home_message(
+                r#"{"type":"reorder_top_sites","ordered_urls":["https://a.com/","https://b.com/","https://a.com/"]}"#
+            ),
+            Some(HomeBridgeMessage::ReorderTopSites {
+                ordered_urls: vec!["https://a.com/".to_string(), "https://b.com/".to_string()],
+            })
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"reorder_top_sites","ordered_urls":[]}"#),
+            None
         );
         assert_eq!(
             parse_home_message(r#"{"type":"open_settings"}"#),
@@ -1434,10 +1774,18 @@ mod tests {
             false,
         );
         assert!(html.contains("color-scheme:dark;"));
+        assert!(html.contains("--danger-fg:#F87171;"));
         assert!(html.contains("::-webkit-scrollbar"));
         assert!(html.contains("Hızlı Erişim"));
+        assert!(html.contains("top-tile-rm"));
+        assert!(html.contains("remove_top_site"));
+        assert!(html.contains("reorder_top_sites"));
+        assert!(html.contains("animateFlip"));
+        assert!(html.contains("is-dragging-float"));
+        assert!(html.contains("drag-placeholder"));
         assert!(html.contains("data-act=\"edit\""));
-        assert!(html.contains("draggable=\"true\""));
+        assert!(html.contains("draggable=\"false\""));
+        assert!(!html.contains("draggable=\"true\""));
         assert!(html.contains("reorder_bookmarks"));
         assert!(html.contains("open_new_tab"));
         assert!(html.contains("padding-right:134px;"));
@@ -1468,6 +1816,11 @@ mod tests {
             },
         ];
         let budgeted = render_home_html(theme_by_id(ThemeId::SwissInk), "Google", &cards_heavy, &[], false);
-        assert_eq!(budgeted.matches("<img src=\"data:image/png;base64,").count(), 1);
+        assert_eq!(
+            budgeted
+                .matches("<img draggable=\"false\" src=\"data:image/png;base64,")
+                .count(),
+            1
+        );
     }
 }

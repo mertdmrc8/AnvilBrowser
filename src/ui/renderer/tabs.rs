@@ -251,7 +251,7 @@ pub(super) fn draw_top_tab_strip(
                     .unwrap_or(0)
                     + 1;
                 let idx_label = format!("{tab_num:02}");
-                let idx_w = scale_px(16, dpi);
+                let idx_w = scale_px(if tab_num >= 100 { 22 } else { 16 }, dpi);
                 let idx_rect = Rect::new(unclipped_tab.x + pad_x, unclipped_tab.y, idx_w, unclipped_tab.h);
                 let idx_fg = if is_primary_active {
                     theme.accent
@@ -760,7 +760,8 @@ pub(super) fn draw_left_rail(
             let (ix, iy) = if state.sidebar_expanded {
                 let pad_x = scale_px(9, dpi);
                 let icon_x = if pal.is_swiss && unclipped_tab.w >= scale_px(108, dpi) {
-                    let idx_w = scale_px(18, dpi);
+                    let idx_w = scale_px(if tab_num >= 100 { 25 } else { 18 }, dpi);
+                    let gap = scale_px(3, dpi);
                     let idx_rect = Rect::new(
                         unclipped_tab.x + pad_x,
                         unclipped_tab.y,
@@ -785,7 +786,8 @@ pub(super) fn draw_left_rail(
                             clip,
                         );
                     }
-                    idx_rect.right() + scale_px(3, dpi)
+                    let shift = ((idx_w + gap) as f32 * label_a).round() as i32;
+                    unclipped_tab.x + pad_x + shift
                 } else {
                     unclipped_tab.x + pad_x
                 };
@@ -799,9 +801,11 @@ pub(super) fn draw_left_rail(
                     unclipped_tab.y + (unclipped_tab.h - icon_sz as i32) / 2,
                 )
             };
+            let is_collapsed_swiss_index =
+                pal.is_swiss && !state.sidebar_expanded && !is_home_tab && favicon.is_none();
             if let Some(fav_pm) = favicon {
                 blit_favicon_clipped(pm, fav_pm, ix, iy, icon_sz, clip, opacity);
-            } else if pal.is_swiss && !state.sidebar_expanded && !is_home_tab {
+            } else if is_collapsed_swiss_index {
                 let idx_fg = if is_primary_active {
                     theme.accent
                 } else if is_active {
@@ -829,14 +833,33 @@ pub(super) fn draw_left_rail(
                 draw_icon(pm, icons, fallback_icon, icon_sz, icon_tint, ix, iy, clip, opacity);
             }
 
+            let mute_rect = layout
+                .tab_mute_rects
+                .iter()
+                .find(|&&(id, _)| id == tab_id)
+                .map_or(Rect::ZERO, |&(_, r)| intersect_rect(r, tab_rect));
+            let is_mute_hovered = state.hovered_target == HitTarget::TabMute(tab_id);
+            let show_mute = !mute_rect.is_empty()
+                && tab.is_some_and(|t| t.muted || t.playing_audio);
+
             let show_audio = tab.is_some_and(|t| t.playing_audio);
             let show_pinned = tab.is_some_and(|t| t.pinned);
-            if show_audio || show_pinned {
+            let suppress_dot = is_collapsed_swiss_index && show_mute;
+            if (show_audio || show_pinned) && !suppress_dot {
                 let dot_sz = scale_px(if show_audio { 6 } else { 5 }, dpi).max(4);
                 let ring_pad = scale_px(1, dpi).max(1);
                 let outer_sz = dot_sz + ring_pad * 2;
-                let dot_x = ix + icon_sz as i32 - dot_sz + scale_px(2, dpi);
-                let dot_y = iy + icon_sz as i32 - dot_sz + scale_px(2, dpi);
+                let (dot_x, dot_y) = if is_collapsed_swiss_index {
+                    (
+                        unclipped_tab.right() - dot_sz - scale_px(2, dpi),
+                        unclipped_tab.bottom() - dot_sz - scale_px(2, dpi),
+                    )
+                } else {
+                    (
+                        ix + icon_sz as i32 - dot_sz + scale_px(2, dpi),
+                        iy + icon_sz as i32 - dot_sz + scale_px(2, dpi),
+                    )
+                };
                 let row_bg = if is_active {
                     pal.tab_active_eff
                 } else if is_hovered {
@@ -866,15 +889,6 @@ pub(super) fn draw_left_rail(
                     clip,
                 );
             }
-
-            let mute_rect = layout
-                .tab_mute_rects
-                .iter()
-                .find(|&&(id, _)| id == tab_id)
-                .map_or(Rect::ZERO, |&(_, r)| intersect_rect(r, tab_rect));
-            let is_mute_hovered = state.hovered_target == HitTarget::TabMute(tab_id);
-            let show_mute = !mute_rect.is_empty()
-                && tab.is_some_and(|t| t.muted || t.playing_audio);
 
             if state.sidebar_expanded {
                 let show_close =
@@ -1023,7 +1037,11 @@ pub(super) fn draw_left_rail(
 
         if let Some(ind_cy) = gliding_indicator_y {
             if has_primary_visible {
-                let glide_h = scale_px(18, dpi).max(6).min(clip.h);
+                let glide_h = if pal.is_swiss {
+                    full_tab_h.min(clip.h)
+                } else {
+                    scale_px(18, dpi).max(6).min(clip.h)
+                };
                 let min_y = clip.y;
                 let max_y = (clip.bottom() - glide_h).max(min_y);
                 let bar_y = (ind_cy.round() as i32 - glide_h / 2).clamp(min_y, max_y);

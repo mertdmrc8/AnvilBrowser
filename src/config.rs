@@ -176,8 +176,11 @@ fn deserialize_theme_with_legacy<'de, D>(deserializer: D) -> Result<ThemeId, D::
 where
     D: serde::Deserializer<'de>,
 {
-    let raw = String::deserialize(deserializer)?;
-    Ok(migrate_theme_id(&raw))
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(match raw {
+        serde_json::Value::String(s) => migrate_theme_id(&s),
+        _ => ThemeId::default(),
+    })
 }
 
 fn migrate_theme_id(raw: &str) -> ThemeId {
@@ -900,6 +903,20 @@ mod tests {
             let parsed: Settings = serde_json::from_str(&json).expect("legacy JSON must load");
             assert_eq!(parsed.theme, expected, "raw={raw}");
             assert_eq!(parsed.auto_sleep_minutes, 17, "settings wiped for raw={raw}");
+        }
+    }
+
+    #[test]
+    fn settings_null_and_non_string_theme_preserve_other_settings() {
+        for bad_theme in ["null", "123", "true", "{}", "[]"] {
+            let json = format!(r#"{{"theme": {bad_theme}, "auto_sleep_minutes": 25}}"#);
+            let parsed: Settings =
+                serde_json::from_str(&json).expect("non-string theme JSON must load");
+            assert_eq!(parsed.theme, ThemeId::SunsetGlass, "theme={bad_theme}");
+            assert_eq!(
+                parsed.auto_sleep_minutes, 25,
+                "settings wiped for theme={bad_theme}"
+            );
         }
     }
 }

@@ -186,7 +186,7 @@ const ALL_THEMES: [ThemeTokens; 8] = [
         bg: Color::hex(0xF4F2ED),
         surface: Color::hex(0xFAF9F6),
         fg: Color::hex(0x141413),
-        muted_fg: Color::hex(0x6B6A65),
+        muted_fg: Color::hex(0x595853),
         border: Color::hex(0xD6D3CB),
         input_bg: Color::hex(0xFAF9F6),
         hover: Color::hex(0xEAE7DF),
@@ -211,7 +211,7 @@ const ALL_THEMES: [ThemeTokens; 8] = [
         bg: Color::hex(0x111110),
         surface: Color::hex(0x171715),
         fg: Color::hex(0xF2EFE9),
-        muted_fg: Color::hex(0x8C8980),
+        muted_fg: Color::hex(0x98958C),
         border: Color::hex(0x2C2B27),
         input_bg: Color::hex(0x171715),
         hover: Color::hex(0x1E1E1B),
@@ -235,7 +235,7 @@ const ALL_THEMES: [ThemeTokens; 8] = [
         bg: Color::hex(0xF6F8FB),
         surface: Color::hex(0xFFFFFF),
         fg: Color::hex(0x0F172A),
-        muted_fg: Color::hex(0x64748B),
+        muted_fg: Color::hex(0x475569),
         border: Color::hex(0xCBD5E1),
         input_bg: Color::hex(0xFFFFFF),
         hover: Color::hex(0xEBF2FC),
@@ -259,7 +259,7 @@ const ALL_THEMES: [ThemeTokens; 8] = [
         bg: Color::hex(0xEDE7DC),
         surface: Color::hex(0xF6F2EA),
         fg: Color::hex(0x1F1A17),
-        muted_fg: Color::hex(0x756A61),
+        muted_fg: Color::hex(0x574E47),
         border: Color::hex(0xCFC6B8),
         input_bg: Color::hex(0xF6F2EA),
         hover: Color::hex(0xE4DDD0),
@@ -500,11 +500,19 @@ mod tests {
         for t in all_themes() {
             for backdrop in backdrops {
                 let base = t.bg.opaque_over(backdrop);
+                let surface_eff = t.surface.opaque_over(base);
                 let surfaces = [
-                    ("surface", t.surface.opaque_over(base)),
+                    ("bg", base),
+                    ("surface", surface_eff),
                     ("input_bg", t.input_bg.opaque_over(base)),
+                    ("hover", t.hover.opaque_over(base)),
                     ("tab_active", t.tab_active.opaque_over(base)),
                     ("pop_bg", t.pop_bg.opaque_over(base)),
+                    ("accent_soft", t.accent_soft.opaque_over(base)),
+                    (
+                        "accent_soft_over_surface",
+                        t.accent_soft.opaque_over(surface_eff),
+                    ),
                 ];
                 for (layer_name, effective_bg) in surfaces {
                     let fg_ratio = contrast_ratio(t.fg, effective_bg);
