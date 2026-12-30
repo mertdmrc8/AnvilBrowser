@@ -519,16 +519,33 @@ impl BrowserDb {
         let group = normalize_bookmark_group(group_name);
         let url_folded = fold_tr_index(url);
         let title_folded = fold_tr_index(title);
+        let next_sort_order: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM bookmarks WHERE group_name = ?1",
+            params![group],
+            |row| row.get(0),
+        )?;
         self.conn.execute(
-            "INSERT INTO bookmarks (url, title, group_name, created_ms, url_folded, title_folded)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO bookmarks (url, title, group_name, sort_order, created_ms, url_folded, title_folded)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(url) DO UPDATE SET
                 title = excluded.title,
                 group_name = excluded.group_name,
+                sort_order = CASE
+                    WHEN bookmarks.group_name = excluded.group_name THEN bookmarks.sort_order
+                    ELSE excluded.sort_order
+                END,
                 created_ms = excluded.created_ms,
                 url_folded = excluded.url_folded,
                 title_folded = excluded.title_folded",
-            params![url, title, group, now_ms, url_folded, title_folded],
+            params![
+                url,
+                title,
+                group,
+                next_sort_order,
+                now_ms,
+                url_folded,
+                title_folded
+            ],
         )?;
         Ok(())
     }
@@ -710,7 +727,11 @@ impl BrowserDb {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, url, title, group_name, created_ms
              FROM bookmarks
-             ORDER BY sort_order ASC, created_ms DESC, id DESC",
+             ORDER BY CASE WHEN group_name = 'Genel' THEN 0 ELSE 1 END,
+                      group_name COLLATE NOCASE ASC,
+                      sort_order ASC,
+                      created_ms ASC,
+                      id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(Bookmark {
@@ -1911,8 +1932,8 @@ mod tests {
 
         let list = db.list_bookmarks().unwrap();
         assert_eq!(list.len(), 2);
-        assert_eq!(list[0].url, "https://rust-lang.org/");
-        assert_eq!(list[1].url, "https://labs.google/");
+        assert_eq!(list[0].url, "https://labs.google/");
+        assert_eq!(list[1].url, "https://rust-lang.org/");
 
         assert!(db.remove_bookmark("https://labs.google/").unwrap());
         assert!(!db.remove_bookmark("https://labs.google/").unwrap());
@@ -2990,5 +3011,48 @@ mod tests {
             db.checkpoint_and_optimize();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bookmarks_append_sort_order_and_keep_groups_non_interleaved() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        // Add bookmarks across Genel, Alpha, and Beta.
+        db.add_bookmark_in_group("https://beta1.example/", "Beta 1", "Beta", 100)
+            .unwrap();
+        db.add_bookmark_in_group("https://genel1.example/", "Genel 1", "Genel", 200)
+            .unwrap();
+        db.add_bookmark_in_group("https://alpha1.example/", "Alpha 1", "Alpha", 300)
+            .unwrap();
+        db.add_bookmark_in_group("https://alpha2.example/", "Alpha 2", "Alpha", 400)
+            .unwrap();
+        db.add_bookmark_in_group("https://beta2.example/", "Beta 2", "Beta", 500)
+            .unwrap();
+
+        // Reorder Alpha; Beta and Genel must not interleave with Alpha.
+        db.reorder_bookmarks_in_group(&[
+            "https://alpha2.example/".to_string(),
+            "https://alpha1.example/".to_string(),
+        ])
+        .unwrap();
+
+        // Adding a new bookmark to Alpha appends at the end (after alpha1), not index 0.
+        db.add_bookmark_in_group("https://alpha3.example/", "Alpha 3", "Alpha", 600)
+            .unwrap();
+        db.add_bookmark_in_group("https://genel2.example/", "Genel 2", "Genel", 700)
+            .unwrap();
+
+        let urls: Vec<String> = db.list_bookmarks().unwrap().into_iter().map(|b| b.url).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://genel1.example/",
+                "https://genel2.example/",
+                "https://alpha2.example/",
+                "https://alpha1.example/",
+                "https://alpha3.example/",
+                "https://beta1.example/",
+                "https://beta2.example/",
+            ]
+        );
     }
 }

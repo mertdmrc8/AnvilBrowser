@@ -1107,8 +1107,12 @@ impl BrowserApp {
                 self.sync_layout_and_views();
                 self.invalidate();
                 self.refresh_settings_popover();
+                let effective_value = match key.as_str() {
+                    "show_bookmarks_bar" => !self.is_private && self.settings.show_bookmarks_bar,
+                    _ => value,
+                };
                 self.patch_open_settings_tabs(serde_json::json!({
-                    "toggles": { key: value },
+                    "toggles": { key: effective_value },
                 }));
             }
             InternalPageMessage::AddWorkspace { name } => {

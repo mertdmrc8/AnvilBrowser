@@ -666,6 +666,13 @@ impl AdblockService {
         if !enabled || Self::is_page_paused(page_url, paused_domains) {
             return None;
         }
+        if let Some(ref custom_allow) = self.custom_allow_engine {
+            if let Ok(req) = Request::new(page_url, page_url, "document", "get") {
+                if custom_allow.check_network_request(&req).should_block() {
+                    return None;
+                }
+            }
+        }
         let host = extract_http_host_cow(page_url)?;
         YOUTUBE_VIDEO_HOSTS
             .iter()
@@ -2407,5 +2414,34 @@ mod tests {
                 )
                 .blocked
         );
+    }
+
+    #[test]
+    fn youtube_mitigation_script_respects_custom_allowlist_rules() {
+        let base = AdblockService::from_rules_for_test(&[]);
+        let paused = BTreeSet::new();
+
+        // Without custom allowlist, YouTube watch URL receives the mitigation script.
+        assert!(base
+            .youtube_mitigation_script("https://www.youtube.com/watch?v=dQw4w9WgXcQ", &paused, true)
+            .is_some());
+
+        // Custom @@||youtube.com^ allowlist must suppress youtube_mitigation_script.
+        let allowed = base.with_custom_rules(&["@@||youtube.com^".to_string()]);
+        assert!(allowed
+            .youtube_mitigation_script("https://www.youtube.com/watch?v=dQw4w9WgXcQ", &paused, true)
+            .is_none());
+        assert!(allowed
+            .youtube_mitigation_script("https://youtube.com/", &paused, true)
+            .is_none());
+        assert!(allowed
+            .youtube_mitigation_script("https://music.youtube.com/watch?v=abc", &paused, true)
+            .is_none());
+
+        // Unrelated custom allowlist rule must NOT suppress YouTube mitigation.
+        let other_allowed = base.with_custom_rules(&["@@||example.com^".to_string()]);
+        assert!(other_allowed
+            .youtube_mitigation_script("https://www.youtube.com/watch?v=dQw4w9WgXcQ", &paused, true)
+            .is_some());
     }
 }

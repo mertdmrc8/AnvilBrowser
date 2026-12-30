@@ -368,8 +368,38 @@ fn crdownload_sibling(path: &Path) -> PathBuf {
 fn download_paths_collide(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CompareStringOrdinal(
+                lp_string1: *const u16,
+                cch_count1: i32,
+                lp_string2: *const u16,
+                cch_count2: i32,
+                b_ignore_case: i32,
+            ) -> i32;
+        }
+
+        const CSTR_EQUAL: i32 = 2;
+        const EMPTY_UTF16: [u16; 1] = [0];
+
+        let wa: Vec<u16> = a.as_os_str().encode_wide().collect();
+        let wb: Vec<u16> = b.as_os_str().encode_wide().collect();
+        let (Ok(len_a), Ok(len_b)) = (i32::try_from(wa.len()), i32::try_from(wb.len())) else {
+            return a == b;
+        };
+        let ptr_a = if wa.is_empty() {
+            EMPTY_UTF16.as_ptr()
+        } else {
+            wa.as_ptr()
+        };
+        let ptr_b = if wb.is_empty() {
+            EMPTY_UTF16.as_ptr()
+        } else {
+            wb.as_ptr()
+        };
+        unsafe { CompareStringOrdinal(ptr_a, len_a, ptr_b, len_b, 1) == CSTR_EQUAL }
     }
     #[cfg(not(windows))]
     {
@@ -453,10 +483,29 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Clears any active CSS Custom Highlight API find-in-page highlights and removes the
+/// injected `#__anvil_find_style` element if present.
+pub fn build_clear_find_highlights_js() -> &'static str {
+    r#"(function(){try{if(typeof CSS!=='undefined'&&CSS.highlights){CSS.highlights.delete('anvil-find-all');}var st=document.getElementById('__anvil_find_style');if(st)st.remove();}catch(_){}})();"#
+}
+
+/// Builds an idempotent JS snippet that toggles Force Dark Mode CSS (`#__anvil_force_dark`)
+/// on the current document while counter-inverting media elements.
+pub fn build_force_dark_css_js(enable: bool) -> &'static str {
+    if enable {
+        r#"(function(){var id="__anvil_force_dark";var r=document.head||document.documentElement;if(!r)return;var s=document.getElementById(id);if(!s){s=document.createElement("style");s.id=id;r.appendChild(s);}s.textContent='html{filter:invert(0.92) hue-rotate(180deg)!important;background:#111!important;}img,video,canvas,picture,svg,iframe,[style*="background-image"]{filter:invert(1) hue-rotate(180deg)!important;}';})();"#
+    } else {
+        r#"(function(){var s=document.getElementById("__anvil_force_dark");if(s)s.remove();})();"#
+    }
+}
+
 #[cfg(any(windows, test))]
 pub(super) fn build_find_js(query: &str, forward: bool) -> String {
     if query.is_empty() {
-        "window.getSelection&&window.getSelection().removeAllRanges();".to_string()
+        format!(
+            "(function(){{try{{window.getSelection&&window.getSelection().removeAllRanges();}}catch(_){{}}}})();{}",
+            build_clear_find_highlights_js()
+        )
     } else {
         let encoded = encode_js_string(query);
         let backwards = if forward { "false" } else { "true" };
@@ -472,7 +521,10 @@ pub(super) fn build_find_count_js(
     is_incremental: bool,
 ) -> String {
     if query.is_empty() {
-        return "(function(){try{window.getSelection&&window.getSelection().removeAllRanges();}catch(_){}return JSON.stringify({current:0,total:0});})();".to_string();
+        return format!(
+            "(function(){{try{{window.getSelection&&window.getSelection().removeAllRanges();}}catch(_){{}}{}return JSON.stringify({{current:0,total:0}});}})();",
+            build_clear_find_highlights_js()
+        );
     }
     let q_json = encode_js_string(query);
     let bw = if backwards { "true" } else { "false" };
@@ -483,7 +535,7 @@ pub(super) fn build_find_count_js(
         ""
     };
     format!(
-        r#"(function(){{try{{if(!document.body)return JSON.stringify({{current:0,total:0}});var q={q_json};var cs={cs};{collapse}var found=!!(window.find&&window.find(q,cs,{bw},true,false,false,false));var nd=cs?q:q.toLowerCase();var full="";var nodes=[];var visited=0;var maxNodes=15000;var tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,{{acceptNode:function(n){{var p=n.parentElement;if(!p)return 2;var t=p.tagName;if(t==="SCRIPT"||t==="STYLE"||t==="NOSCRIPT"||t==="TEMPLATE")return 2;if(p.hidden||(p.hasAttribute&&p.hasAttribute("hidden")))return 2;if(p.checkVisibility?!p.checkVisibility({{checkOpacity:false,checkVisibilityCSS:true}}):(p.offsetParent===null&&t!=="BODY"&&t!=="HTML"))return 2;return 1;}}}});var curNode;while((curNode=tw.nextNode())){{if(++visited>maxNodes)break;var v=curNode.nodeValue||"";if(!v)continue;nodes.push([curNode,full.length]);full+=v;}}var hay=cs?full:full.toLowerCase();var total=0;var pos=0;var selStart=-1;var sel=window.getSelection&&window.getSelection();if(found&&sel&&sel.rangeCount>0){{var sr=sel.getRangeAt(0);for(var i=0;i<nodes.length;i++){{if(nodes[i][0]===sr.startContainer){{selStart=nodes[i][1]+sr.startOffset;break;}}}}}}var cur=0;if(nd.length>0){{while((pos=hay.indexOf(nd,pos))!==-1&&total<10000){{total++;if(selStart>=0&&pos<=selStart)cur=total;pos+=Math.max(1,nd.length);}}if(total>0&&found&&cur===0)cur=1;}}return JSON.stringify({{current:Math.min(cur,total),total:total}});}}catch(_){{return JSON.stringify({{current:0,total:0}});}}}})();"#
+        r#"(function(){{try{{if(!document.body)return JSON.stringify({{current:0,total:0}});var q={q_json};var cs={cs};{collapse}var found=!!(window.find&&window.find(q,cs,{bw},true,false,false,false));var nd=cs?q:q.toLowerCase();var full="";var nodes=[];var visited=0;var maxNodes=15000;var tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,{{acceptNode:function(n){{var p=n.parentElement;if(!p)return 2;var t=p.tagName;if(t==="SCRIPT"||t==="STYLE"||t==="NOSCRIPT"||t==="TEMPLATE")return 2;if(p.hidden||(p.hasAttribute&&p.hasAttribute("hidden")))return 2;if(p.checkVisibility?!p.checkVisibility({{checkOpacity:false,checkVisibilityCSS:true}}):(p.offsetParent===null&&t!=="BODY"&&t!=="HTML"))return 2;return 1;}}}});var curNode;while((curNode=tw.nextNode())){{if(++visited>maxNodes)break;var v=curNode.nodeValue||"";if(!v)continue;nodes.push([curNode,full.length]);full+=v;}}var hay=cs?full:full.toLowerCase();var total=0;var pos=0;var selStart=-1;var sel=window.getSelection&&window.getSelection();if(found&&sel&&sel.rangeCount>0){{var sr=sel.getRangeAt(0);for(var i=0;i<nodes.length;i++){{if(nodes[i][0]===sr.startContainer){{selStart=nodes[i][1]+sr.startOffset;break;}}}}}}var cur=0;var canHl=(typeof CSS!=="undefined"&&CSS.highlights&&typeof Highlight!=="undefined");var ranges=[];var ni=0;if(nd.length>0){{while((pos=hay.indexOf(nd,pos))!==-1&&total<10000){{total++;if(selStart>=0&&pos<=selStart)cur=total;if(canHl&&ranges.length<500&&nodes.length>0){{while(ni+1<nodes.length&&nodes[ni+1][1]<=pos)ni++;var sn=nodes[ni][0];var so=Math.max(0,Math.min(pos-nodes[ni][1],(sn.nodeValue||"").length));var ep=pos+nd.length;var ej=ni;while(ej+1<nodes.length&&nodes[ej+1][1]<ep)ej++;var en=nodes[ej][0];var eo=Math.max(0,Math.min(ep-nodes[ej][1],(en.nodeValue||"").length));try{{var rg=document.createRange();rg.setStart(sn,so);rg.setEnd(en,eo);ranges.push(rg);}}catch(_){{}}}}pos+=Math.max(1,nd.length);}}if(total>0&&found&&cur===0)cur=1;}}if(canHl){{if(ranges.length>0){{var root=document.head||document.documentElement;if(root&&!document.getElementById("__anvil_find_style")){{var st=document.createElement("style");st.id="__anvil_find_style";st.textContent="::highlight(anvil-find-all){{background:rgba(250,204,21,0.42);color:inherit;}}";root.appendChild(st);}}CSS.highlights.set('anvil-find-all',new Highlight(...ranges));}}else{{CSS.highlights.delete('anvil-find-all');}}}}return JSON.stringify({{current:Math.min(cur,total),total:total}});}}catch(_){{return JSON.stringify({{current:0,total:0}});}}}})();"#
     )
 }
 
@@ -492,7 +544,7 @@ pub(super) fn build_find_count_js(
 /// are not falsely flagged as dirty when idle.
 #[cfg(any(windows, test))]
 pub(super) fn build_dirty_edit_tracker_doc_created_js() -> &'static str {
-    r#"(function(){if(window.__anvilEditTrackerInstalled)return;window.__anvilEditTrackerInstalled=true;window.__anvilUserEdited=false;var mark=function(ev){var t=ev&&ev.target;if(!t)return;if(t.isContentEditable||(t.closest&&t.closest('[contenteditable="true"],[contenteditable=""]'))){window.__anvilUserEdited=true;}};document.addEventListener("input",mark,true);document.addEventListener("beforeinput",mark,true);})();"#
+    r#"(function(){if(window.__anvilEditTrackerInstalled)return;window.__anvilEditTrackerInstalled=true;window.__anvilUserEdited=false;var mark=function(ev){if(!ev||!ev.isTrusted)return;var t=ev.target;if(!t)return;if(t.isContentEditable||(t.closest&&t.closest('[contenteditable="true"],[contenteditable=""]'))){window.__anvilUserEdited=true;}};document.addEventListener("input",mark,true);document.addEventListener("beforeinput",mark,true);})();"#
 }
 
 #[cfg(any(windows, test))]
@@ -942,4 +994,86 @@ pub(super) fn is_exact_or_subdomain(host: &str, domain: &str) -> bool {
         || host
             .strip_suffix(domain)
             .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn download_paths_collide_matches_ntfs_unicode_ordinal_folding() {
+        // NTFS $UpCase / CompareStringOrdinal folds Turkish non-ASCII case pairs.
+        assert!(download_paths_collide(
+            Path::new(r"C:\Downloads\Şablon.pdf"),
+            Path::new(r"C:\Downloads\şablon.pdf")
+        ));
+        assert!(download_paths_collide(
+            Path::new(r"C:\Downloads\Özet.pdf"),
+            Path::new(r"C:\Downloads\özet.pdf")
+        ));
+        assert!(download_paths_collide(
+            Path::new(r"C:\Downloads\İstatistik.xlsx"),
+            Path::new(r"C:\Downloads\İSTATISTIK.XLSX")
+        ));
+        // Under NTFS ordinal $UpCase, U+0130 ('İ') does NOT fold to ASCII 'i'/'I'.
+        assert!(!download_paths_collide(
+            Path::new(r"C:\Downloads\İstatistik.xlsx"),
+            Path::new(r"C:\Downloads\istatistik.xlsx")
+        ));
+        assert!(!download_paths_collide(
+            Path::new(r"C:\Downloads\İstatistik.xlsx"),
+            Path::new(r"C:\Downloads\İSTATİSTİK.XLSX")
+        ));
+        assert!(!download_paths_collide(
+            Path::new(r"C:\Downloads\Şablon.pdf"),
+            Path::new(r"C:\Downloads\Sablon.pdf")
+        ));
+
+        // Verify deduplication avoids colliding with reserved Turkish-cased path.
+        let dir = Path::new(r"C:\NonExistentAnvilDlDir");
+        let reserved = vec![dir.join("Şablon.pdf")];
+        let dedup = deduplicate_download_path_with_reserved(dir, "şablon.pdf", &reserved);
+        assert_eq!(dedup, dir.join("şablon (1).pdf"));
+    }
+
+    #[test]
+    fn dirty_edit_tracker_requires_trusted_events() {
+        let js = build_dirty_edit_tracker_doc_created_js();
+        assert!(js.contains("if(!ev||!ev.isTrusted)return;"));
+        assert!(js.contains("__anvilUserEdited"));
+    }
+
+    #[test]
+    fn find_highlight_and_clear_scripts_use_css_custom_highlight_api() {
+        let count_js = build_find_count_js("anvil", false, false, false);
+        assert!(count_js.contains("CSS.highlights.set('anvil-find-all',new Highlight(...ranges))"));
+        assert!(count_js.contains("__anvil_find_style"));
+        assert!(count_js.contains("::highlight(anvil-find-all){background:rgba(250,204,21,0.42);color:inherit;}"));
+        assert!(count_js.contains("ranges.length<500"));
+
+        let clear_js = build_clear_find_highlights_js();
+        assert!(clear_js.contains("CSS.highlights.delete('anvil-find-all')"));
+        assert!(clear_js.contains("__anvil_find_style"));
+
+        let empty_find_js = build_find_js("", true);
+        assert!(empty_find_js.contains("removeAllRanges"));
+        assert!(empty_find_js.contains("CSS.highlights.delete('anvil-find-all')"));
+        assert!(empty_find_js.contains("__anvil_find_style"));
+
+        let empty_count_js = build_find_count_js("", false, false, false);
+        assert!(empty_count_js.contains("CSS.highlights.delete('anvil-find-all')"));
+    }
+
+    #[test]
+    fn build_force_dark_css_js_toggles_style_element() {
+        let enable_js = build_force_dark_css_js(true);
+        assert!(enable_js.contains("__anvil_force_dark"));
+        assert!(enable_js.contains("filter:invert(0.92) hue-rotate(180deg)!important"));
+        assert!(enable_js.contains("img,video,canvas,picture,svg,iframe"));
+
+        let disable_js = build_force_dark_css_js(false);
+        assert!(disable_js.contains("__anvil_force_dark"));
+        assert!(disable_js.contains(".remove()"));
+    }
 }

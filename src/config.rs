@@ -316,6 +316,8 @@ pub struct Settings {
     pub window_maximized: bool,
     #[serde(default)]
     pub restore_once_after_update: bool,
+    #[serde(default)]
+    pub force_dark_domains: BTreeSet<String>,
 }
 
 impl Default for Settings {
@@ -360,11 +362,34 @@ impl Default for Settings {
             window_h: None,
             window_maximized: false,
             restore_once_after_update: false,
+            force_dark_domains: BTreeSet::new(),
         }
     }
 }
 
 impl Settings {
+    fn normalize_domain_key(domain: &str) -> Option<String> {
+        let norm = domain.trim().to_ascii_lowercase();
+        (!norm.is_empty()).then_some(norm)
+    }
+
+    pub fn is_force_dark_domain(&self, domain: &str) -> bool {
+        Self::normalize_domain_key(domain)
+            .is_some_and(|key| self.force_dark_domains.contains(&key))
+    }
+
+    pub fn toggle_force_dark_domain(&mut self, domain: &str) -> bool {
+        let Some(key) = Self::normalize_domain_key(domain) else {
+            return false;
+        };
+        if self.force_dark_domains.remove(&key) {
+            false
+        } else {
+            self.force_dark_domains.insert(key);
+            true
+        }
+    }
+
     pub fn default_zoom_factor(&self) -> f64 {
         (self.default_zoom_percent.clamp(50, 200) as f64) / 100.0
     }
@@ -608,15 +633,19 @@ impl DiskIoWorker {
             .name("anvil-disk-io".to_string())
             .spawn(move || {
                 while let Ok(first) = rx.recv() {
-                    let mut latest_settings: Option<(PathBuf, Vec<u8>)> = None;
-                    let mut latest_session: Option<(PathBuf, Vec<u8>)> = None;
+                    let mut latest_settings: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+                    let mut latest_session: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
                     let mut latest_favicons: HashMap<PathBuf, Vec<u8>> = HashMap::new();
                     let mut tasks: Vec<Box<dyn FnOnce() + Send + 'static>> = Vec::new();
                     let mut flush_waiters: Vec<mpsc::Sender<()>> = Vec::new();
 
                     let mut ingest = |op: DiskIoOp| match op {
-                        DiskIoOp::SaveSettings(p, b) => latest_settings = Some((p, b)),
-                        DiskIoOp::SaveSession(p, b) => latest_session = Some((p, b)),
+                        DiskIoOp::SaveSettings(p, b) => {
+                            latest_settings.insert(p, b);
+                        }
+                        DiskIoOp::SaveSession(p, b) => {
+                            latest_session.insert(p, b);
+                        }
                         DiskIoOp::SaveFavicon { path, bytes } => {
                             latest_favicons.insert(path, bytes);
                         }
@@ -629,12 +658,12 @@ impl DiskIoWorker {
                         ingest(next);
                     }
 
-                    if let Some((path, bytes)) = latest_settings {
+                    for (path, bytes) in latest_settings {
                         if !abort_worker.load(Ordering::Acquire) {
                             let _ = atomic_write_bytes(&path, &bytes);
                         }
                     }
-                    if let Some((path, bytes)) = latest_session {
+                    for (path, bytes) in latest_session {
                         if !abort_worker.load(Ordering::Acquire) {
                             let _ = atomic_write_bytes(&path, &bytes);
                         }
@@ -1221,5 +1250,62 @@ mod tests {
         let encoded = serde_json::to_string(&updated).unwrap();
         let decoded: Settings = serde_json::from_str(&encoded).unwrap();
         assert!(decoded.restore_once_after_update);
+    }
+
+    #[test]
+    fn disk_io_worker_preserves_distinct_paths_in_same_batch() {
+        let dir = temp_dir("disk_io_multi_path");
+        let settings_a = dir.join("settings_a.json");
+        let settings_b = dir.join("settings_b.json");
+        let session_a = dir.join("session_a.json");
+        let session_b = dir.join("session_b.json");
+
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let worker = DiskIoWorker::new();
+        // Hold worker so all writes queue into the same batch.
+        worker.run_task(move || {
+            let _ = gate_rx.recv_timeout(Duration::from_secs(2));
+        });
+        worker.save_settings(settings_a.clone(), b"{\"a\":1}".to_vec());
+        worker.save_settings(settings_b.clone(), b"{\"b\":1}".to_vec());
+        worker.save_settings(settings_a.clone(), b"{\"a\":2}".to_vec());
+        worker.save_session(session_a.clone(), b"{\"sa\":1}".to_vec());
+        worker.save_session(session_b.clone(), b"{\"sb\":1}".to_vec());
+        worker.save_session(session_b.clone(), b"{\"sb\":2}".to_vec());
+
+        let _ = gate_tx.send(());
+        worker.flush_timeout(Duration::from_secs(5));
+
+        assert_eq!(std::fs::read_to_string(&settings_a).unwrap(), "{\"a\":2}");
+        assert_eq!(std::fs::read_to_string(&settings_b).unwrap(), "{\"b\":1}");
+        assert_eq!(std::fs::read_to_string(&session_a).unwrap(), "{\"sa\":1}");
+        assert_eq!(std::fs::read_to_string(&session_b).unwrap(), "{\"sb\":2}");
+
+        drop(worker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn force_dark_domains_toggle_normalize_and_serde_roundtrip() {
+        let mut s = Settings::default();
+        assert!(s.force_dark_domains.is_empty());
+        assert!(!s.is_force_dark_domain("example.com"));
+        assert!(!s.toggle_force_dark_domain("   "));
+
+        assert!(s.toggle_force_dark_domain("  Example.COM  "));
+        assert!(s.is_force_dark_domain("example.com"));
+        assert!(s.is_force_dark_domain("EXAMPLE.COM"));
+        assert!(s.force_dark_domains.contains("example.com"));
+
+        let encoded = serde_json::to_string(&s).unwrap();
+        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.force_dark_domains, s.force_dark_domains);
+
+        assert!(!s.toggle_force_dark_domain("EXAMPLE.COM"));
+        assert!(!s.is_force_dark_domain("example.com"));
+
+        // Legacy settings JSON without force_dark_domains defaults to empty.
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.force_dark_domains.is_empty());
     }
 }
