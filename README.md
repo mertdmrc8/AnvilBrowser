@@ -2,7 +2,7 @@
   <img src="assets/brand/anvilbrowser_banner.png" alt="AnvilBrowser Banner" width="100%" />
 </p>
 
-# AnvilBrowser v0.7.0
+# AnvilBrowser v0.7.1
 
 **Anvil Forge** ekosisteminin **Windows** için **Rust + Win32 + WebView2** ile geliştirilen, düşük bellek tüketimli, **Windows 11 Mica** cam efektli, dikey veya klasik üst sekmeli ve yerleşik reklam engelleyicili masaüstü web tarayıcısı.
 
@@ -14,6 +14,7 @@
 
 ## Öne Çıkan Özellikler / Highlights
 
+- **v0.7.1 — 8 Temalı Yerel Modal Diyaloglar:** Tüm uygulama içi standart Windows `MessageBoxW` uyarıları (çoklu sekme / aktif indirme kapatma, güvenlik onayı, dışa aktarma & veritabanı uyarıları), `tiny-skia` + `cosmic-text` + `UpdateLayeredWindow` (`ULW_ALPHA`) ile çizilen, 8 temanın imza estetiğine ve WCAG AA (≥ 4.5:1) kontrastına uyan, kaydırılabilir metinli, klavye odaklı ve "Bir daha gösterme" onay kutulu yerel modal diyaloglarla değiştirildi.
 - **v0.7.0 — 50 Noktalı Güvenlik, Performans & Arayüz İyileştirmesi:** Gizli mod izolasyonu (bağımsız geçici WebView2 profili, izin/geçmiş sızdırmama), `anvil://` sayfalarında tam DOM yamalama & tema uyumu, erişilebilirlik (`aria-live`, klavye sıralama, odak halkaları), asenkron dosya/profil tarama ve CSV dışa aktarma, Firefox `places.sqlite` yer imi içe aktarma, SQLite hazırlanmış sorgu önbellekleme (`prepare_cached`), sıfır-tahsisli reklam engelleyici istek sıcak yolu ve sıfır-boşta-CPU 60Hz animasyon zamanlayıcısı.
 
 - **D1 Swiss Editorial & D5 Sunset Glass (8 Yerleşik Tema & İmza Kart Tasarımları):** İki tasarım ailesi altında WCAG AA (≥ 4.5:1) doğrulamalı **8 tema** — her biri `anvil://home` üzerinde kendine özgü kart geometrisi, arka plan dokusu ve `var(--anim-scale)` ile ölçeklenen hover/sürükleme mikro-animasyonlarına sahiptir: **D1 Swiss Editorial** (`D1` Swiss Editorial Ink: editoryal sütun çizgileri ve soldan uzayan Vermilion üst çizgi; `D1a` Swiss Obsidian Nocturne: mikro-nokta matris ve Signal Orange'a yanan L-köşe nişangâhlar; `D1b` Swiss Cobalt Blueprint: çift ölçekli milimetrik çizim ızgarası ve Cobalt köşe işaretleri; `D1c` Swiss Warm Newsprint: çizgi roman panel estetiği ve halftone dokusu) ile gerçek Windows 11 Mica cam efekti ve sıcak çift radyal ışıltılı **D5 Sunset Glass** (`D5` Golden-Hour Sunset Glass: altın kehribar specular sweep; `D5a` Dawn Apricot Light Glass: güneş ışığı prizma parıltısı; `D5b` Velvet Espresso & Copper: fırçalanmış bakır parıltısı; `D5c` Dusk Violet & Peach Glass: mor-şeftali çift tonlu hare). Eski v0.1.0–v0.5.0 `settings.json` temaları otomatik olarak en yakın D1/D5 temasına taşınır.

@@ -30,11 +30,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
     GetMessageW, GetWindowLongPtrW,
     IsChild, IsIconic, IsWindow, IsZoomed, KillTimer, LoadCursorW,
-    MessageBoxW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
     SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, CS_DBLCLKS, GWL_STYLE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_OK, MB_YESNO, MINMAXINFO, MSG,
+    HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, MINMAXINFO, MSG,
     NCCALCSIZE_PARAMS, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
     SW_SHOW, SW_SHOWMAXIMIZED, WINDOW_EX_STYLE, WM_ACTIVATEAPP,
@@ -54,8 +54,9 @@ use crate::config::{
 use crate::passwords::{self};
 use crate::platform::webview::check_webview2_runtime_version;
 use crate::single_instance::{decode_copydata_urls, LaunchArgs, MAX_COPYDATA_BYTES};
-use crate::theme::theme_by_id;
+use crate::theme::{theme_by_id, ThemeId, ThemeTokens};
 use crate::ui::anim::ChromeMotionState;
+use crate::ui::dialog::{show_modal_dialog, DialogSpec, DialogTone};
 use crate::ui::layout::{
     hit_test, scale_px,
     HitTarget, Rect,
@@ -88,6 +89,56 @@ const TIMER_ID_MAINTENANCE: usize = 1;
 
 use super::app_core::*;
 use super::win32_helpers::*;
+
+fn dialog_context(hwnd: HWND) -> (&'static ThemeTokens, f32, bool) {
+    with_ctx(hwnd, |ctx| {
+        let dpi = ctx.dpi_scale.get();
+        let (theme, anims) = ctx
+            .app
+            .try_borrow()
+            .map(|app| (app.theme(), app.popup_animations_enabled()))
+            .unwrap_or_else(|_| (theme_by_id(ThemeId::default()), false));
+        (theme, dpi, anims)
+    })
+    .unwrap_or_else(|| (theme_by_id(ThemeId::default()), 1.0, false))
+}
+
+struct ModalDepthGuard {
+    hwnd: HWND,
+}
+
+impl ModalDepthGuard {
+    fn enter(hwnd: HWND) -> Self {
+        let _ = with_ctx(hwnd, |ctx| {
+            ctx.modal_depth.set(ctx.modal_depth.get().saturating_add(1));
+        });
+        Self { hwnd }
+    }
+}
+
+impl Drop for ModalDepthGuard {
+    fn drop(&mut self) {
+        let _ = with_ctx(self.hwnd, |ctx| {
+            ctx.modal_depth.set(ctx.modal_depth.get().saturating_sub(1));
+        });
+    }
+}
+
+fn show_tracked_modal_dialog(
+    hwnd: HWND,
+    spec: &DialogSpec<'_>,
+    theme: &ThemeTokens,
+    dpi: f32,
+) -> crate::ui::dialog::DialogResult {
+    let _depth = ModalDepthGuard::enter(hwnd);
+    show_modal_dialog(hwnd.0 as isize, spec, theme, dpi)
+}
+
+fn show_tracked_message_box(hwnd: HWND, title: &str, text: &str, is_error: bool) {
+    let (theme, dpi, anims) = dialog_context(hwnd);
+    let _depth = ModalDepthGuard::enter(hwnd);
+    show_message_box(hwnd, title, text, is_error, theme, dpi, anims);
+}
 
 pub(super) fn count_meaningful_open_tabs(session: &crate::session::BrowserSession) -> usize {
     let active_ws_id = session.active_workspace_id();
@@ -402,6 +453,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         glass_active,
         fullscreen_flag: Cell::new(false),
         close_confirm_open: Cell::new(false),
+        modal_depth: Cell::new(0),
         shutting_down: Cell::new(false),
         suppress_en_change: Cell::new(false),
         pending_url_submit: RefCell::new(None),
@@ -416,17 +468,27 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
     }
 
     if let Some(err) = db_err_warning {
-        let msg = HSTRING::from(format!(
+        let init_theme = theme_by_id(initial_settings.theme);
+        let anims = !initial_settings.game_flow_mode
+            && initial_settings.animation_speed != crate::config::AnimationSpeed::Off;
+        let msg = format!(
             "Yerel veritabanı (browser.db) açılamadı. Geçmiş, yer imleri ve şifre kasası bu oturumda devre dışı kalacak.\n\nAyrıntı: {err}"
-        ));
-        unsafe {
-            let _ = MessageBoxW(
-                Some(hwnd),
-                &msg,
-                w!("AnvilBrowser Veritabanı Uyarısı"),
-                MB_OK | MB_ICONWARNING,
-            );
-        }
+        );
+        let _ = show_tracked_modal_dialog(
+            hwnd,
+            &DialogSpec {
+                title: "AnvilBrowser Veritabanı Uyarısı",
+                message: &msg,
+                tone: DialogTone::Warning,
+                primary_label: "Tamam",
+                secondary_label: None,
+                default_secondary: false,
+                checkbox_label: None,
+                animations_enabled: anims,
+            },
+            init_theme,
+            dpi_scale,
+        );
     }
 
     if !is_private
@@ -923,13 +985,13 @@ pub(super) fn exec_deferred_ops(
                     .flatten();
                     if let Some(html) = html_opt {
                         match atomic_write_bytes(&dest, html.as_bytes()) {
-                            Ok(()) => show_message_box(
+                            Ok(()) => show_tracked_message_box(
                                 hwnd,
                                 "Dışa Aktarma Tamamlandı",
                                 "Yer imleri HTML dosyası kaydedildi.",
                                 false,
                             ),
-                            Err(err) => show_message_box(
+                            Err(err) => show_tracked_message_box(
                                 hwnd,
                                 "Dışa Aktarma Hatası",
                                 &format!("Dosya yazılamadı: {err}"),
@@ -1067,7 +1129,9 @@ pub(super) fn exec_deferred_ops(
                                     }
                                 });
                             }
-                            Err(err) => show_message_box(hwnd, "Dışa Aktarma Hatası", &err, true),
+                            Err(err) => {
+                                show_tracked_message_box(hwnd, "Dışa Aktarma Hatası", &err, true);
+                            }
                         }
                     }
                 }
@@ -1082,14 +1146,23 @@ pub(super) fn exec_deferred_ops(
                 let _ = KillTimer(Some(hwnd), TIMER_ID_TOAST_HIDE);
             },
             DeferredWinOp::ConfirmCloseTab(tab_id) => {
-                let confirmed = unsafe {
-                    MessageBoxW(
-                        Some(hwnd),
-                        w!("Bu sekmede devam eden bir indirme var.\n\nSekmeyi kapatırsanız indirme kesilebilir. Devam etmek istiyor musunuz?"),
-                        w!("Aktif İndirme Uyarısı"),
-                        MB_YESNO | MB_ICONWARNING,
-                    )
-                } == IDYES;
+                let (theme, dpi, anims) = dialog_context(hwnd);
+                let confirmed = show_tracked_modal_dialog(
+                    hwnd,
+                    &DialogSpec {
+                        title: "Aktif İndirme Uyarısı",
+                        message: "Bu sekmede devam eden bir indirme var.\n\nSekmeyi kapatırsanız indirme kesilebilir. Devam etmek istiyor musunuz?",
+                        tone: DialogTone::Warning,
+                        primary_label: "Sekmeyi Kapat",
+                        secondary_label: Some("İptal"),
+                        default_secondary: true,
+                        checkbox_label: None,
+                        animations_enabled: anims,
+                    },
+                    theme,
+                    dpi,
+                )
+                .confirmed;
                 if confirmed {
                     let next_ops = with_ctx(hwnd, |ctx| {
                         if let Ok(mut app) = ctx.app.try_borrow_mut() {
@@ -1109,17 +1182,26 @@ pub(super) fn exec_deferred_ops(
                 warn_dangerous,
             } => {
                 if warn_dangerous {
-                    let msg = HSTRING::from(format!(
+                    let (theme, dpi, anims) = dialog_context(hwnd);
+                    let msg = format!(
                         "Bu dosya çalıştırılabilir bir program veya betik olabilir:\n\n{path}\n\nYalnızca güvendiğiniz kaynaklardan indirilen dosyaları açın. Açmak istiyor musunuz?"
-                    ));
-                    let confirmed = unsafe {
-                        MessageBoxW(
-                            Some(hwnd),
-                            &msg,
-                            w!("Güvenlik Uyarısı"),
-                            MB_YESNO | MB_ICONWARNING,
-                        )
-                    } == IDYES;
+                    );
+                    let confirmed = show_tracked_modal_dialog(
+                        hwnd,
+                        &DialogSpec {
+                            title: "Güvenlik Uyarısı",
+                            message: &msg,
+                            tone: DialogTone::Danger,
+                            primary_label: "Yine de Aç",
+                            secondary_label: Some("İptal"),
+                            default_secondary: true,
+                            checkbox_label: None,
+                            animations_enabled: anims,
+                        },
+                        theme,
+                        dpi,
+                    )
+                    .confirmed;
                     if !confirmed {
                         continue;
                     }
@@ -1193,7 +1275,7 @@ pub(super) fn exec_deferred_ops(
                 text,
                 is_error,
             } => {
-                show_message_box(hwnd, &title, &text, is_error);
+                show_tracked_message_box(hwnd, &title, &text, is_error);
             }
             DeferredWinOp::PickDownloadDir { reopen_drawer } => {
                 if let Some(dir) =
@@ -2176,7 +2258,9 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_CLOSE => {
             let skip_close = with_ctx(hwnd, |ctx| {
-                ctx.close_confirm_open.get() || ctx.shutting_down.get()
+                ctx.modal_depth.get() > 0
+                    || ctx.close_confirm_open.get()
+                    || ctx.shutting_down.get()
             })
             .unwrap_or(false);
             if skip_close {
@@ -2201,18 +2285,38 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some((title, text)) =
                 build_close_confirm_prompt(close_info.0, close_info.1, close_info.2, close_info.3)
             {
+                let (theme, dpi, anims) = dialog_context(hwnd);
+                let is_multi_tab_only = !close_info.1 && close_info.2 && close_info.0 > 1;
                 let _ = with_ctx(hwnd, |ctx| ctx.close_confirm_open.set(true));
-                let title_w = HSTRING::from(title);
-                let text_w = HSTRING::from(text);
-                let confirmed = MessageBoxW(
-                    Some(hwnd),
-                    &text_w,
-                    &title_w,
-                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-                ) == IDYES;
+                let res = show_tracked_modal_dialog(
+                    hwnd,
+                    &DialogSpec {
+                        title,
+                        message: &text,
+                        tone: DialogTone::Warning,
+                        primary_label: "Kapat",
+                        secondary_label: Some("İptal"),
+                        default_secondary: true,
+                        checkbox_label: is_multi_tab_only
+                            .then_some("Çoklu sekme uyarısını bir daha gösterme"),
+                        animations_enabled: anims,
+                    },
+                    theme,
+                    dpi,
+                );
                 let _ = with_ctx(hwnd, |ctx| ctx.close_confirm_open.set(false));
-                if !confirmed {
+                if !res.confirmed {
                     return LRESULT(0);
+                }
+                if is_multi_tab_only && res.checkbox_checked {
+                    let _ = with_ctx(hwnd, |ctx| {
+                        if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                            if !app.is_private {
+                                app.settings.confirm_close_multiple_tabs = false;
+                                app.save_settings_if_normal();
+                            }
+                        }
+                    });
                 }
             }
             let _ = with_ctx(hwnd, |ctx| ctx.shutting_down.set(true));

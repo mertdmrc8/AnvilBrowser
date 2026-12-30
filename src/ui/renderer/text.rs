@@ -352,6 +352,158 @@ impl TextPainter {
             }
         }
     }
+
+    pub(super) fn measure_wrapped_height(
+        &mut self,
+        text: &str,
+        max_width: i32,
+        font_size_px: f32,
+        bold: bool,
+        line_height_mult: f32,
+    ) -> i32 {
+        if text.is_empty() || max_width <= 0 {
+            return 0;
+        }
+        let font_size = if font_size_px.is_finite() {
+            font_size_px.clamp(6.0, 256.0)
+        } else {
+            12.0
+        };
+        let mult = if line_height_mult.is_finite() {
+            line_height_mult.clamp(1.0, 2.5)
+        } else {
+            1.4
+        };
+        let line_height = (font_size * mult).max(font_size + 2.0);
+        let family = self.ui_family_name.map_or(Family::SansSerif, Family::Name);
+        let weight = if bold { Weight::SEMIBOLD } else { Weight::NORMAL };
+        let attrs = Attrs::new().family(family).weight(weight);
+
+        self.buffer
+            .set_metrics(Metrics::new(font_size, line_height));
+        self.buffer.set_wrap(Wrap::WordOrGlyph);
+        self.buffer.set_ellipsize(Ellipsize::None);
+        self.buffer.set_size(Some(max_width as f32), None);
+        self.buffer
+            .set_text(text, &attrs, Shaping::Advanced, Some(Align::Left));
+        self.buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let mut max_bottom = 0.0f32;
+        for run in self.buffer.layout_runs() {
+            max_bottom = max_bottom.max(run.line_top + run.line_height);
+        }
+        max_bottom.ceil().max(line_height.ceil()) as i32
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_wrapped(
+        &mut self,
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        text: &str,
+        rect: Rect,
+        scroll_y: i32,
+        font_size_px: f32,
+        color: Color,
+        bold: bool,
+        line_height_mult: f32,
+        clip: Rect,
+    ) {
+        if text.is_empty() || rect.is_empty() || clip.is_empty() || color.a == 0 {
+            return;
+        }
+        let pm_rect = Rect::new(0, 0, pixmap.width() as i32, pixmap.height() as i32);
+        let eff_clip = intersect_rect(intersect_rect(rect, clip), pm_rect);
+        if eff_clip.is_empty() {
+            return;
+        }
+
+        let font_size = if font_size_px.is_finite() {
+            font_size_px.clamp(6.0, 256.0)
+        } else {
+            12.0
+        };
+        let mult = if line_height_mult.is_finite() {
+            line_height_mult.clamp(1.0, 2.5)
+        } else {
+            1.4
+        };
+        let line_height = (font_size * mult).max(font_size + 2.0);
+        let family = self.ui_family_name.map_or(Family::SansSerif, Family::Name);
+        let weight = if bold { Weight::SEMIBOLD } else { Weight::NORMAL };
+        let attrs = Attrs::new().family(family).weight(weight);
+
+        self.buffer
+            .set_metrics(Metrics::new(font_size, line_height));
+        self.buffer.set_wrap(Wrap::WordOrGlyph);
+        self.buffer.set_ellipsize(Ellipsize::None);
+        self.buffer.set_size(Some(rect.w as f32), None);
+        self.buffer
+            .set_text(text, &attrs, Shaping::Advanced, Some(Align::Left));
+        self.buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let pm_w = pixmap.width() as i32;
+        let data = pixmap.data_mut();
+
+        for run in self.buffer.layout_runs() {
+            let line_top = rect.y as f32 - scroll_y as f32 + run.line_top;
+            if line_top + run.line_height < eff_clip.y as f32 || line_top > eff_clip.bottom() as f32
+            {
+                continue;
+            }
+            let baseline_y = line_top + run.line_y;
+            let origin_x = rect.x as f32;
+            for glyph in run.glyphs {
+                let phys = glyph.physical((origin_x, baseline_y), 1.0);
+                let Some(image) = self
+                    .swash_cache
+                    .get_image(&mut self.font_system, phys.cache_key)
+                    .as_ref()
+                else {
+                    continue;
+                };
+                let gx = phys.x + image.placement.left;
+                let gy = phys.y - image.placement.top;
+                let gw = image.placement.width as i32;
+                let gh = image.placement.height as i32;
+                if gw <= 0 || gh <= 0 {
+                    continue;
+                }
+                match image.content {
+                    SwashContent::Mask => {
+                        blend_mask_glyph(data, pm_w, gx, gy, gw, gh, &image.data, color, eff_clip);
+                    }
+                    SwashContent::Color => {
+                        let premultiplied = is_color_outline_source(&image.source);
+                        blend_color_glyph(
+                            data,
+                            pm_w,
+                            gx,
+                            gy,
+                            gw,
+                            gh,
+                            &image.data,
+                            color.a,
+                            premultiplied,
+                            eff_clip,
+                        );
+                    }
+                    SwashContent::SubpixelMask => {
+                        blend_subpixel_glyph(
+                            data,
+                            pm_w,
+                            gx,
+                            gy,
+                            gw,
+                            gh,
+                            &image.data,
+                            color,
+                            eff_clip,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn blit_cached_text_mask(
