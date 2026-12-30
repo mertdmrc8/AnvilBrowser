@@ -28,7 +28,8 @@ use webview2_com::{
     WindowCloseRequestedEventHandler,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetKeyState, MapVirtualKeyW, MAPVK_VK_TO_CHAR, VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU,
+    VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, SetWindowTextW,
@@ -100,9 +101,29 @@ pub(super) fn wire_tab_handlers(
             let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
             let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
-            if let Some(action) =
-                crate::platform::window::shortcut_to_action(vk, ctrl, shift, alt)
-            {
+            let alt_gr = unsafe { GetKeyState(VK_RMENU.0 as i32) } < 0
+                && unsafe { GetKeyState(VK_LCONTROL.0 as i32) } < 0;
+            if alt_gr {
+                return Ok(());
+            }
+            let mapped_char = if ctrl && !alt {
+                let ch_bits = unsafe { MapVirtualKeyW(vk_raw, MAPVK_VK_TO_CHAR) };
+                if ch_bits == 0 || (ch_bits & 0x8000_0000) != 0 {
+                    None
+                } else {
+                    char::from_u32(ch_bits & 0xFFFF)
+                }
+            } else {
+                None
+            };
+            if let Some(action) = crate::platform::window::shortcut_to_action_with_char(
+                vk,
+                ctrl,
+                shift,
+                alt,
+                alt_gr,
+                mapped_char,
+            ) {
                 if crate::platform::window::should_intercept_webview_accelerator(action) {
                     unsafe {
                         let _ = args.SetHandled(true);
@@ -112,6 +133,8 @@ pub(super) fn wire_tab_handlers(
                         ctrl,
                         shift,
                         alt,
+                        alt_gr,
+                        mapped_char,
                     });
                     wake();
                 }

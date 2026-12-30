@@ -14,6 +14,50 @@ use crate::ui::renderer::{
 use super::layout::{build_popover_regions_with_scroll, safe_dpi};
 use super::*;
 
+pub(super) struct PopupRenderer {
+    chrome: ChromeRenderer,
+    pixmap: Option<tiny_skia::Pixmap>,
+    clip_scratch: Option<tiny_skia::Pixmap>,
+    bgra: Vec<u8>,
+}
+
+impl PopupRenderer {
+    pub(super) fn new() -> Self {
+        Self {
+            chrome: ChromeRenderer::new(),
+            pixmap: None,
+            clip_scratch: None,
+            bgra: Vec::new(),
+        }
+    }
+
+    fn ensure_pixmap(slot: &mut Option<tiny_skia::Pixmap>, width: u32, height: u32) -> bool {
+        let needs_realloc = slot
+            .as_ref()
+            .is_none_or(|pm| pm.width() != width || pm.height() != height);
+        if needs_realloc {
+            *slot = tiny_skia::Pixmap::new(width, height);
+        }
+        slot.is_some()
+    }
+
+    fn copy_pixmap_to_bgra(
+        pixmap: &tiny_skia::Pixmap,
+        bgra: &mut Vec<u8>,
+        byte_len: usize,
+        out: &mut Vec<u8>,
+    ) {
+        if bgra.len() != byte_len {
+            bgra.resize(byte_len, 0);
+        }
+        copy_rgba_to_bgra(pixmap.data(), bgra);
+        if out.len() != byte_len {
+            out.resize(byte_len, 0);
+        }
+        out.copy_from_slice(&bgra[..byte_len]);
+    }
+}
+
 pub(super) fn draw_popover_glass_frame(
     pm: &mut tiny_skia::PixmapMut<'_>,
     full: Rect,
@@ -92,17 +136,29 @@ pub fn render_tooltip_bgra(
     width: u32,
     height: u32,
 ) -> Vec<u8> {
+    let mut out = Vec::new();
+    render_tooltip_bgra_into(text, theme, dpi_scale, width, height, &mut out);
+    out
+}
+
+pub(super) fn render_tooltip_bgra_into(
+    text: &str,
+    theme: &ThemeTokens,
+    dpi_scale: f32,
+    width: u32,
+    height: u32,
+    out: &mut Vec<u8>,
+) {
     if width == 0 || height == 0 {
-        return Vec::new();
+        out.clear();
+        return;
     }
     let Some(byte_len) = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4))
     else {
-        return Vec::new();
-    };
-    let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
-        return Vec::new();
+        out.clear();
+        return;
     };
     let dpi = safe_dpi(dpi_scale);
     let fallback = if theme.is_dark {
@@ -114,8 +170,6 @@ pub fn render_tooltip_bgra(
     let pop_bg = theme.pop_bg.opaque_over(base_bg);
     let pop_border = theme.pop_border.opaque_over(pop_bg);
     let full = Rect::new(0, 0, width as i32, height as i32);
-    let mut pm = pixmap.as_mut();
-    draw_popover_glass_frame(&mut pm, full, 7.0 * dpi, theme, pop_bg, pop_border);
     let tx = Rect::new(
         scale_px(8, dpi),
         0,
@@ -123,8 +177,24 @@ pub fn render_tooltip_bgra(
         height as i32,
     );
     POPUP_RENDERER.with(|cell| {
-        let mut renderer = cell.borrow_mut();
-        renderer.draw_text_line(
+        let mut r = cell.borrow_mut();
+        let PopupRenderer {
+            chrome,
+            pixmap,
+            bgra,
+            ..
+        } = &mut *r;
+        if !PopupRenderer::ensure_pixmap(pixmap, width, height) {
+            out.clear();
+            return;
+        }
+        let Some(px_buf) = pixmap.as_mut() else {
+            out.clear();
+            return;
+        };
+        let mut pm = px_buf.as_mut();
+        draw_popover_glass_frame(&mut pm, full, 7.0 * dpi, theme, pop_bg, pop_border);
+        chrome.draw_text_line(
             &mut pm,
             text,
             tx,
@@ -135,10 +205,91 @@ pub fn render_tooltip_bgra(
             TextAlign::Center,
             tx,
         );
+        PopupRenderer::copy_pixmap_to_bgra(px_buf, bgra, byte_len, out);
     });
-    let mut out = vec![0u8; byte_len];
-    copy_rgba_to_bgra(pixmap.data(), &mut out);
+}
+
+/// Renders the floating bottom-left hover link preview pill into an opaque top-down BGRA buffer.
+pub fn render_status_pill_bgra(
+    text: &str,
+    theme: &ThemeTokens,
+    dpi_scale: f32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    render_status_pill_bgra_into(text, theme, dpi_scale, width, height, &mut out);
     out
+}
+
+pub(super) fn render_status_pill_bgra_into(
+    text: &str,
+    theme: &ThemeTokens,
+    dpi_scale: f32,
+    width: u32,
+    height: u32,
+    out: &mut Vec<u8>,
+) {
+    if width == 0 || height == 0 {
+        out.clear();
+        return;
+    }
+    let Some(byte_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        out.clear();
+        return;
+    };
+    let dpi = safe_dpi(dpi_scale);
+    let fallback = if theme.is_dark {
+        Color::hex(0x000000)
+    } else {
+        Color::hex(0xFFFFFF)
+    };
+    let base_bg = theme.bg.opaque_over(fallback);
+    let pop_bg = theme.pop_bg.opaque_over(base_bg);
+    let pop_border = theme.pop_border.opaque_over(pop_bg);
+    let full = Rect::new(0, 0, width as i32, height as i32);
+    let radius = (theme.ctrl_radius * dpi).min(height as f32 * 0.5);
+    let tx = Rect::new(
+        scale_px(9, dpi),
+        0,
+        (width as i32 - scale_px(18, dpi)).max(1),
+        height as i32,
+    );
+    let display: String = text.trim().chars().take(240).collect();
+    POPUP_RENDERER.with(|cell| {
+        let mut r = cell.borrow_mut();
+        let PopupRenderer {
+            chrome,
+            pixmap,
+            bgra,
+            ..
+        } = &mut *r;
+        if !PopupRenderer::ensure_pixmap(pixmap, width, height) {
+            out.clear();
+            return;
+        }
+        let Some(px_buf) = pixmap.as_mut() else {
+            out.clear();
+            return;
+        };
+        let mut pm = px_buf.as_mut();
+        draw_popover_glass_frame(&mut pm, full, radius, theme, pop_bg, pop_border);
+        chrome.draw_text_line(
+            &mut pm,
+            &display,
+            tx,
+            10.5 * dpi,
+            theme.fg,
+            true,
+            false,
+            TextAlign::Left,
+            tx,
+        );
+        PopupRenderer::copy_pixmap_to_bgra(px_buf, bgra, byte_len, out);
+    });
 }
 
 /// Renders the non-activating tab hover preview card into an opaque top-down BGRA buffer.
@@ -149,17 +300,29 @@ pub fn render_hover_preview_card(
     width: u32,
     height: u32,
 ) -> Vec<u8> {
+    let mut out = Vec::new();
+    render_hover_preview_card_into(data, theme, dpi_scale, width, height, &mut out);
+    out
+}
+
+pub(super) fn render_hover_preview_card_into(
+    data: &HoverPreviewData,
+    theme: &ThemeTokens,
+    dpi_scale: f32,
+    width: u32,
+    height: u32,
+    out: &mut Vec<u8>,
+) {
     if width == 0 || height == 0 {
-        return Vec::new();
+        out.clear();
+        return;
     }
     let Some(byte_len) = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4))
     else {
-        return Vec::new();
-    };
-    let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
-        return Vec::new();
+        out.clear();
+        return;
     };
 
     let dpi = safe_dpi(dpi_scale);
@@ -176,9 +339,6 @@ pub fn render_hover_preview_card(
     let accent_border = theme.accent_border.opaque_over(pop_bg);
 
     let full = Rect::new(0, 0, width as i32, height as i32);
-    let mut pm = pixmap.as_mut();
-    draw_popover_glass_frame(&mut pm, full, 10.0 * dpi, theme, pop_bg, pop_border);
-
     let pad = scale_px(8, dpi);
     let thumb_h = (height as i32 - scale_px(56, dpi)).max(24);
     let thumb_rect = Rect::new(pad, pad, (width as i32 - 2 * pad).max(1), thumb_h);
@@ -189,7 +349,23 @@ pub fn render_hover_preview_card(
         .and_then(|path| load_preview_pixmap(path, thumb_rect.w as u32, thumb_rect.h as u32));
 
     POPUP_RENDERER.with(|cell| {
-        let mut renderer = cell.borrow_mut();
+        let mut r = cell.borrow_mut();
+        let PopupRenderer {
+            chrome,
+            pixmap,
+            bgra,
+            ..
+        } = &mut *r;
+        if !PopupRenderer::ensure_pixmap(pixmap, width, height) {
+            out.clear();
+            return;
+        }
+        let Some(px_buf) = pixmap.as_mut() else {
+            out.clear();
+            return;
+        };
+        let mut pm = px_buf.as_mut();
+        draw_popover_glass_frame(&mut pm, full, 10.0 * dpi, theme, pop_bg, pop_border);
 
         if let Some(img_pm) = thumb_loaded {
             draw_rounded_pixmap(&mut pm, &img_pm, thumb_rect, 6.0 * dpi);
@@ -220,7 +396,7 @@ pub fn render_hover_preview_card(
             };
             let ix = thumb_rect.x + (thumb_rect.w - icon_sz as i32) / 2;
             let iy = thumb_rect.y + (thumb_rect.h - icon_sz as i32) / 2;
-            renderer.draw_icon(
+            chrome.draw_icon(
                 &mut pm,
                 icon_id,
                 icon_sz,
@@ -240,7 +416,7 @@ pub fn render_hover_preview_card(
         } else {
             data.title.as_str()
         };
-        renderer.draw_text_line(
+        chrome.draw_text_line(
             &mut pm,
             title_text,
             title_rect,
@@ -275,7 +451,7 @@ pub fn render_hover_preview_card(
             Some(pill_bg),
             Some((pill_border, 1.0)),
         );
-        renderer.draw_text_line(
+        chrome.draw_text_line(
             &mut pm,
             &data.status_label,
             pill_rect,
@@ -294,7 +470,7 @@ pub fn render_hover_preview_card(
         } else {
             data.domain.as_str()
         };
-        renderer.draw_text_line(
+        chrome.draw_text_line(
             &mut pm,
             dom_text,
             dom_rect,
@@ -305,11 +481,9 @@ pub fn render_hover_preview_card(
             TextAlign::Left,
             dom_rect,
         );
-    });
 
-    let mut out = vec![0u8; byte_len];
-    copy_rgba_to_bgra(pixmap.data(), &mut out);
-    out
+        PopupRenderer::copy_pixmap_to_bgra(px_buf, bgra, byte_len, out);
+    });
 }
 
 /// Renders an interactive popover surface into an opaque top-down BGRA buffer (scrolled + keyboard selection).
@@ -325,17 +499,45 @@ pub fn render_popover_bgra_scrolled_sel(
     selected_idx: Option<usize>,
     scroll_offset: i32,
 ) -> Vec<u8> {
+    let mut out = Vec::new();
+    render_popover_bgra_scrolled_sel_into(
+        kind,
+        data,
+        theme,
+        dpi_scale,
+        width,
+        height,
+        hovered_idx,
+        selected_idx,
+        scroll_offset,
+        &mut out,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_popover_bgra_scrolled_sel_into(
+    kind: &PopupKind,
+    data: &PopoverData,
+    theme: &ThemeTokens,
+    dpi_scale: f32,
+    width: u32,
+    height: u32,
+    hovered_idx: Option<usize>,
+    selected_idx: Option<usize>,
+    scroll_offset: i32,
+    out: &mut Vec<u8>,
+) {
     if width == 0 || height == 0 {
-        return Vec::new();
+        out.clear();
+        return;
     }
     let Some(byte_len) = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4))
     else {
-        return Vec::new();
-    };
-    let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
-        return Vec::new();
+        out.clear();
+        return;
     };
 
     let dpi = safe_dpi(dpi_scale);
@@ -359,8 +561,6 @@ pub fn render_popover_bgra_scrolled_sel(
     } else {
         9.0 * dpi
     };
-    let mut pm = pixmap.as_mut();
-    draw_popover_glass_frame(&mut pm, full, radius, theme, pop_bg, pop_border);
 
     let (regions, max_scroll, content_clip) = build_popover_regions_with_scroll(
         kind,
@@ -372,28 +572,44 @@ pub fn render_popover_bgra_scrolled_sel(
     );
     let clamped_scroll = scroll_offset.clamp(0, max_scroll);
     let ctrl_r = (theme.ctrl_radius * dpi).min(8.0 * dpi);
-
-    let mut clip_scratch: Option<tiny_skia::Pixmap> = content_clip
-        .filter(|c| !c.is_empty())
-        .and_then(|_| tiny_skia::Pixmap::new(width, height));
+    let needs_scratch = content_clip.is_some_and(|c| !c.is_empty());
 
     POPUP_RENDERER.with(|cell| {
-        let mut renderer = cell.borrow_mut();
+        let mut r = cell.borrow_mut();
+        let PopupRenderer {
+            chrome,
+            pixmap,
+            clip_scratch,
+            bgra,
+        } = &mut *r;
+        if !PopupRenderer::ensure_pixmap(pixmap, width, height) {
+            out.clear();
+            return;
+        }
+        if needs_scratch {
+            let _ = PopupRenderer::ensure_pixmap(clip_scratch, width, height);
+        }
+        let Some(px_buf) = pixmap.as_mut() else {
+            out.clear();
+            return;
+        };
+        let mut pm = px_buf.as_mut();
+        draw_popover_glass_frame(&mut pm, full, radius, theme, pop_bg, pop_border);
 
         for (idx, reg) in regions.iter().enumerate() {
             let hovered = hovered_idx == Some(idx) && reg.action.is_some();
             let selected = selected_idx == Some(idx) && reg.action.is_some();
-            let r = reg.rect;
+            let rect = reg.rect;
             let eff_clip = reg.clip.unwrap_or(full);
-            let visible_box = intersect_rect(r, eff_clip);
+            let visible_box = intersect_rect(rect, eff_clip);
             if visible_box.is_empty() {
                 continue;
             }
             let needs_offscreen_clip = reg.clip.is_some()
-                && (r.x < eff_clip.x
-                    || r.y < eff_clip.y
-                    || r.right() > eff_clip.right()
-                    || r.bottom() > eff_clip.bottom());
+                && (rect.x < eff_clip.x
+                    || rect.y < eff_clip.y
+                    || rect.right() > eff_clip.right()
+                    || rect.bottom() > eff_clip.bottom());
 
             if needs_offscreen_clip {
                 if let Some(ref mut scratch) = clip_scratch {
@@ -411,9 +627,9 @@ pub fn render_popover_bgra_scrolled_sel(
                     let mut spm = scratch.as_mut();
                     draw_single_region(
                         &mut spm,
-                        &mut renderer,
+                        chrome,
                         &reg.kind,
-                        r,
+                        rect,
                         eff_clip,
                         hovered,
                         selected,
@@ -441,9 +657,9 @@ pub fn render_popover_bgra_scrolled_sel(
 
             draw_single_region(
                 &mut pm,
-                &mut renderer,
+                chrome,
                 &reg.kind,
-                r,
+                rect,
                 eff_clip,
                 hovered,
                 selected,
@@ -459,41 +675,39 @@ pub fn render_popover_bgra_scrolled_sel(
                 danger_red,
             );
         }
-    });
 
-    if max_scroll > 0 {
-        if let Some(clip) = content_clip {
-            let track_w = scale_px(4, dpi).max(3);
-            let track_pad = scale_px(6, dpi);
-            let track_y = clip.y + track_pad;
-            let track_h = (clip.h - 2 * track_pad).max(20);
-            let track_x = clip.right() - scale_px(8, dpi);
-            let total_h = clip.h + max_scroll;
-            let thumb_h = ((clip.h as f32 / total_h.max(1) as f32) * track_h as f32)
-                .round()
-                .clamp(scale_px(28, dpi) as f32, track_h as f32) as i32;
-            let travel = (track_h - thumb_h).max(0);
-            let thumb_y = track_y + ((clamped_scroll as f32 / max_scroll as f32) * travel as f32).round() as i32;
-            let thumb_color = if theme.is_dark {
-                Color::rgba(255, 255, 255, 0x3D)
-            } else {
-                Color::rgba(15, 23, 42, 0x38)
-            };
-            draw_rounded_rect(
-                &mut pm,
-                Rect::new(track_x, thumb_y, track_w, thumb_h),
-                track_w as f32 * 0.5,
-                Some(thumb_color),
-                None,
-            );
+        if max_scroll > 0 {
+            if let Some(clip) = content_clip {
+                let track_w = scale_px(4, dpi).max(3);
+                let track_pad = scale_px(6, dpi);
+                let track_y = clip.y + track_pad;
+                let track_h = (clip.h - 2 * track_pad).max(20);
+                let track_x = clip.right() - scale_px(8, dpi);
+                let total_h = clip.h + max_scroll;
+                let thumb_h = ((clip.h as f32 / total_h.max(1) as f32) * track_h as f32)
+                    .round()
+                    .clamp(scale_px(28, dpi) as f32, track_h as f32) as i32;
+                let travel = (track_h - thumb_h).max(0);
+                let thumb_y = track_y
+                    + ((clamped_scroll as f32 / max_scroll as f32) * travel as f32).round() as i32;
+                let thumb_color = if theme.is_dark {
+                    Color::rgba(255, 255, 255, 0x3D)
+                } else {
+                    Color::rgba(15, 23, 42, 0x38)
+                };
+                draw_rounded_rect(
+                    &mut pm,
+                    Rect::new(track_x, thumb_y, track_w, thumb_h),
+                    track_w as f32 * 0.5,
+                    Some(thumb_color),
+                    None,
+                );
+            }
         }
-    }
 
-    draw_rounded_rect(&mut pm, full, radius, None, Some((pop_border, 1.0)));
-
-    let mut out = vec![0u8; byte_len];
-    copy_rgba_to_bgra(pixmap.data(), &mut out);
-    out
+        draw_rounded_rect(&mut pm, full, radius, None, Some((pop_border, 1.0)));
+        PopupRenderer::copy_pixmap_to_bgra(px_buf, bgra, byte_len, out);
+    });
 }
 
 /// Renders an interactive popover surface into an opaque top-down BGRA buffer (scrolled).
@@ -546,7 +760,7 @@ pub(super) fn draw_single_region(
     dpi: f32,
     ctrl_r: f32,
     theme: &ThemeTokens,
-    _pop_bg: Color,
+    pop_bg: Color,
     pop_border: Color,
     input_bg: Color,
     hover_bg: Color,
@@ -711,7 +925,12 @@ pub(super) fn draw_single_region(
             disabled,
         } => {
             let (bg, border, fg) = if *disabled {
-                (input_bg, pop_border, theme.muted_fg)
+                let dim_bg = Color::rgba(input_bg.r, input_bg.g, input_bg.b, 0x99).opaque_over(pop_bg);
+                let dim_border =
+                    Color::rgba(pop_border.r, pop_border.g, pop_border.b, 0x7A).opaque_over(dim_bg);
+                let dim_fg = Color::rgba(theme.muted_fg.r, theme.muted_fg.g, theme.muted_fg.b, 0x80)
+                    .opaque_over(dim_bg);
+                (dim_bg, dim_border, dim_fg)
             } else if *active {
                 (
                     if hovered { accent_border } else { accent_soft },
@@ -1058,17 +1277,41 @@ pub fn render_find_bar_bgra_ex(
     case_sensitive: bool,
     match_text: &str,
 ) -> Vec<u8> {
+    let mut out = Vec::new();
+    render_find_bar_bgra_ex_into(
+        theme,
+        dpi_scale,
+        width,
+        height,
+        hovered_btn,
+        case_sensitive,
+        match_text,
+        &mut out,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_find_bar_bgra_ex_into(
+    theme: &ThemeTokens,
+    dpi_scale: f32,
+    width: u32,
+    height: u32,
+    hovered_btn: Option<usize>,
+    case_sensitive: bool,
+    match_text: &str,
+    out: &mut Vec<u8>,
+) {
     if width == 0 || height == 0 {
-        return Vec::new();
+        out.clear();
+        return;
     }
     let Some(byte_len) = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4))
     else {
-        return Vec::new();
-    };
-    let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
-        return Vec::new();
+        out.clear();
+        return;
     };
     let dpi = safe_dpi(dpi_scale);
     let fallback = if theme.is_dark {
@@ -1085,9 +1328,6 @@ pub fn render_find_bar_bgra_ex(
     let accent_border = theme.accent_border.opaque_over(pop_bg);
 
     let full = Rect::new(0, 0, width as i32, height as i32);
-    let mut pm = pixmap.as_mut();
-    draw_popover_glass_frame(&mut pm, full, 8.0 * dpi, theme, pop_bg, pop_border);
-
     let (edit_r, counter_r, case_r, prev_r, next_r, close_r) =
         compute_find_bar_controls(width as i32, height as i32, dpi);
     let edit_outer = Rect::new(
@@ -1096,17 +1336,33 @@ pub fn render_find_bar_bgra_ex(
         edit_r.w + scale_px(6, dpi),
         edit_r.h + scale_px(4, dpi),
     );
-    draw_rounded_rect(
-        &mut pm,
-        edit_outer,
-        5.0 * dpi,
-        Some(input_bg),
-        Some((pop_border, 1.0)),
-    );
-
     let icon_sz = scale_px(13, dpi).max(10) as u32;
+
     POPUP_RENDERER.with(|cell| {
-        let mut renderer = cell.borrow_mut();
+        let mut r = cell.borrow_mut();
+        let PopupRenderer {
+            chrome,
+            pixmap,
+            bgra,
+            ..
+        } = &mut *r;
+        if !PopupRenderer::ensure_pixmap(pixmap, width, height) {
+            out.clear();
+            return;
+        }
+        let Some(px_buf) = pixmap.as_mut() else {
+            out.clear();
+            return;
+        };
+        let mut pm = px_buf.as_mut();
+        draw_popover_glass_frame(&mut pm, full, 8.0 * dpi, theme, pop_bg, pop_border);
+        draw_rounded_rect(
+            &mut pm,
+            edit_outer,
+            5.0 * dpi,
+            Some(input_bg),
+            Some((pop_border, 1.0)),
+        );
 
         if !match_text.is_empty() {
             let fg = if match_text == "0/0" {
@@ -1114,7 +1370,7 @@ pub fn render_find_bar_bgra_ex(
             } else {
                 theme.muted_fg
             };
-            renderer.draw_text_line(
+            chrome.draw_text_line(
                 &mut pm,
                 match_text,
                 counter_r,
@@ -1135,7 +1391,7 @@ pub fn render_find_bar_bgra_ex(
             (input_bg, Some((pop_border, 0.8)), theme.muted_fg)
         };
         draw_rounded_rect(&mut pm, case_r, 5.0 * dpi, Some(case_bg), case_border);
-        renderer.draw_text_line(
+        chrome.draw_text_line(
             &mut pm,
             "Aa",
             case_r,
@@ -1165,13 +1421,11 @@ pub fn render_find_bar_bgra_ex(
             } else {
                 theme.muted_fg
             };
-            renderer.draw_icon(&mut pm, icon, icon_sz, tint, ix, iy, rect, 1.0);
+            chrome.draw_icon(&mut pm, icon, icon_sz, tint, ix, iy, rect, 1.0);
         }
-    });
 
-    let mut out = vec![0u8; byte_len];
-    copy_rgba_to_bgra(pixmap.data(), &mut out);
-    out
+        PopupRenderer::copy_pixmap_to_bgra(px_buf, bgra, byte_len, out);
+    });
 }
 
 /// Renders the Find-in-Page popup background and prev/next/close SVG icon buttons.

@@ -359,11 +359,6 @@ impl ChromeRenderer {
             );
         }
 
-        // Hover link preview pill anchored at bottom-left of primary viewport.
-        if !state.status_text.trim().is_empty() && !layout.primary_webview.is_empty() {
-            draw_hover_link_pill(&mut pm, state, &palette, dpi, &mut self.text);
-        }
-
         copy_rgba_to_bgra(pixmap.data(), &mut self.bgra_buf);
         &self.bgra_buf
     }
@@ -501,6 +496,8 @@ fn draw_canvas_frame(
     }
 
     let split_active = is_split_active(layout);
+    let has_split_headers =
+        split_active && (!layout.split_left_header.is_empty() || !layout.split_right_header.is_empty());
     let focused_pane = state.split_focused_pane.unwrap_or(SplitPane::Left);
     let radius = if in_chrome { theme.canvas_radius * dpi } else { 0.0 };
 
@@ -514,6 +511,7 @@ fn draw_canvas_frame(
             pal,
             theme.accent,
             is_focused,
+            !has_split_headers,
             in_chrome,
             dpi,
         );
@@ -530,6 +528,7 @@ fn draw_canvas_frame(
                 pal,
                 theme.accent,
                 is_focused,
+                !has_split_headers,
                 in_chrome,
                 dpi,
             );
@@ -683,65 +682,6 @@ fn draw_split_headers(
     }
 }
 
-fn draw_hover_link_pill(
-    pm: &mut tiny_skia::PixmapMut<'_>,
-    state: &ChromeRenderState<'_>,
-    pal: &ChromePalette,
-    dpi: f32,
-    text: &mut TextPainter,
-) {
-    let vp = state.layout.primary_webview;
-    let theme = state.theme;
-    let msg = state.status_text.trim();
-    if msg.is_empty() || vp.w < scale_px(80, dpi) || vp.h < scale_px(40, dpi) {
-        return;
-    }
-    let pad_outer = scale_px(8, dpi);
-    let pill_h = scale_px(24, dpi).min((vp.h - pad_outer * 2).max(16));
-    let char_est = (msg.chars().count().min(80) as f32 * 6.5 + 22.0) * dpi;
-    let max_w = (vp.w * 3 / 5).min(scale_px(480, dpi)).max(scale_px(64, dpi));
-    let pill_w = (char_est.ceil() as i32).clamp(scale_px(64, dpi), max_w).min(vp.w - pad_outer * 2);
-    if pill_w <= 0 || pill_h <= 0 {
-        return;
-    }
-    let pill_rect = Rect::new(
-        vp.x + pad_outer,
-        vp.bottom() - pad_outer - pill_h,
-        pill_w,
-        pill_h,
-    );
-    let (ft, fb) = pill_sheen(pal.surface_eff, pal, 0.08);
-    let glass_a = if theme.is_dark { 232 } else { 240 };
-    let ft_a = Color::rgba(ft.r, ft.g, ft.b, glass_a);
-    let fb_a = Color::rgba(fb.r, fb.g, fb.b, glass_a);
-    draw_glass_pill(
-        pm,
-        pill_rect,
-        (theme.ctrl_radius * dpi).min(pill_h as f32 * 0.5),
-        ft_a,
-        fb_a,
-        scale_alpha(pal.specular_top, 0.85),
-        pal.border_eff,
-        1.0,
-    );
-    let tx = pill_rect.x + scale_px(9, dpi);
-    let tw = (pill_rect.w - scale_px(18, dpi)).max(0);
-    if tw > 0 {
-        let tr = Rect::new(tx, pill_rect.y, tw, pill_rect.h);
-        text.draw_line(
-            pm,
-            msg,
-            tr,
-            10.5 * dpi,
-            theme.fg,
-            true,
-            false,
-            TextAlign::Left,
-            tr,
-        );
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_viewport_frame(
     pm: &mut tiny_skia::PixmapMut<'_>,
@@ -751,6 +691,7 @@ pub(super) fn draw_viewport_frame(
     pal: &ChromePalette,
     accent: Color,
     is_focused_split: bool,
+    draw_split_bar: bool,
     draw_border: bool,
     dpi: f32,
 ) {
@@ -778,7 +719,7 @@ pub(super) fn draw_viewport_frame(
         draw_rounded_rect(pm, outer, radius + 1.0, None, Some((border_color, 1.0)));
     }
 
-    if is_focused_split {
+    if is_focused_split && draw_split_bar {
         let bar_h = scale_px(2, dpi).max(2);
         let inset = scale_px(10, dpi).min(viewport.w / 4);
         let bar_w = (viewport.w - 2 * inset).max(0);
@@ -1269,7 +1210,7 @@ fn draw_downloads_button(
             badge_h
         };
         let badge = Rect::new(
-            (rect.right() - badge_w + 1).max(rect.x),
+            (rect.right() - badge_w).max(rect.x),
             rect.y,
             badge_w.min(rect.w),
             badge_h.min(rect.h),
@@ -1329,7 +1270,7 @@ fn draw_passwords_button(
             badge_h
         };
         let badge = Rect::new(
-            (rect.right() - badge_w + 1).max(rect.x),
+            (rect.right() - badge_w).max(rect.x),
             rect.y,
             badge_w.min(rect.w),
             badge_h.min(rect.h),

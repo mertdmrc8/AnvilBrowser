@@ -36,21 +36,27 @@ use crate::theme::{theme_by_id, Color, ThemeId, ThemeTokens};
 use crate::ui::layout::{scale_px, Rect};
 
 use super::layout::build_popover_regions_with_scroll;
+use super::render::{
+    render_find_bar_bgra_ex_into, render_hover_preview_card_into,
+    render_popover_bgra_scrolled_sel_into, render_status_pill_bgra_into, render_tooltip_bgra_into,
+};
 use super::{
-    compute_anchored_popup_rect, compute_find_bar_edit_rect,
-    compute_hover_preview_rect_at, compute_palette_edit_rect, compute_tooltip_rect, find_bar_size, popover_preferred_size, render_find_bar_bgra_ex,
-    render_hover_preview_card, render_popover_bgra_scrolled_sel, render_tooltip_bgra,
-    tooltip_preferred_size, HoverPreviewData, PopoverData, PopupAction, PopupKind,
-    DWM_BORDER_COLOR_ATTR,
+    compute_anchored_popup_rect, compute_find_bar_edit_rect, compute_hover_preview_rect_at,
+    compute_palette_edit_rect, compute_status_pill_rect, compute_tooltip_rect_dpi, find_bar_size,
+    popover_preferred_size, status_pill_preferred_size, tooltip_preferred_size, HoverPreviewData,
+    PopoverData, PopupAction, PopupKind, DWM_BORDER_COLOR_ATTR,
 };
 
 pub(super) const HOVER_CLASS_NAME: PCWSTR = w!("AnvilBrowserHoverPreview");
 pub(super) const POPOVER_CLASS_NAME: PCWSTR = w!("AnvilBrowserPopover");
 pub(super) const FIND_CLASS_NAME: PCWSTR = w!("AnvilBrowserFindBar");
+pub(super) const STATUS_CLASS_NAME: PCWSTR = w!("AnvilBrowserStatusPill");
+pub(super) const STATUS_PILL_ALPHA: u8 = 242;
 
 use super::host_procs::{
     color_to_colorref, find_edit_subclass_proc, find_wnd_proc, hover_wnd_proc,
     move_state_selection, palette_edit_subclass_proc, popover_wnd_proc, read_hwnd_text,
+    status_wnd_proc,
 };
 
 pub(super) const FIND_EDIT_CTRL_ID: usize = 2001;
@@ -241,6 +247,15 @@ pub(super) struct HoverState {
     pub(super) anim: PopupRevealAnim,
 }
 
+pub(super) struct StatusState {
+    pub(super) bgra: Vec<u8>,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) last_text: String,
+    pub(super) theme_id: ThemeId,
+    pub(super) dpi_scale: f32,
+}
+
 pub(super) struct PopoverState {
     pub(super) owner_hwnd: HWND,
     pub(super) palette_edit_hwnd: HWND,
@@ -424,9 +439,11 @@ pub struct PopupHost {
     pub(super) hover_hwnd: HWND,
     pub(super) popover_hwnd: HWND,
     pub(super) find_hwnd: HWND,
+    pub(super) status_hwnd: HWND,
     pub(super) popover_open_flag: Rc<Cell<bool>>,
     pub(super) hover_visible_flag: Rc<Cell<bool>>,
     pub(super) find_visible_flag: Rc<Cell<bool>>,
+    pub(super) status_visible_flag: Cell<bool>,
     pub(super) last_deactivated: Rc<RefCell<Option<(PopupKind, Instant)>>>,
     pub(super) popover_kind: RefCell<Option<PopupKind>>,
     pub(super) destroyed: Cell<bool>,
@@ -447,6 +464,7 @@ impl PopupHost {
         register_popup_class(HOVER_CLASS_NAME, hinst, hover_wnd_proc, false);
         register_popup_class(POPOVER_CLASS_NAME, hinst, popover_wnd_proc, false);
         register_popup_class(FIND_CLASS_NAME, hinst, find_wnd_proc, false);
+        register_popup_class(STATUS_CLASS_NAME, hinst, status_wnd_proc, false);
 
         let hover_hwnd = unsafe {
             CreateWindowExW(
@@ -513,6 +531,31 @@ impl PopupHost {
             format!("CreateWindowExW find bar failed: {e}")
         })?;
 
+        let status_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+                STATUS_CLASS_NAME,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                200,
+                24,
+                Some(owner),
+                None,
+                Some(hinst),
+                None,
+            )
+        }
+        .map_err(|e| {
+            unsafe {
+                let _ = DestroyWindow(hover_hwnd);
+                let _ = DestroyWindow(popover_hwnd);
+                let _ = DestroyWindow(find_hwnd);
+            }
+            format!("CreateWindowExW status pill failed: {e}")
+        })?;
+
         let palette_edit = unsafe {
             CreateWindowExW(
                 windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
@@ -539,6 +582,7 @@ impl PopupHost {
                 let _ = DestroyWindow(hover_hwnd);
                 let _ = DestroyWindow(popover_hwnd);
                 let _ = DestroyWindow(find_hwnd);
+                let _ = DestroyWindow(status_hwnd);
             }
             format!("CreateWindowExW palette EDIT failed: {e}")
         })?;
@@ -579,6 +623,7 @@ impl PopupHost {
                 let _ = DestroyWindow(hover_hwnd);
                 let _ = DestroyWindow(popover_hwnd);
                 let _ = DestroyWindow(find_hwnd);
+                let _ = DestroyWindow(status_hwnd);
             }
             format!("CreateWindowExW find EDIT failed: {e}")
         })?;
@@ -650,6 +695,15 @@ impl PopupHost {
             wake_ui,
         }));
 
+        let status_state = Box::new(RefCell::new(StatusState {
+            bgra: Vec::new(),
+            width: 0,
+            height: 0,
+            last_text: String::new(),
+            theme_id: initial_theme,
+            dpi_scale: 1.0,
+        }));
+
         unsafe {
             SetWindowLongPtrW(hover_hwnd, GWLP_USERDATA, Box::into_raw(hover_state) as isize);
             SetWindowLongPtrW(
@@ -658,23 +712,33 @@ impl PopupHost {
                 Box::into_raw(popover_state) as isize,
             );
             SetWindowLongPtrW(find_hwnd, GWLP_USERDATA, Box::into_raw(find_state) as isize);
+            SetWindowLongPtrW(status_hwnd, GWLP_USERDATA, Box::into_raw(status_state) as isize);
             let _ = SetLayeredWindowAttributes(hover_hwnd, COLORREF(0), 255, LWA_ALPHA);
             let _ = SetLayeredWindowAttributes(popover_hwnd, COLORREF(0), 255, LWA_ALPHA);
             let _ = SetLayeredWindowAttributes(find_hwnd, COLORREF(0), 255, LWA_ALPHA);
+            let _ = SetLayeredWindowAttributes(
+                status_hwnd,
+                COLORREF(0),
+                STATUS_PILL_ALPHA,
+                LWA_ALPHA,
+            );
         }
 
         let init_tok = theme_by_id(initial_theme);
         apply_popup_dwm(hover_hwnd, init_tok);
         apply_popup_dwm(popover_hwnd, init_tok);
         apply_popup_dwm(find_hwnd, init_tok);
+        apply_popup_dwm(status_hwnd, init_tok);
 
         Ok(Self {
             hover_hwnd,
             popover_hwnd,
             find_hwnd,
+            status_hwnd,
             popover_open_flag,
             hover_visible_flag,
             find_visible_flag,
+            status_visible_flag: Cell::new(false),
             last_deactivated,
             popover_kind: RefCell::new(None),
             destroyed: Cell::new(false),
@@ -696,12 +760,11 @@ impl PopupHost {
         let target = compute_hover_preview_rect_at(screen_rect, mon, dpi_scale, below_anchor);
         let w = target.w.max(1) as u32;
         let h = target.h.max(1) as u32;
-        let bgra = render_hover_preview_card(&data, theme, dpi_scale, w, h);
 
         let was_visible = self.hover_visible_flag.get();
         let slide_y = scale_px(5, dpi_scale);
         let anim_active = with_state::<HoverState, _>(self.hover_hwnd, |st| {
-            st.bgra = bgra;
+            render_hover_preview_card_into(&data, theme, dpi_scale, w, h, &mut st.bgra);
             st.width = w;
             st.height = h;
             if !was_visible {
@@ -763,14 +826,13 @@ impl PopupHost {
         }
         let (tw, th) = tooltip_preferred_size(text, dpi_scale);
         let mon = monitor_work_bounds(screen_rect);
-        let target = compute_tooltip_rect(screen_rect, tw, th, mon);
+        let target = compute_tooltip_rect_dpi(screen_rect, tw, th, mon, dpi_scale);
         let w = target.w.max(1) as u32;
         let h = target.h.max(1) as u32;
-        let bgra = render_tooltip_bgra(text, theme, dpi_scale, w, h);
         let was_visible = self.hover_visible_flag.get();
         let slide_y = scale_px(5, dpi_scale);
         let anim_active = with_state::<HoverState, _>(self.hover_hwnd, |st| {
-            st.bgra = bgra;
+            render_tooltip_bgra_into(text, theme, dpi_scale, w, h, &mut st.bgra);
             st.width = w;
             st.height = h;
             if !was_visible {
@@ -830,6 +892,88 @@ impl PopupHost {
         self.hover_visible_flag.get()
     }
 
+    pub fn show_status_pill(
+        &self,
+        viewport_screen_rect: Rect,
+        text: &str,
+        theme: &ThemeTokens,
+        dpi_scale: f32,
+    ) {
+        if self.destroyed.get() {
+            return;
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() || viewport_screen_rect.is_empty() {
+            self.hide_status_pill();
+            return;
+        }
+        let (pw, ph) = status_pill_preferred_size(trimmed, viewport_screen_rect.w, dpi_scale);
+        let target = compute_status_pill_rect(viewport_screen_rect, pw, ph, dpi_scale);
+        if target.is_empty() {
+            self.hide_status_pill();
+            return;
+        }
+        let w = target.w.max(1) as u32;
+        let h = target.h.max(1) as u32;
+        let (needs_paint, needs_dwm) = with_state::<StatusState, _>(self.status_hwnd, |st| {
+            let theme_changed = st.theme_id != theme.id;
+            let same = !theme_changed
+                && (dpi_scale - st.dpi_scale).abs() <= 0.001
+                && st.width == w
+                && st.height == h
+                && st.last_text == trimmed;
+            if same {
+                return (false, false);
+            }
+            render_status_pill_bgra_into(trimmed, theme, dpi_scale, w, h, &mut st.bgra);
+            st.width = w;
+            st.height = h;
+            st.last_text.clear();
+            st.last_text.push_str(trimmed);
+            st.theme_id = theme.id;
+            st.dpi_scale = dpi_scale;
+            (true, theme_changed)
+        })
+        .unwrap_or((false, false));
+
+        if needs_dwm {
+            apply_popup_dwm(self.status_hwnd, theme);
+        }
+        unsafe {
+            let _ = SetLayeredWindowAttributes(
+                self.status_hwnd,
+                COLORREF(0),
+                STATUS_PILL_ALPHA,
+                LWA_ALPHA,
+            );
+            let _ = SetWindowPos(
+                self.status_hwnd,
+                Some(HWND_TOP),
+                target.x,
+                target.y,
+                target.w,
+                target.h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            if needs_paint {
+                let _ = InvalidateRect(Some(self.status_hwnd), None, false);
+            }
+        }
+        self.status_visible_flag.set(true);
+    }
+
+    pub fn hide_status_pill(&self) {
+        if self.destroyed.get() || !self.status_visible_flag.get() {
+            return;
+        }
+        if unsafe { IsWindow(Some(self.status_hwnd)).as_bool() } {
+            unsafe {
+                let _ = ShowWindow(self.status_hwnd, SW_HIDE);
+            }
+        }
+        self.status_visible_flag.set(false);
+    }
+
     pub fn show_popover(
         &self,
         kind: PopupKind,
@@ -857,26 +1001,34 @@ impl PopupHost {
         let target = compute_anchored_popup_rect(screen_rect, pref_w, pref_h, mon);
         let w = target.w.max(1) as u32;
         let h = target.h.max(1) as u32;
-        let (_, max_scroll, _) =
+        let (regions, max_scroll, _) =
             build_popover_regions_with_scroll(&kind, &data, w as i32, h as i32, dpi_scale, 0);
-        let init_sel = None;
-        let bgra = render_popover_bgra_scrolled_sel(
-            &kind,
-            &data,
-            theme,
-            dpi_scale,
-            w,
-            h,
-            None,
-            init_sel,
-            0,
-        );
+        let init_sel = if is_palette {
+            regions.iter().position(|r| r.action.is_some())
+        } else {
+            None
+        };
 
         let was_visible = self.popover_open_flag.get();
         let slide_y = scale_px(7, dpi_scale);
 
         let palette_edit = with_state::<PopoverState, _>(self.popover_hwnd, |st| {
             let kind_changed = st.kind.as_ref() != Some(&kind);
+            let style_dirty = st.theme_id != theme.id
+                || (dpi_scale - st.dpi_scale).abs() > 0.001
+                || st.palette_edit_style.font.get() == 0;
+            render_popover_bgra_scrolled_sel_into(
+                &kind,
+                &data,
+                theme,
+                dpi_scale,
+                w,
+                h,
+                None,
+                init_sel,
+                0,
+                &mut st.bgra,
+            );
             st.kind = Some(kind.clone());
             st.data = Some(data);
             st.anchor_rect = screen_rect;
@@ -891,9 +1043,11 @@ impl PopupHost {
             st.wheel_accum = 0;
             st.opened_at = if is_auto { None } else { Some(Instant::now()) };
             st.reasserted_focus = false;
-            st.bgra = bgra;
             if is_palette {
-                st.palette_edit_style.apply(st.palette_edit_hwnd, theme, dpi_scale);
+                if style_dirty {
+                    st.palette_edit_style
+                        .apply(st.palette_edit_hwnd, theme, dpi_scale);
+                }
                 if kind_changed || !was_visible {
                     st.palette_suppress_en_change = true;
                     unsafe {
@@ -1000,28 +1154,46 @@ impl PopupHost {
             let w = target.w.max(1) as u32;
             let h = target.h.max(1) as u32;
             let resized = w != st.width || h != st.height;
+            let prev_theme_id = st.theme_id;
+            let prev_dpi = st.dpi_scale;
+            let style_dirty = theme.id != prev_theme_id
+                || (dpi_scale - prev_dpi).abs() > 0.001
+                || st.palette_edit_style.font.get() == 0;
+            let query_changed = is_palette
+                && st
+                    .data
+                    .as_ref()
+                    .is_none_or(|d| d.command_palette_query != data.command_palette_query);
+            let req_scroll = if query_changed { 0 } else { st.scroll_offset };
             let (regions, max_scroll, _) = build_popover_regions_with_scroll(
                 kind,
                 &data,
                 w as i32,
                 h as i32,
                 dpi_scale,
-                st.scroll_offset,
+                req_scroll,
             );
-            let scroll_offset = st.scroll_offset.clamp(0, max_scroll);
-            if st
+            let scroll_offset = req_scroll.clamp(0, max_scroll);
+            if query_changed {
+                st.selected_idx = regions.iter().position(|r| r.action.is_some());
+                st.hovered_idx = None;
+                st.wheel_accum = 0;
+            } else if st
                 .selected_idx
                 .is_some_and(|i| regions.get(i).and_then(|r| r.action.as_ref()).is_none())
             {
                 st.selected_idx = None;
             }
             if is_palette {
-                st.palette_edit_style.apply(st.palette_edit_hwnd, theme, dpi_scale);
+                if style_dirty {
+                    st.palette_edit_style
+                        .apply(st.palette_edit_hwnd, theme, dpi_scale);
+                }
                 if st.selected_idx.is_none() {
                     st.selected_idx = regions.iter().position(|r| r.action.is_some());
                 }
             }
-            let bgra = render_popover_bgra_scrolled_sel(
+            render_popover_bgra_scrolled_sel_into(
                 kind,
                 &data,
                 theme,
@@ -1031,6 +1203,7 @@ impl PopupHost {
                 st.hovered_idx,
                 st.selected_idx,
                 scroll_offset,
+                &mut st.bgra,
             );
             st.data = Some(data);
             st.theme_id = theme.id;
@@ -1039,7 +1212,6 @@ impl PopupHost {
             st.height = h;
             st.scroll_offset = scroll_offset;
             st.max_scroll = max_scroll;
-            st.bgra = bgra;
             if resized && st.anim.active {
                 st.anim.target_rect = target;
             }
@@ -1164,7 +1336,7 @@ impl PopupHost {
             st.match_current = current;
             st.match_total = total;
             let text = st.match_text();
-            st.bgra = render_find_bar_bgra_ex(
+            render_find_bar_bgra_ex_into(
                 theme_by_id(st.theme_id),
                 st.dpi_scale,
                 st.width,
@@ -1172,6 +1344,7 @@ impl PopupHost {
                 st.hovered_btn,
                 st.case_sensitive,
                 &text,
+                &mut st.bgra,
             );
             true
         })
@@ -1198,7 +1371,7 @@ impl PopupHost {
             let q = read_hwnd_text(st.edit_hwnd);
             st.last_query_nonempty = !q.is_empty();
             let text = st.match_text();
-            st.bgra = render_find_bar_bgra_ex(
+            render_find_bar_bgra_ex_into(
                 theme_by_id(st.theme_id),
                 st.dpi_scale,
                 st.width,
@@ -1206,6 +1379,7 @@ impl PopupHost {
                 st.hovered_btn,
                 st.case_sensitive,
                 &text,
+                &mut st.bgra,
             );
             (q, st.case_sensitive)
         })
@@ -1243,10 +1417,49 @@ impl PopupHost {
                 let mon = monitor_work_bounds(new_anchor);
                 let target = compute_anchored_popup_rect(new_anchor, pref_w, pref_h, mon);
                 st.anim.cancel();
-                Some((target, matches!(kind, PopupKind::CommandPalette), st.palette_edit_hwnd))
+                let w = target.w.max(1) as u32;
+                let h = target.h.max(1) as u32;
+                let is_palette = matches!(kind, PopupKind::CommandPalette);
+                let style_dirty =
+                    st.theme_id != theme.id || (dpi_scale - st.dpi_scale).abs() > 0.001;
+                let needs_render = w != st.width || h != st.height || style_dirty;
+                if needs_render {
+                    let (_, max_scroll, _) = build_popover_regions_with_scroll(
+                        kind,
+                        data,
+                        w as i32,
+                        h as i32,
+                        dpi_scale,
+                        st.scroll_offset,
+                    );
+                    let scroll = st.scroll_offset.clamp(0, max_scroll);
+                    render_popover_bgra_scrolled_sel_into(
+                        kind,
+                        data,
+                        theme,
+                        dpi_scale,
+                        w,
+                        h,
+                        st.hovered_idx,
+                        st.selected_idx,
+                        scroll,
+                        &mut st.bgra,
+                    );
+                    st.width = w;
+                    st.height = h;
+                    st.dpi_scale = dpi_scale;
+                    st.theme_id = theme.id;
+                    st.scroll_offset = scroll;
+                    st.max_scroll = max_scroll;
+                    if is_palette && style_dirty {
+                        st.palette_edit_style
+                            .apply(st.palette_edit_hwnd, theme, dpi_scale);
+                    }
+                }
+                Some((target, is_palette, needs_render, st.palette_edit_hwnd))
             })
             .flatten();
-            if let Some((target, is_palette, pe)) = repo {
+            if let Some((target, is_palette, needs_render, pe)) = repo {
                 unsafe {
                     let _ = SetWindowPos(
                         self.popover_hwnd,
@@ -1257,7 +1470,7 @@ impl PopupHost {
                         target.h,
                         SWP_NOACTIVATE,
                     );
-                    if is_palette {
+                    if is_palette && needs_render {
                         let er = compute_palette_edit_rect(target.w, dpi_scale);
                         let _ = SetWindowPos(
                             pe,
@@ -1268,6 +1481,9 @@ impl PopupHost {
                             er.h,
                             SWP_NOZORDER | SWP_NOACTIVATE,
                         );
+                    }
+                    if needs_render {
+                        let _ = InvalidateRect(Some(self.popover_hwnd), None, false);
                     }
                 }
             }
@@ -1282,22 +1498,33 @@ impl PopupHost {
             let x = pref_x.clamp(mon.x, max_x);
             let y = pref_y.clamp(mon.y, max_y);
             let edit_r = compute_find_bar_edit_rect(bw, bh, dpi_scale);
-            let edit_hwnd = with_state::<FindBarState, _>(self.find_hwnd, |st| {
+            let info = with_state::<FindBarState, _>(self.find_hwnd, |st| {
                 st.anim.cancel();
-                st.dpi_scale = dpi_scale;
-                st.width = bw as u32;
-                st.height = bh as u32;
-                let text = st.match_text();
-                st.bgra = render_find_bar_bgra_ex(
-                    theme,
-                    dpi_scale,
-                    bw as u32,
-                    bh as u32,
-                    st.hovered_btn,
-                    st.case_sensitive,
-                    &text,
-                );
-                st.edit_hwnd
+                let style_dirty =
+                    st.theme_id != theme.id || (dpi_scale - st.dpi_scale).abs() > 0.001;
+                let needs_render =
+                    bw as u32 != st.width || bh as u32 != st.height || style_dirty;
+                if needs_render {
+                    st.theme_id = theme.id;
+                    st.dpi_scale = dpi_scale;
+                    st.width = bw as u32;
+                    st.height = bh as u32;
+                    let text = st.match_text();
+                    render_find_bar_bgra_ex_into(
+                        theme,
+                        dpi_scale,
+                        bw as u32,
+                        bh as u32,
+                        st.hovered_btn,
+                        st.case_sensitive,
+                        &text,
+                        &mut st.bgra,
+                    );
+                    if style_dirty {
+                        st.edit_style.apply(st.edit_hwnd, theme, dpi_scale);
+                    }
+                }
+                (st.edit_hwnd, needs_render)
             });
             unsafe {
                 let _ = SetWindowPos(
@@ -1309,18 +1536,20 @@ impl PopupHost {
                     bh,
                     SWP_NOACTIVATE,
                 );
-                if let Some(eh) = edit_hwnd {
-                    let _ = SetWindowPos(
-                        eh,
-                        None,
-                        edit_r.x,
-                        edit_r.y,
-                        edit_r.w,
-                        edit_r.h,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                if let Some((eh, needs_render)) = info {
+                    if needs_render {
+                        let _ = SetWindowPos(
+                            eh,
+                            None,
+                            edit_r.x,
+                            edit_r.y,
+                            edit_r.w,
+                            edit_r.h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        let _ = InvalidateRect(Some(self.find_hwnd), None, false);
+                    }
                 }
-                let _ = InvalidateRect(Some(self.find_hwnd), None, false);
             }
         }
     }
@@ -1365,7 +1594,7 @@ impl PopupHost {
             st.height = bh as u32;
             st.hovered_btn = None;
             let text = st.match_text();
-            st.bgra = render_find_bar_bgra_ex(
+            render_find_bar_bgra_ex_into(
                 theme,
                 dpi_scale,
                 bw as u32,
@@ -1373,6 +1602,7 @@ impl PopupHost {
                 None,
                 st.case_sensitive,
                 &text,
+                &mut st.bgra,
             );
             st.edit_style.apply(st.edit_hwnd, theme, dpi_scale);
             if !was_visible {
@@ -1438,7 +1668,7 @@ impl PopupHost {
             st.theme_id = theme.id;
             st.dpi_scale = dpi_scale;
             let text = st.match_text();
-            st.bgra = render_find_bar_bgra_ex(
+            render_find_bar_bgra_ex_into(
                 theme,
                 dpi_scale,
                 st.width,
@@ -1446,6 +1676,7 @@ impl PopupHost {
                 st.hovered_btn,
                 st.case_sensitive,
                 &text,
+                &mut st.bgra,
             );
             st.edit_style.apply(st.edit_hwnd, theme, dpi_scale);
         });
@@ -1510,6 +1741,7 @@ impl PopupHost {
         self.hide_hover_preview();
         self.hide_popover();
         self.hide_find_bar();
+        self.hide_status_pill();
     }
 
     pub fn destroy(&self) {
@@ -1519,13 +1751,19 @@ impl PopupHost {
         self.popover_open_flag.set(false);
         self.hover_visible_flag.set(false);
         self.find_visible_flag.set(false);
+        self.status_visible_flag.set(false);
         with_state::<PopoverState, _>(self.popover_hwnd, |st| {
             st.palette_edit_style.destroy(st.palette_edit_hwnd);
         });
         with_state::<FindBarState, _>(self.find_hwnd, |st| {
             st.edit_style.destroy(st.edit_hwnd);
         });
-        for hwnd in [self.hover_hwnd, self.popover_hwnd, self.find_hwnd] {
+        for hwnd in [
+            self.hover_hwnd,
+            self.popover_hwnd,
+            self.find_hwnd,
+            self.status_hwnd,
+        ] {
             stop_reveal_timer(hwnd);
             if unsafe { IsWindow(Some(hwnd)).as_bool() } {
                 unsafe {

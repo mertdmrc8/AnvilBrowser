@@ -28,9 +28,9 @@ use crate::theme::{theme_by_id, Color};
 use crate::ui::layout::scale_px;
 
 use super::layout::{build_popover_regions_with_scroll, hit_test_region_index_scrolled};
+use super::render::{render_find_bar_bgra_ex_into, render_popover_bgra_scrolled_sel_into};
 use super::{
-    compute_find_bar_controls,
-    hit_test_popover_scrolled, render_find_bar_bgra_ex, render_popover_bgra_scrolled_sel, PopupAction, PopupKind,
+    compute_find_bar_controls, hit_test_popover_scrolled, PopupAction, PopupKind,
 };
 
 
@@ -64,6 +64,36 @@ pub(super) unsafe extern "system" fn hover_wnd_proc(
         WM_NCDESTROY => {
             stop_reveal_timer(hwnd);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<HoverState>;
+            if !ptr.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub(super) unsafe extern "system" fn status_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let _ = with_state::<StatusState, _>(hwnd, |st| {
+                blit_bgra(hdc, &st.bgra, st.width, st.height);
+            });
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<StatusState>;
             if !ptr.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr));
@@ -122,7 +152,7 @@ pub(super) fn move_state_selection(st: &mut PopoverState, delta: isize) -> bool 
         }
     }
     let theme = theme_by_id(st.theme_id);
-    st.bgra = render_popover_bgra_scrolled_sel(
+    render_popover_bgra_scrolled_sel_into(
         kind,
         data,
         theme,
@@ -132,6 +162,7 @@ pub(super) fn move_state_selection(st: &mut PopoverState, delta: isize) -> bool 
         st.hovered_idx,
         st.selected_idx,
         st.scroll_offset,
+        &mut st.bgra,
     );
     true
 }
@@ -236,10 +267,16 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                             }
                             st.data = None;
                             st.hovered_idx = None;
+                            st.selected_idx = None;
+                            st.wheel_accum = 0;
                             st.opened_at = None;
                             st.reasserted_focus = false;
                             st.anim.cancel();
                             st.open_flag.set(false);
+                            st.palette_suppress_en_change = true;
+                            let _ = SetWindowTextW(st.palette_edit_hwnd, &HSTRING::from(""));
+                            let _ = ShowWindow(st.palette_edit_hwnd, SW_HIDE);
+                            st.palette_suppress_en_change = false;
                         });
                         stop_reveal_timer(hwnd);
                         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -325,7 +362,7 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                 if next != st.hovered_idx {
                     st.hovered_idx = next;
                     let theme = theme_by_id(st.theme_id);
-                    st.bgra = render_popover_bgra_scrolled_sel(
+                    render_popover_bgra_scrolled_sel_into(
                         kind,
                         data,
                         theme,
@@ -335,6 +372,7 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                         next,
                         st.selected_idx,
                         st.scroll_offset,
+                        &mut st.bgra,
                     );
                     true
                 } else {
@@ -373,7 +411,7 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                 st.scroll_offset = next_scroll;
                 st.hovered_idx = None;
                 let theme = theme_by_id(st.theme_id);
-                st.bgra = render_popover_bgra_scrolled_sel(
+                render_popover_bgra_scrolled_sel_into(
                     kind,
                     data,
                     theme,
@@ -383,6 +421,7 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                     None,
                     st.selected_idx,
                     next_scroll,
+                    &mut st.bgra,
                 );
                 true
             })
@@ -398,7 +437,7 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                 if st.hovered_idx.take().is_some() {
                     if let (Some(ref kind), Some(ref data)) = (&st.kind, &st.data) {
                         let theme = theme_by_id(st.theme_id);
-                        st.bgra = render_popover_bgra_scrolled_sel(
+                        render_popover_bgra_scrolled_sel_into(
                             kind,
                             data,
                             theme,
@@ -408,6 +447,7 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                             None,
                             st.selected_idx,
                             st.scroll_offset,
+                            &mut st.bgra,
                         );
                         return true;
                     }
@@ -571,7 +611,7 @@ pub(super) unsafe extern "system" fn find_wnd_proc(
                             st.match_total = 0;
                         }
                         let text = st.match_text();
-                        st.bgra = render_find_bar_bgra_ex(
+                        render_find_bar_bgra_ex_into(
                             theme_by_id(st.theme_id),
                             st.dpi_scale,
                             st.width,
@@ -579,6 +619,7 @@ pub(super) unsafe extern "system" fn find_wnd_proc(
                             st.hovered_btn,
                             st.case_sensitive,
                             &text,
+                            &mut st.bgra,
                         );
                         let _ = st.action_tx.send(PopupAction::FindQuery {
                             query,
@@ -627,7 +668,7 @@ pub(super) unsafe extern "system" fn find_wnd_proc(
                 if next != st.hovered_btn {
                     st.hovered_btn = next;
                     let text = st.match_text();
-                    st.bgra = render_find_bar_bgra_ex(
+                    render_find_bar_bgra_ex_into(
                         theme_by_id(st.theme_id),
                         st.dpi_scale,
                         st.width,
@@ -635,6 +676,7 @@ pub(super) unsafe extern "system" fn find_wnd_proc(
                         next,
                         st.case_sensitive,
                         &text,
+                        &mut st.bgra,
                     );
                     true
                 } else {
@@ -652,7 +694,7 @@ pub(super) unsafe extern "system" fn find_wnd_proc(
                 st.tracking_leave = false;
                 if st.hovered_btn.take().is_some() {
                     let text = st.match_text();
-                    st.bgra = render_find_bar_bgra_ex(
+                    render_find_bar_bgra_ex_into(
                         theme_by_id(st.theme_id),
                         st.dpi_scale,
                         st.width,
@@ -660,6 +702,7 @@ pub(super) unsafe extern "system" fn find_wnd_proc(
                         None,
                         st.case_sensitive,
                         &text,
+                        &mut st.bgra,
                     );
                     return true;
                 }
@@ -804,9 +847,13 @@ pub(super) unsafe extern "system" fn palette_edit_subclass_proc(
             }
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
+        WM_MOUSEWHEEL => {
+            let _ = SendMessageW(pop_hwnd, WM_MOUSEWHEEL, Some(wparam), Some(lparam));
+            LRESULT(0)
+        }
         WM_CHAR => {
             let ch = wparam.0 as u32;
-            if ch == 0x0D || ch == 0x0A || ch == 0x1B || ch == 0x01 || ch == 0x7F {
+            if ch == 0x09 || ch == 0x0D || ch == 0x0A || ch == 0x1B || ch == 0x01 || ch == 0x7F {
                 return LRESULT(0);
             }
             DefSubclassProc(hwnd, msg, wparam, lparam)

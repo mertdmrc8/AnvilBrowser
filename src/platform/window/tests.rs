@@ -169,6 +169,46 @@ fn shortcut_to_action_ignores_unmodified_edit_and_mismatched_modifiers() {
     assert_eq!(shortcut_to_action(VK_NEXT, true, false, false), Some(BrowserAction::NextTab));
     assert_eq!(shortcut_to_action(VK_PRIOR, true, false, false), Some(BrowserAction::PrevTab));
 
+    // AltGr suppresses all shortcuts (e.g. Turkish Q AltGr+G, @, {, }, [, ], \, |, €).
+    assert_eq!(
+        shortcut_to_action_with_char(VK_G, true, false, true, true, None),
+        None
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(VK_K, true, false, true, true, None),
+        None
+    );
+    // Genuine Ctrl+Alt+G (not AltGr) still toggles Game/Flow mode.
+    assert_eq!(
+        shortcut_to_action_with_char(VK_G, true, false, true, false, None),
+        Some(BrowserAction::ToggleGameFlowMode)
+    );
+    // Layout-independent mapped characters support Turkish Q/F, DE, FR zoom & settings.
+    assert_eq!(
+        shortcut_to_action_with_char(0xDF, true, false, false, false, Some('+')),
+        Some(BrowserAction::ZoomIn)
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(0xDF, true, true, false, false, Some('=')),
+        Some(BrowserAction::ZoomIn)
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(0xDF, true, false, false, false, Some('-')),
+        Some(BrowserAction::ZoomOut)
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(0xDF, true, false, false, false, Some(',')),
+        Some(BrowserAction::OpenSettingsPage)
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(0xDF, true, true, false, false, Some(',')),
+        None
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(0xDF, true, true, false, false, Some('-')),
+        None
+    );
+
     // Multi-monitor unplug recovery clamps persisted geometry cleanly inside primary work area.
     let primary = Rect::new(0, 0, 1920, 1040);
     let recovered = compute_restored_window_rect(Some((-2500, -400, 3000, 2000)), primary, 1280, 800, 420, 300);

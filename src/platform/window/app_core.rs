@@ -12,10 +12,9 @@ use windows::Win32::Foundation::{
     HWND, LPARAM, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_AUTO, DWMSBT_MAINWINDOW,
-    DWMSBT_TRANSIENTWINDOW, DWMWINDOWATTRIBUTE, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-    DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
+    DWMWINDOWATTRIBUTE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     InvalidateRect, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
@@ -24,7 +23,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, GetWindowPlacement, IsWindowVisible, IsZoomed, PostMessageW, SetWindowPos, GWL_STYLE, HWND_TOP, SHOW_WINDOW_CMD, SWP_NOACTIVATE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_APP, WS_MAXIMIZE, WS_THICKFRAME,
+    GetWindowLongPtrW, GetWindowPlacement, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
+    SetWindowPos, GWL_STYLE, HWND_TOP, SHOW_WINDOW_CMD, SWP_NOACTIVATE, SW_SHOWMAXIMIZED,
+    WINDOWPLACEMENT, WM_APP, WS_MAXIMIZE, WS_THICKFRAME,
 };
 
 use crate::adblock_engine::AdblockService;
@@ -194,6 +195,13 @@ pub(super) enum DeferredWinOp {
         theme_id: ThemeId,
         dpi_scale: f32,
     },
+    ShowStatusPill {
+        viewport_screen_rect: Rect,
+        text: String,
+        theme_id: ThemeId,
+        dpi_scale: f32,
+    },
+    HideStatusPill,
     ArmHoverTimer,
     CancelHoverTimerAndHide,
     TogglePopover {
@@ -320,6 +328,10 @@ pub(crate) struct BrowserApp {
     pub(super) hovered_preview_tab: Option<TabId>,
     pub(super) hovered_tooltip_target: HitTarget,
     pub(super) tracking_mouse_leave: bool,
+    pub(super) tracking_nc_mouse_leave: bool,
+    pub(super) win_max_pressed: bool,
+    pub(super) glass_backdrop_supported: bool,
+    pub(super) glass_active_flag: Rc<Cell<bool>>,
     pub(super) url_edit_active: bool,
     pub(super) url_display: String,
     pub(super) dragging_split: bool,
@@ -344,6 +356,7 @@ pub(super) struct WindowContext {
     pub(super) url_edit: HWND,
     pub(super) edit_style: Rc<EditStyle>,
     pub(super) popup_host: PopupHost,
+    pub(super) glass_active: Rc<Cell<bool>>,
     pub(super) fullscreen_flag: Cell<bool>,
     pub(super) suppress_en_change: Cell<bool>,
     pub(super) pending_url_submit: RefCell<Option<String>>,
@@ -596,6 +609,10 @@ impl BrowserApp {
             hovered_preview_tab: None,
             hovered_tooltip_target: HitTarget::None,
             tracking_mouse_leave: false,
+            tracking_nc_mouse_leave: false,
+            win_max_pressed: false,
+            glass_backdrop_supported: false,
+            glass_active_flag: Rc::new(Cell::new(false)),
             url_edit_active: false,
             url_display: String::new(),
             dragging_split: false,
@@ -643,6 +660,14 @@ impl BrowserApp {
             .filter(|t| t.playing_audio || t.muted)
             .map(|t| t.id)
             .collect();
+        let pinned_tab_ids: Vec<TabId> = self
+            .session
+            .active_workspace()
+            .tabs
+            .iter()
+            .filter(|t| t.pinned)
+            .map(|t| t.id)
+            .collect();
         LayoutOptions {
             tab_bar_position: self.settings.tab_bar_position,
             show_home_button: self.settings.show_home_button,
@@ -653,6 +678,7 @@ impl BrowserApp {
             show_downloads_btn: active_dl || self.has_any_downloads,
             show_game_mode_btn: self.settings.game_flow_mode,
             audio_tab_ids,
+            pinned_tab_ids,
             sidebar_width_override_logical,
         }
     }
@@ -1181,8 +1207,8 @@ impl BrowserApp {
                 .unwrap_or("Sağ Panel");
             (lt, rt)
         });
-        let no_frame = self.is_fullscreen() || unsafe { IsZoomed(self.hwnd).as_bool() };
-        let transparent_glass_backdrop = self.theme().uses_mica && !no_frame;
+        let transparent_glass_backdrop =
+            self.theme().uses_mica && self.glass_backdrop_supported && !self.is_fullscreen();
 
         let sidebar_w = self.motion.sidebar_width_logical();
         let render_sidebar_expanded = sidebar_w >= 130;
@@ -1319,26 +1345,20 @@ impl BrowserApp {
         }
     }
 
-    pub(super) fn apply_dwm_attributes(&self) {
+    pub(super) fn apply_dwm_attributes(&mut self) {
         let theme = self.theme();
         let dark_mode: i32 = i32::from(theme.is_dark);
-        let no_frame = self.is_fullscreen() || unsafe { IsZoomed(self.hwnd).as_bool() };
-        let use_glass = theme.uses_mica && !no_frame;
+        let maximized = self.was_maximized || unsafe { IsZoomed(self.hwnd).as_bool() };
+        let no_frame = self.is_fullscreen() || maximized;
         let corners: i32 = if no_frame {
             DWMWCP_DONOTROUND.0
         } else {
             DWMWCP_ROUND.0
         };
-        let backdrop: i32 = if use_glass {
-            if theme.id == ThemeId::LiquidGlass || theme.id == ThemeId::FrostedGlass {
-                DWMSBT_TRANSIENTWINDOW.0
-            } else {
-                DWMSBT_MAINWINDOW.0
-            }
-        } else if theme.uses_mica {
+        let backdrop: i32 = if theme.uses_mica {
             DWMSBT_MAINWINDOW.0
         } else {
-            DWMSBT_AUTO.0
+            DWMSBT_NONE.0
         };
         let border_color: u32 = if no_frame {
             DWM_COLOR_NONE
@@ -1352,6 +1372,37 @@ impl BrowserApp {
             let effective_border = theme.border.opaque_over(base_bg);
             color_to_colorref(effective_border).0
         };
+        let hr_backdrop = unsafe {
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_mode as *const _ as *const _,
+                size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corners as *const _ as *const _,
+                size_of::<i32>() as u32,
+            );
+            let hr = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &backdrop as *const _ as *const _,
+                size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWINDOWATTRIBUTE(DWM_BORDER_COLOR_ATTR),
+                &border_color as *const _ as *const _,
+                size_of::<u32>() as u32,
+            );
+            hr
+        };
+        self.glass_backdrop_supported = theme.uses_mica && hr_backdrop.is_ok();
+        let use_glass =
+            theme.uses_mica && self.glass_backdrop_supported && !self.is_fullscreen();
+        self.glass_active_flag.set(use_glass);
         let margins = if use_glass {
             MARGINS {
                 cxLeftWidth: -1,
@@ -1368,31 +1419,38 @@ impl BrowserApp {
             }
         };
         unsafe {
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dark_mode as *const _ as *const _,
-                size_of::<i32>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &corners as *const _ as *const _,
-                size_of::<i32>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                &backdrop as *const _ as *const _,
-                size_of::<i32>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWINDOWATTRIBUTE(DWM_BORDER_COLOR_ATTR),
-                &border_color as *const _ as *const _,
-                size_of::<u32>() as u32,
-            );
             let _ = DwmExtendFrameIntoClientArea(self.hwnd, &margins);
+        }
+    }
+
+    pub(super) fn sync_status_pill(&mut self) {
+        let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
+        if minimized || self.is_fullscreen() {
+            self.deferred_ops.push(DeferredWinOp::HideStatusPill);
+            return;
+        }
+        let focused_id = self.session.focused_tab_id();
+        let text = self
+            .tab_status_text
+            .get(&focused_id)
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim();
+        let target_vp = match self.session.active_workspace().split {
+            Some(split) if split.focused == crate::session::SplitPane::Right => {
+                self.layout.secondary_webview.unwrap_or(self.layout.primary_webview)
+            }
+            _ => self.layout.primary_webview,
+        };
+        if text.is_empty() || target_vp.is_empty() {
+            self.deferred_ops.push(DeferredWinOp::HideStatusPill);
+        } else {
+            self.deferred_ops.push(DeferredWinOp::ShowStatusPill {
+                viewport_screen_rect: client_rect_to_screen(self.hwnd, target_vp),
+                text: text.to_string(),
+                theme_id: self.settings.theme,
+                dpi_scale: self.dpi_scale,
+            });
         }
     }
 
@@ -1572,6 +1630,7 @@ impl BrowserApp {
         self.ensure_visible_tabs_mounted();
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.sync_status_pill();
         self.invalidate();
     }
 
@@ -1613,6 +1672,7 @@ impl BrowserApp {
         self.ensure_visible_tabs_mounted();
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.sync_status_pill();
         self.invalidate();
     }
 
@@ -1706,6 +1766,7 @@ impl BrowserApp {
         self.ensure_visible_tabs_mounted();
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.sync_status_pill();
         self.invalidate();
     }
 
@@ -1734,6 +1795,7 @@ impl BrowserApp {
         self.ensure_visible_tabs_mounted();
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.sync_status_pill();
         self.invalidate();
     }
 
@@ -1768,6 +1830,9 @@ impl BrowserApp {
         if ws_id == self.session.active_workspace_id() {
             return;
         }
+        if self.url_edit_active {
+            self.cancel_url_edit(true);
+        }
         let now_ms = now_epoch_ms();
         let old_visible = self.session.visible_tab_ids();
         self.capture_visible_previews(&old_visible);
@@ -1799,6 +1864,7 @@ impl BrowserApp {
         self.ensure_visible_tabs_mounted();
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.sync_status_pill();
         self.invalidate();
     }
 
@@ -2103,6 +2169,7 @@ impl BrowserApp {
         self.apply_dwm_attributes();
         self.sync_layout_and_views();
         self.sync_active_tab_indicator_target(false);
+        self.sync_status_pill();
         self.invalidate();
     }
 
@@ -2127,7 +2194,7 @@ impl BrowserApp {
                     | BrowserAction::OpenSettingsPage
             )
         {
-            self.cancel_url_edit(true);
+            self.cancel_url_edit(action != BrowserAction::OpenCommandPalette);
         }
         if matches!(
             action,

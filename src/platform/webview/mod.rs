@@ -53,6 +53,8 @@ pub enum WebViewEvent {
         ctrl: bool,
         shift: bool,
         alt: bool,
+        alt_gr: bool,
+        mapped_char: Option<char>,
     },
     AdBlocked(TabId),
     OpenNewTab(String),

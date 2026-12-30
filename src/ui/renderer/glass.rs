@@ -309,7 +309,7 @@ pub(super) fn draw_icon(
 }
 
 pub(super) fn workspace_icon(name: &str) -> IconId {
-    let lower = name.to_lowercase();
+    let lower = crate::storage::fold_tr_unicode(name);
     if lower.contains("video") || lower.contains("flow") || lower.contains("medya") {
         IconId::WsVideo
     } else if lower.contains("oyun") || lower.contains("game") {

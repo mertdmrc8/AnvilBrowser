@@ -40,9 +40,9 @@ use crate::ui::renderer::{
 use crate::url_input::{extract_domain, resolve_omnibox_with_custom};
 
 use super::actions::{
-    apply_pending_nav_direction,
-    favicon_source_matches_tab, should_intercept_webview_accelerator,
-    shortcut_to_action, split_pane_for_tab, step_history_if_about_blank_home, BrowserAction,
+    apply_pending_nav_direction, favicon_source_matches_tab,
+    should_intercept_webview_accelerator, shortcut_to_action_with_char, split_pane_for_tab,
+    step_history_if_about_blank_home, BrowserAction,
 };
 
 const TIMER_ID_MAINTENANCE: usize = 1;
@@ -102,6 +102,8 @@ impl BrowserApp {
                         if split.is_some_and(|s| s.focused != pane) {
                             self.session.focus_split_pane(pane);
                             self.sync_url_display();
+                            self.refresh_password_match_cache();
+                            self.sync_status_pill();
                             needs_paint = true;
                         }
                     }
@@ -253,7 +255,7 @@ impl BrowserApp {
                         self.tab_status_text.insert(tab_id, text);
                     }
                     if tab_id == self.session.focused_tab_id() {
-                        needs_paint = true;
+                        self.sync_status_pill();
                     }
                 }
                 WebViewEvent::PermissionSeen {
@@ -293,8 +295,17 @@ impl BrowserApp {
                     ctrl,
                     shift,
                     alt,
+                    alt_gr,
+                    mapped_char,
                 } => {
-                    if let Some(action) = shortcut_to_action(vk, ctrl, shift, alt) {
+                    if let Some(action) = shortcut_to_action_with_char(
+                        vk,
+                        ctrl,
+                        shift,
+                        alt,
+                        alt_gr,
+                        mapped_char,
+                    ) {
                         if should_intercept_webview_accelerator(action) {
                             pending_actions.push(action);
                         }
@@ -586,9 +597,24 @@ impl BrowserApp {
         if let Some(breakdown) = self.ram_monitor.try_recv() {
             if breakdown.total_mb != self.ram_mb {
                 self.ram_mb = breakdown.total_mb;
-                self.invalidate();
+                if !self.layout.ram_btn.is_empty() {
+                    let r = self.layout.ram_btn;
+                    let ram_rc = windows::Win32::Foundation::RECT {
+                        left: r.x,
+                        top: r.y,
+                        right: r.right(),
+                        bottom: r.bottom(),
+                    };
+                    unsafe {
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                            Some(self.hwnd),
+                            Some(&ram_rc),
+                            false,
+                        );
+                    }
+                }
                 if matches!(self.last_popover_kind, Some(PopupKind::RamMenu)) {
-                    let data = self.build_popover_data(None, Vec::new(), false);
+                    let data = self.build_popover_data(None, Vec::new(), false, false);
                     self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                         only_kind: Some(PopupKind::RamMenu),
                         data,
@@ -914,7 +940,7 @@ impl BrowserApp {
                 }
             }
             HitTarget::TabMute(tab_id) => self.toggle_mute_tab(tab_id),
-            HitTarget::TabClose(tab_id) => self.close_tab_by_id_ex(tab_id, true, false),
+            HitTarget::TabClose(tab_id) => self.close_tab_by_id_ex(tab_id, false, false),
             HitTarget::NewTab => {
                 let url = self.settings.resolved_new_tab_url();
                 let focus = url == HOME_PAGE_URL || url == "about:blank";
@@ -951,6 +977,7 @@ impl BrowserApp {
                     self.sync_layout_and_views();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
+                    self.sync_status_pill();
                     self.invalidate();
                 }
             }
@@ -958,6 +985,9 @@ impl BrowserApp {
                 if self.session.swap_split_panes() {
                     self.session_dirty = true;
                     self.sync_layout_and_views();
+                    self.sync_url_display();
+                    self.refresh_password_match_cache();
+                    self.sync_status_pill();
                     self.invalidate();
                 }
             }

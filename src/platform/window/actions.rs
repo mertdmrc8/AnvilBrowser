@@ -131,6 +131,35 @@ pub(crate) fn split_pane_for_tab(split: Option<SplitState>, tab_id: TabId) -> Op
 /// Leaves standard text-editing combos (`Ctrl+A/C/V/X/Z`) and unmodified typing keys as `None`
 /// so native inputs handle them directly.
 pub fn shortcut_to_action(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<BrowserAction> {
+    shortcut_to_action_with_char(vk, ctrl, shift, alt, false, None)
+}
+
+/// Layout-aware shortcut resolver that suppresses Windows `AltGr` chords (so international
+/// characters such as Turkish Q/F `@`, `{`, `}`, `[`, `]`, `\`, `|`, `€`, `₺`, `~` never fire
+/// browser shortcuts) and maps character keys (`+`, `=`, `-`, `,`) across layouts.
+pub fn shortcut_to_action_with_char(
+    vk: u16,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    alt_gr: bool,
+    mapped_char: Option<char>,
+) -> Option<BrowserAction> {
+    if alt_gr {
+        return None;
+    }
+
+    if ctrl && !alt {
+        if let Some(ch) = mapped_char {
+            match ch {
+                '+' | '=' => return Some(BrowserAction::ZoomIn),
+                '-' if !shift => return Some(BrowserAction::ZoomOut),
+                ',' if !shift => return Some(BrowserAction::OpenSettingsPage),
+                _ => {}
+            }
+        }
+    }
+
     if ctrl && !shift && !alt {
         return match vk {
             VK_T => Some(BrowserAction::NewTab),

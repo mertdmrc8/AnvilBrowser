@@ -47,6 +47,7 @@ impl BrowserApp {
         target_tab: Option<TabId>,
         autocomplete: Vec<AutocompleteEntry>,
         include_library: bool,
+        include_passwords: bool,
     ) -> PopoverData {
         let focused_id = self.session.focused_tab_id();
         let focused_tab = self.session.tab(focused_id);
@@ -144,9 +145,10 @@ impl BrowserApp {
             (Vec::new(), Vec::new(), Vec::new())
         };
 
-        let (matching_passwords, saved_passwords, saved_password_count) = if self.is_private {
-            (Vec::new(), Vec::new(), 0)
-        } else if let Some(ref db) = self.db {
+        let (matching_passwords, saved_passwords, saved_password_count) =
+            if !include_passwords || self.is_private {
+                (Vec::new(), Vec::new(), 0)
+            } else if let Some(ref db) = self.db {
             let matching = db
                 .find_passwords_for_url(&current_url)
                 .unwrap_or_default()
@@ -311,9 +313,15 @@ impl BrowserApp {
                 || fold_tr_unicode(subtitle).contains(&q)
         };
 
-        // Open tabs first so Ctrl+K also works as an instant tab switcher.
-        for ws in self.session.workspaces() {
+        // Open tabs first so Ctrl+K also works as an instant tab switcher, capped so built-in
+        // commands and bookmarks are never pushed off the 24-item cap.
+        let tab_cap = if q.is_empty() { 8 } else { 10 };
+        let mut added_tabs = 0usize;
+        'tabs: for ws in self.session.workspaces() {
             for tab in &ws.tabs {
+                if added_tabs >= tab_cap {
+                    break 'tabs;
+                }
                 let subtitle = if tab.url.is_empty() {
                     ws.name.clone()
                 } else {
@@ -335,6 +343,7 @@ impl BrowserApp {
                         badge: Some("Sekme".to_string()),
                         action: PopupAction::SwitchToTab(tab.id),
                     });
+                    added_tabs += 1;
                 }
             }
         }
@@ -356,6 +365,9 @@ impl BrowserApp {
             (IconId::Reload, "Kapatılan Sekmeyi Geri Aç", "Son kapatılan sekme", Some("Ctrl+Shift+T"), PopupAction::ReopenClosedTab),
         ];
         for (icon, title, sub, badge, action) in builtins {
+            if self.is_private && title == "Şifre Kasası" {
+                continue;
+            }
             if matches_q(title, sub) {
                 items.push(CommandEntry {
                     icon,
@@ -407,11 +419,18 @@ impl BrowserApp {
     }
 
     pub(super) fn open_command_palette(&mut self) {
+        if matches!(self.last_popover_kind, Some(PopupKind::CommandPalette))
+            && self.popup_open_flag.get()
+        {
+            self.last_popover_kind = None;
+            self.deferred_ops.push(DeferredWinOp::HidePopover);
+            return;
+        }
         self.command_palette_query.clear();
         let screen_rect = self.command_palette_anchor_screen_rect();
         let kind = PopupKind::CommandPalette;
         self.last_popover_kind = Some(kind.clone());
-        let data = self.build_popover_data(None, Vec::new(), false);
+        let data = self.build_popover_data(None, Vec::new(), false, false);
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind,
             screen_rect,
@@ -589,7 +608,9 @@ impl BrowserApp {
         let only_kind = self
             .active_settings_kind()
             .unwrap_or(PopupKind::SettingsDrawer(SettingsCategory::General));
-        let data = self.build_popover_data(None, Vec::new(), false);
+        let include_passwords =
+            matches!(only_kind, PopupKind::SettingsDrawer(SettingsCategory::Passwords));
+        let data = self.build_popover_data(None, Vec::new(), false, include_passwords);
         self.deferred_ops.push(DeferredWinOp::RefreshPopover {
             only_kind: Some(only_kind),
             data,
@@ -599,7 +620,7 @@ impl BrowserApp {
     }
 
     pub(super) fn refresh_passwords_popover(&mut self) {
-        let data = self.build_popover_data(None, Vec::new(), false);
+        let data = self.build_popover_data(None, Vec::new(), false, true);
         self.deferred_ops.push(DeferredWinOp::RefreshPopover {
             only_kind: Some(PopupKind::PasswordsPopover),
             data,
@@ -756,7 +777,14 @@ impl BrowserApp {
                     self.last_popover_kind,
                     Some(PopupKind::LibraryDrawer(_))
                 );
-                let data = self.build_popover_data(None, Vec::new(), include_lib);
+                let include_pw = matches!(
+                    self.last_popover_kind,
+                    Some(
+                        PopupKind::PasswordsPopover
+                            | PopupKind::SettingsDrawer(SettingsCategory::Passwords)
+                    )
+                );
+                let data = self.build_popover_data(None, Vec::new(), include_lib, include_pw);
                 self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                     only_kind: None,
                     data,
@@ -787,7 +815,7 @@ impl BrowserApp {
                 self.save_settings_if_normal();
                 self.webview.reload(focused);
                 self.invalidate();
-                let data = self.build_popover_data(None, Vec::new(), false);
+                let data = self.build_popover_data(None, Vec::new(), false, false);
                 self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                     only_kind: Some(PopupKind::ShieldMenu),
                     data,
@@ -804,7 +832,7 @@ impl BrowserApp {
                 let focused = self.session.focused_tab_id();
                 self.webview.reload(focused);
                 self.invalidate();
-                let data = self.build_popover_data(None, Vec::new(), false);
+                let data = self.build_popover_data(None, Vec::new(), false, false);
                 self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                     only_kind: Some(PopupKind::ShieldMenu),
                     data,
@@ -825,7 +853,7 @@ impl BrowserApp {
                 }
                 self.request_ram_sample();
                 self.invalidate();
-                let data = self.build_popover_data(None, Vec::new(), false);
+                let data = self.build_popover_data(None, Vec::new(), false, false);
                 self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                     only_kind: Some(PopupKind::RamMenu),
                     data,
@@ -836,6 +864,9 @@ impl BrowserApp {
             PopupAction::TogglePinTab(tab_id) => {
                 self.session.toggle_pin(tab_id);
                 self.session_dirty = true;
+                self.sync_layout_and_views();
+                self.ensure_active_tab_scrolled_into_view();
+                self.sync_active_tab_indicator_target(true);
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.invalidate();
@@ -882,7 +913,7 @@ impl BrowserApp {
             }
             PopupAction::CommandPaletteQuery(query) => {
                 self.command_palette_query = query;
-                let data = self.build_popover_data(None, Vec::new(), false);
+                let data = self.build_popover_data(None, Vec::new(), false, false);
                 self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                     only_kind: Some(PopupKind::CommandPalette),
                     data,
@@ -1023,7 +1054,7 @@ impl BrowserApp {
                     Rect::new(self.client_w - 40, 32, 32, 28)
                 };
                 let screen_rect = client_rect_to_screen(self.hwnd, anchor);
-                let data = self.build_popover_data(None, Vec::new(), true);
+                let data = self.build_popover_data(None, Vec::new(), true, false);
                 self.last_popover_kind = Some(kind.clone());
                 self.deferred_ops.push(DeferredWinOp::ShowPopover {
                     kind,
@@ -1042,7 +1073,7 @@ impl BrowserApp {
                 let screen_rect = client_rect_to_screen(self.hwnd, anchor);
                 self.last_settings_anchor = screen_rect;
                 let kind = PopupKind::SettingsDrawer(SettingsCategory::General);
-                let data = self.build_popover_data(None, Vec::new(), false);
+                let data = self.build_popover_data(None, Vec::new(), false, false);
                 self.last_popover_kind = Some(kind.clone());
                 self.deferred_ops.push(DeferredWinOp::ShowPopover {
                     kind,
@@ -1058,7 +1089,12 @@ impl BrowserApp {
                 }
                 let screen_rect = self.settings_anchor_screen_rect();
                 let kind = PopupKind::SettingsDrawer(cat);
-                let data = self.build_popover_data(None, Vec::new(), false);
+                let data = self.build_popover_data(
+                    None,
+                    Vec::new(),
+                    false,
+                    cat == SettingsCategory::Passwords,
+                );
                 self.last_popover_kind = Some(kind.clone());
                 self.deferred_ops.push(DeferredWinOp::ShowPopover {
                     kind,
@@ -1414,7 +1450,7 @@ impl BrowserApp {
                     }
                     self.refresh_open_home_tabs();
                 }
-                let data = self.build_popover_data(None, Vec::new(), true);
+                let data = self.build_popover_data(None, Vec::new(), true, false);
                 self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                     only_kind: Some(PopupKind::LibraryDrawer(LibraryTab::Bookmarks)),
                     data,
@@ -1480,6 +1516,7 @@ impl BrowserApp {
         self.apply_dwm_attributes();
         self.save_settings_if_normal();
         self.refresh_open_internal_tabs(None);
+        self.sync_status_pill();
         self.invalidate();
     }
 
@@ -1564,7 +1601,7 @@ impl BrowserApp {
     }
 
     pub(crate) fn on_passwords_clicked(&mut self, anchor: Rect) {
-        let data = self.build_popover_data(None, Vec::new(), false);
+        let data = self.build_popover_data(None, Vec::new(), false, true);
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
         self.last_popover_kind = Some(PopupKind::PasswordsPopover);
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
@@ -1577,7 +1614,7 @@ impl BrowserApp {
     }
 
     pub(crate) fn on_shield_clicked(&mut self, anchor: Rect) {
-        let data = self.build_popover_data(None, Vec::new(), false);
+        let data = self.build_popover_data(None, Vec::new(), false, false);
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
         self.last_popover_kind = Some(PopupKind::ShieldMenu);
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
@@ -1591,7 +1628,7 @@ impl BrowserApp {
 
     pub(crate) fn on_ram_pill_clicked(&mut self, anchor: Rect) {
         self.request_ram_sample();
-        let data = self.build_popover_data(None, Vec::new(), false);
+        let data = self.build_popover_data(None, Vec::new(), false, false);
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
         self.last_popover_kind = Some(PopupKind::RamMenu);
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
@@ -1604,7 +1641,7 @@ impl BrowserApp {
     }
 
     pub(crate) fn on_menu_clicked(&mut self, anchor: Rect) {
-        let data = self.build_popover_data(None, Vec::new(), false);
+        let data = self.build_popover_data(None, Vec::new(), false, false);
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
         self.last_popover_kind = Some(PopupKind::MainMenu);
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
@@ -1620,7 +1657,7 @@ impl BrowserApp {
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
         self.last_settings_anchor = screen_rect;
         let kind = PopupKind::SettingsDrawer(SettingsCategory::General);
-        let data = self.build_popover_data(None, Vec::new(), false);
+        let data = self.build_popover_data(None, Vec::new(), false, false);
         self.last_popover_kind = Some(kind.clone());
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
             kind,
@@ -1636,7 +1673,7 @@ impl BrowserApp {
         self.deferred_ops
             .push(DeferredWinOp::CancelHoverTimerAndHide);
         let anchor = client_rect_to_screen(self.hwnd, Rect::new(client_x, client_y, 1, 1));
-        let data = self.build_popover_data(Some(tab_id), Vec::new(), false);
+        let data = self.build_popover_data(Some(tab_id), Vec::new(), false, false);
         let kind = PopupKind::TabContextMenu(tab_id);
         self.last_popover_kind = Some(kind.clone());
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
@@ -1739,7 +1776,7 @@ impl BrowserApp {
         }
 
         let screen_rect = client_rect_to_screen(self.hwnd, self.layout.url_box);
-        let data = self.build_popover_data(None, items, false);
+        let data = self.build_popover_data(None, items, false, false);
         self.last_popover_kind = Some(PopupKind::Autocomplete);
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind: PopupKind::Autocomplete,
