@@ -399,6 +399,7 @@ pub(super) struct WindowContext {
     pub(super) popup_host: PopupHost,
     pub(super) glass_active: Rc<Cell<bool>>,
     pub(super) fullscreen_flag: Cell<bool>,
+    pub(super) close_confirm_open: Cell<bool>,
     pub(super) suppress_en_change: Cell<bool>,
     pub(super) pending_url_submit: RefCell<Option<String>>,
     pub(super) dpi_scale: Cell<f32>,

@@ -16,7 +16,7 @@ const MAX_ADBLOCK_RULE_CHARS: usize = 512;
 pub const INTERNAL_PAGE_CSP: &str =
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none';";
 
-const ALLOWED_TOGGLE_KEYS: [&str; 10] = [
+const ALLOWED_TOGGLE_KEYS: [&str; 11] = [
     "hover_preview_enabled",
     "show_home_button",
     "show_ram_pill",
@@ -26,6 +26,7 @@ const ALLOWED_TOGGLE_KEYS: [&str; 10] = [
     "password_autosave_enabled",
     "general_autofill_enabled",
     "clear_history_on_exit",
+    "confirm_close_multiple_tabs",
     "auto_check_updates",
 ];
 
@@ -999,6 +1000,13 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
         "Çıkışta Geçmişi Temizle",
         "Tarayıcı kapatıldığında yerel tarama geçmişini sil",
         s.clear_history_on_exit,
+    );
+    write_toggle_row(
+        &mut html,
+        "confirm_close_multiple_tabs",
+        "Çoklu Sekme Kapatma Uyarısı",
+        "Birden fazla sekme açıkken tarayıcıyı kapatmadan önce onay iste",
+        s.confirm_close_multiple_tabs,
     );
     let _ = write!(
         html,

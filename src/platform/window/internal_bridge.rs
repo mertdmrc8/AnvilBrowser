@@ -623,6 +623,9 @@ impl BrowserApp {
                         );
                     }
                     "clear_history_on_exit" => self.settings.clear_history_on_exit = value,
+                    "confirm_close_multiple_tabs" => {
+                        self.settings.confirm_close_multiple_tabs = value;
+                    }
                     "auto_check_updates" => self.settings.auto_check_updates = value,
                     _ => {}
                 }

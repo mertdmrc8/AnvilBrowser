@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, CS_DBLCLKS, GWL_STYLE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDYES, MB_ICONWARNING, MB_OK, MB_YESNO, MINMAXINFO, MSG,
+    HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_OK, MB_YESNO, MINMAXINFO, MSG,
     NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
     SW_SHOW, SW_SHOWMAXIMIZED, WINDOW_EX_STYLE, WM_ACTIVATEAPP,
@@ -81,6 +81,39 @@ const TIMER_ID_MAINTENANCE: usize = 1;
 
 use super::app_core::*;
 use super::win32_helpers::*;
+
+pub(super) fn build_close_confirm_prompt(
+    total_tabs: usize,
+    has_active_dl: bool,
+    confirm_multi_tabs: bool,
+    updating_shutdown: bool,
+) -> Option<(&'static str, String)> {
+    if updating_shutdown {
+        return None;
+    }
+    if has_active_dl && total_tabs > 1 {
+        Some((
+            "Tarayıcıyı Kapat",
+            format!(
+                "Şu anda {total_tabs} açık sekme ve devam eden indirmeler var.\n\nTarayıcıyı kapatırsanız tüm sekmeler kapanacak ve indirmeler kesilecek. Kapatmak istediğinize emin misiniz?"
+            ),
+        ))
+    } else if has_active_dl {
+        Some((
+            "Aktif İndirme Uyarısı",
+            "Devam eden indirmeler var.\n\nTarayıcıyı kapatırsanız indirmeler kesilecek. Yine de kapatmak istiyor musunuz?".to_string(),
+        ))
+    } else if confirm_multi_tabs && total_tabs > 1 {
+        Some((
+            "Çoklu Sekme Uyarısı",
+            format!(
+                "Şu anda {total_tabs} açık sekme var.\n\nTüm sekmeleri kapatmak istediğinize emin misiniz?"
+            ),
+        ))
+    } else {
+        None
+    }
+}
 
 pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
     let is_private = args.is_private;
@@ -305,6 +338,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         popup_host,
         glass_active,
         fullscreen_flag: Cell::new(false),
+        close_confirm_open: Cell::new(false),
         suppress_en_change: Cell::new(false),
         pending_url_submit: RefCell::new(None),
         dpi_scale: Cell::new(dpi_scale),
@@ -1884,25 +1918,41 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            let (has_active_dl, updating_shutdown) = with_ctx(hwnd, |ctx| {
+            let already_prompting =
+                with_ctx(hwnd, |ctx| ctx.close_confirm_open.get()).unwrap_or(false);
+            if already_prompting {
+                return LRESULT(0);
+            }
+            let close_info = with_ctx(hwnd, |ctx| {
                 ctx.app
                     .try_borrow()
                     .map(|app| {
+                        let total_tabs: usize =
+                            app.session.workspaces().iter().map(|w| w.tabs.len()).sum();
+                        let has_active_dl = app.download_rows.values().any(|d| d.in_progress);
                         (
-                            app.download_rows.values().any(|d| d.in_progress),
+                            total_tabs,
+                            has_active_dl,
+                            app.settings.confirm_close_multiple_tabs,
                             app.updating_shutdown,
                         )
                     })
-                    .unwrap_or((false, false))
+                    .unwrap_or((1, false, true, false))
             })
-            .unwrap_or((false, false));
-            if has_active_dl && !updating_shutdown {
+            .unwrap_or((1, false, true, false));
+            if let Some((title, text)) =
+                build_close_confirm_prompt(close_info.0, close_info.1, close_info.2, close_info.3)
+            {
+                let _ = with_ctx(hwnd, |ctx| ctx.close_confirm_open.set(true));
+                let title_w = HSTRING::from(title);
+                let text_w = HSTRING::from(text);
                 let confirmed = MessageBoxW(
                     Some(hwnd),
-                    w!("Devam eden indirmeler var.\n\nTarayıcıyı kapatırsanız indirmeler kesilecek. Yine de kapatmak istiyor musunuz?"),
-                    w!("Aktif İndirme Uyarısı"),
-                    MB_YESNO | MB_ICONWARNING,
+                    &text_w,
+                    &title_w,
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
                 ) == IDYES;
+                let _ = with_ctx(hwnd, |ctx| ctx.close_confirm_open.set(false));
                 if !confirmed {
                     return LRESULT(0);
                 }

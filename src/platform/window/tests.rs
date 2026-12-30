@@ -824,3 +824,33 @@ fn private_completed_downloads_cap_at_six_and_active_count_precedes_truncation()
     assert_eq!(model.active_count, 9);
     assert!(model.is_private);
 }
+
+#[test]
+fn close_confirm_prompt_warns_on_multiple_tabs_and_active_downloads_and_skips_update_shutdown() {
+    use super::wnd_proc::build_close_confirm_prompt;
+
+    // Single tab without active downloads closes immediately (also keeps smoke test non-blocking).
+    assert!(build_close_confirm_prompt(1, false, true, false).is_none());
+
+    // Multiple tabs warn with exact tab count.
+    let (title, body) = build_close_confirm_prompt(5, false, true, false).unwrap();
+    assert!(title.contains("Sekme"));
+    assert!(body.contains("5 açık sekme"));
+    assert!(body.contains("emin misiniz"));
+
+    // Multiple tabs + active downloads show a single combined warning.
+    let (title_both, body_both) = build_close_confirm_prompt(4, true, true, false).unwrap();
+    assert_eq!(title_both, "Tarayıcıyı Kapat");
+    assert!(body_both.contains("4 açık sekme"));
+    assert!(body_both.contains("indirmeler"));
+
+    // Active download with single tab still warns.
+    let (title_dl, _) = build_close_confirm_prompt(1, true, false, false).unwrap();
+    assert_eq!(title_dl, "Aktif İndirme Uyarısı");
+
+    // Disabled multi-tab confirmation skips warning when no downloads are active.
+    assert!(build_close_confirm_prompt(6, false, false, false).is_none());
+
+    // Auto-updater shutdown never blocks on confirmation.
+    assert!(build_close_confirm_prompt(12, true, true, true).is_none());
+}
