@@ -304,6 +304,36 @@ pub fn render_home_html_full(
     let glow_b_css = color_to_css(theme.secondary_glow());
     let hover_css = color_to_css(theme.hover);
     let is_swiss = theme.is_swiss();
+    let is_comic = theme.id == crate::theme::ThemeId::SwissNewsprint;
+    let body_class = if is_comic { r#" class="comic-paper""# } else { "" };
+    let comic_css = if is_comic {
+        r#"
+.comic-paper .backdrop{opacity:1;background:radial-gradient(rgba(31,26,23,0.085) 1.15px,transparent 1.15px);background-size:11px 11px;}
+.comic-paper .top-tile,.comic-paper .card{position:relative;border:2px solid #1F1A17;border-radius:4px;background:#F6F2EA;box-shadow:4px 4px 0 #1F1A17;}
+.comic-paper .top-tile::after,.comic-paper .card::after{content:"";position:absolute;inset:0;border-radius:2px;pointer-events:none;background:radial-gradient(rgba(31,26,23,0.06) 1px,transparent 1px);background-size:8px 8px;opacity:.45;mask-image:linear-gradient(135deg,transparent 62%,#000 100%);-webkit-mask-image:linear-gradient(135deg,transparent 62%,#000 100%);}
+.comic-paper .top-tile:hover,.comic-paper .top-tile:focus-within,.comic-paper .card:hover,.comic-paper .card:focus-within{transform:translate(-2px,-2px);box-shadow:6px 6px 0 #1F1A17;border-color:#1F1A17;background:#FFFDF7;}
+.comic-paper .top-tile:active,.comic-paper .card:active{transform:translate(2px,2px);box-shadow:1px 1px 0 #1F1A17;}
+.comic-paper .is-dragging-float{box-shadow:8px 8px 0 #1F1A17!important;border:2.5px solid #1F1A17!important;background:#FFFDF7!important;}
+.comic-paper .drag-placeholder{border:2px dashed #1F1A17;background:radial-gradient(rgba(38,83,59,0.16) 1.2px,transparent 1.2px),rgba(38,83,59,0.08);background-size:8px 8px;border-radius:4px;opacity:1;}
+.comic-paper .ico-box{border:2px solid #1F1A17;border-radius:4px;box-shadow:2px 2px 0 #1F1A17;background:#FFFDF7;}
+.comic-paper .search-input{border:2px solid #1F1A17;border-radius:4px;box-shadow:4px 4px 0 #1F1A17;background:#FFFDF7;}
+.comic-paper .search-input:focus{box-shadow:5px 5px 0 #26533B;border-color:#1F1A17;}
+.comic-paper .engine-chip{border:1.5px solid #1F1A17;border-radius:3px;background:#F6F2EA;color:#1F1A17;font-weight:700;}
+.comic-paper .btn,.comic-paper .pill,.comic-paper .act-btn,.comic-paper .top-tile-rm{border:2px solid #1F1A17;border-radius:4px;box-shadow:2px 2px 0 #1F1A17;font-weight:700;}
+.comic-paper .btn:hover,.comic-paper .btn:focus-visible,.comic-paper .pill:hover,.comic-paper .act-btn:hover,.comic-paper .top-tile-rm:hover,.comic-paper .top-tile-rm:focus-visible{transform:translate(-1px,-1px);box-shadow:3px 3px 0 #1F1A17;border-color:#1F1A17;background:#FFFDF7;}
+.comic-paper .btn-primary,.comic-paper .pill.active{background:#26533B;border-color:#1F1A17;color:#FFFFFF;}
+.comic-paper .btn-primary:hover,.comic-paper .btn-primary:focus-visible,.comic-paper .pill.active:hover{background:#1F4531;border-color:#1F1A17;color:#FFFFFF;filter:none;}
+.comic-paper .btn:active,.comic-paper .pill:active,.comic-paper .act-btn:active{transform:translate(1px,1px);box-shadow:1px 1px 0 #1F1A17;}
+.comic-paper .section-title{text-transform:uppercase;letter-spacing:0.06em;font-weight:800;display:inline-block;padding:2px 8px;border:2px solid #1F1A17;background:#FFFDF7;box-shadow:2px 2px 0 #1F1A17;border-radius:3px;}
+.comic-paper .group-hdr{font-weight:800;text-transform:uppercase;letter-spacing:0.04em;}
+.comic-paper .group-count{border:1.5px solid #1F1A17;font-weight:700;background:#FFFDF7;color:#1F1A17;}
+.comic-paper .empty,.comic-paper .add-form{border:2px solid #1F1A17;border-radius:4px;box-shadow:4px 4px 0 #1F1A17;background:#F6F2EA;}
+.comic-paper .empty-ico{border:2px solid #1F1A17;border-radius:4px;box-shadow:2px 2px 0 #1F1A17;background:#FFFDF7;}
+.comic-paper .field input,.comic-paper .field select,.comic-paper .edit-box input,.comic-paper .edit-box select,.comic-paper .move-box select,.comic-paper .move-box input{border:2px solid #1F1A17;border-radius:3px;background:#FFFDF7;}
+"#
+    } else {
+        ""
+    };
     let card_shadow = if is_swiss {
         "none"
     } else if theme.is_dark {
@@ -492,10 +522,10 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
 .empty-ico{{width:48px;height:48px;border-radius:var(--card-r);display:grid;place-items:center;border:1px solid var(--border);background:var(--accent-soft);color:var(--accent);box-shadow:var(--spec-shadow);}}
 .empty p{{font-size:13.5px;color:var(--muted);max-width:380px;line-height:1.5;}}
 @media(max-width:720px){{.page{{padding:22px 18px 48px;}}.hero{{padding:24px 0 10px;}}.add-form{{grid-template-columns:1fr;}}}}
-@media(prefers-reduced-motion:reduce){{*,*::before,*::after{{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important;}}}}
+@media(prefers-reduced-motion:reduce){{*,*::before,*::after{{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important;}}}}{comic_css}
 </style>
 </head>
-<body>
+<body{body_class}>
 <div class="backdrop" aria-hidden="true"></div>
 <div class="page">
   <header class="topbar">
@@ -1169,7 +1199,8 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
       try{{if(item.setPointerCapture)item.setPointerCapture(e.pointerId);}}catch(_){{}}
     }}
     const scale=reducedMotion()?1:1.035;
-    drag.item.style.transform="translate3d("+dx+"px,"+dy+"px,0) scale("+scale+")";
+    const tilt=(!reducedMotion()&&document.body.classList.contains("comic-paper"))?" rotate(-1.2deg)":"";
+    drag.item.style.transform="translate3d("+dx+"px,"+dy+"px,0) scale("+scale+")"+tilt;
     const now=Date.now();
     if(drag.kind==="top"){{
       const grid=drag.placeholder.parentElement;
@@ -1675,7 +1706,9 @@ mod tests {
             assert!(html.contains("html{height:100%;background:var(--bg-base);}"));
             assert!(html.contains("body{min-height:100vh;width:100%;background:transparent;position:relative;"));
             assert!(!html.contains("border:1px dashed"));
-            assert!(!html.contains("text-transform:uppercase"));
+            if theme.id != ThemeId::SwissNewsprint {
+                assert!(!html.contains("text-transform:uppercase"));
+            }
             assert!(html.contains("--spec-top:"));
             assert!(html.contains("anvilFadeUp"));
             assert!(!html.contains("orbFloat"));
@@ -1855,5 +1888,44 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn swiss_newsprint_enables_comic_book_panel_styling_only_for_d1c() {
+        let cards = sample_cards();
+        let groups = vec!["Genel".to_string()];
+
+        let comic = render_home_html(
+            theme_by_id(ThemeId::SwissNewsprint),
+            "Google",
+            &cards,
+            &groups,
+            false,
+        );
+        assert!(comic.contains(r#"<body class="comic-paper">"#));
+        assert!(comic.contains(".comic-paper .top-tile,.comic-paper .card"));
+        assert!(comic.contains("box-shadow:4px 4px 0 #1F1A17;"));
+        assert!(comic.contains("border:2px solid #1F1A17;"));
+        assert!(comic.contains("radial-gradient(rgba(31,26,23,0.085)"));
+        assert!(comic.contains("rotate(-1.2deg)"));
+        assert!(comic.contains("text-transform:uppercase"));
+        assert!(comic.contains("background:#26533B;border-color:#1F1A17;color:#FFFFFF;"));
+
+        for theme in all_themes() {
+            if theme.id == ThemeId::SwissNewsprint {
+                continue;
+            }
+            let other = render_home_html(theme, "Google", &cards, &groups, false);
+            assert!(
+                !other.contains(r#"class="comic-paper""#),
+                "unexpected comic-paper class on {:?}",
+                theme.id
+            );
+            assert!(
+                !other.contains("box-shadow:4px 4px 0 #1F1A17"),
+                "unexpected comic shadow on {:?}",
+                theme.id
+            );
+        }
     }
 }

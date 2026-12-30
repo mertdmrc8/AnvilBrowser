@@ -54,6 +54,7 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::SetCustomAdblockRules { .. }
                 | InternalPageMessage::RemoveAdblockPausedDomain { .. }
                 | InternalPageMessage::ResetSitePermission { .. }
+                | InternalPageMessage::ImportChromeAll
                 | InternalPageMessage::ImportChromeBookmarksAuto
                 | InternalPageMessage::ImportChromeBookmarksHtml
                 | InternalPageMessage::ExportBookmarksHtml
@@ -72,6 +73,7 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::RevealPassword { .. }
                 | InternalPageMessage::CopyPassword { .. }
                 | InternalPageMessage::DeletePassword { .. }
+                | InternalPageMessage::ImportChromeAll
                 | InternalPageMessage::ImportPasswordsCsv
                 | InternalPageMessage::ExportPasswordsCsv
                 | InternalPageMessage::ClearAllPasswords
@@ -291,6 +293,7 @@ impl BrowserApp {
                         busy: upd_busy,
                     },
                     is_private: self.is_private,
+                    chrome_all_importing: self.chrome_all_importing,
                     status_message: status,
                 };
                 internal_pages::render_settings_html(&data)
@@ -324,6 +327,7 @@ impl BrowserApp {
                     total_count,
                     search_query: &self.password_search_query,
                     is_private: self.is_private,
+                    chrome_all_importing: self.chrome_all_importing,
                     status_message: pw_status,
                 };
                 internal_pages::render_passwords_html(&data)
@@ -619,6 +623,9 @@ impl BrowserApp {
                         );
                     }
                     "clear_history_on_exit" => self.settings.clear_history_on_exit = value,
+                    "confirm_close_multiple_tabs" => {
+                        self.settings.confirm_close_multiple_tabs = value;
+                    }
                     "auto_check_updates" => self.settings.auto_check_updates = value,
                     _ => {}
                 }
@@ -696,6 +703,9 @@ impl BrowserApp {
                 self.webview.reset_profile_permission(&origin, &permission);
                 self.save_settings_if_normal();
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+            }
+            InternalPageMessage::ImportChromeAll => {
+                self.start_chrome_all_import_background();
             }
             InternalPageMessage::ImportChromeBookmarksAuto => {
                 if !self.is_private {

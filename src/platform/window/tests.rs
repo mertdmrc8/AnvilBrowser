@@ -548,6 +548,14 @@ fn internal_page_message_route_authorization_blocks_cross_route_access() {
     assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &open_new));
     assert!(!is_message_allowed_for_route(PASSWORDS_PAGE_URL, &open_new));
     assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &open_new));
+
+    let import_all = InternalPageMessage::ImportChromeAll;
+    assert!(is_message_allowed_for_route(SETTINGS_PAGE_URL, &import_all));
+    assert!(is_message_allowed_for_route(PASSWORDS_PAGE_URL, &import_all));
+    assert!(!is_message_allowed_for_route(HISTORY_PAGE_URL, &import_all));
+    assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &import_all));
+    assert!(!is_message_allowed_for_route(CRASH_PAGE_URL, &import_all));
+    assert!(!is_message_allowed_for_route(HOME_PAGE_URL, &import_all));
 }
 
 #[cfg(windows)]
@@ -815,4 +823,50 @@ fn private_completed_downloads_cap_at_six_and_active_count_precedes_truncation()
     assert_eq!(model.items.len(), 6);
     assert_eq!(model.active_count, 9);
     assert!(model.is_private);
+}
+
+#[test]
+fn close_confirm_prompt_warns_on_multiple_tabs_and_active_downloads_and_skips_update_shutdown() {
+    use super::wnd_proc::{build_close_confirm_prompt, count_meaningful_open_tabs};
+
+    // Default fresh session (3 workspaces, each with 1 untouched anvil://home placeholder)
+    // counts as 1 tab so closing a fresh window never prompts unexpectedly.
+    let mut session = crate::session::BrowserSession::new_default(1000);
+    assert_eq!(count_meaningful_open_tabs(&session), 1);
+
+    // Opening a second tab in the active workspace raises count to 2 -> triggers confirmation.
+    session.open_tab("https://example.com".to_string(), 1001);
+    assert_eq!(count_meaningful_open_tabs(&session), 2);
+
+    // Navigating an inactive workspace's single tab to a real URL also counts it.
+    let ws2_id = session.workspaces()[1].id;
+    let ws2_tab = session.workspaces()[1].tabs[0].id;
+    session.record_navigation(ws2_tab, "https://www.youtube.com/", "YouTube".to_string());
+    assert_eq!(session.workspaces()[1].id, ws2_id);
+    assert_eq!(count_meaningful_open_tabs(&session), 3);
+
+    // Single tab without active downloads closes immediately (also keeps smoke test non-blocking).
+    assert!(build_close_confirm_prompt(1, false, true, false).is_none());
+
+    // Multiple tabs warn with exact tab count.
+    let (title, body) = build_close_confirm_prompt(5, false, true, false).unwrap();
+    assert!(title.contains("Sekme"));
+    assert!(body.contains("5 açık sekme"));
+    assert!(body.contains("emin misiniz"));
+
+    // Multiple tabs + active downloads show a single combined warning.
+    let (title_both, body_both) = build_close_confirm_prompt(4, true, true, false).unwrap();
+    assert_eq!(title_both, "Tarayıcıyı Kapat");
+    assert!(body_both.contains("4 açık sekme"));
+    assert!(body_both.contains("indirmeler"));
+
+    // Active download with single tab still warns.
+    let (title_dl, _) = build_close_confirm_prompt(1, true, false, false).unwrap();
+    assert_eq!(title_dl, "Aktif İndirme Uyarısı");
+
+    // Disabled multi-tab confirmation skips warning when no downloads are active.
+    assert!(build_close_confirm_prompt(6, false, false, false).is_none());
+
+    // Auto-updater shutdown never blocks on confirmation.
+    assert!(build_close_confirm_prompt(12, true, true, true).is_none());
 }

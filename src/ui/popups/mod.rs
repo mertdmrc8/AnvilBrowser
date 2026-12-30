@@ -275,6 +275,7 @@ pub enum PopupAction {
     SleepBackgroundTabsNow,
     TogglePasswordAutosave,
     ToggleGeneralAutofill,
+    ImportChromeAll,
     ImportPasswordsCsv,
     DeleteSavedPassword(i64),
     ClearAllPasswords,

@@ -446,11 +446,23 @@ pub(super) fn build_settings_drawer_regions(
                     pane_regions.push(HitRegion {
                         clip: Some(pane_clip),
                         rect: Rect::new(px, y, pw, s(36)),
+                        action: (!data.is_private).then_some(PopupAction::ImportChromeAll),
+                        kind: RegionKind::PillButton {
+                            label: "Chrome'dan Hepsini Aktar".to_string(),
+                            active: false,
+                            primary: !data.is_private,
+                            disabled: data.is_private,
+                        },
+                    });
+                    y += s(42);
+                    pane_regions.push(HitRegion {
+                        clip: Some(pane_clip),
+                        rect: Rect::new(px, y, pw, s(36)),
                         action: (!data.is_private).then_some(PopupAction::ImportPasswordsCsv),
                         kind: RegionKind::PillButton {
                             label: "Google / Chrome CSV İçe Aktar".to_string(),
                             active: false,
-                            primary: !data.is_private,
+                            primary: false,
                             disabled: data.is_private,
                         },
                     });

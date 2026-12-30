@@ -241,6 +241,8 @@ pub struct Settings {
     #[serde(default)]
     pub clear_history_on_exit: bool,
     #[serde(default = "default_true")]
+    pub confirm_close_multiple_tabs: bool,
+    #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default)]
     pub download_dir: Option<String>,
@@ -293,6 +295,7 @@ impl Default for Settings {
             password_autosave_enabled: true,
             general_autofill_enabled: true,
             clear_history_on_exit: false,
+            confirm_close_multiple_tabs: true,
             auto_check_updates: true,
             download_dir: None,
             custom_search_url: None,

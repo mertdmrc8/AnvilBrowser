@@ -16,7 +16,7 @@ const MAX_ADBLOCK_RULE_CHARS: usize = 512;
 pub const INTERNAL_PAGE_CSP: &str =
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none';";
 
-const ALLOWED_TOGGLE_KEYS: [&str; 10] = [
+const ALLOWED_TOGGLE_KEYS: [&str; 11] = [
     "hover_preview_enabled",
     "show_home_button",
     "show_ram_pill",
@@ -26,6 +26,7 @@ const ALLOWED_TOGGLE_KEYS: [&str; 10] = [
     "password_autosave_enabled",
     "general_autofill_enabled",
     "clear_history_on_exit",
+    "confirm_close_multiple_tabs",
     "auto_check_updates",
 ];
 
@@ -62,6 +63,7 @@ pub struct SettingsPageData<'a> {
     pub adblock_refreshing: bool,
     pub update: UpdateBannerState,
     pub is_private: bool,
+    pub chrome_all_importing: bool,
     pub status_message: Option<&'a str>,
 }
 
@@ -85,6 +87,7 @@ pub struct PasswordsPageData<'a> {
     pub total_count: usize,
     pub search_query: &'a str,
     pub is_private: bool,
+    pub chrome_all_importing: bool,
     pub status_message: Option<&'a str>,
 }
 
@@ -197,6 +200,7 @@ pub enum InternalPageMessage {
         origin: String,
         permission: String,
     },
+    ImportChromeAll,
     ImportChromeBookmarksAuto,
     ImportChromeBookmarksHtml,
     ExportBookmarksHtml,
@@ -936,14 +940,28 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     html.push_str("        </div>\n      </div>\n    </section>\n");
 
     // Section 5: Chrome İçe / Dışa Aktar
+    let import_all_dis = if data.is_private || data.chrome_all_importing {
+        " disabled"
+    } else {
+        ""
+    };
+    let import_all_lbl = if data.chrome_all_importing {
+        "Aktarılıyor..."
+    } else {
+        "Chrome'dan Hepsini Aktar"
+    };
     let _ = write!(
         html,
-        r#"    <section class="panel" id="veri" data-search="chrome yer imleri ice disari aktar import export sifreler">
+        r#"    <section class="panel" id="veri" data-search="chrome yer imleri ice disari aktar import export sifreler ayarlar tek tik">
       <h2>Chrome İçe / Dışa Aktar</h2>
+      <div class="row">
+        <div class="row-meta"><div class="row-title">Tek Tıkla Tüm Verileri Aktar</div><div class="row-sub">Ayarlar, yer imleri ve şifreleri tek tıkla Chrome profilinizden aktarın</div></div>
+        <button type="button" class="btn btn-primary" id="importChromeAllBtn"{import_all_dis}>{import_all_lbl}</button>
+      </div>
       <div class="row">
         <div class="row-meta"><div class="row-title">Yer İmleri</div><div class="row-sub">Chrome profilinden otomatik aktarın veya HTML dosyası kullanın</div></div>
         <div class="row-inline">
-          <button type="button" class="btn btn-primary" id="importChromeAutoBtn"{priv_dis}>Chrome'dan Otomatik Aktar</button>
+          <button type="button" class="btn" id="importChromeAutoBtn"{priv_dis}>Chrome'dan Otomatik Aktar</button>
           <button type="button" class="btn" id="importChromeHtmlBtn"{priv_dis}>HTML İçe Aktar</button>
           <button type="button" class="btn" id="exportBookmarksBtn"{priv_dis}>HTML Dışa Aktar</button>
         </div>
@@ -982,6 +1000,13 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
         "Çıkışta Geçmişi Temizle",
         "Tarayıcı kapatıldığında yerel tarama geçmişini sil",
         s.clear_history_on_exit,
+    );
+    write_toggle_row(
+        &mut html,
+        "confirm_close_multiple_tabs",
+        "Çoklu Sekme Kapatma Uyarısı",
+        "Birden fazla sekme açıkken tarayıcıyı kapatmadan önce onay iste",
+        s.confirm_close_multiple_tabs,
     );
     let _ = write!(
         html,
@@ -1182,6 +1207,7 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
   document.querySelectorAll("[data-unpause-domain]").forEach((b)=>b.addEventListener("click",()=>post({type:"remove_adblock_paused_domain",domain:b.getAttribute("data-unpause-domain")})));
   document.querySelectorAll("[data-reset-origin]").forEach((b)=>b.addEventListener("click",()=>post({type:"reset_site_permission",origin:b.getAttribute("data-reset-origin"),permission:b.getAttribute("data-reset-perm")})));
   const bind=(id,msg)=>{const el=document.getElementById(id);if(el)el.addEventListener("click",()=>post(msg));};
+  bind("importChromeAllBtn",{type:"import_chrome_all"});
   bind("importChromeAutoBtn",{type:"import_chrome_bookmarks_auto"});
   bind("importChromeHtmlBtn",{type:"import_chrome_bookmarks_html"});
   bind("exportBookmarksBtn",{type:"export_bookmarks_html"});
@@ -1213,6 +1239,16 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
         .map(|s| format!(r#"<div class="status-banner">{}</div>"#, escape_html(s)))
         .unwrap_or_default();
     let priv_dis = if data.is_private { " disabled" } else { "" };
+    let import_all_dis = if data.is_private || data.chrome_all_importing {
+        " disabled"
+    } else {
+        ""
+    };
+    let import_all_lbl = if data.chrome_all_importing {
+        "Aktarılıyor..."
+    } else {
+        "Chrome'dan Aktar"
+    };
     let esc_query = escape_html(data.search_query);
     let count_badge = if data.total_count > data.entries.len() {
         format!(
@@ -1233,6 +1269,7 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
       <p class="sub">Şifreler yerel DPAPI şifrelemesi ile korunur; HTML içinde asla açık metin olarak tutulmaz.</p>
     </div>
     <div class="row-inline">
+      <button type="button" class="btn" id="importChromeAllPwBtn"{import_all_dis}>{import_all_lbl}</button>
       <button type="button" class="btn" id="importCsvBtn"{priv_dis}>CSV İçe Aktar</button>
       <button type="button" class="btn" id="exportCsvBtn"{priv_dis}>CSV Dışa Aktar</button>
       <button type="button" class="btn btn-primary" id="toggleAddPwBtn"{priv_dis}>+ Yeni Şifre Ekle</button>
@@ -1378,7 +1415,8 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
       if(e.key==="Enter"){e.preventDefault();if(srTimer)clearTimeout(srTimer);sendPwSearch();}
     });
   }
-  const ic=document.getElementById("importCsvBtn"),ec=document.getElementById("exportCsvBtn");
+  const icAll=document.getElementById("importChromeAllPwBtn"),ic=document.getElementById("importCsvBtn"),ec=document.getElementById("exportCsvBtn");
+  if(icAll)icAll.addEventListener("click",()=>post({type:"import_chrome_all"}));
   if(ic)ic.addEventListener("click",()=>post({type:"import_passwords_csv"}));
   if(ec)ec.addEventListener("click",()=>post({type:"export_passwords_csv"}));
   const ca=document.getElementById("clearAllPwBtn");
@@ -2148,6 +2186,7 @@ mod tests {
                     busy: false,
                 },
                 is_private: false,
+                chrome_all_importing: false,
                 status_message: None,
             };
             let p_data = PasswordsPageData {
@@ -2156,6 +2195,7 @@ mod tests {
                 total_count: pw_entries.len(),
                 search_query: "",
                 is_private: false,
+                chrome_all_importing: false,
                 status_message: Some("Kasa hazır"),
             };
             let h_data = HistoryPageData {
@@ -2234,6 +2274,7 @@ mod tests {
             total_count: 505,
             search_query: "ex",
             is_private: false,
+            chrome_all_importing: false,
             status_message: Some(xss),
         });
         assert!(!pw_html.contains("<script>alert("));
@@ -2258,6 +2299,7 @@ mod tests {
             adblock_refreshing: false,
             update: UpdateBannerState::default(),
             is_private: true,
+            chrome_all_importing: false,
             status_message: None,
         });
         assert!(light_settings.contains("--danger-fg:#B91C1C;"));

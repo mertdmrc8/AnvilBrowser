@@ -1676,17 +1676,19 @@ fn layout_left_rail(
         }
     }
 
-    // Pin `+ Yeni Sekme` right below `tab_list_clip` (outside the scrollable list)
+    // Place `+ Yeni Sekme` directly below the last tab when tabs fit without scrolling,
+    // and clamp it to the bottom pinned slot right below `tab_list_clip` when tabs overflow
     // so it never scrolls off-screen when many tabs are open.
     let new_tab_h = scale_px(NEW_TAB_HEIGHT_LOGICAL, dpi_scale);
-    if cursor_bottom - avail_top >= new_tab_h {
-        out.new_tab_btn = Rect::new(content_x, cursor_bottom - new_tab_h, content_w, new_tab_h);
-        cursor_bottom = (out.new_tab_btn.y - row_gap).max(avail_top);
-    }
-
-    let clip_bottom = cursor_bottom.max(avail_top);
-    out.tab_list_clip = if clip_bottom > avail_top {
-        Rect::new(content_x, avail_top, content_w, clip_bottom - avail_top)
+    let can_fit_new_tab = cursor_bottom - avail_top >= new_tab_h;
+    let max_pinned_new_tab_y = cursor_bottom - new_tab_h;
+    let max_clip_bottom = if can_fit_new_tab {
+        (max_pinned_new_tab_y - row_gap).max(avail_top)
+    } else {
+        cursor_bottom.max(avail_top)
+    };
+    let max_tab_list_clip = if max_clip_bottom > avail_top {
+        Rect::new(content_x, avail_top, content_w, max_clip_bottom - avail_top)
     } else {
         Rect::ZERO
     };
@@ -1697,13 +1699,37 @@ fn layout_left_rail(
     } else {
         ((tab_ids.len() as i64) * stride - (row_gap as i64)).max(0)
     };
-    out.max_tab_scroll = if out.tab_list_clip.is_empty() {
+    out.max_tab_scroll = if max_tab_list_clip.is_empty() {
         0
     } else {
-        (total_content_h - (out.tab_list_clip.h as i64))
+        (total_content_h - (max_tab_list_clip.h as i64))
             .max(0)
             .min(i32::MAX as i64) as i32
     };
+
+    if can_fit_new_tab {
+        let natural_y = if tab_ids.is_empty() || max_tab_list_clip.is_empty() {
+            avail_top
+        } else {
+            ((max_tab_list_clip.y as i64) + total_content_h + (row_gap as i64))
+                .min(max_pinned_new_tab_y as i64) as i32
+        };
+        let new_tab_y = natural_y.min(max_pinned_new_tab_y).max(avail_top);
+        out.new_tab_btn = Rect::new(content_x, new_tab_y, content_w, new_tab_h);
+        let trimmed_clip_bottom = (new_tab_y - row_gap).max(avail_top);
+        out.tab_list_clip = if trimmed_clip_bottom > avail_top {
+            Rect::new(
+                content_x,
+                avail_top,
+                content_w,
+                trimmed_clip_bottom - avail_top,
+            )
+        } else {
+            Rect::ZERO
+        };
+    } else {
+        out.tab_list_clip = max_tab_list_clip;
+    }
     let scroll = tab_scroll_offset.clamp(0, out.max_tab_scroll) as i64;
 
     let close_size = scale_px(18, dpi_scale);
@@ -2640,7 +2666,42 @@ mod tests {
         assert_layout_invariants(&no_ws);
         assert_eq!(no_ws.workspace_rects.len(), workspaces.len());
         assert!(no_ws.workspace_rects.iter().all(|(_, r)| *r == Rect::ZERO));
-        assert!(no_ws.tab_list_clip.h > default_layout.tab_list_clip.h);
+        // With few tabs, `+ Yeni Sekme` sits directly below the last tab; when tabs overflow,
+        // hiding workspaces returns the extra vertical budget to `tab_list_clip`.
+        let many_tabs: Vec<TabId> = (1..=30).collect();
+        let default_overflow = compute_layout(
+            1280,
+            720,
+            1.0,
+            false,
+            false,
+            None,
+            &many_tabs,
+            0,
+            &workspaces,
+        );
+        let no_ws_overflow = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            false,
+            false,
+            None,
+            &many_tabs,
+            0,
+            &workspaces,
+            LayoutOptions {
+                tab_bar_position: TabBarPosition::Left,
+                show_home_button: true,
+                show_ram_pill: true,
+                show_workspaces: false,
+                show_passwords_btn: false,
+                ..LayoutOptions::default()
+            },
+        );
+        assert_layout_invariants(&no_ws_overflow);
+        assert!(no_ws_overflow.tab_list_clip.h > default_overflow.tab_list_clip.h);
+        assert!(no_ws_overflow.max_tab_scroll < default_overflow.max_tab_scroll);
 
         // Hide all three together.
         let minimal = compute_layout_with_options(
@@ -2915,6 +2976,17 @@ mod tests {
     fn wave3_pinned_new_tab_split_headers_mute_rects_and_new_toolbar_pills() {
         let many_tabs: Vec<TabId> = (1..=30).collect();
         let workspaces = [1u64, 2, 3];
+
+        // When only a few tabs are open, `+ Yeni Sekme` sits immediately below the last tab.
+        let few = compute_layout(1280, 720, 1.0, false, false, None, &[1, 2], 0, &workspaces);
+        assert_layout_invariants(&few);
+        assert_eq!(few.max_tab_scroll, 0);
+        let last_tab_rect = few.tab_rects.last().unwrap().1;
+        assert_eq!(few.new_tab_btn.y, last_tab_rect.bottom() + TAB_ROW_GAP_LOGICAL);
+        assert_eq!(
+            hit_test(&few, rect_center(few.new_tab_btn).0, rect_center(few.new_tab_btn).1),
+            HitTarget::NewTab
+        );
 
         // Pinned `+ Yeni Sekme` stays visible & clickable at scroll=0 even with 30 tabs.
         let top = compute_layout(1280, 600, 1.0, true, false, None, &many_tabs, 0, &workspaces);
