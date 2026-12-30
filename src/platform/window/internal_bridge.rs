@@ -790,6 +790,19 @@ impl BrowserApp {
                             ),
                             is_error: false,
                         });
+                    } else if found_any {
+                        let list = bm_profiles
+                            .iter()
+                            .map(|p| format!("• {}", p.display_label()))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                            title: "Yer İmi İçe Aktarma".to_string(),
+                            text: format!(
+                                "Yer imi dosyası bulundu ancak içe aktarılabilir (http/https) yer imi kaydı yok:\n{list}\n\nTarayıcınızdan HTML olarak dışa aktarabilir (Ctrl+Shift+O → Yer İmlerini Dışa Aktar) veya 'HTML İçe Aktar' düğmesiyle başka bir Bookmarks JSON / HTML dosyası seçebilirsiniz."
+                            ),
+                            is_error: false,
+                        });
                     } else {
                         let detail = if profiles.is_empty() {
                             "Bilgisayarda otomatik Chromium tarayıcı profili (Chrome, Edge, Brave, Vivaldi, Chromium, Yandex, Opera, Opera GX) bulunamadı.".to_string()

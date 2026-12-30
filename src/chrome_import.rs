@@ -41,8 +41,9 @@ const PROFILE_MARKER_FILES: [&str; 7] = [
     "Login Data",
     "Login Data For Account",
 ];
-const IGNORED_USER_DATA_DIRS: [&str; 22] = [
+const IGNORED_USER_DATA_DIRS: [&str; 37] = [
     "Crashpad",
+    "Crash Reports",
     "GrShaderCache",
     "ShaderCache",
     "GraphiteDawnCache",
@@ -64,6 +65,20 @@ const IGNORED_USER_DATA_DIRS: [&str; 22] = [
     "component_crx_cache",
     "screen_ai",
     "WasmTtsEngine",
+    "Cache",
+    "GPUCache",
+    "Code Cache",
+    "Extensions",
+    "themes",
+    "sidebars",
+    "dictionaries",
+    "Local Storage",
+    "Session Storage",
+    "IndexedDB",
+    "Network",
+    "Service Worker",
+    "blob_storage",
+    "databases",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -487,9 +502,12 @@ fn walk_chrome_bookmark_node(
 /// Auto-detects Chrome native `Bookmarks` JSON vs. Netscape bookmark HTML export
 /// after stripping any leading UTF-8 BOM and whitespace.
 pub fn parse_bookmarks_auto(content: &str) -> Result<Vec<ImportedBookmark>, String> {
-    let trimmed = content.trim_start_matches('\u{feff}').trim_start();
+    let trimmed = content.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     if trimmed.starts_with('{') {
         parse_chrome_bookmarks_json(trimmed)
+    } else if trimmed.starts_with('[') {
+        Err("Desteklenmeyen JSON dizi biçimi: Chrome Bookmarks dosyası '{' ile başlamalıdır."
+            .to_string())
     } else {
         Ok(parse_netscape_bookmarks_html(trimmed))
     }
@@ -578,7 +596,7 @@ fn collect_roaming_opera_profiles(
     roaming_app_data: &Path,
     out: &mut Vec<(u8, Option<SystemTime>, ChromeProfileDir)>,
 ) {
-    for (browser_name, profile_dir) in [
+    for (browser_name, opera_root) in [
         (
             "Opera",
             roaming_app_data.join("Opera Software").join("Opera Stable"),
@@ -590,7 +608,11 @@ fn collect_roaming_opera_profiles(
                 .join("Opera GX Stable"),
         ),
     ] {
-        collect_single_root_profile(browser_name, &profile_dir, out);
+        // Legacy Opera stores Bookmarks/Preferences directly in `Opera Stable\`;
+        // modern Opera One / Opera GX also uses `Opera Stable\Default\` (and custom sub-profiles)
+        // while keeping `Local State` in `Opera Stable\`.
+        collect_single_root_profile(browser_name, &opera_root, out);
+        collect_profiles_in_user_data(browser_name, &opera_root, out);
     }
 }
 
@@ -628,15 +650,18 @@ fn collect_profiles_in_user_data(
     };
     let name_cache = read_chrome_profile_name_cache(user_data_dir);
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
         let file_name = entry.file_name();
         let dir_name = file_name.to_string_lossy().to_string();
         if is_ignored_user_data_subdir(&dir_name) {
             continue;
         }
         let profile_dir = entry.path();
-        if !profile_dir.is_dir() {
-            continue;
-        }
         if let Some(record) = build_profile_record(
             browser_name,
             user_data_dir,
@@ -654,7 +679,10 @@ fn collect_single_root_profile(
     profile_dir: &Path,
     out: &mut Vec<(u8, Option<SystemTime>, ChromeProfileDir)>,
 ) {
-    if !profile_dir.is_dir() {
+    let Ok(meta) = std::fs::symlink_metadata(profile_dir) else {
+        return;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
         return;
     }
     let dir_name = profile_dir
@@ -735,9 +763,10 @@ fn is_non_empty_file(path: &Path) -> bool {
 }
 
 fn is_ignored_user_data_subdir(name: &str) -> bool {
-    IGNORED_USER_DATA_DIRS
-        .iter()
-        .any(|ignored| name.eq_ignore_ascii_case(ignored))
+    name.starts_with('.')
+        || IGNORED_USER_DATA_DIRS
+            .iter()
+            .any(|ignored| name.eq_ignore_ascii_case(ignored))
 }
 
 fn is_newer_time(candidate: Option<SystemTime>, current: Option<SystemTime>) -> bool {
@@ -1945,8 +1974,8 @@ fn format_bundle_profile_name(profile: &ChromeProfileDir) -> String {
 }
 
 /// Imports Settings, Bookmarks, and Passwords according to a validated UI selection:
-/// `None` / `Some("")` picks the richest profile, `Some("__all__")` merges all profiles
-/// from the primary detected browser, and any other string must exactly match a
+/// `None` / `Some("")` picks the richest profile, `Some("__all__")` merges all detected
+/// Chromium profiles across browsers, and any other string must exactly match a
 /// discovered profile's `id` (arbitrary filesystem paths are never accepted).
 pub fn import_from_chrome_selection(
     profile_id: Option<&str>,
@@ -2065,7 +2094,7 @@ fn import_and_merge_chrome_profiles(
             {
                 continue;
             }
-            warnings.push(format!("[{}] {w}", profile.dir_name));
+            warnings.push(format!("[{} · {}] {w}", profile.browser_name, profile.dir_name));
         }
     }
 
@@ -3454,7 +3483,7 @@ mod tests {
         std::fs::write(brave_cache.join("Preferences"), "{}").unwrap();
         std::fs::write(brave_guest.join("Preferences"), "{}").unwrap();
 
-        // Opera GX under ROAMING APPDATA with Bookmarks directly inside Opera GX Stable.
+        // Opera GX under ROAMING APPDATA with Bookmarks directly inside Opera GX Stable (legacy layout).
         let opera_gx = roaming.join("Opera Software").join("Opera GX Stable");
         std::fs::create_dir_all(&opera_gx).unwrap();
         std::fs::write(opera_gx.join("Preferences"), "{}").unwrap();
@@ -3464,8 +3493,30 @@ mod tests {
         )
         .unwrap();
 
+        // Modern Opera Stable under ROAMING APPDATA with Default\Bookmarks + root Local State,
+        // plus a dot-dir and Cache dir that must be ignored.
+        let opera_stable = roaming.join("Opera Software").join("Opera Stable");
+        let opera_default = opera_stable.join("Default");
+        let opera_dot = opera_stable.join(".hidden");
+        let opera_cache = opera_stable.join("Cache");
+        std::fs::create_dir_all(&opera_default).unwrap();
+        std::fs::create_dir_all(&opera_dot).unwrap();
+        std::fs::create_dir_all(&opera_cache).unwrap();
+        std::fs::write(
+            opera_stable.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"name":"Opera Ana"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            opera_default.join("Bookmarks"),
+            r#"{"roots":{"bookmark_bar":{"type":"folder","name":"Bar","children":[{"type":"url","name":"Opera One","url":"https://opera.example/"}]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(opera_dot.join("Preferences"), "{}").unwrap();
+        std::fs::write(opera_cache.join("Preferences"), "{}").unwrap();
+
         let profiles = detect_all_chrome_profiles_in_roots(&local, Some(&roaming));
-        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles.len(), 3);
         let brave = profiles
             .iter()
             .find(|p| p.browser_name == "Brave")
@@ -3492,18 +3543,35 @@ mod tests {
         assert_eq!(gx_bms.len(), 1);
         assert_eq!(gx_bms[0].url, "https://gx.example/");
 
-        // Auto parser handles BOM + leading whitespace for both JSON and Netscape HTML.
-        let json_auto = "\u{feff}  \n{\"roots\":{\"bookmark_bar\":{\"type\":\"folder\",\"name\":\"Bar\",\"children\":[{\"type\":\"url\",\"name\":\"Auto JSON\",\"url\":\"https://json.example/\"}]}}}";
+        let opera = profiles
+            .iter()
+            .find(|p| p.browser_name == "Opera")
+            .expect("should detect modern Opera Stable\\Default profile");
+        assert_eq!(opera.user_data_dir, opera_stable);
+        assert_eq!(opera.profile_dir, opera_default);
+        assert_eq!(opera.dir_name, "Default");
+        assert_eq!(opera.profile_name, "Opera Ana");
+        assert!(opera.has_bookmarks);
+
+        let (opera_bms, opera_found, _) = import_bookmarks_from_profile(opera);
+        assert!(opera_found);
+        assert_eq!(opera_bms.len(), 1);
+        assert_eq!(opera_bms[0].url, "https://opera.example/");
+
+        // Auto parser handles BOM + leading whitespace (in either order) for JSON and Netscape HTML,
+        // and explicitly rejects unsupported JSON arrays.
+        let json_auto = "  \u{feff} \n{\"roots\":{\"bookmark_bar\":{\"type\":\"folder\",\"name\":\"Bar\",\"children\":[{\"type\":\"url\",\"name\":\"Auto JSON\",\"url\":\"https://json.example/\"}]}}}";
         let from_json = parse_bookmarks_auto(json_auto).expect("auto JSON should parse");
         assert_eq!(from_json.len(), 1);
         assert_eq!(from_json[0].url, "https://json.example/");
 
-        let html_auto = "\u{feff}\n<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p><DT><A HREF=\"https://html.example/\">Auto HTML</A></DL>";
+        let html_auto = " \u{feff}\n<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p><DT><A HREF=\"https://html.example/\">Auto HTML</A></DL>";
         let from_html = parse_bookmarks_auto(html_auto).expect("auto HTML should parse");
         assert_eq!(from_html.len(), 1);
         assert_eq!(from_html[0].url, "https://html.example/");
 
         assert!(parse_bookmarks_auto("   {broken json").is_err());
+        assert!(parse_bookmarks_auto(" \u{feff}[{\"url\":\"https://example.com\"}]").is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }
