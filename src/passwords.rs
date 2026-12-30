@@ -686,7 +686,7 @@ mod win_dialogs {
 
     pub fn pick_bookmarks(owner_hwnd: isize) -> Option<PathBuf> {
         let filter: Vec<u16> =
-            "Yer İmi Dosyaları (*.html;*.htm;*.json;Bookmarks)\0*.html;*.htm;*.json;Bookmarks\0HTML Dosyaları (*.html;*.htm)\0*.html;*.htm\0Tüm Dosyalar (*.*)\0*.*\0\0"
+            "Yer İmleri (*.html;*.htm;*.json;Bookmarks;Bookmarks.bak;Account Bookmarks;Account Bookmarks.bak)\0*.html;*.htm;*.json;Bookmarks;Bookmarks.bak;Account Bookmarks;Account Bookmarks.bak\0HTML Dosyaları (*.html;*.htm)\0*.html;*.htm\0Tüm Dosyalar (*.*)\0*.*\0\0"
                 .encode_utf16()
                 .collect();
         let mut file_buf = vec![0u16; 4096];

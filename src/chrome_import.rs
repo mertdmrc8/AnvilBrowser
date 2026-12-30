@@ -25,15 +25,60 @@ const MAX_LOGIN_DATA_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_URL_CHARS: usize = 2048;
 
 pub const ALL_PROFILES_ID: &str = "__all__";
-const BOOKMARK_MARKER_FILES: [&str; 3] = ["Bookmarks", "Bookmarks.bak", "Account Bookmarks"];
+const BOOKMARK_MARKER_FILES: [&str; 4] = [
+    "Bookmarks",
+    "Bookmarks.bak",
+    "Account Bookmarks",
+    "Account Bookmarks.bak",
+];
 const PASSWORD_MARKER_FILES: [&str; 2] = ["Login Data", "Login Data For Account"];
-const PROFILE_MARKER_FILES: [&str; 6] = [
+const PROFILE_MARKER_FILES: [&str; 7] = [
     "Preferences",
     "Bookmarks",
     "Bookmarks.bak",
     "Account Bookmarks",
+    "Account Bookmarks.bak",
     "Login Data",
     "Login Data For Account",
+];
+const IGNORED_USER_DATA_DIRS: [&str; 37] = [
+    "Crashpad",
+    "Crash Reports",
+    "GrShaderCache",
+    "ShaderCache",
+    "GraphiteDawnCache",
+    "Snapshots",
+    "System Profile",
+    "Guest Profile",
+    "WidevineCdm",
+    "Safe Browsing",
+    "Subresource Filter",
+    "ZxcvbnData",
+    "OnDeviceHeadSuggestModel",
+    "OptimizationHints",
+    "MEIPreload",
+    "Crowd Deny",
+    "CertificateRevocation",
+    "PKIMetadata",
+    "hyphen-data",
+    "extensions_crx_cache",
+    "component_crx_cache",
+    "screen_ai",
+    "WasmTtsEngine",
+    "Cache",
+    "GPUCache",
+    "Code Cache",
+    "Extensions",
+    "themes",
+    "sidebars",
+    "dictionaries",
+    "Local Storage",
+    "Session Storage",
+    "IndexedDB",
+    "Network",
+    "Service Worker",
+    "blob_storage",
+    "databases",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -454,18 +499,50 @@ fn walk_chrome_bookmark_node(
     }
 }
 
-/// Scans standard Chrome and Edge profile directories under `%LOCALAPPDATA%`
-/// (`Default`, `Profile 1`, ..., any `Profile *`) and returns all discovered
-/// profiles sorted by data richness (Bookmarks + Passwords + Chrome preference)
-/// then newest file modification time.
+/// Auto-detects Chrome native `Bookmarks` JSON vs. Netscape bookmark HTML export
+/// after stripping any leading UTF-8 BOM and whitespace.
+pub fn parse_bookmarks_auto(content: &str) -> Result<Vec<ImportedBookmark>, String> {
+    let trimmed = content.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if trimmed.starts_with('{') {
+        parse_chrome_bookmarks_json(trimmed)
+    } else if trimmed.starts_with('[') {
+        Err("Desteklenmeyen JSON dizi biçimi: Chrome Bookmarks dosyası '{' ile başlamalıdır."
+            .to_string())
+    } else {
+        Ok(parse_netscape_bookmarks_html(trimmed))
+    }
+}
+
+/// Scans standard Chromium browser profile directories across `%LOCALAPPDATA%`
+/// (Chrome, Chrome Beta, Chrome Canary, Edge, Brave, Vivaldi, Chromium, Yandex)
+/// and `%APPDATA%` (Opera, Opera GX), accepting any non-system custom profile
+/// directory name containing at least one non-empty marker file.
 pub fn detect_all_chrome_profiles() -> Vec<ChromeProfileDir> {
-    let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) else {
-        return Vec::new();
-    };
-    detect_all_chrome_profiles_in_base(&PathBuf::from(base))
+    let local = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let roaming = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    match (local, roaming) {
+        (Some(l), r) => detect_all_chrome_profiles_in_roots(&l, r.as_deref()),
+        (None, Some(r)) => {
+            let mut found = Vec::new();
+            collect_roaming_opera_profiles(&r, &mut found);
+            sort_detected_profiles(found)
+        }
+        (None, None) => Vec::new(),
+    }
 }
 
 pub fn detect_all_chrome_profiles_in_base(local_app_data: &Path) -> Vec<ChromeProfileDir> {
+    detect_all_chrome_profiles_in_roots(local_app_data, None)
+}
+
+pub fn detect_all_chrome_profiles_in_roots(
+    local_app_data: &Path,
+    roaming_app_data: Option<&Path>,
+) -> Vec<ChromeProfileDir> {
     let mut found: Vec<(u8, Option<SystemTime>, ChromeProfileDir)> = Vec::new();
     for (browser_name, user_data_dir) in [
         (
@@ -473,12 +550,75 @@ pub fn detect_all_chrome_profiles_in_base(local_app_data: &Path) -> Vec<ChromePr
             local_app_data.join("Google").join("Chrome").join("User Data"),
         ),
         (
+            "Chrome Beta",
+            local_app_data
+                .join("Google")
+                .join("Chrome Beta")
+                .join("User Data"),
+        ),
+        (
+            "Chrome Canary",
+            local_app_data
+                .join("Google")
+                .join("Chrome SxS")
+                .join("User Data"),
+        ),
+        (
             "Edge",
             local_app_data.join("Microsoft").join("Edge").join("User Data"),
+        ),
+        (
+            "Brave",
+            local_app_data
+                .join("BraveSoftware")
+                .join("Brave-Browser")
+                .join("User Data"),
+        ),
+        ("Vivaldi", local_app_data.join("Vivaldi").join("User Data")),
+        ("Chromium", local_app_data.join("Chromium").join("User Data")),
+        (
+            "Yandex",
+            local_app_data
+                .join("Yandex")
+                .join("YandexBrowser")
+                .join("User Data"),
         ),
     ] {
         collect_profiles_in_user_data(browser_name, &user_data_dir, &mut found);
     }
+    if let Some(roaming) = roaming_app_data {
+        collect_roaming_opera_profiles(roaming, &mut found);
+    }
+    sort_detected_profiles(found)
+}
+
+fn collect_roaming_opera_profiles(
+    roaming_app_data: &Path,
+    out: &mut Vec<(u8, Option<SystemTime>, ChromeProfileDir)>,
+) {
+    for (browser_name, opera_root) in [
+        (
+            "Opera",
+            roaming_app_data.join("Opera Software").join("Opera Stable"),
+        ),
+        (
+            "Opera GX",
+            roaming_app_data
+                .join("Opera Software")
+                .join("Opera GX Stable"),
+        ),
+    ] {
+        // Legacy Opera stores Bookmarks/Preferences directly in `Opera Stable\`;
+        // modern Opera One / Opera GX also uses `Opera Stable\Default\` (and custom sub-profiles)
+        // while keeping `Local State` in `Opera Stable\`.
+        collect_single_root_profile(browser_name, &opera_root, out);
+        collect_profiles_in_user_data(browser_name, &opera_root, out);
+    }
+}
+
+fn sort_detected_profiles(
+    mut found: Vec<(u8, Option<SystemTime>, ChromeProfileDir)>,
+) -> Vec<ChromeProfileDir> {
     found.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| compare_system_time_desc(a.1, b.1))
@@ -488,10 +628,10 @@ pub fn detect_all_chrome_profiles_in_base(local_app_data: &Path) -> Vec<ChromePr
     found.into_iter().map(|(_, _, profile)| profile).collect()
 }
 
-/// Returns the highest-scored detected Chrome or Edge profile under `%LOCALAPPDATA%`.
+/// Returns the highest-scored detected Chromium browser profile across `%LOCALAPPDATA%`
+/// and `%APPDATA%`.
 pub fn detect_chrome_profile() -> Option<ChromeProfileDir> {
-    let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
-    detect_chrome_profile_in_base(&PathBuf::from(base))
+    detect_all_chrome_profiles().into_iter().next()
 }
 
 pub fn detect_chrome_profile_in_base(local_app_data: &Path) -> Option<ChromeProfileDir> {
@@ -510,62 +650,110 @@ fn collect_profiles_in_user_data(
     };
     let name_cache = read_chrome_profile_name_cache(user_data_dir);
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
         let file_name = entry.file_name();
         let dir_name = file_name.to_string_lossy().to_string();
-        if !is_chromium_profile_dir_name(&dir_name) {
+        if is_ignored_user_data_subdir(&dir_name) {
             continue;
         }
         let profile_dir = entry.path();
-        if !profile_dir.is_dir() {
-            continue;
+        if let Some(record) = build_profile_record(
+            browser_name,
+            user_data_dir,
+            &profile_dir,
+            dir_name,
+            &name_cache,
+        ) {
+            out.push(record);
         }
-        let mut has_any = false;
-        let mut newest: Option<SystemTime> = None;
-        for marker in PROFILE_MARKER_FILES {
-            let p = profile_dir.join(marker);
-            if p.is_file() {
-                has_any = true;
-                let mtime = std::fs::metadata(&p).ok().and_then(|m| m.modified().ok());
-                if is_newer_time(mtime, newest) {
-                    newest = mtime;
-                }
+    }
+}
+
+fn collect_single_root_profile(
+    browser_name: &'static str,
+    profile_dir: &Path,
+    out: &mut Vec<(u8, Option<SystemTime>, ChromeProfileDir)>,
+) {
+    let Ok(meta) = std::fs::symlink_metadata(profile_dir) else {
+        return;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return;
+    }
+    let dir_name = profile_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| browser_name.to_string());
+    let name_cache = read_chrome_profile_name_cache(profile_dir);
+    if let Some(record) = build_profile_record(
+        browser_name,
+        profile_dir,
+        profile_dir,
+        dir_name,
+        &name_cache,
+    ) {
+        out.push(record);
+    }
+}
+
+fn build_profile_record(
+    browser_name: &'static str,
+    user_data_dir: &Path,
+    profile_dir: &Path,
+    dir_name: String,
+    name_cache: &BTreeMap<String, String>,
+) -> Option<(u8, Option<SystemTime>, ChromeProfileDir)> {
+    let mut has_any = false;
+    let mut newest: Option<SystemTime> = None;
+    for marker in PROFILE_MARKER_FILES {
+        let p = profile_dir.join(marker);
+        if is_non_empty_file(&p) {
+            has_any = true;
+            let mtime = std::fs::metadata(&p).ok().and_then(|m| m.modified().ok());
+            if is_newer_time(mtime, newest) {
+                newest = mtime;
             }
         }
-        if !has_any {
-            continue;
-        }
-        let has_bookmarks = BOOKMARK_MARKER_FILES
-            .iter()
-            .any(|name| is_non_empty_file(&profile_dir.join(name)));
-        let has_passwords = PASSWORD_MARKER_FILES
-            .iter()
-            .any(|name| is_non_empty_file(&profile_dir.join(name)));
-        let has_preferences = is_non_empty_file(&profile_dir.join("Preferences"));
-
-        let score = u8::from(has_bookmarks) * 4
-            + u8::from(has_passwords) * 4
-            + u8::from(has_preferences)
-            + u8::from(browser_name == "Chrome") * 2;
-
-        let profile_name = lookup_profile_display_name(&name_cache, &dir_name)
-            .unwrap_or_else(|| dir_name.clone());
-
-        out.push((
-            score,
-            newest,
-            ChromeProfileDir {
-                id: format!("{browser_name}|{dir_name}"),
-                browser_name,
-                dir_name,
-                user_data_dir: user_data_dir.to_path_buf(),
-                profile_dir,
-                profile_name,
-                has_bookmarks,
-                has_passwords,
-                has_preferences,
-            },
-        ));
     }
+    if !has_any {
+        return None;
+    }
+    let has_bookmarks = BOOKMARK_MARKER_FILES
+        .iter()
+        .any(|name| is_non_empty_file(&profile_dir.join(name)));
+    let has_passwords = PASSWORD_MARKER_FILES
+        .iter()
+        .any(|name| is_non_empty_file(&profile_dir.join(name)));
+    let has_preferences = is_non_empty_file(&profile_dir.join("Preferences"));
+
+    let score = u8::from(has_bookmarks) * 4
+        + u8::from(has_passwords) * 4
+        + u8::from(has_preferences)
+        + u8::from(browser_name == "Chrome") * 2;
+
+    let profile_name = lookup_profile_display_name(name_cache, &dir_name)
+        .unwrap_or_else(|| dir_name.clone());
+
+    Some((
+        score,
+        newest,
+        ChromeProfileDir {
+            id: format!("{browser_name}|{dir_name}"),
+            browser_name,
+            dir_name,
+            user_data_dir: user_data_dir.to_path_buf(),
+            profile_dir: profile_dir.to_path_buf(),
+            profile_name,
+            has_bookmarks,
+            has_passwords,
+            has_preferences,
+        },
+    ))
 }
 
 fn is_non_empty_file(path: &Path) -> bool {
@@ -574,11 +762,11 @@ fn is_non_empty_file(path: &Path) -> bool {
         .is_some_and(|m| m.is_file() && m.len() > 0)
 }
 
-fn is_chromium_profile_dir_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("Default")
-        || name
-            .strip_prefix("Profile ")
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+fn is_ignored_user_data_subdir(name: &str) -> bool {
+    name.starts_with('.')
+        || IGNORED_USER_DATA_DIRS
+            .iter()
+            .any(|ignored| name.eq_ignore_ascii_case(ignored))
 }
 
 fn is_newer_time(candidate: Option<SystemTime>, current: Option<SystemTime>) -> bool {
@@ -1786,25 +1974,47 @@ fn format_bundle_profile_name(profile: &ChromeProfileDir) -> String {
 }
 
 /// Imports Settings, Bookmarks, and Passwords according to a validated UI selection:
-/// `None` / `Some("")` picks the richest profile, `Some("__all__")` merges all profiles
-/// from the primary detected browser, and any other string must exactly match a
+/// `None` / `Some("")` picks the richest profile, `Some("__all__")` merges all detected
+/// Chromium profiles across browsers, and any other string must exactly match a
 /// discovered profile's `id` (arbitrary filesystem paths are never accepted).
 pub fn import_from_chrome_selection(
     profile_id: Option<&str>,
 ) -> Result<ChromeAllImportBundle, String> {
-    let base = std::env::var_os("LOCALAPPDATA")
+    let local = std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| "LOCALAPPDATA ortam değişkeni bulunamadı.".to_string())?;
-    import_from_chrome_selection_in_base(&PathBuf::from(base), profile_id)
+        .map(PathBuf::from);
+    let roaming = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if local.is_none() && roaming.is_none() {
+        return Err("LOCALAPPDATA veya APPDATA ortam değişkeni bulunamadı.".to_string());
+    }
+    import_from_chrome_selection_in_roots(local.as_deref(), roaming.as_deref(), profile_id)
 }
 
 pub fn import_from_chrome_selection_in_base(
     local_app_data: &Path,
     profile_id: Option<&str>,
 ) -> Result<ChromeAllImportBundle, String> {
-    let profiles = detect_all_chrome_profiles_in_base(local_app_data);
+    import_from_chrome_selection_in_roots(Some(local_app_data), None, profile_id)
+}
+
+pub fn import_from_chrome_selection_in_roots(
+    local_app_data: Option<&Path>,
+    roaming_app_data: Option<&Path>,
+    profile_id: Option<&str>,
+) -> Result<ChromeAllImportBundle, String> {
+    let profiles = match (local_app_data, roaming_app_data) {
+        (Some(l), r) => detect_all_chrome_profiles_in_roots(l, r),
+        (None, Some(r)) => {
+            let mut found = Vec::new();
+            collect_roaming_opera_profiles(r, &mut found);
+            sort_detected_profiles(found)
+        }
+        (None, None) => Vec::new(),
+    };
     if profiles.is_empty() {
-        return Err("Bilgisayarda otomatik Chrome veya Edge profili bulunamadı.".to_string());
+        return Err("Bilgisayarda otomatik desteklenen bir Chromium profili bulunamadı.".to_string());
     }
     match profile_id.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(import_all_from_chrome_profile(&profiles[0])),
@@ -1817,7 +2027,7 @@ pub fn import_from_chrome_selection_in_base(
                 .iter()
                 .any(|p| p.browser_name != profiles[0].browser_name);
             let label = if has_multi_browser {
-                "Chrome / Edge"
+                "Chromium Tarayıcıları"
             } else {
                 profiles[0].browser_name
             };
@@ -1827,7 +2037,7 @@ pub fn import_from_chrome_selection_in_base(
             let profile = profiles
                 .iter()
                 .find(|p| p.id == exact_id)
-                .ok_or_else(|| "Seçilen Chrome/Edge profili bulunamadı.".to_string())?;
+                .ok_or_else(|| "Seçilen tarayıcı profili bulunamadı.".to_string())?;
             Ok(import_all_from_chrome_profile(profile))
         }
     }
@@ -1884,7 +2094,7 @@ fn import_and_merge_chrome_profiles(
             {
                 continue;
             }
-            warnings.push(format!("[{}] {w}", profile.dir_name));
+            warnings.push(format!("[{} · {}] {w}", profile.browser_name, profile.dir_name));
         }
     }
 
@@ -1957,6 +2167,8 @@ pub fn import_bookmarks_from_profile(
         }
     }
     let account_bm_path = profile.profile_dir.join("Account Bookmarks");
+    let account_bm_bak_path = profile.profile_dir.join("Account Bookmarks.bak");
+    let mut loaded_account_bm = false;
     if is_non_empty_file(&account_bm_path) {
         read_any_bm_file = true;
         match read_file_bounded_utf8(&account_bm_path, MAX_CHROME_JSON_BYTES)
@@ -1964,10 +2176,26 @@ pub fn import_bookmarks_from_profile(
         {
             Ok(items) => {
                 merge_bookmarks_dedup(&mut bookmarks, items, &mut seen_urls);
+                loaded_account_bm = true;
             }
             Err(err) => {
                 warnings.push(format!(
                     "Hesap yer imleri (Account Bookmarks) okunamadı: {err}"
+                ));
+            }
+        }
+    }
+    if !loaded_account_bm && is_non_empty_file(&account_bm_bak_path) {
+        read_any_bm_file = true;
+        match read_file_bounded_utf8(&account_bm_bak_path, MAX_CHROME_JSON_BYTES)
+            .and_then(|raw| parse_chrome_bookmarks_json(&raw))
+        {
+            Ok(items) => {
+                merge_bookmarks_dedup(&mut bookmarks, items, &mut seen_urls);
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "Hesap yer imleri (Account Bookmarks.bak) okunamadı: {err}"
                 ));
             }
         }
@@ -3215,5 +3443,136 @@ mod tests {
             .warning
             .as_deref()
             .is_some_and(|w| w.contains("v20") && w.contains("CSV İçe Aktar")));
+    }
+
+    #[test]
+    fn detect_all_profiles_discovers_brave_opera_custom_profile_names_and_parses_auto_json_or_html() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "anvil_chromium_all_{}_{nanos}",
+            std::process::id()
+        ));
+        let local = root.join("Local");
+        let roaming = root.join("Roaming");
+
+        // Brave custom profile name ("WorkProfile") with Account Bookmarks.bak only.
+        let brave_ud = local
+            .join("BraveSoftware")
+            .join("Brave-Browser")
+            .join("User Data");
+        let brave_work = brave_ud.join("WorkProfile");
+        let brave_cache = brave_ud.join("GrShaderCache");
+        let brave_guest = brave_ud.join("Guest Profile");
+        std::fs::create_dir_all(&brave_work).unwrap();
+        std::fs::create_dir_all(&brave_cache).unwrap();
+        std::fs::create_dir_all(&brave_guest).unwrap();
+        std::fs::write(
+            brave_ud.join("Local State"),
+            r#"{"profile":{"info_cache":{"WorkProfile":{"name":"İş Brave"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            brave_work.join("Account Bookmarks.bak"),
+            r#"{"roots":{"account_bookmark_bar":{"type":"folder","name":"Bar","children":[{"type":"url","name":"Brave Site","url":"https://brave.example/"}]}}}"#,
+        )
+        .unwrap();
+        // System/cache folders must be ignored even if they contain a marker file.
+        std::fs::write(brave_cache.join("Preferences"), "{}").unwrap();
+        std::fs::write(brave_guest.join("Preferences"), "{}").unwrap();
+
+        // Opera GX under ROAMING APPDATA with Bookmarks directly inside Opera GX Stable (legacy layout).
+        let opera_gx = roaming.join("Opera Software").join("Opera GX Stable");
+        std::fs::create_dir_all(&opera_gx).unwrap();
+        std::fs::write(opera_gx.join("Preferences"), "{}").unwrap();
+        std::fs::write(
+            opera_gx.join("Bookmarks"),
+            r#"{"roots":{"bookmark_bar":{"type":"folder","name":"Bar","children":[{"type":"url","name":"GX Site","url":"https://gx.example/"}]}}}"#,
+        )
+        .unwrap();
+
+        // Modern Opera Stable under ROAMING APPDATA with Default\Bookmarks + root Local State,
+        // plus a dot-dir and Cache dir that must be ignored.
+        let opera_stable = roaming.join("Opera Software").join("Opera Stable");
+        let opera_default = opera_stable.join("Default");
+        let opera_dot = opera_stable.join(".hidden");
+        let opera_cache = opera_stable.join("Cache");
+        std::fs::create_dir_all(&opera_default).unwrap();
+        std::fs::create_dir_all(&opera_dot).unwrap();
+        std::fs::create_dir_all(&opera_cache).unwrap();
+        std::fs::write(
+            opera_stable.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"name":"Opera Ana"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            opera_default.join("Bookmarks"),
+            r#"{"roots":{"bookmark_bar":{"type":"folder","name":"Bar","children":[{"type":"url","name":"Opera One","url":"https://opera.example/"}]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(opera_dot.join("Preferences"), "{}").unwrap();
+        std::fs::write(opera_cache.join("Preferences"), "{}").unwrap();
+
+        let profiles = detect_all_chrome_profiles_in_roots(&local, Some(&roaming));
+        assert_eq!(profiles.len(), 3);
+        let brave = profiles
+            .iter()
+            .find(|p| p.browser_name == "Brave")
+            .expect("should detect Brave custom profile");
+        assert_eq!(brave.dir_name, "WorkProfile");
+        assert_eq!(brave.profile_name, "İş Brave");
+        assert!(brave.has_bookmarks);
+
+        let (brave_bms, brave_found, _) = import_bookmarks_from_profile(brave);
+        assert!(brave_found);
+        assert_eq!(brave_bms.len(), 1);
+        assert_eq!(brave_bms[0].url, "https://brave.example/");
+
+        let gx = profiles
+            .iter()
+            .find(|p| p.browser_name == "Opera GX")
+            .expect("should detect Opera GX roaming profile");
+        assert_eq!(gx.user_data_dir, gx.profile_dir);
+        assert_eq!(gx.dir_name, "Opera GX Stable");
+        assert!(gx.has_bookmarks);
+
+        let (gx_bms, gx_found, _) = import_bookmarks_from_profile(gx);
+        assert!(gx_found);
+        assert_eq!(gx_bms.len(), 1);
+        assert_eq!(gx_bms[0].url, "https://gx.example/");
+
+        let opera = profiles
+            .iter()
+            .find(|p| p.browser_name == "Opera")
+            .expect("should detect modern Opera Stable\\Default profile");
+        assert_eq!(opera.user_data_dir, opera_stable);
+        assert_eq!(opera.profile_dir, opera_default);
+        assert_eq!(opera.dir_name, "Default");
+        assert_eq!(opera.profile_name, "Opera Ana");
+        assert!(opera.has_bookmarks);
+
+        let (opera_bms, opera_found, _) = import_bookmarks_from_profile(opera);
+        assert!(opera_found);
+        assert_eq!(opera_bms.len(), 1);
+        assert_eq!(opera_bms[0].url, "https://opera.example/");
+
+        // Auto parser handles BOM + leading whitespace (in either order) for JSON and Netscape HTML,
+        // and explicitly rejects unsupported JSON arrays.
+        let json_auto = "  \u{feff} \n{\"roots\":{\"bookmark_bar\":{\"type\":\"folder\",\"name\":\"Bar\",\"children\":[{\"type\":\"url\",\"name\":\"Auto JSON\",\"url\":\"https://json.example/\"}]}}}";
+        let from_json = parse_bookmarks_auto(json_auto).expect("auto JSON should parse");
+        assert_eq!(from_json.len(), 1);
+        assert_eq!(from_json[0].url, "https://json.example/");
+
+        let html_auto = " \u{feff}\n<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p><DT><A HREF=\"https://html.example/\">Auto HTML</A></DL>";
+        let from_html = parse_bookmarks_auto(html_auto).expect("auto HTML should parse");
+        assert_eq!(from_html.len(), 1);
+        assert_eq!(from_html[0].url, "https://html.example/");
+
+        assert!(parse_bookmarks_auto("   {broken json").is_err());
+        assert!(parse_bookmarks_auto(" \u{feff}[{\"url\":\"https://example.com\"}]").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

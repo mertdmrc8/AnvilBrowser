@@ -828,14 +828,7 @@ pub(super) fn exec_deferred_ops(
                         MAX_BOOKMARKS_IMPORT_BYTES,
                         "Yer imleri dosyası çok büyük (en fazla 20 MB).",
                     )
-                    .and_then(|raw| {
-                        let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
-                        if trimmed.starts_with('{') {
-                            chrome_import::parse_chrome_bookmarks_json(trimmed)
-                        } else {
-                            Ok(chrome_import::parse_netscape_bookmarks_html(trimmed))
-                        }
-                    });
+                    .and_then(|raw| chrome_import::parse_bookmarks_auto(&raw));
                     let mut msg_box = None;
                     let _ = with_ctx(hwnd, |ctx| {
                         if let Ok(mut app) = ctx.app.try_borrow_mut() {
