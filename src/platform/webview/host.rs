@@ -49,16 +49,23 @@ use webview2_com::{
     take_pwstr,
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     CapturePreviewCompletedHandler,
+    ClearBrowsingDataCompletedHandler,
     CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler,
     ExecuteScriptCompletedHandler, WebResourceRequestedEventHandler,
 };
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HWND, POINT, RECT, STILL_ACTIVE};
+use windows::Win32::Graphics::Gdi::{
+    CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn,
+};
 use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Shell::{SHCreateMemStream, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow,
-    IsWindow, SW_SHOWNORMAL,
+    DestroyWindow, GetClassNameW, GetWindow, GetWindowRect, IsWindow, IsWindowVisible, GW_CHILD,
+    GW_HWNDNEXT, SW_SHOWNORMAL,
 };
 use windows_core::{w, BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 
@@ -69,7 +76,8 @@ use crate::ui::layout::Rect;
 
 use super::helpers::{
     build_cosmetic_inject_js, build_early_adblock_doc_created_js, build_find_count_js,
-    build_find_js, build_screenshot_preview_rgba, build_sleep_probe_js, classify_document_request,
+    build_find_js, build_remove_all_cosmetic_js, build_remove_early_cosmetic_js,
+    build_screenshot_preview_rgba, build_sleep_probe_js, classify_document_request,
     generate_home_bridge_nonce, inject_home_bridge_nonce_script, map_resource_context,
     normalize_permission_origin, parse_find_match_count_json, parse_sleep_probe_json,
     percent_decode_utf8, resize_preview_jpeg, sanitize_download_filename,
@@ -353,6 +361,10 @@ pub(super) struct TabTokens {
 }
 
 pub(super) struct LiveTab {
+    pub(super) parent_hwnd: isize,
+    pub(super) bounds: Rect,
+    pub(super) child_hwnd: Option<isize>,
+    pub(super) last_rgn: Option<(i32, i32, i32)>,
     pub(super) controller: ICoreWebView2Controller,
     pub(super) webview: ICoreWebView2,
     pub(super) tokens: TabTokens,
@@ -404,6 +416,7 @@ pub(super) enum InternalMsg {
 pub struct WebViewManager {
     pub(super) paths: AppPaths,
     pub(super) is_private: bool,
+    pub(super) private_user_data_dir: Option<PathBuf>,
     pub(super) adblock_ctx: SharedAdblockContext,
     pub(super) event_tx: Sender<WebViewEvent>,
     pub(super) wake_ui: Arc<dyn Fn() + Send + Sync>,
@@ -432,6 +445,7 @@ pub struct WebViewManager {
     pub(super) autofill_state: Rc<Cell<(bool, bool)>>,
     pub(super) pending_clear_data: Option<i32>,
     pub(super) download_dir: Arc<RwLock<Option<PathBuf>>>,
+    pub(super) viewport_corner_radius: i32,
 }
 
 impl WebViewManager {
@@ -445,9 +459,11 @@ impl WebViewManager {
         wake_ui: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let (preview_tx, preview_rx) = mpsc::channel();
+        let private_user_data_dir = is_private.then(make_private_user_data_dir);
         Self {
             paths,
             is_private,
+            private_user_data_dir,
             adblock_ctx: SharedAdblockContext {
                 adblock,
                 paused_domains,
@@ -480,6 +496,29 @@ impl WebViewManager {
             autofill_state: Rc::new(Cell::new((true, true))),
             pending_clear_data: None,
             download_dir: Arc::new(RwLock::new(None)),
+            viewport_corner_radius: 0,
+        }
+    }
+
+    pub fn set_viewport_corner_radius(&mut self, radius_px: i32) {
+        let r = radius_px.max(0);
+        let changed = r != self.viewport_corner_radius;
+        self.viewport_corner_radius = r;
+        if changed {
+            for tab in self.tabs.values_mut() {
+                if tab.visible {
+                    apply_tab_corner_rgn(tab, r);
+                }
+            }
+        }
+    }
+
+    pub fn refresh_tab_corner_rgn(&mut self, tab_id: TabId) {
+        let r = self.viewport_corner_radius;
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            if tab.visible {
+                apply_tab_corner_rgn(tab, r);
+            }
         }
     }
 
@@ -490,11 +529,18 @@ impl WebViewManager {
         let _runtime_version = check_webview2_runtime_version().inspect_err(|err| {
             self.emit_event(WebViewEvent::EnvironmentFailed(err.clone()));
         })?;
-        self.paths
-            .ensure_dirs()
-            .map_err(|err| format!("failed to ensure browser directories: {err}"))?;
+        let user_data_path = if let Some(ref priv_dir) = self.private_user_data_dir {
+            std::fs::create_dir_all(priv_dir)
+                .map_err(|err| format!("failed to create private WebView2 folder: {err}"))?;
+            priv_dir.clone()
+        } else {
+            self.paths
+                .ensure_dirs()
+                .map_err(|err| format!("failed to ensure browser directories: {err}"))?;
+            self.paths.webview_profile_dir()
+        };
 
-        let user_data_dir = HSTRING::from(self.paths.webview_profile_dir().as_os_str());
+        let user_data_dir = HSTRING::from(user_data_path.as_os_str());
         let weak_q = Rc::downgrade(&self.internal_queue);
         let wake_ui = Arc::clone(&self.wake_ui);
 
@@ -560,10 +606,12 @@ impl WebViewManager {
             tab.active_sleep_op.store(0, Ordering::Release);
             tab.sleep_op = None;
             tab.visible = true;
+            tab.bounds = bounds;
             apply_bounds(&tab.controller, bounds);
             apply_zoom(&tab.controller, safe_zoom);
             apply_muted(&tab.webview, muted);
             set_controller_visibility_and_memory(&tab.controller, &tab.webview, true, false);
+            apply_tab_corner_rgn(tab, self.viewport_corner_radius);
             let current_url = read_webview_source(&tab.webview);
             if is_internal_url(&url) {
                 // Do not pass internal `anvil://*` routes to Chromium Navigate(); caller invokes navigate_to_html.
@@ -636,8 +684,13 @@ impl WebViewManager {
     }
 
     pub fn set_tab_bounds(&mut self, tab_id: TabId, bounds: Rect) {
-        if let Some(tab) = self.tabs.get(&tab_id) {
+        let r = self.viewport_corner_radius;
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            tab.bounds = bounds;
             apply_bounds(&tab.controller, bounds);
+            if tab.visible {
+                apply_tab_corner_rgn(tab, r);
+            }
         } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
             req.bounds = bounds;
         } else if let Some(req) = self.pending_tabs.get_mut(&tab_id) {
@@ -646,11 +699,14 @@ impl WebViewManager {
     }
 
     pub fn set_tab_visible(&mut self, tab_id: TabId, visible: bool, low_memory: bool) {
+        let r = self.viewport_corner_radius;
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
             tab.visible = visible;
             if visible {
                 tab.active_sleep_op.store(0, Ordering::Release);
                 tab.sleep_op = None;
+            } else {
+                tab.child_hwnd = None;
             }
             set_controller_visibility_and_memory(
                 &tab.controller,
@@ -658,6 +714,9 @@ impl WebViewManager {
                 visible,
                 low_memory,
             );
+            if visible {
+                apply_tab_corner_rgn(tab, r);
+            }
         } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
             req.visible = visible;
             req.low_memory = low_memory;
@@ -939,15 +998,12 @@ impl WebViewManager {
     }
 
     pub fn cancel_downloads_for_tab(&mut self, tab_id: TabId) {
-        let to_cancel: Vec<ActiveDownloadEntry> = {
-            let mut map = self.active_downloads.borrow_mut();
-            let ids: Vec<u64> = map
-                .iter()
-                .filter(|(_, e)| e.tab_id == tab_id)
-                .map(|(&id, _)| id)
-                .collect();
-            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
-        };
+        let to_cancel: Vec<ActiveDownloadEntry> = self
+            .active_downloads
+            .borrow_mut()
+            .extract_if(|_, e| e.tab_id == tab_id)
+            .map(|(_, e)| e)
+            .collect();
         for entry in to_cancel {
             cancel_and_cleanup_download_entry(entry);
         }
@@ -986,6 +1042,9 @@ impl WebViewManager {
             cancel_and_cleanup_download_entry(entry);
         }
         while self.preview_rx.try_recv().is_ok() {}
+        if let Some(priv_dir) = self.private_user_data_dir.take() {
+            remove_private_dir_with_retry(&priv_dir);
+        }
     }
 
     pub fn navigate(&mut self, tab_id: TabId, url: &str) {
@@ -1142,15 +1201,12 @@ impl WebViewManager {
     }
 
     pub(super) fn drain_pending_permissions_for_tab(&self, tab_id: TabId) {
-        let entries: Vec<PendingPermissionEntry> = {
-            let mut map = self.pending_permissions.borrow_mut();
-            let ids: Vec<u64> = map
-                .iter()
-                .filter(|(_, e)| e.tab_id == tab_id)
-                .map(|(&id, _)| id)
-                .collect();
-            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
-        };
+        let entries: Vec<PendingPermissionEntry> = self
+            .pending_permissions
+            .borrow_mut()
+            .extract_if(|_, e| e.tab_id == tab_id)
+            .map(|(_, e)| e)
+            .collect();
         for entry in entries {
             complete_pending_permission(entry, false);
         }
@@ -1174,31 +1230,63 @@ impl WebViewManager {
         include_cache: bool,
         include_history: bool,
     ) {
-        let mut mask = 0i32;
-        if include_cookies {
-            mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES.0;
-        }
-        if include_cache {
-            mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0
-                | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE.0;
-        }
-        if include_cookies || include_cache {
-            mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_LOCAL_STORAGE.0
-                | COREWEBVIEW2_BROWSING_DATA_KINDS_INDEXED_DB.0
-                | COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS.0;
-        }
-        if include_history {
-            mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0
-                | COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY.0;
-        }
+        let _ = self.clear_browsing_data_with_completion(
+            include_cookies,
+            include_cache,
+            include_history,
+            None,
+        );
+    }
+
+    pub fn clear_browsing_data_in_time_range(
+        &mut self,
+        include_cookies: bool,
+        include_cache: bool,
+        include_history: bool,
+        start_time_secs: f64,
+        end_time_secs: f64,
+    ) {
+        let mask = browsing_data_kinds_mask(include_cookies, include_cache, include_history);
         if mask == 0 {
             return;
         }
         if let Some(tab) = self.tabs.values().next() {
-            clear_profile_browsing_data(&tab.webview, mask);
+            let _ = clear_profile_browsing_data_in_time_range(
+                &tab.webview,
+                mask,
+                start_time_secs,
+                end_time_secs,
+                None,
+            );
         } else {
             let prev = self.pending_clear_data.unwrap_or(0);
             self.pending_clear_data = Some(prev | mask);
+        }
+    }
+
+    pub fn clear_browsing_data_with_completion(
+        &mut self,
+        include_cookies: bool,
+        include_cache: bool,
+        include_history: bool,
+        done: Option<Arc<AtomicBool>>,
+    ) -> bool {
+        let mask = browsing_data_kinds_mask(include_cookies, include_cache, include_history);
+        if mask == 0 {
+            if let Some(flag) = done {
+                flag.store(true, Ordering::Release);
+            }
+            return false;
+        }
+        if let Some(tab) = self.tabs.values().next() {
+            clear_profile_browsing_data(&tab.webview, mask, done)
+        } else {
+            let prev = self.pending_clear_data.unwrap_or(0);
+            self.pending_clear_data = Some(prev | mask);
+            if let Some(flag) = done {
+                flag.store(true, Ordering::Release);
+            }
+            false
         }
     }
 
@@ -1294,6 +1382,13 @@ impl WebViewManager {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn resolved_user_data_dir(&self) -> PathBuf {
+        self.private_user_data_dir
+            .clone()
+            .unwrap_or_else(|| self.paths.webview_profile_dir())
     }
 
     pub fn go_back(&mut self, tab_id: TabId) -> bool {
@@ -1458,6 +1553,7 @@ impl WebViewManager {
         query: &str,
         backwards: bool,
         case_sensitive: bool,
+        is_incremental: bool,
     ) {
         if query.is_empty() {
             self.find_in_page(tab_id, "", true);
@@ -1471,7 +1567,7 @@ impl WebViewManager {
         let Some(tab) = self.tabs.get(&tab_id) else {
             return;
         };
-        let js = build_find_count_js(query, backwards, case_sensitive);
+        let js = build_find_count_js(query, backwards, case_sensitive, is_incremental);
         let script = HSTRING::from(js);
         let tx = self.event_tx.clone();
         let wake = Arc::clone(&self.wake_ui);
@@ -1641,17 +1737,11 @@ impl WebViewManager {
             self.maybe_finish_sleep(tid);
         }
 
-        let expired_perms: Vec<(u64, PendingPermissionEntry)> = {
-            let mut map = self.pending_permissions.borrow_mut();
-            let ids: Vec<u64> = map
-                .iter()
-                .filter(|(_, e)| e.created_at.elapsed() >= PERMISSION_PROMPT_TIMEOUT)
-                .map(|(&id, _)| id)
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| map.remove(&id).map(|e| (id, e)))
-                .collect()
-        };
+        let expired_perms: Vec<(u64, PendingPermissionEntry)> = self
+            .pending_permissions
+            .borrow_mut()
+            .extract_if(|_, e| e.created_at.elapsed() >= PERMISSION_PROMPT_TIMEOUT)
+            .collect();
         for (req_id, entry) in expired_perms {
             complete_pending_permission(entry, false);
             self.emit_event(WebViewEvent::PermissionExpired(req_id));
@@ -1849,7 +1939,7 @@ impl WebViewManager {
         apply_autofill_to_webview(&webview, pw_auto, gen_auto);
         apply_muted(&webview, req.muted);
         if let Some(mask) = self.pending_clear_data.take() {
-            clear_profile_browsing_data(&webview, mask);
+            let _ = clear_profile_browsing_data(&webview, mask, None);
         }
         refresh_doc_created_adblock_script(
             &webview,
@@ -1893,6 +1983,10 @@ impl WebViewManager {
         if let Some(old) = self.tabs.insert(
             tab_id,
             LiveTab {
+                parent_hwnd: req.parent_hwnd,
+                bounds: req.bounds,
+                child_hwnd: None,
+                last_rgn: None,
                 controller,
                 webview,
                 tokens,
@@ -1908,6 +2002,12 @@ impl WebViewManager {
             },
         ) {
             teardown_live_tab(old);
+        }
+        if req.visible {
+            let r = self.viewport_corner_radius;
+            if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                apply_tab_corner_rgn(tab, r);
+            }
         }
 
         if let Some(html) = req.pending_html {
@@ -2109,6 +2209,107 @@ pub(super) fn apply_bounds(controller: &ICoreWebView2Controller, bounds: Rect) {
     }
 }
 
+fn find_tab_child_hwnd(parent_hwnd: HWND, bounds: Rect, cached: Option<isize>) -> Option<HWND> {
+    let matches_bounds = |child: HWND| -> bool {
+        if child.0.is_null() || !unsafe { IsWindow(Some(child)).as_bool() } {
+            return false;
+        }
+        if !unsafe { IsWindowVisible(child).as_bool() } {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let len = unsafe { GetClassNameW(child, &mut cls) } as usize;
+        if len == 0
+            || !String::from_utf16_lossy(&cls[..len]).eq_ignore_ascii_case("Chrome_WidgetWin_0")
+        {
+            return false;
+        }
+        let mut wrc = RECT::default();
+        if unsafe { GetWindowRect(child, &mut wrc) }.is_err() {
+            return false;
+        }
+        let mut tl = POINT {
+            x: wrc.left,
+            y: wrc.top,
+        };
+        let mut br = POINT {
+            x: wrc.right,
+            y: wrc.bottom,
+        };
+        if !unsafe { ScreenToClient(parent_hwnd, &mut tl).as_bool() }
+            || !unsafe { ScreenToClient(parent_hwnd, &mut br).as_bool() }
+        {
+            return false;
+        }
+        let cw = br.x - tl.x;
+        let ch = br.y - tl.y;
+        (tl.x - bounds.x).abs() <= 2
+            && (tl.y - bounds.y).abs() <= 2
+            && (cw - bounds.w).abs() <= 2
+            && (ch - bounds.h).abs() <= 2
+    };
+
+    if let Some(raw) = cached {
+        let h = HWND(raw as *mut _);
+        if matches_bounds(h) {
+            return Some(h);
+        }
+    }
+    let mut child = unsafe { GetWindow(parent_hwnd, GW_CHILD) }.ok()?;
+    while !child.0.is_null() {
+        if matches_bounds(child) {
+            return Some(child);
+        }
+        match unsafe { GetWindow(child, GW_HWNDNEXT) } {
+            Ok(next) if !next.0.is_null() && next != child => child = next,
+            _ => break,
+        }
+    }
+    None
+}
+
+pub(super) fn apply_tab_corner_rgn(tab: &mut LiveTab, radius_px: i32) {
+    if tab.parent_hwnd == 0 || tab.bounds.w <= 0 || tab.bounds.h <= 0 {
+        return;
+    }
+    let parent = HWND(tab.parent_hwnd as *mut _);
+    let Some(child) = find_tab_child_hwnd(parent, tab.bounds, tab.child_hwnd) else {
+        return;
+    };
+    if tab.child_hwnd != Some(child.0 as isize) {
+        tab.child_hwnd = Some(child.0 as isize);
+        tab.last_rgn = None;
+    }
+    let r = radius_px.max(0);
+    if r <= 0 {
+        if tab.last_rgn.is_some() {
+            unsafe {
+                let _ = SetWindowRgn(child, None, true);
+            }
+            tab.last_rgn = None;
+        }
+        return;
+    }
+    let desired = (tab.bounds.w, tab.bounds.h, r);
+    if tab.last_rgn == Some(desired) {
+        return;
+    }
+    let d = r.saturating_mul(2).min(tab.bounds.w).min(tab.bounds.h);
+    let hrgn = unsafe { CreateRoundRectRgn(0, 0, tab.bounds.w + 1, tab.bounds.h + 1, d, d) };
+    if hrgn.is_invalid() {
+        return;
+    }
+    // Windows owns `hrgn` upon a successful (nonzero) `SetWindowRgn`; only delete on failure (0).
+    let ok = unsafe { SetWindowRgn(child, Some(hrgn), true) };
+    if ok == 0 {
+        unsafe {
+            let _ = DeleteObject(hrgn.into());
+        }
+    } else {
+        tab.last_rgn = Some(desired);
+    }
+}
+
 pub(super) fn apply_zoom(controller: &ICoreWebView2Controller, factor: f64) {
     unsafe {
         let _ = controller.SetZoomFactor(factor);
@@ -2132,18 +2333,216 @@ pub(super) fn apply_default_background_color(
     }
 }
 
-pub(super) fn clear_profile_browsing_data(webview: &ICoreWebView2, mask: i32) {
-    let Ok(wv13) = webview.cast::<ICoreWebView2_13>() else {
+pub(super) fn make_private_user_data_dir() -> PathBuf {
+    static PRIVATE_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = PRIVATE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "AnvilBrowser_Private_{}_{}_{}",
+        std::process::id(),
+        nanos,
+        seq
+    ))
+}
+
+fn remove_private_dir_with_retry(dir: &Path) {
+    for attempt in 0..10 {
+        if !dir.exists() {
+            return;
+        }
+        if std::fs::remove_dir_all(dir).is_ok() {
+            return;
+        }
+        if attempt < 9 {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+}
+
+fn parse_private_temp_dir_pid(dir_name: &str) -> Option<u32> {
+    let rest = dir_name.strip_prefix("AnvilBrowser_Private_")?;
+    let (pid_str, suffix) = rest.split_once('_')?;
+    if pid_str.is_empty()
+        || suffix.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let pid = pid_str.parse::<u32>().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => {
+            let mut exit_code: u32 = 0;
+            let got = unsafe { GetExitCodeProcess(handle, &mut exit_code) }.is_ok();
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            got && exit_code == STILL_ACTIVE.0 as u32
+        }
+        Err(_) => (unsafe { GetLastError() }) == ERROR_ACCESS_DENIED,
+    }
+}
+
+fn sweep_orphaned_private_temp_dirs_in(
+    base_dir: &Path,
+    current_pid: u32,
+    mut is_alive: impl FnMut(u32) -> bool,
+) {
+    let Ok(entries) = std::fs::read_dir(base_dir) else {
         return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(pid) = parse_private_temp_dir_pid(name) else {
+            continue;
+        };
+        if pid == current_pid || is_alive(pid) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
+/// Best-effort startup cleanup of leftover `AnvilBrowser_Private_{pid}_*` temp folders
+/// belonging to dead processes (e.g. after a crash or locked WebView2 child exit).
+pub fn sweep_orphaned_private_temp_dirs() {
+    sweep_orphaned_private_temp_dirs_in(&std::env::temp_dir(), std::process::id(), is_pid_alive);
+}
+
+fn browsing_data_kinds_mask(
+    include_cookies: bool,
+    include_cache: bool,
+    include_history: bool,
+) -> i32 {
+    let mut mask = 0i32;
+    if include_cookies {
+        mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES.0;
+    }
+    if include_cache {
+        mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE.0;
+    }
+    if include_cookies || include_cache {
+        mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_LOCAL_STORAGE.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_INDEXED_DB.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS.0;
+    }
+    if include_history {
+        mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY.0;
+    }
+    mask
+}
+
+pub(super) fn clear_profile_browsing_data(
+    webview: &ICoreWebView2,
+    mask: i32,
+    done: Option<Arc<AtomicBool>>,
+) -> bool {
+    let finish = |flag: &Option<Arc<AtomicBool>>| {
+        if let Some(ref f) = flag {
+            f.store(true, Ordering::Release);
+        }
+    };
+    let Ok(wv13) = webview.cast::<ICoreWebView2_13>() else {
+        finish(&done);
+        return false;
     };
     let Ok(profile) = (unsafe { wv13.Profile() }) else {
-        return;
+        finish(&done);
+        return false;
     };
     let Ok(profile2) = profile.cast::<ICoreWebView2Profile2>() else {
-        return;
+        finish(&done);
+        return false;
     };
-    unsafe {
-        let _ = profile2.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS(mask), None);
+    if let Some(flag) = done {
+        let flag_cb = Arc::clone(&flag);
+        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |_hr| {
+            flag_cb.store(true, Ordering::Release);
+            Ok(())
+        }));
+        match unsafe { profile2.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS(mask), &handler) } {
+            Ok(()) => true,
+            Err(_) => {
+                flag.store(true, Ordering::Release);
+                false
+            }
+        }
+    } else {
+        unsafe { profile2.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS(mask), None) }.is_ok()
+    }
+}
+
+pub(super) fn clear_profile_browsing_data_in_time_range(
+    webview: &ICoreWebView2,
+    mask: i32,
+    start_time_secs: f64,
+    end_time_secs: f64,
+    done: Option<Arc<AtomicBool>>,
+) -> bool {
+    let finish = |flag: &Option<Arc<AtomicBool>>| {
+        if let Some(ref f) = flag {
+            f.store(true, Ordering::Release);
+        }
+    };
+    let Ok(wv13) = webview.cast::<ICoreWebView2_13>() else {
+        finish(&done);
+        return false;
+    };
+    let Ok(profile) = (unsafe { wv13.Profile() }) else {
+        finish(&done);
+        return false;
+    };
+    let Ok(profile2) = profile.cast::<ICoreWebView2Profile2>() else {
+        finish(&done);
+        return false;
+    };
+    if let Some(flag) = done {
+        let flag_cb = Arc::clone(&flag);
+        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |_hr| {
+            flag_cb.store(true, Ordering::Release);
+            Ok(())
+        }));
+        match unsafe {
+            profile2.ClearBrowsingDataInTimeRange(
+                COREWEBVIEW2_BROWSING_DATA_KINDS(mask),
+                start_time_secs,
+                end_time_secs,
+                &handler,
+            )
+        } {
+            Ok(()) => true,
+            Err(_) => {
+                flag.store(true, Ordering::Release);
+                false
+            }
+        }
+    } else {
+        unsafe {
+            profile2.ClearBrowsingDataInTimeRange(
+                COREWEBVIEW2_BROWSING_DATA_KINDS(mask),
+                start_time_secs,
+                end_time_secs,
+                None,
+            )
+        }
+        .is_ok()
     }
 }
 
@@ -2260,12 +2659,16 @@ pub(super) fn refresh_doc_created_adblock_script(
             .unwrap_or_else(|e| e.into_inner());
         let engine = adblock_ctx.adblock.read().unwrap_or_else(|e| e.into_inner());
         let generic_css = engine.generic_cosmetic_css();
+        let mut combined_skip = paused.clone();
+        for dom in engine.custom_allowlisted_domains() {
+            combined_skip.insert(dom.clone());
+        }
         build_early_adblock_doc_created_js(
             generic_css.as_deref(),
             AdblockService::youtube_mitigation_js(),
             AdblockService::youtube_video_hosts(),
             AdblockService::protected_google_domains(),
-            &paused,
+            &combined_skip,
         )
     };
     let slot = Rc::clone(script_id_cell);
@@ -2430,20 +2833,44 @@ pub(super) fn attach_adblock_handler(
             (ty, page)
         };
 
-        let blocked = {
+        let decision = {
             let paused = ctx
                 .paused_domains
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             let engine = ctx.adblock.read().unwrap_or_else(|e| e.into_inner());
-            engine
-                .check_request(&req_url, page_url, resource_type, &paused, true)
-                .blocked
+            engine.check_request(&req_url, page_url, resource_type, &paused, true)
         };
-        if blocked {
-            if let Ok(resp) = unsafe {
-                env_clone.CreateWebResourceResponse(None, 204, w!("No Content"), w!(""))
-            } {
+        if decision.blocked {
+            let resp = if let Some(ref redir) = decision.redirect {
+                let stream = if redir.body.is_empty() {
+                    unsafe { SHCreateMemStream(None) }
+                } else {
+                    unsafe { SHCreateMemStream(Some(&redir.body)) }
+                };
+                let safe_ct = if redir.content_type.contains(['\r', '\n']) {
+                    "application/octet-stream"
+                } else {
+                    redir.content_type.as_str()
+                };
+                let headers = HSTRING::from(format!(
+                    "Content-Type: {safe_ct}\r\nAccess-Control-Allow-Origin: *"
+                ));
+                unsafe {
+                    env_clone.CreateWebResourceResponse(
+                        stream.as_ref(),
+                        200,
+                        w!("OK"),
+                        &headers,
+                    )
+                }
+                .or_else(|_| unsafe {
+                    env_clone.CreateWebResourceResponse(None, 204, w!("No Content"), w!(""))
+                })
+            } else {
+                unsafe { env_clone.CreateWebResourceResponse(None, 204, w!("No Content"), w!("")) }
+            };
+            if let Ok(resp) = resp {
                 unsafe {
                     let _ = args.SetResponse(&resp);
                 }
@@ -2472,20 +2899,31 @@ pub(super) fn inject_page_scripts(webview: &ICoreWebView2, adblock_ctx: &SharedA
     if page_url.is_empty() {
         return;
     }
-    let (cosmetic_css, yt_script) = {
+    let (cosmetic_plan, yt_script) = {
         let paused = adblock_ctx
             .paused_domains
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let engine = adblock_ctx.adblock.read().unwrap_or_else(|e| e.into_inner());
-        let css = engine.cosmetic_css_for_page(&page_url, &paused, true);
+        let plan = engine.cosmetic_plan_for_page(&page_url, &paused, true);
         let yt = engine.youtube_mitigation_script(&page_url, &paused, true);
-        (css, yt)
+        (plan, yt)
     };
-    if let Some(css) = cosmetic_css {
+    if let Some(css) = cosmetic_plan.css {
+        if cosmetic_plan.remove_early_css {
+            let rm = HSTRING::from(build_remove_early_cosmetic_js());
+            unsafe {
+                let _ = webview.ExecuteScript(&rm, None);
+            }
+        }
         let js = HSTRING::from(build_cosmetic_inject_js(&css));
         unsafe {
             let _ = webview.ExecuteScript(&js, None);
+        }
+    } else {
+        let rm = HSTRING::from(build_remove_all_cosmetic_js());
+        unsafe {
+            let _ = webview.ExecuteScript(&rm, None);
         }
     }
     if let Some(yt_js) = yt_script {
@@ -2702,4 +3140,54 @@ pub(super) fn extract_download_filename(dest_path: &str, url: &str) -> String {
         }
     }
     "download".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_temp_dir_pid_parsing_and_orphan_sweep_are_strict() {
+        assert_eq!(
+            parse_private_temp_dir_pid("AnvilBrowser_Private_12345_99999_1"),
+            Some(12345)
+        );
+        assert_eq!(
+            parse_private_temp_dir_pid("AnvilBrowser_Private_42_tag"),
+            Some(42)
+        );
+        assert_eq!(parse_private_temp_dir_pid("AnvilBrowser_Private_0_1"), None);
+        assert_eq!(parse_private_temp_dir_pid("AnvilBrowser_Private_12345"), None);
+        assert_eq!(parse_private_temp_dir_pid("AnvilBrowser_Private_12345_"), None);
+        assert_eq!(parse_private_temp_dir_pid("AnvilBrowser_Private_+12_1"), None);
+        assert_eq!(parse_private_temp_dir_pid("AnvilBrowser_Private_abc_1"), None);
+        assert_eq!(parse_private_temp_dir_pid("AnvilBrowser_Other_12345_1"), None);
+        assert_eq!(parse_private_temp_dir_pid("unrelated_folder"), None);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "anvil_private_sweep_test_{}_{nanos}",
+            std::process::id()
+        ));
+        let dead_dir = root.join("AnvilBrowser_Private_77777_100_1");
+        let alive_dir = root.join("AnvilBrowser_Private_88888_100_2");
+        let self_dir = root.join("AnvilBrowser_Private_99999_100_3");
+        let unrelated_dir = root.join("KeepMe_AnvilBrowser_77777");
+        std::fs::create_dir_all(&dead_dir).unwrap();
+        std::fs::create_dir_all(&alive_dir).unwrap();
+        std::fs::create_dir_all(&self_dir).unwrap();
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+
+        sweep_orphaned_private_temp_dirs_in(&root, 99999, |pid| pid == 88888);
+
+        assert!(!dead_dir.exists(), "dead-PID private dir must be removed");
+        assert!(alive_dir.exists(), "alive-PID private dir must be preserved");
+        assert!(self_dir.exists(), "current-PID private dir must be preserved");
+        assert!(unrelated_dir.exists(), "unrelated dir must never be deleted");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

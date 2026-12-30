@@ -33,6 +33,10 @@ const STALE_OTHER_PID_AGE: Duration = Duration::from_secs(600); // 10 dk
 const SILENT_CHECK_COOLDOWN_SECS: u64 = 12 * 3600; // 12 saat
 const PROGRESS_THROTTLE_BYTES: u64 = 256 * 1024;
 const MAX_SHA256SUMS_BYTES: u64 = 256 * 1024;
+const MAX_RELEASE_API_BYTES: u64 = 128 * 1024;
+const MAX_RELEASE_NOTES_CHARS: usize = 1200;
+const INNO_UNINSTALL_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{BC62C329-58B9-4CF7-8D80-063DE8A24C3E}_is1";
 
 const SHA256_INIT: [u32; 8] = [
     0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
@@ -253,6 +257,16 @@ pub struct ReleaseInfo {
     pub expected_sha256: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthenticodeStatus {
+    /// Valid Authenticode digital signature verified by Windows `WinVerifyTrust`.
+    SignedValid,
+    /// Unsigned community build (`TRUST_E_NOSIGNATURE`); integrity relies on SHA-256 checksum.
+    UnsignedCommunity,
+    /// Present signature is tampered, revoked, untrusted, or otherwise invalid — fail closed.
+    Invalid(String),
+}
+
 #[derive(Debug)]
 pub enum UpdateEvent {
     UpToDate,
@@ -262,10 +276,15 @@ pub enum UpdateEvent {
         bytes_received: u64,
         total_bytes: Option<u64>,
     },
-    /// Kurulum sihirbazı UAC ile başlatıldı — uygulama kapanıp güncellemeye izin vermeli.
-    InstallerLaunched,
+    /// Kurulum sihirbazı başlatıldı — uygulama kapanıp güncellemeye izin vermeli.
+    InstallerLaunched {
+        authenticode_signed: bool,
+    },
     /// Taşınabilir `.exe` güncellendi — yeni binary yeniden başlatılabilir.
-    DownloadFinished(PathBuf),
+    DownloadFinished {
+        path: PathBuf,
+        authenticode_signed: bool,
+    },
     DownloadError(String),
 }
 
@@ -359,6 +378,20 @@ pub(crate) fn is_trusted_release_page_url(url: &str) -> bool {
     path == base || path == format!("{base}/latest") || path.starts_with(&format!("{base}/tag/"))
 }
 
+pub(crate) fn is_trusted_release_api_url(url: &str) -> bool {
+    let Some((host, path)) = parse_https_host_and_path(url) else {
+        return false;
+    };
+    if host != "api.github.com" {
+        return false;
+    }
+    let prefix = format!("/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tags/");
+    let Some(tag) = path.strip_prefix(&prefix) else {
+        return false;
+    };
+    !tag.is_empty() && !tag.contains('/')
+}
+
 /// Yönlendirme sonundaki URL'nin gerçekten hedef deponun `/releases/tag/<tag>` sayfası olduğunu doğrular.
 pub(crate) fn extract_verified_release_tag(final_url: &str) -> Option<String> {
     let (host, path) = parse_https_host_and_path(final_url)?;
@@ -402,6 +435,320 @@ pub fn is_installed_copy() -> bool {
         std::env::var_os("ProgramFiles(x86)").map(PathBuf::from),
     ];
     is_installed_path(&exe, has_uninstaller, &program_files)
+}
+
+/// Çalışan kopyanın kullanıcı bazlı (`%LOCALAPPDATA%` veya HKCU) mu yoksa makine genelinde
+/// (`Program Files` / HKLM) mi kurulu olduğunu tespit eder.
+pub fn is_per_user_install() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let program_files = [
+        std::env::var_os("ProgramFiles").map(PathBuf::from),
+        std::env::var_os("ProgramFiles(x86)").map(PathBuf::from),
+    ];
+    let (has_hkcu, has_hklm) = query_inno_uninstall_scope();
+    is_per_user_install_path(
+        &exe,
+        local_app_data.as_deref(),
+        &program_files,
+        has_hkcu,
+        has_hklm,
+    )
+}
+
+pub(crate) fn is_per_user_install_path(
+    exe_path: &Path,
+    local_app_data: Option<&Path>,
+    program_files_dirs: &[Option<PathBuf>],
+    has_hkcu_uninstall: bool,
+    has_hklm_uninstall: bool,
+) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    let exe_norm = norm(exe_path);
+    for base in program_files_dirs.iter().flatten() {
+        let base_norm = norm(base);
+        if !base_norm.is_empty()
+            && (exe_norm == base_norm || exe_norm.starts_with(&format!("{base_norm}\\")))
+        {
+            return false;
+        }
+    }
+    if exe_norm.contains("\\program files\\") || exe_norm.contains("\\program files (x86)\\") {
+        return false;
+    }
+    if let Some(local) = local_app_data {
+        let local_norm = norm(local);
+        if !local_norm.is_empty()
+            && (exe_norm == local_norm || exe_norm.starts_with(&format!("{local_norm}\\")))
+        {
+            return true;
+        }
+    }
+    has_hkcu_uninstall && !has_hklm_uninstall
+}
+
+#[cfg(windows)]
+fn query_inno_uninstall_scope() -> (bool, bool) {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    use windows_core::HSTRING;
+
+    let subkey = HSTRING::from(INNO_UNINSTALL_SUBKEY);
+    let check_root = |root: HKEY| -> bool {
+        let mut hkey = HKEY::default();
+        let ok = unsafe { RegOpenKeyExW(root, &subkey, Some(0), KEY_READ, &mut hkey) }.is_ok();
+        if ok && !hkey.is_invalid() {
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+        }
+        ok
+    };
+    (check_root(HKEY_CURRENT_USER), check_root(HKEY_LOCAL_MACHINE))
+}
+
+#[cfg(not(windows))]
+fn query_inno_uninstall_scope() -> (bool, bool) {
+    (false, false)
+}
+
+/// Verifies Windows Authenticode signature using `WinVerifyTrust` (`wintrust.dll`).
+/// Distinguishes unsigned community builds (`TRUST_E_NOSIGNATURE` -> `UnsignedCommunity`)
+/// from tampered, revoked, expired, or untrusted signatures (`Invalid` -> fail closed).
+#[cfg(windows)]
+pub fn verify_authenticode_signature(path: &Path) -> AuthenticodeStatus {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Foundation::GetLastError;
+
+    const WTD_UI_NONE: u32 = 2;
+    const WTD_REVOKE_WHOLECHAIN: u32 = 1;
+    const WTD_CHOICE_FILE: u32 = 1;
+    const WTD_STATEACTION_VERIFY: u32 = 1;
+    const WTD_STATEACTION_CLOSE: u32 = 2;
+    const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_1000;
+
+    const TRUST_E_NOSIGNATURE: u32 = 0x800B_0100;
+    const TRUST_E_PROVIDER_UNKNOWN: u32 = 0x800B_0001;
+    const TRUST_E_SUBJECT_FORM_UNKNOWN: u32 = 0x800B_0003;
+
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    struct GUID {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    struct WINTRUST_FILE_INFO {
+        cb_struct: u32,
+        pcwsz_file_path: *const u16,
+        h_file: isize,
+        pg_known_subject: *mut GUID,
+    }
+
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    struct WINTRUST_DATA {
+        cb_struct: u32,
+        p_policy_callback_data: *mut c_void,
+        p_sip_client_data: *mut c_void,
+        dw_ui_choice: u32,
+        fdw_revocation_checks: u32,
+        dw_union_choice: u32,
+        p_file: *mut WINTRUST_FILE_INFO,
+        dw_state_action: u32,
+        h_wvt_state_data: isize,
+        pwsz_url_reference: *const u16,
+        dw_prov_flags: u32,
+        dw_ui_context: u32,
+        p_signature_settings: *mut c_void,
+    }
+
+    #[link(name = "wintrust")]
+    extern "system" {
+        fn WinVerifyTrust(hwnd: isize, pg_action_id: *mut GUID, p_wvt_data: *mut c_void) -> i32;
+    }
+
+    // WINTRUST_ACTION_GENERIC_VERIFY_V2 = {00AAC56B-CD44-11d0-8CC2-00C04FC295EE}
+    let mut action_guid = GUID {
+        data1: 0x00AA_C56B,
+        data2: 0xCD44,
+        data3: 0x11D0,
+        data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+    };
+
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut file_info = WINTRUST_FILE_INFO {
+        cb_struct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwsz_file_path: wide_path.as_ptr(),
+        h_file: 0,
+        pg_known_subject: std::ptr::null_mut(),
+    };
+    let mut trust_data = WINTRUST_DATA {
+        cb_struct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        p_policy_callback_data: std::ptr::null_mut(),
+        p_sip_client_data: std::ptr::null_mut(),
+        dw_ui_choice: WTD_UI_NONE,
+        fdw_revocation_checks: WTD_REVOKE_WHOLECHAIN,
+        dw_union_choice: WTD_CHOICE_FILE,
+        p_file: &mut file_info,
+        dw_state_action: WTD_STATEACTION_VERIFY,
+        h_wvt_state_data: 0,
+        pwsz_url_reference: std::ptr::null(),
+        dw_prov_flags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+        dw_ui_context: 0,
+        p_signature_settings: std::ptr::null_mut(),
+    };
+
+    let status_i32 = unsafe {
+        WinVerifyTrust(
+            -1isize, // INVALID_HANDLE_VALUE -> no UI
+            &mut action_guid,
+            &mut trust_data as *mut _ as *mut c_void,
+        )
+    };
+    let last_err = unsafe { GetLastError().0 };
+
+    // Always close WinVerifyTrust state handle.
+    trust_data.dw_state_action = WTD_STATEACTION_CLOSE;
+    unsafe {
+        let _ = WinVerifyTrust(
+            -1isize,
+            &mut action_guid,
+            &mut trust_data as *mut _ as *mut c_void,
+        );
+    }
+
+    let status_u32 = status_i32 as u32;
+    if status_u32 == 0 {
+        AuthenticodeStatus::SignedValid
+    } else if status_u32 == TRUST_E_NOSIGNATURE {
+        if matches!(
+            last_err,
+            TRUST_E_NOSIGNATURE | TRUST_E_SUBJECT_FORM_UNKNOWN | TRUST_E_PROVIDER_UNKNOWN | 0
+        ) {
+            AuthenticodeStatus::UnsignedCommunity
+        } else {
+            AuthenticodeStatus::Invalid(format!("kod 0x{last_err:08X}"))
+        }
+    } else {
+        AuthenticodeStatus::Invalid(format!("kod 0x{status_u32:08X}"))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn verify_authenticode_signature(_path: &Path) -> AuthenticodeStatus {
+    AuthenticodeStatus::UnsignedCommunity
+}
+
+/// Converts raw GitHub release Markdown body into bounded plain text suitable for UI display.
+pub fn sanitize_release_notes(raw: &str, max_chars: usize) -> String {
+    if raw.trim().is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    for raw_line in raw.lines() {
+        let mut line = raw_line.trim().to_string();
+        if line.is_empty() {
+            if lines.last().is_some_and(|l: &String| !l.is_empty()) {
+                lines.push(String::new());
+            }
+            continue;
+        }
+        // Strip leading markdown heading hashes (`### Heading` -> `Heading`).
+        if line.starts_with('#') {
+            line = line.trim_start_matches('#').trim().to_string();
+        }
+        // Strip simple inline HTML tags (`<br>`, `<b>`, etc.).
+        line = strip_simple_html_tags(&line);
+        // Convert markdown links `[text](url)` -> `text`.
+        line = flatten_markdown_links(&line);
+        // Remove bold/code backticks for crisp plain text.
+        line = line.replace("**", "").replace("__", "").replace('`', "");
+        let cleaned: String = line
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\t')
+            .collect();
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            lines.push(trimmed.to_string());
+        }
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    let joined = lines.join("\n");
+    if joined.chars().count() <= max_chars {
+        return joined;
+    }
+    let budget = max_chars.saturating_sub(3);
+    let mut truncated: String = joined.chars().take(budget).collect();
+    truncated = truncated.trim_end().to_string();
+    truncated.push_str("...");
+    truncated
+}
+
+fn strip_simple_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && i + 1 < bytes.len()
+            && (bytes[i + 1].is_ascii_alphabetic() || matches!(bytes[i + 1], b'/' | b'!'))
+        {
+            if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>' || b == b'<') {
+                if bytes[i + 1 + rel_end] == b'>' {
+                    i = i + 2 + rel_end;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn flatten_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open_b) = rest.find('[') {
+        out.push_str(&rest[..open_b]);
+        let after_b = &rest[open_b + 1..];
+        if let Some(close_b) = after_b.find("](") {
+            let label = &after_b[..close_b];
+            let after_paren = &after_b[close_b + 2..];
+            if let Some(close_p) = after_paren.find(')') {
+                out.push_str(label);
+                rest = &after_paren[close_p + 1..];
+                continue;
+            }
+        }
+        out.push('[');
+        rest = after_b;
+    }
+    out.push_str(rest);
+    out
 }
 
 pub(crate) fn is_installed_path(
@@ -861,6 +1208,8 @@ pub fn fetch_latest_release_event() -> UpdateEvent {
         fetch_expected_sha256(&agent, &sums_url, &ua, name)
     });
 
+    let release_notes = fetch_release_notes(&agent, &tag_name, &ua);
+
     UpdateEvent::Available(ReleaseInfo {
         version,
         tag_name,
@@ -868,9 +1217,45 @@ pub fn fetch_latest_release_event() -> UpdateEvent {
         download_url,
         asset_name,
         is_setup_installer,
-        release_notes: String::new(),
+        release_notes,
         expected_sha256,
     })
+}
+
+fn fetch_release_notes(agent: &ureq::Agent, tag_name: &str, ua: &str) -> String {
+    let api_url = format!(
+        "https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tags/{tag_name}"
+    );
+    if !is_trusted_release_api_url(&api_url) {
+        return String::new();
+    }
+    let Ok(mut resp) = agent
+        .get(&api_url)
+        .header("User-Agent", ua)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+    else {
+        return String::new();
+    };
+    if !resp.status().is_success() {
+        return String::new();
+    }
+    let Ok(raw) = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_RELEASE_API_BYTES)
+        .lossy_utf8(true)
+        .read_to_string()
+    else {
+        return String::new();
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return String::new();
+    };
+    json.get("body")
+        .and_then(serde_json::Value::as_str)
+        .map(|body| sanitize_release_notes(body, MAX_RELEASE_NOTES_CHARS))
+        .unwrap_or_default()
 }
 
 fn fetch_expected_sha256(
@@ -1113,8 +1498,21 @@ fn download_and_install_worker(
             return UpdateEvent::DownloadError(e);
         }
 
+        let authenticode_signed = match verify_authenticode_signature(&setup_path) {
+            AuthenticodeStatus::SignedValid => true,
+            AuthenticodeStatus::UnsignedCommunity => false,
+            AuthenticodeStatus::Invalid(reason) => {
+                let _ = std::fs::remove_file(&setup_path);
+                return UpdateEvent::DownloadError(format!(
+                    "Güvenlik reddi: Kurulum dosyasının Authenticode dijital imzası geçersiz ({reason})."
+                ));
+            }
+        };
+
         return match launch_elevated_setup(&setup_path, owner_hwnd) {
-            Ok(()) => UpdateEvent::InstallerLaunched,
+            Ok(()) => UpdateEvent::InstallerLaunched {
+                authenticode_signed,
+            },
             Err(e) => {
                 let _ = std::fs::remove_file(&setup_path);
                 UpdateEvent::DownloadError(format!("Kurulum başlatılamadı: {e}"))
@@ -1139,6 +1537,17 @@ fn download_and_install_worker(
         return UpdateEvent::DownloadError(e);
     }
 
+    let authenticode_signed = match verify_authenticode_signature(&new_path) {
+        AuthenticodeStatus::SignedValid => true,
+        AuthenticodeStatus::UnsignedCommunity => false,
+        AuthenticodeStatus::Invalid(reason) => {
+            let _ = std::fs::remove_file(&new_path);
+            return UpdateEvent::DownloadError(format!(
+                "Güvenlik reddi: İndirilen çalıştırılabilir dosyanın Authenticode dijital imzası geçersiz ({reason})."
+            ));
+        }
+    };
+
     let old_path = exe_path.with_extension("old.exe");
     let _ = std::fs::remove_file(&old_path);
     if let Err(e) = std::fs::rename(&exe_path, &old_path) {
@@ -1153,7 +1562,10 @@ fn download_and_install_worker(
         return UpdateEvent::DownloadError(format!("Yeni sürüm yerleştirilemedi: {e}"));
     }
 
-    UpdateEvent::DownloadFinished(exe_path)
+    UpdateEvent::DownloadFinished {
+        path: exe_path,
+        authenticode_signed,
+    }
 }
 
 #[cfg(windows)]
@@ -1183,13 +1595,20 @@ fn launch_elevated_setup(setup_path: &Path, owner_hwnd: isize) -> Result<(), Str
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
     let _com_guard = ComGuard(hr == S_OK || hr == S_FALSE);
 
+    let per_user = is_per_user_install();
+    let (verb, params) = if per_user {
+        (w!("open"), w!("/CURRENTUSER /SILENT /CLOSEAPPLICATIONS"))
+    } else {
+        (w!("runas"), w!("/ALLUSERS /SILENT /CLOSEAPPLICATIONS"))
+    };
+
     let file_w = HSTRING::from(path_str.as_ref());
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         hwnd: HWND(owner_hwnd as *mut _),
-        lpVerb: w!("runas"),
+        lpVerb: verb,
         lpFile: PCWSTR(file_w.as_ptr()),
-        lpParameters: w!("/SILENT /CLOSEAPPLICATIONS"),
+        lpParameters: params,
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
@@ -1208,8 +1627,13 @@ fn launch_elevated_setup(setup_path: &Path, owner_hwnd: isize) -> Result<(), Str
 
 #[cfg(not(windows))]
 fn launch_elevated_setup(setup_path: &Path, _owner_hwnd: isize) -> Result<(), String> {
+    let scope_flag = if is_per_user_install() {
+        "/CURRENTUSER"
+    } else {
+        "/ALLUSERS"
+    };
     std::process::Command::new(setup_path)
-        .args(["/SILENT", "/CLOSEAPPLICATIONS"])
+        .args([scope_flag, "/SILENT", "/CLOSEAPPLICATIONS"])
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -1599,5 +2023,79 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  AnvilBrowser-S
         assert!(should_run_silent_check(0, 100));
         assert!(!should_run_silent_check(1_000, 1_000 + 12 * 3600 - 1));
         assert!(should_run_silent_check(1_000, 1_000 + 12 * 3600));
+    }
+
+    #[test]
+    fn wave2_per_user_scope_authenticode_and_release_notes_sanitization() {
+        let pf = [
+            Some(PathBuf::from(r"C:\Program Files")),
+            Some(PathBuf::from(r"C:\Program Files (x86)")),
+        ];
+        let local = Path::new(r"C:\Users\Ali\AppData\Local");
+        assert!(is_per_user_install_path(
+            Path::new(r"C:\Users\Ali\AppData\Local\Programs\AnvilBrowser\AnvilBrowser.exe"),
+            Some(local),
+            &pf,
+            false,
+            false,
+        ));
+        assert!(!is_per_user_install_path(
+            Path::new(r"C:\Program Files\AnvilBrowser\AnvilBrowser.exe"),
+            Some(local),
+            &pf,
+            true,
+            false,
+        ));
+        assert!(is_per_user_install_path(
+            Path::new(r"D:\Apps\AnvilBrowser\AnvilBrowser.exe"),
+            Some(local),
+            &pf,
+            true,
+            false,
+        ));
+        assert!(!is_per_user_install_path(
+            Path::new(r"D:\Apps\AnvilBrowser\AnvilBrowser.exe"),
+            Some(local),
+            &pf,
+            true,
+            true,
+        ));
+
+        // Unsigned synthetic PE returns UnsignedCommunity (not Invalid).
+        let valid_len = (MIN_VALID_PE_BYTES as usize) + 1024;
+        let unsigned = synthetic_pe(valid_len);
+        let unsigned_path = temp_test_path("unsigned_pe");
+        std::fs::write(&unsigned_path, &unsigned).unwrap();
+        assert_eq!(
+            verify_authenticode_signature(&unsigned_path),
+            AuthenticodeStatus::UnsignedCommunity
+        );
+        let _ = std::fs::remove_file(&unsigned_path);
+
+        // Trusted release API URL validation.
+        assert!(is_trusted_release_api_url(
+            "https://api.github.com/repos/mertdmrc8/AnvilBrowser/releases/tags/v0.7.0"
+        ));
+        assert!(!is_trusted_release_api_url(
+            "https://api.github.com/repos/other/repo/releases/tags/v0.7.0"
+        ));
+        assert!(!is_trusted_release_api_url(
+            "https://evil.example/repos/mertdmrc8/AnvilBrowser/releases/tags/v0.7.0"
+        ));
+        assert!(!is_trusted_release_api_url(
+            "https://api.github.com/repos/mertdmrc8/AnvilBrowser/releases/tags/v0.7.0/extra"
+        ));
+
+        // Release notes sanitizer strips markdown & HTML, preserves comparisons like "< 10ms", and enforces char cap.
+        let raw_md = "## Yenilikler\n- **Hız** iyileştirmesi (latency < 10ms) [detay](https://example.com)\n- `adblock` & <b>güvenlik</b>\n";
+        let sanitized = sanitize_release_notes(raw_md, 1200);
+        assert!(sanitized.contains("Yenilikler"));
+        assert!(sanitized.contains("latency < 10ms"));
+        assert!(sanitized.contains("Hız iyileştirmesi (latency < 10ms) detay"));
+        assert!(!sanitized.contains("https://example.com"));
+        assert!(!sanitized.contains("<b>"));
+        let clipped = sanitize_release_notes(&"a".repeat(2000), 120);
+        assert!(clipped.chars().count() <= 120);
+        assert!(clipped.ends_with("..."));
     }
 }

@@ -6,6 +6,7 @@ const TOP_TAB_STRIP_HEIGHT_LOGICAL: i32 = 36;
 const TOP_TOOLBAR_HEIGHT_LOGICAL: i32 = 40;
 const TOP_TAB_MIN_WIDTH_LOGICAL: i32 = 116;
 const TOP_TAB_MAX_WIDTH_LOGICAL: i32 = 210;
+pub(crate) const TOP_TAB_PINNED_WIDTH_LOGICAL: i32 = 38;
 pub(crate) const TOP_TAB_HEIGHT_LOGICAL: i32 = 30;
 const TOP_TAB_GAP_LOGICAL: i32 = 4;
 const TOP_TAB_NEW_BTN_SIZE_LOGICAL: i32 = 28;
@@ -15,11 +16,11 @@ const CANVAS_PAD_LOGICAL: i32 = 6;
 const SPLIT_GAP_LOGICAL: i32 = 6;
 const URL_MAX_WIDTH_LOGICAL: i32 = 560;
 pub(crate) const TAB_ROW_HEIGHT_LOGICAL: i32 = 34;
-const TAB_ROW_GAP_LOGICAL: i32 = 4;
+pub(crate) const TAB_ROW_GAP_LOGICAL: i32 = 4;
 pub(crate) const NEW_TAB_HEIGHT_LOGICAL: i32 = 32;
 pub(crate) const SPLIT_HEADER_HEIGHT_LOGICAL: i32 = 26;
 const SPLIT_HEADER_BTN_SIZE_LOGICAL: i32 = 20;
-const MUTE_BTN_SIZE_LOGICAL: i32 = 18;
+pub(crate) const MUTE_BTN_SIZE_LOGICAL: i32 = 18;
 const MIN_SPLIT_RATIO: f32 = 0.30;
 const MAX_SPLIT_RATIO: f32 = 0.70;
 const DEFAULT_SPLIT_RATIO: f32 = 0.50;
@@ -176,6 +177,8 @@ pub enum HitTarget {
     Workspace(WorkspaceId),
     Settings,
     SplitDivider,
+    SplitHeaderLeft,
+    SplitHeaderRight,
     SplitCloseLeft,
     SplitCloseRight,
     SplitSwap,
@@ -558,6 +561,12 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
         if layout.split_right_close.contains(x, y) {
             return HitTarget::SplitCloseRight;
         }
+        if layout.split_left_header.contains(x, y) {
+            return HitTarget::SplitHeaderLeft;
+        }
+        if layout.split_right_header.contains(x, y) {
+            return HitTarget::SplitHeaderRight;
+        }
         if let Some(divider) = layout.split_divider {
             if divider.contains(x, y) {
                 return HitTarget::SplitDivider;
@@ -634,6 +643,12 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
     if layout.split_right_close.contains(x, y) {
         return HitTarget::SplitCloseRight;
     }
+    if layout.split_left_header.contains(x, y) {
+        return HitTarget::SplitHeaderLeft;
+    }
+    if layout.split_right_header.contains(x, y) {
+        return HitTarget::SplitHeaderRight;
+    }
     if let Some(divider) = layout.split_divider {
         if divider.contains(x, y) {
             return HitTarget::SplitDivider;
@@ -661,6 +676,85 @@ pub fn split_ratio_from_x(layout: &ChromeLayout, x: i32) -> Option<f32> {
         return Some(DEFAULT_SPLIT_RATIO);
     }
     Some(ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO))
+}
+
+/// Computes the exact clamped `tab_scroll_offset` needed to keep `target_tab_id`
+/// completely visible inside `layout.tab_list_clip`, using unclipped coordinates
+/// (including compact pinned tab widths in Top Tabs mode).
+pub fn compute_active_tab_scroll_target(
+    layout: &ChromeLayout,
+    tab_ids: &[TabId],
+    pinned_tab_ids: &[TabId],
+    target_tab_id: TabId,
+    current_scroll: i32,
+    dpi_scale: f32,
+) -> i32 {
+    if layout.max_tab_scroll <= 0 || layout.tab_list_clip.is_empty() {
+        return current_scroll.clamp(0, layout.max_tab_scroll);
+    }
+    let clip = layout.tab_list_clip;
+    let (tab_start, tab_end, clip_span) = if layout.is_top_tabs {
+        let gap = scale_px(TOP_TAB_GAP_LOGICAL, dpi_scale).max(0) as i64;
+        let pinned_w = scale_px(TOP_TAB_PINNED_WIDTH_LOGICAL, dpi_scale).max(1) as i64;
+        let min_tab_w = scale_px(TOP_TAB_MIN_WIDTH_LOGICAL, dpi_scale).max(1) as i64;
+        let max_tab_w = scale_px(TOP_TAB_MAX_WIDTH_LOGICAL, dpi_scale).max(min_tab_w as i32) as i64;
+        let n = tab_ids.len() as i64;
+        let pinned_count = tab_ids
+            .iter()
+            .filter(|id| pinned_tab_ids.contains(id))
+            .count() as i64;
+        let normal_count = n - pinned_count;
+        let total_gaps = (n.saturating_sub(1)) * gap;
+        let pinned_total = pinned_count * pinned_w;
+        let normal_w = if normal_count == 0 {
+            min_tab_w
+        } else {
+            let rem = (clip.w as i64 - total_gaps - pinned_total).max(0);
+            let fit = rem / normal_count;
+            if fit >= min_tab_w {
+                fit.min(max_tab_w)
+            } else {
+                min_tab_w
+            }
+        };
+        let mut cur = 0i64;
+        let mut found = None;
+        for &tid in tab_ids {
+            let w = if pinned_tab_ids.contains(&tid) {
+                pinned_w
+            } else {
+                normal_w
+            };
+            if tid == target_tab_id {
+                found = Some((cur, cur + w));
+                break;
+            }
+            cur += w + gap;
+        }
+        let Some((s, e)) = found else {
+            return current_scroll.clamp(0, layout.max_tab_scroll);
+        };
+        (s, e, clip.w as i64)
+    } else {
+        let Some(idx) = tab_ids.iter().position(|&id| id == target_tab_id) else {
+            return current_scroll.clamp(0, layout.max_tab_scroll);
+        };
+        let row_h = scale_px(TAB_ROW_HEIGHT_LOGICAL, dpi_scale).max(1) as i64;
+        let row_gap = scale_px(TAB_ROW_GAP_LOGICAL, dpi_scale).max(0) as i64;
+        let stride = row_h + row_gap;
+        let s = (idx as i64) * stride;
+        (s, s + row_h, clip.h as i64)
+    };
+
+    let cur_scroll = current_scroll.clamp(0, layout.max_tab_scroll) as i64;
+    let next = if tab_start < cur_scroll {
+        tab_start
+    } else if tab_end > cur_scroll + clip_span {
+        tab_end - clip_span
+    } else {
+        cur_scroll
+    };
+    next.clamp(0, layout.max_tab_scroll as i64) as i32
 }
 
 struct TopBarItems {
@@ -932,6 +1026,7 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32, options: &LayoutOptions) -> Top
     let mut right_x = top_bar.right();
     let mut left_count = 0usize;
     let mut right_count = 0usize;
+    let mut prev_right_full_height = false;
 
     for slot in &slots {
         if !slot.active {
@@ -948,9 +1043,11 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32, options: &LayoutOptions) -> Top
             left_x = r.right();
             r
         } else {
-            if right_count > 0 {
+            // Keep consecutive full-height window caption buttons flush with zero HTCAPTION seams.
+            if right_count > 0 && !(slot.full_height && prev_right_full_height) {
                 right_x -= gap;
             }
+            prev_right_full_height = slot.full_height;
             right_count += 1;
             let r = Rect::new(right_x - slot.width, item_y, slot.width, item_h);
             right_x = r.x;
@@ -1000,11 +1097,17 @@ fn required_top_bar_width(slots: &[TopSlot], pad: i32, gap: i32) -> i32 {
     let mut left_n = 0i64;
     let mut right_w = 0i64;
     let mut right_n = 0i64;
+    let mut right_gaps = 0i64;
+    let mut prev_right_full = false;
     for s in slots.iter().filter(|s| s.active) {
         if s.is_left {
             left_w += s.width as i64;
             left_n += 1;
         } else {
+            if right_n > 0 && !(s.full_height && prev_right_full) {
+                right_gaps += 1;
+            }
+            prev_right_full = s.full_height;
             right_w += s.width as i64;
             right_n += 1;
         }
@@ -1017,7 +1120,7 @@ fn required_top_bar_width(slots: &[TopSlot], pad: i32, gap: i32) -> i32 {
         total += pad as i64 + left_w + (left_n - 1) * (gap as i64);
     }
     if right_n > 0 {
-        total += right_w + (right_n - 1) * (gap as i64);
+        total += right_w + right_gaps * (gap as i64);
     }
     if left_n > 0 && right_n > 0 {
         total += gap as i64;
@@ -1050,7 +1153,7 @@ fn layout_top_tab_strip(
         win_close_btn: Rect::ZERO,
         tab_list_clip: Rect::ZERO,
         tab_rects: Vec::with_capacity(tab_ids.len()),
-        tab_mute_rects: Vec::new(),
+        tab_mute_rects: Vec::with_capacity(audio_tab_ids.len()),
         new_tab_btn: Rect::ZERO,
         max_tab_scroll: 0,
     };
@@ -1113,21 +1216,31 @@ fn layout_top_tab_strip(
     let tab_y = strip.bottom() - tab_h;
     let min_tab_w = scale_px(TOP_TAB_MIN_WIDTH_LOGICAL, dpi_scale).max(1);
     let max_tab_w = scale_px(TOP_TAB_MAX_WIDTH_LOGICAL, dpi_scale).max(min_tab_w);
+    let pinned_w = scale_px(TOP_TAB_PINNED_WIDTH_LOGICAL, dpi_scale).max(1);
 
     let n = tab_ids.len() as i64;
+    let pinned_count = tab_ids
+        .iter()
+        .filter(|id| pinned_tab_ids.contains(id))
+        .count() as i64;
+    let normal_count = n - pinned_count;
     let total_gaps = (n - 1) * (gap as i64);
-    let fit_tab_w = if avail_for_tabs > 0 {
-        ((avail_for_tabs as i64 - total_gaps) / n).max(0)
-    } else {
-        0
-    };
+    let pinned_total_w = pinned_count * (pinned_w as i64);
 
-    let (tab_w, clip_w) = if fit_tab_w >= min_tab_w as i64 {
-        let w = fit_tab_w.min(max_tab_w as i64) as i32;
-        let used = ((n * w as i64 + total_gaps) as i32).min(avail_for_tabs);
-        (w, used)
+    let (normal_tab_w, total_content_w, clip_w) = if normal_count == 0 {
+        let total = pinned_total_w + total_gaps;
+        (min_tab_w, total, (total as i32).min(avail_for_tabs))
     } else {
-        (min_tab_w, avail_for_tabs)
+        let rem_for_normal = (avail_for_tabs as i64 - total_gaps - pinned_total_w).max(0);
+        let fit_normal_w = rem_for_normal / normal_count;
+        if fit_normal_w >= min_tab_w as i64 {
+            let w = fit_normal_w.min(max_tab_w as i64) as i32;
+            let total = pinned_total_w + normal_count * (w as i64) + total_gaps;
+            (w, total, (total as i32).min(avail_for_tabs))
+        } else {
+            let total = pinned_total_w + normal_count * (min_tab_w as i64) + total_gaps;
+            (min_tab_w, total, avail_for_tabs)
+        }
     };
 
     out.tab_list_clip = if clip_w > 0 && tab_h > 0 {
@@ -1136,7 +1249,6 @@ fn layout_top_tab_strip(
         Rect::ZERO
     };
 
-    let total_content_w = n * (tab_w as i64) + total_gaps;
     out.max_tab_scroll = if out.tab_list_clip.is_empty() {
         0
     } else {
@@ -1149,13 +1261,17 @@ fn layout_top_tab_strip(
     let close_sz = scale_px(16, dpi_scale);
     let close_pad = scale_px(6, dpi_scale);
     let mute_sz = scale_px(MUTE_BTN_SIZE_LOGICAL, dpi_scale).max(12);
+    let mute_compact_sz = scale_px(13, dpi_scale).max(10);
     let mute_gap = scale_px(2, dpi_scale);
-    let stride = (tab_w as i64) + (gap as i64);
 
-    for (idx, &tab_id) in tab_ids.iter().enumerate() {
-        let raw_x = (out.tab_list_clip.x as i64) + (idx as i64) * stride - scroll;
+    let mut cur_x = (out.tab_list_clip.x as i64) - scroll;
+    for &tab_id in tab_ids {
+        let is_pinned = pinned_tab_ids.contains(&tab_id);
+        let tab_w = if is_pinned { pinned_w } else { normal_tab_w };
+        let raw_x = cur_x;
+        cur_x += (tab_w as i64) + (gap as i64);
         let tab_rect = clip_horizontal(out.tab_list_clip, raw_x, tab_y, tab_w, tab_h);
-        let close_rect = if !pinned_tab_ids.contains(&tab_id)
+        let close_rect = if !is_pinned
             && !tab_rect.is_empty()
             && tab_w >= close_sz + 2 * close_pad
             && tab_h >= close_sz
@@ -1166,18 +1282,27 @@ fn layout_top_tab_strip(
         } else {
             Rect::ZERO
         };
-        if !tab_rect.is_empty() && audio_tab_ids.contains(&tab_id) && tab_h >= mute_sz {
-            let raw_mute_right = if !close_rect.is_empty() {
-                raw_x + (tab_w - close_pad - close_sz - mute_gap) as i64
-            } else {
-                raw_x + (tab_w - close_pad) as i64
-            };
-            let raw_mute_x = raw_mute_right - mute_sz as i64;
-            if raw_mute_x >= raw_x + scale_px(24, dpi_scale) as i64 {
-                let mute_y = tab_y + (tab_h - mute_sz) / 2;
-                let mute_rect = clip_horizontal(tab_rect, raw_mute_x, mute_y, mute_sz, mute_sz);
+        if !tab_rect.is_empty() && audio_tab_ids.contains(&tab_id) {
+            if is_pinned && tab_w >= mute_compact_sz && tab_h >= mute_compact_sz {
+                let raw_mute_x = raw_x + (tab_w - mute_compact_sz) as i64;
+                let mute_rect =
+                    clip_horizontal(tab_rect, raw_mute_x, tab_y, mute_compact_sz, mute_compact_sz);
                 if !mute_rect.is_empty() {
                     out.tab_mute_rects.push((tab_id, mute_rect));
+                }
+            } else if tab_h >= mute_sz {
+                let raw_mute_right = if !close_rect.is_empty() {
+                    raw_x + (tab_w - close_pad - close_sz - mute_gap) as i64
+                } else {
+                    raw_x + (tab_w - close_pad) as i64
+                };
+                let raw_mute_x = raw_mute_right - mute_sz as i64;
+                if raw_mute_x >= raw_x + scale_px(24, dpi_scale) as i64 {
+                    let mute_y = tab_y + (tab_h - mute_sz) / 2;
+                    let mute_rect = clip_horizontal(tab_rect, raw_mute_x, mute_y, mute_sz, mute_sz);
+                    if !mute_rect.is_empty() {
+                        out.tab_mute_rects.push((tab_id, mute_rect));
+                    }
                 }
             }
         }
@@ -1281,7 +1406,9 @@ fn layout_top_mode_toolbar(
 
     // Order: left cluster left-to-right, right cluster right-to-left.
     // Visually left-to-right on right: [workspaces...] [shield] [zoom?] [passwords?] [downloads?] [game?] [split] [ram?] [settings] [menu]
-    let mut slots = vec![
+    let slot_cap = 13 + if options.show_workspaces { workspace_ids.len() } else { 0 };
+    let mut slots = Vec::with_capacity(slot_cap);
+    slots.extend([
         ToolbarSlot {
             kind: ToolbarSlotKind::Back,
             is_left: true,
@@ -1373,7 +1500,7 @@ fn layout_top_mode_toolbar(
             priority: 9,
             active: true,
         },
-    ];
+    ]);
     if options.show_workspaces {
         // Push in reverse visual order because right cluster lays out right-to-left.
         for idx in (0..workspace_ids.len()).rev() {
@@ -1561,7 +1688,7 @@ struct LeftRailItems {
 fn layout_left_rail(
     left_rail: Rect,
     dpi_scale: f32,
-    sidebar_expanded: bool,
+    _sidebar_expanded: bool,
     rail_logical_w: i32,
     tab_ids: &[TabId],
     tab_scroll_offset: i32,
@@ -1570,11 +1697,12 @@ fn layout_left_rail(
     audio_tab_ids: &[TabId],
     pinned_tab_ids: &[TabId],
 ) -> LeftRailItems {
-    let rail_wide_enough = sidebar_expanded && rail_logical_w >= 130;
+    // Gate solely on geometry to match `paint()` (`sidebar_w >= 130`) on the exact same animation frame.
+    let rail_wide_enough = rail_logical_w >= 130;
     let mut out = LeftRailItems {
         tab_list_clip: Rect::ZERO,
         tab_rects: Vec::with_capacity(tab_ids.len()),
-        tab_mute_rects: Vec::new(),
+        tab_mute_rects: Vec::with_capacity(audio_tab_ids.len()),
         new_tab_btn: Rect::ZERO,
         workspace_rects: Vec::with_capacity(workspace_ids.len()),
         settings_btn: Rect::ZERO,
@@ -3149,5 +3277,191 @@ mod tests {
             Rect::ZERO
         );
         assert!(!compute_url_bookmark_btn(Rect::new(100, 5, 140, 26), 1.0, true).is_empty());
+    }
+
+    #[test]
+    fn wave1_html_fullscreen_uses_full_window_and_audio_mute_rects_sync() {
+        let workspaces = [1u64, 2, 3];
+        // HTML5 fullscreen suppresses split view (split_ratio = None) and occupies full window.
+        let fs_html = compute_layout(1920, 1080, 1.0, true, true, None, &[1, 2], 0, &workspaces);
+        assert_eq!(fs_html.primary_webview, Rect::new(0, 0, 1920, 1080));
+        assert_eq!(fs_html.secondary_webview, None);
+        assert_eq!(fs_html.split_divider, None);
+        assert_eq!(fs_html.canvas_outer, Rect::new(0, 0, 1920, 1080));
+
+        // Tab mute rect appears immediately when audio_tab_ids includes tab 2 and vanishes when cleared.
+        let with_audio = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            true,
+            false,
+            None,
+            &[1, 2],
+            0,
+            &workspaces,
+            LayoutOptions {
+                audio_tab_ids: vec![2],
+                ..LayoutOptions::default()
+            },
+        );
+        assert_eq!(with_audio.tab_mute_rects.len(), 1);
+        assert_eq!(with_audio.tab_mute_rects[0].0, 2);
+        let (mx, my) = rect_center(with_audio.tab_mute_rects[0].1);
+        assert_eq!(hit_test(&with_audio, mx, my), HitTarget::TabMute(2));
+
+        let without_audio = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            true,
+            false,
+            None,
+            &[1, 2],
+            0,
+            &workspaces,
+            LayoutOptions {
+                audio_tab_ids: Vec::new(),
+                ..LayoutOptions::default()
+            },
+        );
+        assert!(without_audio.tab_mute_rects.is_empty());
+        assert_ne!(hit_test(&without_audio, mx, my), HitTarget::TabMute(2));
+    }
+
+    #[test]
+    fn wave3b_caption_flush_pinned_compact_split_headers_and_unclipped_scroll() {
+        let workspaces = [1u64, 2, 3];
+
+        // 1. Caption buttons in Left-Rail top_bar are flush with zero HTCAPTION seams.
+        let l = compute_layout(1280, 720, 1.0, true, false, None, &[1, 2], 0, &workspaces);
+        assert_layout_invariants(&l);
+        assert_eq!(l.win_min_btn.right(), l.win_max_btn.x);
+        assert_eq!(l.win_max_btn.right(), l.win_close_btn.x);
+        assert_eq!(l.win_close_btn.right(), l.top_bar.right());
+
+        // 2. Sidebar collapse animation (sidebar_expanded = false, override = 150 >= 130) stays expanded in layout.
+        let collapsing = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            false,
+            false,
+            None,
+            &[1, 2],
+            0,
+            &workspaces,
+            LayoutOptions {
+                sidebar_width_override_logical: Some(150),
+                ..LayoutOptions::default()
+            },
+        );
+        assert_layout_invariants(&collapsing);
+        assert!(!collapsing.tab_rects[0].2.is_empty(), "close button must stay present while width >= 130");
+        assert_eq!(
+            collapsing.workspace_rects[0].1.y,
+            collapsing.workspace_rects[1].1.y,
+            "workspaces must stay horizontal while width >= 130 during collapse"
+        );
+
+        // 3. Split headers hit-test as SplitHeaderLeft / SplitHeaderRight without stealing button clicks.
+        for pos in [TabBarPosition::Left, TabBarPosition::Top] {
+            let split_l = compute_layout_with_options(
+                1280,
+                720,
+                1.0,
+                true,
+                false,
+                Some(0.5),
+                &[1, 2],
+                0,
+                &workspaces,
+                LayoutOptions {
+                    tab_bar_position: pos,
+                    ..LayoutOptions::default()
+                },
+            );
+            assert_layout_invariants(&split_l);
+            assert_eq!(
+                hit_test(&split_l, split_l.split_left_header.x + 8, split_l.split_left_header.y + 8),
+                HitTarget::SplitHeaderLeft
+            );
+            assert_eq!(
+                hit_test(&split_l, split_l.split_right_header.x + 8, split_l.split_right_header.y + 8),
+                HitTarget::SplitHeaderRight
+            );
+            assert_eq!(
+                hit_test(&split_l, rect_center(split_l.split_swap_btn).0, rect_center(split_l.split_swap_btn).1),
+                HitTarget::SplitSwap
+            );
+            assert_eq!(
+                hit_test(&split_l, rect_center(split_l.split_left_close).0, rect_center(split_l.split_left_close).1),
+                HitTarget::SplitCloseLeft
+            );
+            assert_eq!(
+                hit_test(&split_l, rect_center(split_l.split_right_close).0, rect_center(split_l.split_right_close).1),
+                HitTarget::SplitCloseRight
+            );
+        }
+
+        // 4. Compact pinned tabs (~38px) in Top Tabs + audio badge without close button.
+        let top_pinned = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            false,
+            false,
+            None,
+            &[1, 2, 3],
+            0,
+            &workspaces,
+            LayoutOptions {
+                tab_bar_position: TabBarPosition::Top,
+                pinned_tab_ids: vec![1],
+                audio_tab_ids: vec![1, 2],
+                ..LayoutOptions::default()
+            },
+        );
+        assert_layout_invariants(&top_pinned);
+        assert_eq!(top_pinned.tab_rects[0].1.w, TOP_TAB_PINNED_WIDTH_LOGICAL);
+        assert!(top_pinned.tab_rects[0].2.is_empty());
+        assert!(top_pinned.tab_rects[1].1.w >= 116);
+        let &(_, pin_mute) = top_pinned.tab_mute_rects.iter().find(|&&(id, _)| id == 1).expect("pinned audio mute");
+        assert_eq!(hit_test(&top_pinned, rect_center(pin_mute).0, rect_center(pin_mute).1), HitTarget::TabMute(1));
+
+        // 5. Unclipped active-tab scroll target brings completely offscreen tabs into view in both modes.
+        let many: Vec<TabId> = (1..=25).collect();
+        let left_ov = compute_layout(1280, 420, 1.0, true, false, None, &many, 0, &workspaces);
+        assert!(left_ov.max_tab_scroll > 0);
+        assert!(left_ov.tab_rects.last().unwrap().1.is_empty());
+        let scroll_last_left = compute_active_tab_scroll_target(&left_ov, &many, &[], 25, 0, 1.0);
+        assert_eq!(scroll_last_left, left_ov.max_tab_scroll);
+        let scroll_first_back = compute_active_tab_scroll_target(&left_ov, &many, &[], 1, scroll_last_left, 1.0);
+        assert_eq!(scroll_first_back, 0);
+
+        let pinned_subset = [1u64, 2u64];
+        let top_ov = compute_layout_with_options(
+            900,
+            600,
+            1.0,
+            false,
+            false,
+            None,
+            &many,
+            0,
+            &workspaces,
+            LayoutOptions {
+                tab_bar_position: TabBarPosition::Top,
+                pinned_tab_ids: pinned_subset.to_vec(),
+                ..LayoutOptions::default()
+            },
+        );
+        assert!(top_ov.max_tab_scroll > 0);
+        let scroll_last_top =
+            compute_active_tab_scroll_target(&top_ov, &many, &pinned_subset, 25, 0, 1.0);
+        assert_eq!(scroll_last_top, top_ov.max_tab_scroll);
+        let scroll_pin_top =
+            compute_active_tab_scroll_target(&top_ov, &many, &pinned_subset, 2, scroll_last_top, 1.0);
+        assert!(scroll_pin_top < 60, "pinned tab 2 should scroll cleanly near start (got {scroll_pin_top})");
     }
 }

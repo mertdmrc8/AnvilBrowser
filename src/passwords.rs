@@ -40,8 +40,9 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Normalizes a credential or page URL to its lowercase exact host (stripping a single leading
-/// `www.` only when the remainder still contains a `.`). For loopback hosts (`localhost`,
-/// `127.0.0.0/8`, `::1`, `[::1]`), preserves non-default `:port` so dev servers never collide.
+/// `www.` only when the remainder still contains a `.`). Preserves non-default `:port` for ALL
+/// hosts so `intranet.corp:8443` and `intranet.corp` never collide, and preserves explicit or
+/// scheme-default `:port` for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`, `[::1]`).
 /// Returns `None` for invalid or non-HTTP(S) URLs.
 pub fn normalize_credential_host(raw_url: &str) -> Option<String> {
     let trimmed = raw_url.trim();
@@ -101,6 +102,8 @@ pub fn normalize_credential_host(raw_url: &str) -> Option<String> {
         } else {
             Some(normalized.to_string())
         }
+    } else if let Some(port) = parsed.port() {
+        Some(format!("{normalized}:{port}"))
     } else {
         Some(normalized.to_string())
     }
@@ -508,9 +511,12 @@ mod dpapi {
 
 #[cfg(not(windows))]
 mod dpapi {
+    #[cfg(test)]
     const PREFIX: &[u8] = b"anvil-fallback-v1:";
+    #[cfg(test)]
     const MASK: u8 = 0x5A;
 
+    #[cfg(test)]
     pub fn encrypt(plaintext: &str) -> Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(PREFIX.len() + plaintext.len());
         out.extend_from_slice(PREFIX);
@@ -520,6 +526,7 @@ mod dpapi {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub fn decrypt(ciphertext: &[u8]) -> Result<String, String> {
         let body = ciphertext
             .strip_prefix(PREFIX)
@@ -527,6 +534,419 @@ mod dpapi {
         let plain: Vec<u8> = body.iter().map(|&b| b ^ MASK).collect();
         String::from_utf8(plain).map_err(|_| "Çözülen parola geçerli UTF-8 değil.".to_string())
     }
+
+    #[cfg(not(test))]
+    pub fn encrypt(_plaintext: &str) -> Result<Vec<u8>, String> {
+        Err("Şifre kasası yalnızca Windows DPAPI ile desteklenir.".to_string())
+    }
+
+    #[cfg(not(test))]
+    pub fn decrypt(_ciphertext: &[u8]) -> Result<String, String> {
+        Err("Şifre kasası yalnızca Windows DPAPI ile desteklenir.".to_string())
+    }
+}
+
+#[cfg(windows)]
+mod os_auth {
+    use std::ffi::c_void;
+
+    use super::zeroize_bytes;
+
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ERROR_CANCELLED: u32 = 1223;
+    const ERROR_LOGON_FAILURE: u32 = 1326;
+    const ERROR_LOGON_TYPE_NOT_GRANTED: u32 = 1385;
+
+    const CREDUIWIN_ENUMERATE_CURRENT_USER: u32 = 0x0000_0200;
+    const LOGON32_LOGON_INTERACTIVE: u32 = 2;
+    const LOGON32_LOGON_NETWORK: u32 = 3;
+    const LOGON32_PROVIDER_DEFAULT: u32 = 0;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_INFO_CLASS: u32 = 1;
+    const MAX_UNPACK_CHARS: u32 = 4096;
+    const MAX_TOKEN_INFO_BYTES: u32 = 64 * 1024;
+    const MAX_AUTH_ATTEMPTS: u32 = 3;
+
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    struct CREDUI_INFOW {
+        cb_size: u32,
+        hwnd_parent: isize,
+        psz_message_text: *const u16,
+        psz_caption_text: *const u16,
+        hbm_banner: isize,
+    }
+
+    #[link(name = "credui")]
+    extern "system" {
+        fn CredUIPromptForWindowsCredentialsW(
+            p_ui_info: *const CREDUI_INFOW,
+            dw_auth_error: u32,
+            pul_auth_package: *mut u32,
+            pv_in_auth_buffer: *const c_void,
+            ul_in_auth_buffer_size: u32,
+            ppv_out_auth_buffer: *mut *mut c_void,
+            pul_out_auth_buffer_size: *mut u32,
+            pf_save: *mut i32,
+            dw_flags: u32,
+        ) -> u32;
+        fn CredUnPackAuthenticationBufferW(
+            dw_flags: u32,
+            p_auth_buffer: *const c_void,
+            cb_auth_buffer: u32,
+            psz_user_name: *mut u16,
+            pcch_max_user_name: *mut u32,
+            psz_domain_name: *mut u16,
+            pcch_max_domain_name: *mut u32,
+            psz_password: *mut u16,
+            pcch_max_password: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn LogonUserW(
+            lpsz_username: *const u16,
+            lpsz_domain: *const u16,
+            lpsz_password: *const u16,
+            dw_logon_type: u32,
+            dw_logon_provider: u32,
+            ph_token: *mut isize,
+        ) -> i32;
+        fn OpenProcessToken(
+            process_handle: isize,
+            desired_access: u32,
+            token_handle: *mut isize,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: isize,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn EqualSid(p_sid1: *const c_void, p_sid2: *const c_void) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CloseHandle(h_object: isize) -> i32;
+        fn GetCurrentProcess() -> isize;
+        fn GetLastError() -> u32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    struct HandleGuard(isize);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+                self.0 = 0;
+            }
+        }
+    }
+
+    struct AuthBufferGuard {
+        ptr: *mut c_void,
+        size: u32,
+    }
+
+    impl Drop for AuthBufferGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                if self.size > 0 {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.size as usize)
+                    };
+                    zeroize_bytes(slice);
+                }
+                unsafe {
+                    CoTaskMemFree(self.ptr);
+                }
+                self.ptr = std::ptr::null_mut();
+                self.size = 0;
+            }
+        }
+    }
+
+    fn zeroize_u16_buf(buf: &mut [u16]) {
+        for u in buf.iter_mut() {
+            unsafe {
+                std::ptr::write_volatile(u, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn get_token_user_buf(token: isize) -> Option<Vec<u8>> {
+        if token == 0 {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        let _ = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_INFO_CLASS,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if needed < std::mem::size_of::<*const c_void>() as u32 || needed > MAX_TOKEN_INFO_BYTES {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let mut written: u32 = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_INFO_CLASS,
+                buf.as_mut_ptr() as *mut c_void,
+                needed,
+                &mut written,
+            )
+        };
+        if ok == 0 || (written as usize) < std::mem::size_of::<*const c_void>() {
+            return None;
+        }
+        Some(buf)
+    }
+
+    fn token_matches_current_user(logon_token: isize) -> bool {
+        if logon_token == 0 {
+            return false;
+        }
+        let mut current_token: isize = 0;
+        let opened =
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut current_token) };
+        if opened == 0 || current_token == 0 {
+            return false;
+        }
+        let _cur_guard = HandleGuard(current_token);
+        let Some(cur_buf) = get_token_user_buf(current_token) else {
+            return false;
+        };
+        let Some(logon_buf) = get_token_user_buf(logon_token) else {
+            return false;
+        };
+        // TOKEN_USER starts with SID_AND_ATTRIBUTES { Sid: PSID, Attributes: u32 }.
+        let cur_sid = unsafe { std::ptr::read_unaligned(cur_buf.as_ptr() as *const *const c_void) };
+        let logon_sid =
+            unsafe { std::ptr::read_unaligned(logon_buf.as_ptr() as *const *const c_void) };
+        if cur_sid.is_null() || logon_sid.is_null() {
+            return false;
+        }
+        unsafe { EqualSid(cur_sid, logon_sid) != 0 }
+    }
+
+    fn try_logon_verify(user: &[u16], domain: &[u16], pass: &[u16]) -> Result<bool, u32> {
+        let domain_ptr = if domain.first().copied().unwrap_or(0) == 0 {
+            std::ptr::null()
+        } else {
+            domain.as_ptr()
+        };
+        let mut token: isize = 0;
+        let ok = unsafe {
+            LogonUserW(
+                user.as_ptr(),
+                domain_ptr,
+                pass.as_ptr(),
+                LOGON32_LOGON_INTERACTIVE,
+                LOGON32_PROVIDER_DEFAULT,
+                &mut token,
+            )
+        };
+        if ok != 0 {
+            let _token_guard = HandleGuard(token);
+            return Ok(token_matches_current_user(token));
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_LOGON_TYPE_NOT_GRANTED {
+            let mut net_token: isize = 0;
+            let net_ok = unsafe {
+                LogonUserW(
+                    user.as_ptr(),
+                    domain_ptr,
+                    pass.as_ptr(),
+                    LOGON32_LOGON_NETWORK,
+                    LOGON32_PROVIDER_DEFAULT,
+                    &mut net_token,
+                )
+            };
+            if net_ok != 0 {
+                let _net_guard = HandleGuard(net_token);
+                return Ok(token_matches_current_user(net_token));
+            }
+            return Err(unsafe { GetLastError() });
+        }
+        Err(err)
+    }
+
+    pub fn verify_windows_user_consent(
+        owner_hwnd: isize,
+        caption: &str,
+        message: &str,
+    ) -> Result<bool, String> {
+        let caption_w: Vec<u16> = caption.encode_utf16().chain(std::iter::once(0)).collect();
+        let message_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        let ui_info = CREDUI_INFOW {
+            cb_size: std::mem::size_of::<CREDUI_INFOW>() as u32,
+            hwnd_parent: owner_hwnd,
+            psz_message_text: message_w.as_ptr(),
+            psz_caption_text: caption_w.as_ptr(),
+            hbm_banner: 0,
+        };
+
+        let mut auth_package: u32 = 0;
+        let mut auth_error: u32 = 0;
+
+        for _ in 0..MAX_AUTH_ATTEMPTS {
+            let mut out_buf: *mut c_void = std::ptr::null_mut();
+            let mut out_size: u32 = 0;
+            let mut save_flag: i32 = 0;
+
+            let code = unsafe {
+                CredUIPromptForWindowsCredentialsW(
+                    &ui_info,
+                    auth_error,
+                    &mut auth_package,
+                    std::ptr::null(),
+                    0,
+                    &mut out_buf,
+                    &mut out_size,
+                    &mut save_flag,
+                    CREDUIWIN_ENUMERATE_CURRENT_USER,
+                )
+            };
+
+            let _buf_guard = AuthBufferGuard {
+                ptr: out_buf,
+                size: out_size,
+            };
+
+            match code {
+                ERROR_SUCCESS => {
+                    if out_buf.is_null() || out_size == 0 {
+                        return Ok(false);
+                    }
+                    let mut user_buf = vec![0u16; 512];
+                    let mut domain_buf = vec![0u16; 512];
+                    let mut pass_buf = vec![0u16; 512];
+                    let mut user_len = user_buf.len() as u32;
+                    let mut domain_len = domain_buf.len() as u32;
+                    let mut pass_len = pass_buf.len() as u32;
+
+                    let mut unpacked = unsafe {
+                        CredUnPackAuthenticationBufferW(
+                            0,
+                            out_buf,
+                            out_size,
+                            user_buf.as_mut_ptr(),
+                            &mut user_len,
+                            domain_buf.as_mut_ptr(),
+                            &mut domain_len,
+                            pass_buf.as_mut_ptr(),
+                            &mut pass_len,
+                        )
+                    };
+
+                    if unpacked == 0 && unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER {
+                        let req_u = user_len.max(user_buf.len() as u32);
+                        let req_d = domain_len.max(domain_buf.len() as u32);
+                        let req_p = pass_len.max(pass_buf.len() as u32);
+                        if req_u <= MAX_UNPACK_CHARS
+                            && req_d <= MAX_UNPACK_CHARS
+                            && req_p <= MAX_UNPACK_CHARS
+                        {
+                            zeroize_u16_buf(&mut user_buf);
+                            zeroize_u16_buf(&mut domain_buf);
+                            zeroize_u16_buf(&mut pass_buf);
+                            user_buf.resize(req_u as usize, 0);
+                            domain_buf.resize(req_d as usize, 0);
+                            pass_buf.resize(req_p as usize, 0);
+                            user_len = user_buf.len() as u32;
+                            domain_len = domain_buf.len() as u32;
+                            pass_len = pass_buf.len() as u32;
+                            unpacked = unsafe {
+                                CredUnPackAuthenticationBufferW(
+                                    0,
+                                    out_buf,
+                                    out_size,
+                                    user_buf.as_mut_ptr(),
+                                    &mut user_len,
+                                    domain_buf.as_mut_ptr(),
+                                    &mut domain_len,
+                                    pass_buf.as_mut_ptr(),
+                                    &mut pass_len,
+                                )
+                            };
+                        }
+                    }
+
+                    if unpacked == 0 || user_buf.first().copied().unwrap_or(0) == 0 {
+                        zeroize_u16_buf(&mut user_buf);
+                        zeroize_u16_buf(&mut domain_buf);
+                        zeroize_u16_buf(&mut pass_buf);
+                        return Ok(false);
+                    }
+
+                    let verify_res = try_logon_verify(&user_buf, &domain_buf, &pass_buf);
+
+                    zeroize_u16_buf(&mut user_buf);
+                    zeroize_u16_buf(&mut domain_buf);
+                    zeroize_u16_buf(&mut pass_buf);
+
+                    match verify_res {
+                        Ok(true) => return Ok(true),
+                        Ok(false) | Err(ERROR_LOGON_FAILURE) => {
+                            auth_error = ERROR_LOGON_FAILURE;
+                        }
+                        Err(_) => {
+                            return Ok(false);
+                        }
+                    }
+                }
+                ERROR_CANCELLED => return Ok(false),
+                other => {
+                    return Err(format!(
+                        "Windows kimlik doğrulaması başlatılamadı (kod {other})."
+                    ));
+                }
+            }
+        }
+
+        Ok(false)
+    }
+}
+
+/// Prompts the Windows user to verify their OS credentials (Windows Hello / local password)
+/// before sensitive vault operations (reveal, copy, CSV export).
+/// Returns `Ok(true)` when verified, `Ok(false)` when cancelled or failed verification,
+/// or `Err(...)` if the OS prompt could not be displayed.
+#[cfg(windows)]
+pub fn verify_windows_user_consent(
+    owner_hwnd: isize,
+    caption: &str,
+    message: &str,
+) -> Result<bool, String> {
+    os_auth::verify_windows_user_consent(owner_hwnd, caption, message)
+}
+
+#[cfg(not(windows))]
+pub fn verify_windows_user_consent(
+    _owner_hwnd: isize,
+    _caption: &str,
+    _message: &str,
+) -> Result<bool, String> {
+    Err("Windows kimlik doğrulaması bu platformda desteklenmiyor.".to_string())
 }
 
 pub fn encrypt_password(plaintext: &str) -> Result<Vec<u8>, String> {
@@ -548,7 +968,7 @@ pub fn build_autofill_js(username: &str, password: &str) -> String {
         .replace("</", "<\\/");
 
     format!(
-        r#"(function(){{try{{var u={user_json};var p={pass_json};var setter=(Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')||{{}}).set;function vis(el){{if(!el||el.disabled||el.readOnly)return false;var st=window.getComputedStyle(el);if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity)===0)return false;var r=el.getBoundingClientRect();return r.width>0&&r.height>0;}}var trSearchRe=/(?:^|[^a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc])ara(?:ma)?(?:[^a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc]|$)/i;function isSearch(el){{if(!el)return true;var t=(el.type||'').toLowerCase();if(t==='search')return true;if((el.getAttribute('role')||'').toLowerCase()==='combobox')return true;if((el.name||'').toLowerCase()==='q')return true;var ph=(el.placeholder||'').toLowerCase();var al=(el.getAttribute('aria-label')||'').toLowerCase();return ph.indexOf('search')!==-1||al.indexOf('search')!==-1||trSearchRe.test(ph)||trSearchRe.test(al);}}function collectInputs(root,depth){{var out=[];depth=depth||0;if(depth>6||!root||!root.querySelectorAll)return out;var nodes=root.querySelectorAll('*');for(var i=0;i<nodes.length;i++){{var el=nodes[i];if(el.tagName==='INPUT')out.push(el);if(el.shadowRoot){{var sub=collectInputs(el.shadowRoot,depth+1);for(var j=0;j<sub.length;j++)out.push(sub[j]);}}if(el.tagName==='IFRAME'){{try{{if(el.contentDocument){{var fsub=collectInputs(el.contentDocument,depth+1);for(var k=0;k<fsub.length;k++)out.push(fsub[k]);}}}}catch(_){{}}}}}}return out;}}function setVal(el,val){{if(!el)return;el.dispatchEvent(new KeyboardEvent('keydown',{{bubbles:true,composed:true}}));if(setter){{setter.call(el,val);}}else{{el.value=val;}}el.dispatchEvent(new Event('input',{{bubbles:true,composed:true}}));el.dispatchEvent(new KeyboardEvent('keyup',{{bubbles:true,composed:true}}));el.dispatchEvent(new Event('change',{{bubbles:true,composed:true}}));el.dispatchEvent(new Event('blur',{{bubbles:true,composed:true}}));}}var userSel='input[type="email"],input[type="text"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="user" i],input[name*="email" i],input[name*="login" i]';var allInputs=collectInputs(document,0);var pwList=allInputs.filter(function(el){{return el.matches('input[type="password"]')&&vis(el);}});var activeForm=document.activeElement&&document.activeElement.form?document.activeElement.form:null;var pw=null;if(activeForm){{pw=pwList.find(function(el){{return el.form===activeForm;}})||null;}}if(!pw&&pwList.length>0){{pw=pwList[0];}}if(pw){{var scope=pw.form||pw.ownerDocument||document;var cands=collectInputs(scope,0).filter(function(el){{return el.matches(userSel)&&vis(el)&&!isSearch(el);}});var userEl=null;for(var i=cands.length-1;i>=0;i--){{var c=cands[i];if(c===pw)continue;if(c.compareDocumentPosition(pw)&Node.DOCUMENT_POSITION_FOLLOWING){{userEl=c;break;}}}}if(!userEl&&pw.form){{userEl=cands.find(function(c){{return c!==pw;}})||null;}}if(userEl&&u.length>0){{setVal(userEl,u);}}if(p.length>0){{setVal(pw,p);pw.focus();}}return;}}if(u.length>0){{var step1=allInputs.filter(function(el){{return el.matches('input[type="email"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="email" i],input[name*="user" i],input[name*="login" i],input[type="text"]')&&vis(el)&&!isSearch(el);}});if(step1.length>0){{setVal(step1[0],u);step1[0].focus();}}}}}}catch(_){{}}}})();"#
+        r#"(function(){{try{{var u={user_json};var p={pass_json};var setter=(Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')||{{}}).set;function vis(el){{if(!el||el.disabled||el.readOnly)return false;var st=window.getComputedStyle(el);if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity)===0)return false;var r=el.getBoundingClientRect();return r.width>0&&r.height>0;}}var trSearchRe=/(?:^|[^a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc])ara(?:ma)?(?:[^a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc]|$)/i;function isSearch(el){{if(!el)return true;var t=(el.type||'').toLowerCase();if(t==='search')return true;if((el.getAttribute('role')||'').toLowerCase()==='combobox')return true;if((el.name||'').toLowerCase()==='q')return true;var ph=(el.placeholder||'').toLowerCase();var al=(el.getAttribute('aria-label')||'').toLowerCase();return ph.indexOf('search')!==-1||al.indexOf('search')!==-1||trSearchRe.test(ph)||trSearchRe.test(al);}}var step1TokRe=/(?:email|e-?mail|e-?posta|user(?:name)?|kullan[i\u0131]c[i\u0131]|login|account|hesap)/i;function isStep1User(el){{if(!el)return false;var t=(el.type||'text').toLowerCase();if(t!=='email'&&t!=='text'&&t!=='tel'&&t!=='')return false;if(t==='email')return true;var ac=(el.getAttribute('autocomplete')||'').toLowerCase();if(ac.indexOf('username')!==-1||ac.indexOf('email')!==-1)return true;return step1TokRe.test(el.name||'')||step1TokRe.test(el.id||'')||step1TokRe.test(el.placeholder||'');}}function collectInputs(root,depth){{var out=[];depth=depth||0;if(depth>6||!root||!root.querySelectorAll)return out;var nodes=root.querySelectorAll('*');for(var i=0;i<nodes.length;i++){{var el=nodes[i];if(el.tagName==='INPUT')out.push(el);if(el.shadowRoot){{var sub=collectInputs(el.shadowRoot,depth+1);for(var j=0;j<sub.length;j++)out.push(sub[j]);}}if(el.tagName==='IFRAME'){{try{{if(el.contentDocument){{var fsub=collectInputs(el.contentDocument,depth+1);for(var k=0;k<fsub.length;k++)out.push(fsub[k]);}}}}catch(_){{}}}}}}return out;}}function setVal(el,val){{if(!el)return;el.dispatchEvent(new KeyboardEvent('keydown',{{bubbles:true,composed:true}}));if(setter){{setter.call(el,val);}}else{{el.value=val;}}el.dispatchEvent(new Event('input',{{bubbles:true,composed:true}}));el.dispatchEvent(new KeyboardEvent('keyup',{{bubbles:true,composed:true}}));el.dispatchEvent(new Event('change',{{bubbles:true,composed:true}}));el.dispatchEvent(new Event('blur',{{bubbles:true,composed:true}}));}}var userSel='input[type="email"],input[type="text"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="user" i],input[name*="email" i],input[name*="login" i]';var allInputs=collectInputs(document,0);var pwList=allInputs.filter(function(el){{return el.matches('input[type="password"]')&&vis(el);}});var activeForm=document.activeElement&&document.activeElement.form?document.activeElement.form:null;var pw=null;if(activeForm){{pw=pwList.find(function(el){{return el.form===activeForm;}})||null;}}if(!pw&&pwList.length>0){{pw=pwList[0];}}if(pw){{var scope=pw.form||pw.ownerDocument||document;var cands=collectInputs(scope,0).filter(function(el){{return el.matches(userSel)&&vis(el)&&!isSearch(el);}});var userEl=null;for(var i=cands.length-1;i>=0;i--){{var c=cands[i];if(c===pw)continue;if(c.compareDocumentPosition(pw)&Node.DOCUMENT_POSITION_FOLLOWING){{userEl=c;break;}}}}if(!userEl&&pw.form){{userEl=cands.find(function(c){{return c!==pw;}})||null;}}if(userEl&&u.length>0){{setVal(userEl,u);}}if(p.length>0){{setVal(pw,p);pw.focus();}}return;}}if(u.length>0){{var step1=allInputs.filter(function(el){{return isStep1User(el)&&vis(el)&&!isSearch(el);}});if(step1.length>0){{setVal(step1[0],u);step1[0].focus();}}}}}}catch(_){{}}}})();"#
     )
 }
 
@@ -877,8 +1297,24 @@ mod tests {
             Some("example.com".to_string())
         );
         assert_eq!(
+            normalize_credential_host("https://example.com:443/login"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            normalize_credential_host("http://example.com:80/login"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
             normalize_credential_host("http://accounts.google.com:8443/signin"),
-            Some("accounts.google.com".to_string())
+            Some("accounts.google.com:8443".to_string())
+        );
+        assert_eq!(
+            normalize_credential_host("https://intranet.corp:8443/login"),
+            Some("intranet.corp:8443".to_string())
+        );
+        assert_ne!(
+            normalize_credential_host("https://intranet.corp:8443/login"),
+            normalize_credential_host("https://intranet.corp/login")
         );
         assert_eq!(
             normalize_credential_host("www.www.example.com/path"),
@@ -1071,6 +1507,11 @@ mod tests {
         assert!(js.contains("composed:true"));
         assert!(js.contains("input[type=\"password\"]"));
         assert!(js.contains("input[type=\"email\"]"));
+        assert!(js.contains("isStep1User(el)"));
+        assert!(
+            !js.contains(",input[type=\"text\"]')&&vis(el)"),
+            "bare input[type=text] must not be matched in passwordless step-1"
+        );
     }
 
     #[test]

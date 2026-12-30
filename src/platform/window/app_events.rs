@@ -57,6 +57,7 @@ use super::win32_helpers::*;
 impl BrowserApp {
     pub(super) fn drain_webview_events(&mut self) {
         self.webview.poll_internal();
+        self.drain_bg_jobs();
         let mut needs_paint = false;
         let mut pending_fs: Option<(TabId, bool)> = None;
         let mut pending_actions: Vec<BrowserAction> = Vec::new();
@@ -98,6 +99,12 @@ impl BrowserApp {
                         } else {
                             TabLifecycleState::BackgroundLive
                         };
+                    }
+                    if is_visible {
+                        self.webview.refresh_tab_corner_rgn(tab_id);
+                    }
+                    if tab_id == self.session.focused_tab_id() {
+                        self.focus_active_webview_if_unobscured();
                     }
                     needs_paint = true;
                 }
@@ -167,6 +174,9 @@ impl BrowserApp {
                         self.pending_nav_dir.remove(&tab_id);
                     }
                     if let Some(ref u) = changed_url {
+                        if u.as_str() != old_url.as_str() {
+                            self.session_dirty = true;
+                        }
                         let _ = self.apply_site_zoom_if_host_changed(tab_id, &old_url, u);
                     }
                     if let Some(route) = rerender_route {
@@ -193,11 +203,34 @@ impl BrowserApp {
                             tab.tls_valid = None;
                         }
                     }
+                    let anim_on = self.popup_animations_enabled();
                     if loading {
+                        let initial = if anim_on { 0.12 } else { 0.45 };
                         self.tab_loading_progress
                             .entry(tab_id)
-                            .and_modify(|p| *p = (*p).max(0.25))
-                            .or_insert(0.25);
+                            .and_modify(|lb| {
+                                if lb.fade_elapsed.is_some() {
+                                    lb.progress = initial;
+                                    lb.fade_elapsed = None;
+                                } else {
+                                    lb.progress = lb.progress.max(initial);
+                                }
+                            })
+                            .or_insert(TabLoadBarState {
+                                progress: initial,
+                                fade_elapsed: None,
+                            });
+                        if tab_id == self.session.focused_tab_id() {
+                            self.ensure_anim_timer();
+                        }
+                    } else if anim_on && tab_id == self.session.focused_tab_id() {
+                        if let Some(lb) = self.tab_loading_progress.get_mut(&tab_id) {
+                            if lb.fade_elapsed.is_none() {
+                                lb.progress = 1.0;
+                                lb.fade_elapsed = Some(0.0);
+                            }
+                        }
+                        self.ensure_anim_timer();
                     } else {
                         self.tab_loading_progress.remove(&tab_id);
                     }
@@ -219,7 +252,17 @@ impl BrowserApp {
                             tab.tls_valid = None;
                         }
                     }
-                    self.tab_loading_progress.remove(&tab_id);
+                    if self.popup_animations_enabled() && tab_id == self.session.focused_tab_id() {
+                        if let Some(lb) = self.tab_loading_progress.get_mut(&tab_id) {
+                            if lb.fade_elapsed.is_none() {
+                                lb.progress = 1.0;
+                                lb.fade_elapsed = Some(0.0);
+                            }
+                        }
+                        self.ensure_anim_timer();
+                    } else {
+                        self.tab_loading_progress.remove(&tab_id);
+                    }
                     if ok && !self.is_private {
                         if let (Some(ref db), Some(tab)) =
                             (&self.db, self.session.tab(tab_id))
@@ -323,10 +366,18 @@ impl BrowserApp {
                     needs_paint = true;
                 }
                 WebViewEvent::AudioStateChanged(tab_id, playing) => {
-                    if let Some(tab) = self.session.tab_mut(tab_id) {
-                        tab.playing_audio = playing;
+                    let changed = self.session.tab_mut(tab_id).is_some_and(|tab| {
+                        if tab.playing_audio != playing {
+                            tab.playing_audio = playing;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if changed {
+                        self.sync_layout_and_views();
+                        needs_paint = true;
                     }
-                    needs_paint = true;
                 }
                 WebViewEvent::FullscreenChanged(tab_id, entering) => {
                     if self.session.visible_tab_ids().contains(&tab_id)
@@ -376,10 +427,21 @@ impl BrowserApp {
                     state,
                 } => {
                     let is_active = state == "in_progress" || state == "paused";
-                    let mut db_row_id = self
-                        .download_rows
-                        .get(&download_id)
-                        .and_then(|t| t.db_row_id);
+                    let prev_track = self.download_rows.get(&download_id);
+                    let mut db_row_id = prev_track.and_then(|t| t.db_row_id);
+                    let mut tracked_received = prev_track.map(|p| p.bytes_received).unwrap_or(0);
+                    let mut tracked_total = prev_track.and_then(|p| p.total_bytes);
+                    if state == "completed" {
+                        if let Ok(meta) = std::fs::metadata(&dest_path) {
+                            let file_len = meta.len();
+                            if file_len > 0 && (tracked_received == 0 || tracked_received < file_len) {
+                                tracked_received = file_len;
+                            }
+                            if tracked_total.is_none() && file_len > 0 {
+                                tracked_total = Some(file_len);
+                            }
+                        }
+                    }
                     if !self.is_private {
                         if let Some(ref db) = self.db {
                             if let Some(row_id) = db_row_id {
@@ -389,6 +451,13 @@ impl BrowserApp {
                                     &dest_path,
                                     &state,
                                 );
+                                if !is_active || state == "paused" {
+                                    let _ = db.update_download_progress(
+                                        row_id,
+                                        tracked_received as i64,
+                                        tracked_total.map(|t| t as i64),
+                                    );
+                                }
                             } else if let Ok(row_id) = db.record_download(
                                 &url,
                                 &filename,
@@ -397,23 +466,29 @@ impl BrowserApp {
                                 now_ms as i64,
                             ) {
                                 db_row_id = Some(row_id);
+                                if tracked_received > 0 || tracked_total.is_some() {
+                                    let _ = db.update_download_progress(
+                                        row_id,
+                                        tracked_received as i64,
+                                        tracked_total.map(|t| t as i64),
+                                    );
+                                }
                             }
                         }
                     }
                     if is_active {
                         self.has_any_downloads = true;
-                        let prev = self.download_rows.get(&download_id);
                         self.download_rows.insert(
                             download_id,
                             DownloadTrack {
                                 tab_id,
                                 db_row_id,
-                                filename: filename.clone(),
-                                dest_path: dest_path.clone(),
-                                status: state.clone(),
+                                filename,
+                                dest_path,
+                                status: state,
                                 in_progress: true,
-                                bytes_received: prev.map(|p| p.bytes_received).unwrap_or(0),
-                                total_bytes: prev.and_then(|p| p.total_bytes),
+                                bytes_received: tracked_received,
+                                total_bytes: tracked_total,
                             },
                         );
                     } else {
@@ -473,14 +548,7 @@ impl BrowserApp {
                         self.last_popover_kind = Some(kind.clone());
                         let data = self.build_popover_data(None, Vec::new(), false, false);
                         let (pref_w, pref_h) = popover_preferred_size(&kind, &data, self.dpi_scale);
-                        let vp = match self.session.active_workspace().split {
-                            Some(split) if split.focused == SplitPane::Right => {
-                                self.layout
-                                    .secondary_webview
-                                    .unwrap_or(self.layout.primary_webview)
-                            }
-                            _ => self.layout.primary_webview,
-                        };
+                        let vp = self.focused_webview_rect();
                         let target_vp = if !vp.is_empty() {
                             vp
                         } else {
@@ -529,7 +597,11 @@ impl BrowserApp {
                                             &self.paths.favicons_dir(),
                                             &host,
                                         );
-                                        let _ = atomic_write_bytes(&path, &png_bytes);
+                                        if atomic_write_bytes(&path, &png_bytes).is_ok() {
+                                            self.home_favicon_cache
+                                                .borrow_mut()
+                                                .remove(&host.to_ascii_lowercase());
+                                        }
                                     }
                                 }
                             }
@@ -669,7 +741,14 @@ impl BrowserApp {
         for (req_id, tab_id, origin, permission) in incoming_permissions {
             self.enqueue_permission_request(req_id, tab_id, origin, permission);
         }
-        if let Some((_, entering)) = pending_fs {
+        if let Some((fs_tab_id, entering)) = pending_fs {
+            if entering {
+                self.html_fullscreen_tab = Some(fs_tab_id);
+            } else if self.html_fullscreen_tab.is_none()
+                || self.html_fullscreen_tab == Some(fs_tab_id)
+            {
+                self.html_fullscreen_tab = None;
+            }
             self.set_fullscreen_state(self.user_fullscreen, entering);
         }
         for action in pending_actions {
@@ -839,6 +918,51 @@ impl BrowserApp {
                         }
                     }
                 }
+                HomeBridgeMessage::RenameBookmarkGroup { old_name, new_name } => {
+                    if !self.is_private {
+                        let res = self
+                            .db
+                            .as_ref()
+                            .map(|db| db.rename_bookmark_group(&old_name, &new_name));
+                        match res {
+                            Some(Ok(_)) => {
+                                self.refresh_bookmark_state_cache();
+                                self.refresh_open_home_tabs();
+                                needs_paint = true;
+                            }
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Grup adı değiştirilemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
+                        }
+                    }
+                }
+                HomeBridgeMessage::DeleteBookmarkGroup { name } => {
+                    if !self.is_private {
+                        let res = self.db.as_ref().map(|db| db.delete_bookmark_group(&name));
+                        match res {
+                            Some(Ok(_)) => {
+                                self.refresh_bookmark_state_cache();
+                                self.refresh_open_home_tabs();
+                                needs_paint = true;
+                            }
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Grup silinemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
+                        }
+                    }
+                }
                 HomeBridgeMessage::RemoveTopSite { url } => {
                     if !self.is_private {
                         let res = self
@@ -857,6 +981,50 @@ impl BrowserApp {
                             }
                             None => {
                                 self.refresh_home_with_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
+                        }
+                    }
+                }
+                HomeBridgeMessage::UnhideTopSite { url } => {
+                    if !self.is_private {
+                        let res = self
+                            .db
+                            .as_ref()
+                            .map(|db| db.unhide_speed_dial_domain(&url));
+                        match res {
+                            Some(Ok(_)) => {
+                                self.refresh_open_home_tabs();
+                            }
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Hızlı erişim öğesi geri yüklenemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
+                        }
+                    }
+                }
+                HomeBridgeMessage::RestoreHiddenTopSites => {
+                    if !self.is_private {
+                        let res = self
+                            .db
+                            .as_ref()
+                            .map(|db| db.restore_hidden_speed_dial_domains());
+                        match res {
+                            Some(Ok(_)) => {
+                                self.refresh_open_home_tabs();
+                            }
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Gizlenen öğeler geri yüklenemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
                             }
                         }
                     }
@@ -924,22 +1092,18 @@ impl BrowserApp {
         self.download_rows.clear();
         self.clear_all_pending_permissions();
         let visible = self.session.visible_tab_ids();
-        for ws in self.session.workspaces().iter().map(|w| w.id).collect::<Vec<_>>() {
-            let tab_ids: Vec<TabId> = self
-                .session
-                .workspaces()
-                .iter()
-                .find(|w| w.id == ws)
-                .map(|w| w.tabs.iter().map(|t| t.id).collect())
-                .unwrap_or_default();
-            for tid in tab_ids {
-                if let Some(tab) = self.session.tab_mut(tid) {
-                    tab.active_download = false;
-                    tab.is_loading = false;
-                    if !visible.contains(&tid) && tab.lifecycle == TabLifecycleState::BackgroundLive
-                    {
-                        tab.lifecycle = TabLifecycleState::Sleeping;
-                    }
+        let all_tab_ids: Vec<TabId> = self
+            .session
+            .workspaces()
+            .iter()
+            .flat_map(|w| w.tabs.iter().map(|t| t.id))
+            .collect();
+        for tid in all_tab_ids {
+            if let Some(tab) = self.session.tab_mut(tid) {
+                tab.active_download = false;
+                tab.is_loading = false;
+                if !visible.contains(&tid) && tab.lifecycle == TabLifecycleState::BackgroundLive {
+                    tab.lifecycle = TabLifecycleState::Sleeping;
                 }
             }
         }
@@ -985,15 +1149,296 @@ impl BrowserApp {
         }
     }
 
+    pub(super) fn trigger_chrome_profile_scan_if_needed(&mut self, force: bool) {
+        if self.is_private || self.chrome_profile_scanning {
+            return;
+        }
+        if !force && self.chrome_profile_scan_done {
+            return;
+        }
+        self.chrome_profile_scanning = true;
+        if force {
+            let patch = self.build_chrome_profiles_patch_json();
+            self.patch_open_settings_tabs(patch);
+        }
+        let tx = self.bg_job_tx.clone();
+        let alive = Arc::clone(&self.window_alive);
+        let raw_hwnd = self.hwnd.0 as isize;
+        let spawn_res = std::thread::Builder::new()
+            .name("anvil-profile-scan".to_string())
+            .spawn(move || {
+                let profiles = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    crate::chrome_import::detect_all_chrome_profiles,
+                ))
+                .unwrap_or_default();
+                let _ = tx.send(AsyncBgJobResult::ChromeProfilesScanned(profiles));
+                if alive.load(Ordering::Acquire) {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(raw_hwnd as *mut _)),
+                            WM_APP_WEBVIEW_WAKE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        if spawn_res.is_err() {
+            self.chrome_profile_scanning = false;
+            self.chrome_profile_scan_done = true;
+        }
+    }
+
+    pub(super) fn start_chrome_bookmarks_auto_import_background(
+        &mut self,
+        profile_id: Option<String>,
+    ) {
+        if self.is_private {
+            return;
+        }
+        let start_msg = "Yer imleri arka planda taranıyor ve içe aktarılıyor...".to_string();
+        self.internal_status_msgs
+            .insert(SETTINGS_PAGE_URL, start_msg.clone());
+        self.patch_open_settings_tabs(serde_json::json!({
+            "status_message": start_msg,
+        }));
+        let tx = self.bg_job_tx.clone();
+        let alive = Arc::clone(&self.window_alive);
+        let raw_hwnd = self.hwnd.0 as isize;
+        let spawn_res = std::thread::Builder::new()
+            .name("anvil-bm-auto-import".to_string())
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::chrome_import::import_bookmarks_from_selection(profile_id.as_deref())
+                }))
+                .unwrap_or_else(|_| {
+                    Err("Yer imi içe aktarma sırasında beklenmeyen bir hata oluştu.".to_string())
+                });
+                let _ = tx.send(AsyncBgJobResult::ChromeBookmarksAutoImported(res));
+                if alive.load(Ordering::Acquire) {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(raw_hwnd as *mut _)),
+                            WM_APP_WEBVIEW_WAKE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        if let Err(err) = spawn_res {
+            let err_msg = format!("Yer imi içe aktarma başlatılamadı: {err}");
+            self.internal_status_msgs
+                .insert(SETTINGS_PAGE_URL, err_msg.clone());
+            self.patch_open_settings_tabs(serde_json::json!({
+                "status_message": err_msg,
+            }));
+        }
+    }
+
+    pub(super) fn drain_bg_jobs(&mut self) {
+        let mut patch_chrome_profiles = false;
+        let mut patch_settings_status: Option<String> = None;
+        let mut refresh_passwords = false;
+        let mut refresh_home = false;
+        let mut needs_paint = false;
+
+        while let Ok(job) = self.bg_job_rx.try_recv() {
+            match job {
+                AsyncBgJobResult::ChromeProfilesScanned(profiles) => {
+                    self.cached_chrome_profiles = profiles;
+                    self.chrome_profile_scan_done = true;
+                    self.chrome_profile_scanning = false;
+                    patch_chrome_profiles = true;
+                }
+                AsyncBgJobResult::BookmarksFileParsed(res) => match res {
+                    Ok(items) => {
+                        let now_ms = now_epoch_ms() as i64;
+                        if let Some(ref db) = self.db {
+                            match db.import_bookmarks(&items, now_ms) {
+                                Ok((ins, upd)) => {
+                                    self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                        title: "Yer İmleri İçe Aktarıldı".to_string(),
+                                        text: format!(
+                                            "{ins} yeni yer imi eklendi, {upd} güncellendi."
+                                        ),
+                                        is_error: false,
+                                    });
+                                }
+                                Err(e) => {
+                                    self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                        title: "Hata".to_string(),
+                                        text: format!("Veritabanı hatası: {e}"),
+                                        is_error: true,
+                                    });
+                                }
+                            }
+                        }
+                        self.refresh_bookmark_state_cache();
+                        refresh_home = true;
+                        needs_paint = true;
+                    }
+                    Err(err) => {
+                        self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                            title: "İçe Aktarma Hatası".to_string(),
+                            text: err,
+                            is_error: true,
+                        });
+                    }
+                },
+                AsyncBgJobResult::ChromeBookmarksAutoImported(res) => {
+                    let now_ms = now_epoch_ms() as i64;
+                    match res {
+                        Ok(outcome) => {
+                            if !outcome.bookmarks.is_empty() {
+                                if let Some(ref db) = self.db {
+                                    match db.import_bookmarks(&outcome.bookmarks, now_ms) {
+                                        Ok((ins, upd)) => {
+                                            let msg = format!(
+                                                "{} yer imleri aktarıldı: {ins} yeni, {upd} güncellendi.",
+                                                outcome.source_label
+                                            );
+                                            self.internal_status_msgs
+                                                .insert(SETTINGS_PAGE_URL, msg.clone());
+                                            self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                                title: "Yer İmi İçe Aktarma".to_string(),
+                                                text: msg,
+                                                is_error: false,
+                                            });
+                                        }
+                                        Err(err) => {
+                                            self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                                title: "Yer İmi İçe Aktarma Hatası".to_string(),
+                                                text: format!("Veritabanı hatası:\n{err}"),
+                                                is_error: true,
+                                            });
+                                        }
+                                    }
+                                    self.refresh_bookmark_state_cache();
+                                    refresh_home = true;
+                                    needs_paint = true;
+                                }
+                            } else if outcome.found_any_file && !outcome.warnings.is_empty() {
+                                self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                    title: "Yer İmi İçe Aktarma".to_string(),
+                                    text: format!(
+                                        "Bulunan yer imi dosyaları okunamadı:\n{}",
+                                        outcome.warnings.join("\n")
+                                    ),
+                                    is_error: false,
+                                });
+                            } else if outcome.found_any_file {
+                                let list = outcome
+                                    .scanned_profiles
+                                    .iter()
+                                    .map(|p| format!("• {p}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                    title: "Yer İmi İçe Aktarma".to_string(),
+                                    text: format!(
+                                        "Yer imi dosyası bulundu ancak içe aktarılabilir (http/https) yer imi kaydı yok:\n{list}\n\nTarayıcınızdan HTML olarak dışa aktarabilir veya 'HTML İçe Aktar' düğmesiyle başka bir dosya seçebilirsiniz."
+                                    ),
+                                    is_error: false,
+                                });
+                            } else {
+                                let detail = if outcome.scanned_profiles.is_empty() {
+                                    "Bilgisayarda otomatik desteklenen bir tarayıcı profili (Chrome, Edge, Brave, Vivaldi, Chromium, Yandex, Opera, Opera GX, Firefox) bulunamadı.".to_string()
+                                } else {
+                                    let list = outcome
+                                        .scanned_profiles
+                                        .iter()
+                                        .map(|p| format!("• {p}"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    format!("Taranan profillerde yer imi dosyası bulunamadı:\n{list}")
+                                };
+                                self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                    title: "Yer İmi İçe Aktarma".to_string(),
+                                    text: format!(
+                                        "{detail}\n\nTarayıcınızdan HTML olarak dışa aktarabilir veya 'HTML İçe Aktar' düğmesiyle doğrudan Bookmarks JSON / HTML dosyasını seçebilirsiniz."
+                                    ),
+                                    is_error: false,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            self.internal_status_msgs
+                                .insert(SETTINGS_PAGE_URL, err.clone());
+                            self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                title: "Yer İmi İçe Aktarma".to_string(),
+                                text: err,
+                                is_error: false,
+                            });
+                        }
+                    }
+                    if let Some(msg) = self.internal_status_msgs.get(SETTINGS_PAGE_URL).cloned() {
+                        patch_settings_status = Some(msg);
+                    }
+                }
+                AsyncBgJobResult::PasswordsCsvExported(res) => match res {
+                    Ok(()) => {
+                        self.internal_status_msgs.insert(
+                            PASSWORDS_PAGE_URL,
+                            "Şifreler CSV dosyasına aktarıldı.".to_string(),
+                        );
+                        self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                            title: "Dışa Aktarma Tamamlandı".to_string(),
+                            text: "Şifreler CSV dosyasına aktarıldı. Bu dosyayı güvenli bir yerde saklayın veya işiniz bitince silin.".to_string(),
+                            is_error: false,
+                        });
+                        refresh_passwords = true;
+                    }
+                    Err(err) => {
+                        self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                            title: "Dışa Aktarma Hatası".to_string(),
+                            text: err,
+                            is_error: true,
+                        });
+                    }
+                },
+                AsyncBgJobResult::ScreenshotDibReady(res) => {
+                    let msg = match res {
+                        Ok(dib) => match write_cf_dib_to_clipboard(self.hwnd, &dib) {
+                            Ok(()) => "Ekran görüntüsü panoya kopyalandı.".to_string(),
+                            Err(err) => format!("Pano hatası: {err}"),
+                        },
+                        Err(err) => format!("Pano hatası: {err}"),
+                    };
+                    self.show_toast(msg);
+                }
+            }
+        }
+
+        if refresh_home {
+            self.refresh_open_home_tabs();
+        }
+        if patch_chrome_profiles {
+            let patch = self.build_chrome_profiles_patch_json();
+            self.patch_open_settings_tabs(patch);
+        }
+        if let Some(status_msg) = patch_settings_status {
+            self.patch_open_settings_tabs(serde_json::json!({
+                "status_message": status_msg,
+            }));
+        }
+        if refresh_passwords {
+            self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
+        }
+        if needs_paint {
+            self.invalidate();
+        }
+    }
+
     pub(super) fn drain_csv_import(&mut self) {
         let mut got = false;
         while let Ok(res) = self.csv_import_rx.try_recv() {
             got = true;
             match res {
-                Ok(mut creds) => {
+                Ok(creds) => {
                     let now_ms = now_epoch_ms() as i64;
                     let msg = if let Some(ref db) = self.db {
-                        match db.import_credentials(&creds, now_ms) {
+                        match db.import_preencrypted_credentials(&creds, now_ms) {
                             Ok((ins, upd)) => {
                                 format!("İçe aktarıldı: {ins} yeni, {upd} güncellendi")
                             }
@@ -1002,9 +1447,6 @@ impl BrowserApp {
                     } else {
                         "Veritabanı kullanılamıyor.".to_string()
                     };
-                    for cred in &mut creds {
-                        zeroize_string(&mut cred.password);
-                    }
                     self.internal_status_msgs.remove(PASSWORDS_PAGE_URL);
                     self.password_import_status = Some(msg);
                     self.refresh_password_match_cache();
@@ -1054,7 +1496,36 @@ impl BrowserApp {
             .name("anvil-chrome-import".to_string())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::chrome_import::import_from_chrome_selection(profile_id.as_deref())
+                    let mut bundle =
+                        crate::chrome_import::import_from_chrome_selection(profile_id.as_deref())?;
+                    let mut warnings = std::mem::take(&mut bundle.warnings);
+                    let preencrypted_credentials =
+                        match crate::storage::encrypt_imported_credentials(
+                            &mut bundle.passwords.credentials,
+                        ) {
+                            Ok(enc) => enc,
+                            Err(err) => {
+                                warnings.push(format!("Şifre şifreleme hatası: {err}"));
+                                Vec::new()
+                            }
+                        };
+                    let v20_protected_count = bundle.passwords.v20_protected_count;
+                    let failed_count = bundle.passwords.failed_count;
+                    let browser_name = bundle.browser_name;
+                    let profile_name = std::mem::take(&mut bundle.profile_name);
+                    let settings = bundle.settings.take();
+                    let bookmarks = std::mem::take(&mut bundle.bookmarks);
+                    bundle.zeroize_secrets();
+                    Ok(PreEncryptedChromeAllResult {
+                        browser_name,
+                        profile_name,
+                        settings,
+                        bookmarks,
+                        preencrypted_credentials,
+                        v20_protected_count,
+                        failed_count,
+                        warnings,
+                    })
                 }))
                 .unwrap_or_else(|_| {
                     Err("Chrome içe aktarma sırasında beklenmeyen bir hata oluştu.".to_string())
@@ -1089,7 +1560,7 @@ impl BrowserApp {
             got = true;
             self.chrome_all_importing = false;
             match res {
-                Ok(mut bundle) => {
+                Ok(bundle) => {
                     let now_ms = now_epoch_ms() as i64;
                     let mut settings_applied = 0usize;
                     let mut zooms_applied = 0usize;
@@ -1097,7 +1568,7 @@ impl BrowserApp {
                     let mut bm_updated = 0usize;
                     let mut pw_inserted = 0usize;
                     let mut pw_updated = 0usize;
-                    let mut notes: Vec<String> = bundle.warnings.clone();
+                    let mut notes: Vec<String> = bundle.warnings;
 
                     if !self.is_private {
                         if let Some(ref imported_settings) = bundle.settings {
@@ -1142,8 +1613,11 @@ impl BrowserApp {
                                     }
                                 }
                             }
-                            if !bundle.passwords.credentials.is_empty() {
-                                match db.import_credentials(&bundle.passwords.credentials, now_ms) {
+                            if !bundle.preencrypted_credentials.is_empty() {
+                                match db.import_preencrypted_credentials(
+                                    &bundle.preencrypted_credentials,
+                                    now_ms,
+                                ) {
                                     Ok((ins, upd)) => {
                                         pw_inserted = ins;
                                         pw_updated = upd;
@@ -1160,11 +1634,10 @@ impl BrowserApp {
                         notes.push("Gizli pencerede içe aktarma devre dışıdır.".to_string());
                     }
 
-                    let v20_count = bundle.passwords.v20_protected_count;
-                    let failed_pw = bundle.passwords.failed_count;
+                    let v20_count = bundle.v20_protected_count;
+                    let failed_pw = bundle.failed_count;
                     let browser_name = bundle.browser_name;
-                    let profile_name = bundle.profile_name.clone();
-                    bundle.zeroize_secrets();
+                    let profile_name = bundle.profile_name;
 
                     self.refresh_bookmark_state_cache();
                     self.refresh_password_match_cache();
@@ -1237,6 +1710,7 @@ impl BrowserApp {
     }
 
     pub(super) fn on_maintenance_timer(&mut self) {
+        self.drain_webview_events();
         self.drain_chrome_all_import();
         let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
         let wants_ram = !self.settings.game_flow_mode
@@ -1267,14 +1741,20 @@ impl BrowserApp {
         let backoff_active = self
             .adblock_backoff_until
             .is_some_and(|until| Instant::now() < until);
+        let stale_bundled = self
+            .adblock_shared
+            .read()
+            .ok()
+            .is_some_and(|g| g.needs_refresh());
         if !self.is_private
             && self.settings.adblock_enabled
             && !self.adblock_refreshing
             && !backoff_active
-            && AdblockService::should_auto_refresh(
-                self.settings.last_adblock_update_secs,
-                now_secs,
-            )
+            && (stale_bundled
+                || AdblockService::should_auto_refresh(
+                    self.settings.last_adblock_update_secs,
+                    now_secs,
+                ))
         {
             self.start_adblock_refresh_background();
         }
@@ -1337,6 +1817,41 @@ impl BrowserApp {
                 drag.active = true;
             }
             if drag.active {
+                // Auto-scroll overflowing tab strip when dragging near start/end edge of `tab_list_clip`.
+                if self.layout.max_tab_scroll > 0 && !self.layout.tab_list_clip.is_empty() {
+                    let clip = self.layout.tab_list_clip;
+                    let step = scale_px(18, self.dpi_scale).max(8);
+                    let scroll_delta = if is_top {
+                        let edge = scale_px(24, self.dpi_scale).min(clip.w / 4).max(8);
+                        if x < clip.x + edge {
+                            -step
+                        } else if x > clip.right() - edge {
+                            step
+                        } else {
+                            0
+                        }
+                    } else {
+                        let edge = scale_px(24, self.dpi_scale).min(clip.h / 4).max(8);
+                        if y < clip.y + edge {
+                            -step
+                        } else if y > clip.bottom() - edge {
+                            step
+                        } else {
+                            0
+                        }
+                    };
+                    if scroll_delta != 0 {
+                        let next_scroll = (self.tab_scroll_offset + scroll_delta)
+                            .clamp(0, self.layout.max_tab_scroll);
+                        if next_scroll != self.tab_scroll_offset {
+                            self.tab_scroll_offset = next_scroll;
+                            self.motion.tab_scroll.snap(next_scroll as f32);
+                            self.sync_layout_and_views();
+                            self.sync_active_tab_indicator_target(false);
+                            self.invalidate();
+                        }
+                    }
+                }
                 if let Some(from_idx) = self
                     .session
                     .active_workspace()
@@ -1400,28 +1915,49 @@ impl BrowserApp {
         }
 
         let next_hover_tab = match target {
-            HitTarget::Tab(id) | HitTarget::TabClose(id) => Some(id),
+            HitTarget::Tab(id) | HitTarget::TabClose(id) | HitTarget::TabMute(id) => Some(id),
             _ => None,
         };
         if next_hover_tab != self.hovered_preview_tab {
             self.hovered_preview_tab = next_hover_tab;
-            let rect = next_hover_tab.and_then(|id| self.find_tab_rect(id));
-            self.on_tab_hover_changed(next_hover_tab, rect);
+            if !matches!(target, HitTarget::TabMute(_)) {
+                let rect = next_hover_tab.and_then(|id| self.find_tab_rect(id));
+                self.on_tab_hover_changed(next_hover_tab, rect);
+            }
         }
 
         let next_tip_target = match target {
-            HitTarget::Workspace(_)
+            HitTarget::SidebarToggle
+            | HitTarget::Back
+            | HitTarget::Forward
+            | HitTarget::Reload
             | HitTarget::Home
             | HitTarget::UrlBookmark
+            | HitTarget::Shield
+            | HitTarget::ZoomPill
             | HitTarget::Passwords
             | HitTarget::Downloads
+            | HitTarget::GameMode
+            | HitTarget::SplitToggle
+            | HitTarget::RamPill
+            | HitTarget::Menu
+            | HitTarget::NewTab
+            | HitTarget::TabMute(_)
+            | HitTarget::SplitSwap
+            | HitTarget::SplitCloseLeft
+            | HitTarget::SplitCloseRight
+            | HitTarget::Workspace(_)
             | HitTarget::Settings => target,
             _ => HitTarget::None,
         };
         if next_tip_target != self.hovered_tooltip_target {
+            let prev_tip = self.hovered_tooltip_target;
             self.hovered_tooltip_target = next_tip_target;
-            if next_hover_tab.is_none() {
+            if next_hover_tab.is_none() || matches!(next_tip_target, HitTarget::TabMute(_)) {
                 self.on_tooltip_hover_changed(next_tip_target);
+            } else if matches!(prev_tip, HitTarget::TabMute(_)) {
+                let rect = next_hover_tab.and_then(|id| self.find_tab_rect(id));
+                self.on_tab_hover_changed(next_hover_tab, rect);
             }
         }
     }
@@ -1537,7 +2073,7 @@ impl BrowserApp {
             HitTarget::NewTab => {
                 let url = self.settings.resolved_new_tab_url();
                 let focus = url == HOME_PAGE_URL || url == "about:blank";
-                self.open_new_tab(url);
+                self.open_new_tab_ex(url, !focus);
                 if focus {
                     self.focus_url_bar_with_options(true, Some(String::new()));
                 } else if self.url_edit_active {
@@ -1550,6 +2086,31 @@ impl BrowserApp {
                 self.dragging_split = true;
                 unsafe {
                     SetCapture(self.hwnd);
+                }
+            }
+            HitTarget::SplitHeaderLeft | HitTarget::SplitHeaderRight => {
+                let pane = if target == HitTarget::SplitHeaderLeft {
+                    SplitPane::Left
+                } else {
+                    SplitPane::Right
+                };
+                if self
+                    .session
+                    .active_workspace()
+                    .split
+                    .is_some_and(|s| s.focused != pane)
+                {
+                    self.session.focus_split_pane(pane);
+                    self.sync_url_display();
+                    self.refresh_password_match_cache();
+                    self.refresh_bookmark_state_cache();
+                    self.sync_layout_and_views();
+                    self.sync_active_tab_indicator_target(true);
+                    self.sync_status_pill();
+                    self.focus_active_webview_if_unobscured();
+                    self.invalidate();
+                } else {
+                    self.focus_active_webview_if_unobscured();
                 }
             }
             HitTarget::SplitCloseLeft | HitTarget::SplitCloseRight => {
@@ -1612,9 +2173,13 @@ impl BrowserApp {
     }
 
     pub(super) fn on_left_button_up(&mut self) {
+        let was_dragging_split = self.dragging_split;
         let had_capture = self.dragging_split || self.tab_drag.is_some();
         self.dragging_split = false;
         self.tab_drag = None;
+        if was_dragging_split {
+            self.session_dirty = true;
+        }
         if had_capture {
             unsafe {
                 let _ = ReleaseCapture();
@@ -1624,7 +2189,7 @@ impl BrowserApp {
 
     pub(super) fn on_middle_button_down(&mut self, x: i32, y: i32) {
         match hit_test(&self.layout, x, y) {
-            HitTarget::Tab(tab_id) | HitTarget::TabClose(tab_id) => {
+            HitTarget::Tab(tab_id) | HitTarget::TabClose(tab_id) | HitTarget::TabMute(tab_id) => {
                 self.pending_hover = None;
                 self.hovered_preview_tab = None;
                 self.deferred_ops
@@ -1639,8 +2204,9 @@ impl BrowserApp {
     }
 
     pub(super) fn on_right_button_up(&mut self, x: i32, y: i32) {
-        if let HitTarget::Tab(tab_id) | HitTarget::TabClose(tab_id) =
-            hit_test(&self.layout, x, y)
+        if let HitTarget::Tab(tab_id)
+        | HitTarget::TabClose(tab_id)
+        | HitTarget::TabMute(tab_id) = hit_test(&self.layout, x, y)
         {
             self.on_tab_context_menu(tab_id, x, y);
         }
@@ -1713,15 +2279,22 @@ impl BrowserApp {
         self.window_alive.store(false, Ordering::Release);
         self.update_cancel.store(true, Ordering::Release);
         self.anim_timer_running = false;
+        self.vault_unlocked_until = None;
         self.active_permission_request = None;
         self.pending_permission_queue.clear();
         self.private_completed_downloads.clear();
+        if let Some(hash) = self.last_copied_pw_sha256.take() {
+            clear_clipboard_if_matches_sha256(self.hwnd, &hash);
+        }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_MAINTENANCE);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_HOVER_PREVIEW);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_ANIM);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_CLIPBOARD_CLEAR);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_TOAST_HIDE);
+        }
+        if let Some(ref db) = self.db {
+            db.checkpoint_and_optimize();
         }
         self.webview.close_all();
     }

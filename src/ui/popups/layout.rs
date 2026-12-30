@@ -372,7 +372,7 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
         PopupKind::ShieldMenu => (s(276), s(212)),
         PopupKind::RamMenu => (s(272), s(188)),
         PopupKind::MainMenu => {
-            let rows = if data.is_private { 9 } else { 10 };
+            let rows = if data.is_private { 8 } else { 10 };
             (s(264), s(16 + rows * 32 + 27))
         }
         PopupKind::SettingsDrawer(_) => (s(SETTINGS_W_LOGICAL), s(SETTINGS_H_LOGICAL)),
@@ -399,7 +399,7 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
         }
         PopupKind::PermissionPopover(model) => {
             let priv_extra = if model.is_private { 22 } else { 0 };
-            let btn_count = if model.is_private { 2 } else { 3 };
+            let btn_count = if model.is_private { 2 } else { 4 };
             let btns_h = btn_count * 32 + (btn_count - 1) * 6;
             let h = 12 + 24 + 10 + 52 + 8 + priv_extra + btns_h + 12;
             (s(320), s(h))
@@ -704,14 +704,16 @@ pub(super) fn build_popover_regions_with_scroll(
                 "Ctrl+J",
                 PopupAction::OpenLibrary(LibraryTab::Downloads),
             );
-            push_row(
-                &mut regions,
-                &mut y,
-                IconId::Key,
-                "Şifre Kasası",
-                "",
-                PopupAction::Navigate(crate::config::PASSWORDS_PAGE_URL.to_string()),
-            );
+            if !data.is_private {
+                push_row(
+                    &mut regions,
+                    &mut y,
+                    IconId::Key,
+                    "Şifre Kasası",
+                    "",
+                    PopupAction::Navigate(crate::config::PASSWORDS_PAGE_URL.to_string()),
+                );
+            }
 
             push_divider(&mut regions, &mut y);
 
@@ -1484,6 +1486,24 @@ pub(super) fn build_popover_regions_with_scroll(
                     disabled: false,
                 },
             });
+            if !model.is_private {
+                y += btn_h + btn_gap;
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, inner_w, btn_h),
+                    action: Some(PopupAction::ResolvePermission {
+                        request_id: model.request_id,
+                        allow: false,
+                        remember: true,
+                    }),
+                    kind: RegionKind::PillButton {
+                        label: "Her Zaman Reddet".to_string(),
+                        active: false,
+                        primary: false,
+                        disabled: false,
+                    },
+                });
+            }
         }
 
         PopupKind::ScreenshotPreview(model) => {
@@ -1976,13 +1996,24 @@ pub(super) fn build_popover_regions_with_scroll(
                 Some(PopupAction::CopyTabUrl(tid)),
                 false,
             );
+            let bm_label = if data.target_tab_bookmarked {
+                "Yer İminden Kaldır"
+            } else {
+                "Yer İmine Ekle"
+            };
+            let bm_icon = if data.target_tab_bookmarked {
+                IconId::Star
+            } else {
+                IconId::Plus
+            };
             push_ctx(
                 &mut regions,
                 &mut y,
-                IconId::Plus,
-                "Yer İmine Ekle",
+                bm_icon,
+                bm_label,
                 if data.target_is_focused { "Ctrl+D" } else { "" },
-                (!data.is_private).then_some(PopupAction::BookmarkTab(tid)),
+                (!data.is_private && data.target_tab_bookmarkable)
+                    .then_some(PopupAction::BookmarkTab(tid)),
                 false,
             );
             push_ctx(

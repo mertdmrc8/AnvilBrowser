@@ -1,15 +1,18 @@
 use std::cell::Cell;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, POINT, RECT, S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject,
-    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_NORMAL, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    OUT_DEFAULT_PRECIS,
+    ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, EnumFontFamiliesExW, GetDC,
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ReleaseDC, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_MODERN, FF_SWISS, FIXED_PITCH,
+    FW_NORMAL, HGDIOBJ, LOGFONTW, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
+    TEXTMETRICW,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -19,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{w, HSTRING, PCWSTR};
 
-use crate::theme::{Color, ThemeTokens};
+use crate::theme::{Color, ThemeFamily, ThemeTokens};
 use crate::ui::layout::{
     scale_px, Rect,
 };
@@ -93,6 +96,14 @@ impl EditStyle {
         }
 
         let font_height = -(scale_px(12, dpi_scale).max(10));
+        let (pitch_and_family, face_name) = if theme.family == ThemeFamily::SwissEditorial {
+            (
+                ((FIXED_PITCH.0) | (FF_MODERN.0)) as u32,
+                swiss_mono_face_name(),
+            )
+        } else {
+            (((DEFAULT_PITCH.0) | (FF_SWISS.0)) as u32, w!("Segoe UI"))
+        };
         let new_font = unsafe {
             CreateFontW(
                 font_height,
@@ -107,8 +118,8 @@ impl EditStyle {
                 OUT_DEFAULT_PRECIS,
                 CLIP_DEFAULT_PRECIS,
                 CLEARTYPE_QUALITY,
-                ((DEFAULT_PITCH.0) | (FF_SWISS.0)) as u32,
-                w!("Segoe UI"),
+                pitch_and_family,
+                face_name,
             )
         };
         if !new_font.0.is_null() {
@@ -152,6 +163,52 @@ impl EditStyle {
                 let _ = DeleteObject(HGDIOBJ(old_brush as *mut _));
             }
         }
+    }
+}
+
+fn swiss_mono_face_name() -> PCWSTR {
+    static HAS_JETBRAINS_MONO: OnceLock<bool> = OnceLock::new();
+    let has_jb = *HAS_JETBRAINS_MONO.get_or_init(|| {
+        unsafe extern "system" fn enum_cb(
+            _lf: *const LOGFONTW,
+            _tm: *const TEXTMETRICW,
+            _font_type: u32,
+            lparam: LPARAM,
+        ) -> i32 {
+            let found = lparam.0 as *mut bool;
+            if !found.is_null() {
+                *found = true;
+            }
+            0
+        }
+        let hdc = unsafe { GetDC(None) };
+        if hdc.is_invalid() {
+            return false;
+        }
+        let mut lf = LOGFONTW {
+            lfCharSet: DEFAULT_CHARSET,
+            ..Default::default()
+        };
+        for (dst, src) in lf.lfFaceName.iter_mut().zip("JetBrains Mono".encode_utf16()) {
+            *dst = src;
+        }
+        let mut found = false;
+        unsafe {
+            let _ = EnumFontFamiliesExW(
+                hdc,
+                &lf,
+                Some(enum_cb),
+                LPARAM(&mut found as *mut bool as isize),
+                0,
+            );
+            let _ = ReleaseDC(None, hdc);
+        }
+        found
+    });
+    if has_jb {
+        w!("JetBrains Mono")
+    } else {
+        w!("Consolas")
     }
 }
 
@@ -353,6 +410,258 @@ pub(super) fn shell_open_path(path: &str) -> bool {
         )
     };
     res > 32
+}
+
+pub(crate) fn is_anvil_prog_id(prog_id: &str) -> bool {
+    let trimmed = prog_id.trim();
+    trimmed.eq_ignore_ascii_case("AnvilBrowserURL")
+        || trimmed.eq_ignore_ascii_case("AnvilBrowserHTML")
+}
+
+fn reg_read_sz(root: windows::Win32::System::Registry::HKEY, subkey: &str, value_name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegGetValueW, RegOpenKeyExW, HKEY, KEY_READ, RRF_RT_REG_SZ,
+    };
+
+    let sub_h = HSTRING::from(subkey);
+    let val_h = HSTRING::from(value_name);
+    let mut hkey = HKEY::default();
+    if unsafe { RegOpenKeyExW(root, &sub_h, Some(0), KEY_READ, &mut hkey) }.is_err()
+        || hkey.is_invalid()
+    {
+        return None;
+    }
+    let mut byte_len: u32 = 0;
+    let size_res = unsafe {
+        RegGetValueW(
+            hkey,
+            None,
+            &val_h,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    let out = if size_res.is_ok() && (2..=16 * 1024).contains(&byte_len) {
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let mut out_bytes = (buf.len() * 2) as u32;
+        if unsafe {
+            RegGetValueW(
+                hkey,
+                None,
+                &val_h,
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut _),
+                Some(&mut out_bytes),
+            )
+        }
+        .is_ok()
+        {
+            let units = (out_bytes as usize / 2).min(buf.len());
+            let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+            Some(String::from_utf16_lossy(&buf[..end]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    out
+}
+
+fn reg_write_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) -> bool {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+
+    let sub_h = HSTRING::from(subkey);
+    let mut hkey = HKEY::default();
+    if unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &sub_h,
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+    }
+    .is_err()
+        || hkey.is_invalid()
+    {
+        return false;
+    }
+    let val_h = value_name.map(HSTRING::from);
+    let wide: Vec<u16> = data.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = unsafe {
+        std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len().saturating_mul(2))
+    };
+    let ok = unsafe {
+        RegSetValueExW(
+            hkey,
+            PCWSTR(val_h.as_ref().map_or(std::ptr::null(), |h| h.as_ptr())),
+            Some(0),
+            REG_SZ,
+            Some(bytes),
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    ok
+}
+
+pub(crate) fn is_default_browser() -> bool {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    reg_read_sz(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+        "ProgId",
+    )
+    .is_some_and(|prog_id| is_anvil_prog_id(&prog_id))
+}
+
+pub(super) fn ensure_default_browser_registration() {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    if reg_read_sz(
+        HKEY_LOCAL_MACHINE,
+        r"Software\RegisteredApplications",
+        "AnvilBrowser",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let Ok(exe_path) = std::env::current_exe() else {
+        return;
+    };
+    let exe_str = exe_path.to_string_lossy().to_string();
+    if exe_str.trim().is_empty() {
+        return;
+    }
+    let icon_val = format!(r#""{exe_str}",0"#);
+    let open_url_cmd = format!(r#""{exe_str}" -- "%1""#);
+    let open_exe_cmd = format!(r#""{exe_str}""#);
+
+    if reg_read_sz(
+        HKEY_CURRENT_USER,
+        r"Software\RegisteredApplications",
+        "AnvilBrowser",
+    )
+    .is_some()
+    {
+        let existing_cmd = reg_read_sz(
+            HKEY_CURRENT_USER,
+            r"Software\Classes\AnvilBrowserURL\shell\open\command",
+            "",
+        );
+        let existing_icon = reg_read_sz(
+            HKEY_CURRENT_USER,
+            r"Software\Classes\AnvilBrowserURL\DefaultIcon",
+            "",
+        );
+        if existing_cmd.as_deref() == Some(open_url_cmd.as_str())
+            && existing_icon.as_deref() == Some(icon_val.as_str())
+        {
+            return;
+        }
+    }
+
+    let _ = reg_write_hkcu_sz(r"Software\Classes\AnvilBrowserURL", None, "AnvilBrowser URL");
+    let _ = reg_write_hkcu_sz(r"Software\Classes\AnvilBrowserURL", Some("URL Protocol"), "");
+    let _ = reg_write_hkcu_sz(r"Software\Classes\AnvilBrowserURL\DefaultIcon", None, &icon_val);
+    let _ = reg_write_hkcu_sz(
+        r"Software\Classes\AnvilBrowserURL\shell\open\command",
+        None,
+        &open_url_cmd,
+    );
+
+    let _ = reg_write_hkcu_sz(
+        r"Software\Classes\AnvilBrowserHTML",
+        None,
+        "AnvilBrowser HTML Document",
+    );
+    let _ = reg_write_hkcu_sz(r"Software\Classes\AnvilBrowserHTML\DefaultIcon", None, &icon_val);
+    let _ = reg_write_hkcu_sz(
+        r"Software\Classes\AnvilBrowserHTML\shell\open\command",
+        None,
+        &open_url_cmd,
+    );
+
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser",
+        None,
+        "AnvilBrowser",
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\DefaultIcon",
+        None,
+        &icon_val,
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\shell\open\command",
+        None,
+        &open_exe_cmd,
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities",
+        Some("ApplicationName"),
+        "AnvilBrowser",
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities",
+        Some("ApplicationDescription"),
+        "AnvilBrowser - Hızlı ve hafif Windows web tarayıcısı",
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities",
+        Some("ApplicationIcon"),
+        &icon_val,
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\URLAssociations",
+        Some("http"),
+        "AnvilBrowserURL",
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\URLAssociations",
+        Some("https"),
+        "AnvilBrowserURL",
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\FileAssociations",
+        Some(".html"),
+        "AnvilBrowserHTML",
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\FileAssociations",
+        Some(".htm"),
+        "AnvilBrowserHTML",
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\RegisteredApplications",
+        Some("AnvilBrowser"),
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities",
+    );
+}
+
+pub(super) fn open_default_apps_settings() {
+    ensure_default_browser_registration();
+    if !shell_open_path("ms-settings:defaultapps?registeredAppUser=AnvilBrowser") {
+        let _ = shell_open_path("ms-settings:defaultapps");
+    }
 }
 
 pub(super) fn shell_reveal_in_explorer(path: &str) -> bool {
@@ -833,24 +1142,9 @@ pub(super) fn encode_rgba_as_cf_dib(width: u32, height: u32, rgba: &[u8]) -> Opt
     Some(dib)
 }
 
-pub(super) fn copy_png_file_to_clipboard_dib(hwnd: HWND, path: &str) -> Result<(), String> {
+/// Decodes a screenshot PNG file and converts it to a `CF_DIB` payload on a background thread.
+pub(super) fn decode_png_file_to_cf_dib(path: &str) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
-    const CF_DIB: u32 = 8;
-    const GMEM_MOVEABLE: u32 = 0x0002;
-    #[link(name = "user32")]
-    extern "system" {
-        fn OpenClipboard(h_wnd_new_owner: isize) -> i32;
-        fn EmptyClipboard() -> i32;
-        fn SetClipboardData(u_format: u32, h_mem: isize) -> isize;
-        fn CloseClipboard() -> i32;
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> isize;
-        fn GlobalLock(h_mem: isize) -> *mut u8;
-        fn GlobalUnlock(h_mem: isize) -> i32;
-        fn GlobalFree(h_mem: isize) -> isize;
-    }
 
     if !is_screenshot_png_path(path) {
         return Err("PNG dosyası bulunamadı veya geçersiz.".to_string());
@@ -876,8 +1170,32 @@ pub(super) fn copy_png_file_to_clipboard_dib(hwnd: HWND, path: &str) -> Result<(
         .decode()
         .map_err(|e| format!("PNG çözümlenemedi: {e}"))?;
     let rgba = img.into_rgba8();
-    let dib = encode_rgba_as_cf_dib(rgba.width(), rgba.height(), rgba.as_raw())
-        .ok_or_else(|| "DIB dönüştürme başarısız oldu.".to_string())?;
+    encode_rgba_as_cf_dib(rgba.width(), rgba.height(), rgba.as_raw())
+        .ok_or_else(|| "DIB dönüştürme başarısız oldu.".to_string())
+}
+
+/// Writes an already-encoded `CF_DIB` buffer to the Windows clipboard on the UI thread.
+pub(super) fn write_cf_dib_to_clipboard(hwnd: HWND, dib: &[u8]) -> Result<(), String> {
+    const CF_DIB: u32 = 8;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(h_wnd_new_owner: isize) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(u_format: u32, h_mem: isize) -> isize;
+        fn CloseClipboard() -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> isize;
+        fn GlobalLock(h_mem: isize) -> *mut u8;
+        fn GlobalUnlock(h_mem: isize) -> i32;
+        fn GlobalFree(h_mem: isize) -> isize;
+    }
+
+    if dib.is_empty() {
+        return Err("DIB verisi boş.".to_string());
+    }
 
     unsafe {
         if OpenClipboard(hwnd.0 as isize) == 0 {

@@ -2,7 +2,7 @@
 ; Varsayılan kurulum yeri: C:\Program Files\AnvilBrowser (kullanıcı değiştirebilir veya kullanıcı bazlı kurabilir)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.6.2"
+  #define MyAppVersion "0.7.0"
 #endif
 
 #define MyAppName "AnvilBrowser"
@@ -13,7 +13,8 @@
 
 [Setup]
 AppId={{BC62C329-58B9-4CF7-8D80-063DE8A24C3E}
-AppMutex=Local\AnvilBrowser_SingleInstance_v1
+AppMutex=Local\AnvilBrowser_Running_v1
+ChangesAssociations=yes
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
@@ -66,6 +67,8 @@ Name: "startmenuicon"; Description: "{cm:StartMenuIconDesc}"; GroupDescription: 
 
 [InstallDelete]
 Type: files; Name: "{app}\anvilbrowser-v*.ico"
+Type: files; Name: "{app}\AnvilBrowser.old.exe"
+Type: files; Name: "{app}\AnvilBrowser.new.*.exe"
 
 [Files]
 Source: "..\target\release\anvil-browser.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
@@ -80,13 +83,18 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 
 [Registry]
 ; Default Browser registration using HKA (HKLM for admin installs, HKCU for per-user installs)
+Root: HKA; Subkey: "Software\Classes\AnvilBrowserURL"; ValueType: string; ValueName: ""; ValueData: "AnvilBrowser URL"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\AnvilBrowserURL"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\AnvilBrowserURL\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppIconFile},0"
+Root: HKA; Subkey: "Software\Classes\AnvilBrowserURL\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" -- ""%1"""
+
 Root: HKA; Subkey: "Software\Classes\AnvilBrowserHTML"; ValueType: string; ValueName: ""; ValueData: "AnvilBrowser HTML Document"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\AnvilBrowserHTML\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppIconFile},0"
-Root: HKA; Subkey: "Software\Classes\AnvilBrowserHTML\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\AnvilBrowserHTML\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" -- ""%1"""
 
 Root: HKA; Subkey: "Software\Classes\AnvilBrowserPDF"; ValueType: string; ValueName: ""; ValueData: "AnvilBrowser PDF Document"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\AnvilBrowserPDF\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppIconFile},0"
-Root: HKA; Subkey: "Software\Classes\AnvilBrowserPDF\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\AnvilBrowserPDF\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" -- ""%1"""
 
 Root: HKA; Subkey: "Software\Classes\.html\OpenWithProgids"; ValueType: none; ValueName: "AnvilBrowserHTML"; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.htm\OpenWithProgids"; ValueType: none; ValueName: "AnvilBrowserHTML"; Flags: uninsdeletevalue
@@ -101,17 +109,17 @@ Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\shell\open\c
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#MyAppName}"
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "AnvilBrowser - Hızlı ve hafif Windows web tarayıcısı"
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\{#MyAppIconFile},0"
-Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\URLAssociations"; ValueType: string; ValueName: "http"; ValueData: "AnvilBrowserHTML"
-Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\URLAssociations"; ValueType: string; ValueName: "https"; ValueData: "AnvilBrowserHTML"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\URLAssociations"; ValueType: string; ValueName: "http"; ValueData: "AnvilBrowserURL"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\URLAssociations"; ValueType: string; ValueName: "https"; ValueData: "AnvilBrowserURL"
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\FileAssociations"; ValueType: string; ValueName: ".html"; ValueData: "AnvilBrowserHTML"
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\FileAssociations"; ValueType: string; ValueName: ".htm"; ValueData: "AnvilBrowserHTML"
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\FileAssociations"; ValueType: string; ValueName: ".pdf"; ValueData: "AnvilBrowserPDF"
 Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "AnvilBrowser"; ValueData: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities"; Flags: uninsdeletevalue
 
 [Run]
-; Explorer üzerinden normal (Medium IL) haklarla isteğe bağlı başlat — /VERYSILENT veya /NOAUTOSTART sırasında otomatik açılmaz
-Filename: "{win}\explorer.exe"; Parameters: """{app}\{#MyAppExeName}"""; Description: "{cm:LaunchAppDesc}"; Flags: nowait postinstall skipifsilent
-Filename: "{win}\explorer.exe"; Parameters: """{app}\{#MyAppExeName}"""; Flags: nowait skipifnotsilent; Check: ShouldAutoLaunchSilent
+; Orijinal kullanıcı (Medium IL) haklarıyla isteğe bağlı başlat — /VERYSILENT veya /NOAUTOSTART sırasında otomatik açılmaz
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchAppDesc}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent runasoriginaluser; Check: ShouldAutoLaunchSilent
 
 [Code]
 procedure SHChangeNotify(wEventId: LongInt; uFlags: Cardinal; dwItem1, dwItem2: LongInt);
@@ -175,31 +183,59 @@ begin
   end;
 end;
 
+function HasCmdSwitch(const SwitchName: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if UpperCase(ParamStr(I)) = UpperCase(SwitchName) then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
 begin
-  if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
+  if CurUninstallStep = usPostUninstall then
   begin
+    { SHCNE_ASSOCCHANGED = $08000000, SHCNF_IDLIST = $0000 }
+    SHChangeNotify($08000000, $0000, 0, 0);
+
     DataDir := ExpandConstant('{localappdata}\AnvilBrowser');
     if DirExists(DataDir) then
     begin
-      if MsgBox(
-        'Yer imleri, kayıtlı şifreler ve önbellek dahil tüm AnvilBrowser kullanıcı verilerini aşağıdaki klasörden silmek ister misiniz?' + #13#10 + #13#10 +
-        DataDir,
-        mbConfirmation,
-        MB_YESNO or MB_DEFBUTTON2
-      ) = IDYES then
+      if UninstallSilent then
       begin
-        if not DelTree(DataDir, True, True, True) then
+        if HasCmdSwitch('/PURGEDATA') then
         begin
-          MsgBox(
-            'Bazı kullanıcı veri dosyaları kullanımda veya kilitli olduğu için tamamen silinemedi.' + #13#10 +
-            'Kalan dosyaları aşağıdaki klasörden elle silebilirsiniz:' + #13#10 + #13#10 +
-            DataDir,
-            mbError,
-            MB_OK
-          );
+          DelTree(DataDir, True, True, True);
+        end;
+      end
+      else
+      begin
+        if MsgBox(
+          'Yer imleri, kayıtlı şifreler ve önbellek dahil tüm AnvilBrowser kullanıcı verilerini aşağıdaki klasörden silmek ister misiniz?' + #13#10 + #13#10 +
+          DataDir,
+          mbConfirmation,
+          MB_YESNO or MB_DEFBUTTON2
+        ) = IDYES then
+        begin
+          if not DelTree(DataDir, True, True, True) then
+          begin
+            MsgBox(
+              'Bazı kullanıcı veri dosyaları kullanımda veya kilitli olduğu için tamamen silinemedi.' + #13#10 +
+              'Kalan dosyaları aşağıdaki klasörden elle silebilirsiniz:' + #13#10 + #13#10 +
+              DataDir,
+              mbError,
+              MB_OK
+            );
+          end;
         end;
       end;
     end;

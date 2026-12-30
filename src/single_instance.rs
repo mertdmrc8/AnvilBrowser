@@ -189,6 +189,7 @@ mod win_ipc {
 
     const APP_USER_MODEL_ID: windows_core::PCWSTR = w!("AnvilForge.AnvilBrowser");
     const INSTANCE_MUTEX_NAME: windows_core::PCWSTR = w!("Local\\AnvilBrowser_SingleInstance_v1");
+    const RUNNING_MUTEX_NAME: windows_core::PCWSTR = w!("Local\\AnvilBrowser_Running_v1");
 
     pub struct SingleInstanceGuard(HANDLE);
 
@@ -199,6 +200,32 @@ mod win_ipc {
                     let _ = CloseHandle(self.0);
                 }
             }
+        }
+    }
+
+    /// Process-lifetime shared mutex held by EVERY running AnvilBrowser process
+    /// (primary, `--private`, and `--new-window`) so Inno Setup `AppMutex` detects
+    /// all live browser windows before upgrading or uninstalling.
+    pub struct RunningProcessMutex(HANDLE);
+
+    impl Drop for RunningProcessMutex {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// Acquires the shared running-process mutex (`Local\AnvilBrowser_Running_v1`).
+    /// Safe to call in every browser process; multiple processes share the handle until exit.
+    pub fn acquire_running_mutex() -> Option<RunningProcessMutex> {
+        let handle = unsafe { CreateMutexW(None, false, RUNNING_MUTEX_NAME) }.ok()?;
+        if handle.is_invalid() {
+            None
+        } else {
+            Some(RunningProcessMutex(handle))
         }
     }
 
@@ -294,7 +321,8 @@ mod win_ipc {
 
 #[cfg(windows)]
 pub use win_ipc::{
-    set_app_user_model_id, try_acquire_or_forward, InstanceAcquisition, SingleInstanceGuard,
+    acquire_running_mutex, set_app_user_model_id, try_acquire_or_forward, InstanceAcquisition,
+    RunningProcessMutex, SingleInstanceGuard,
 };
 
 #[cfg(test)]

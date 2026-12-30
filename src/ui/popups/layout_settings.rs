@@ -1049,37 +1049,44 @@ pub(super) fn build_settings_drawer_regions(
                             mono: false,
                         },
                     });
-                    let (btn_label, btn_action, btn_primary) =
-                        if let Some(ref ver) = data.update_available_version {
-                            let lbl = if data.update_busy {
-                                "İndiriliyor...".to_string()
-                            } else {
-                                format!("v{ver} Kur")
-                            };
-                            (
-                                lbl,
-                                (!data.update_busy).then_some(PopupAction::InstallUpdate),
-                                true,
-                            )
+                    let (btn_label, btn_action, btn_primary) = if data.update_restart_ready {
+                        (
+                            "Yeniden Başlat".to_string(),
+                            Some(PopupAction::RestartBrowser),
+                            true,
+                        )
+                    } else if let Some(ref ver) = data.update_available_version {
+                        let lbl = if data.update_busy {
+                            "İndiriliyor...".to_string()
                         } else {
-                            let lbl = if data.update_busy {
-                                "Kontrol...".to_string()
-                            } else {
-                                "Denetle".to_string()
-                            };
-                            (
-                                lbl,
-                                (!data.update_busy).then_some(PopupAction::CheckForUpdates),
-                                false,
-                            )
+                            format!("v{ver} Kur")
                         };
+                        (
+                            lbl,
+                            (!data.update_busy).then_some(PopupAction::InstallUpdate),
+                            true,
+                        )
+                    } else {
+                        let lbl = if data.update_busy {
+                            "Kontrol...".to_string()
+                        } else {
+                            "Denetle".to_string()
+                        };
+                        (
+                            lbl,
+                            (!data.update_busy).then_some(PopupAction::CheckForUpdates),
+                            false,
+                        )
+                    };
                     pane_regions.push(HitRegion {
                         clip: Some(pane_clip),
                         rect: Rect::new(px + pw - btn_w, y, btn_w, s(34)),
                         action: btn_action,
                         kind: RegionKind::PillButton {
                             label: btn_label,
-                            active: data.update_available_version.is_some() && !data.update_busy,
+                            active: (data.update_available_version.is_some()
+                                || data.update_restart_ready)
+                                && !data.update_busy,
                             primary: btn_primary,
                             disabled: data.update_busy,
                         },

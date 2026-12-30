@@ -8,7 +8,11 @@ mod popups;
 
 pub use self::helpers::*;
 #[cfg(windows)]
-pub use self::host::{check_webview2_runtime_version, WebViewManager};
+pub use self::host::{
+    check_webview2_runtime_version, sweep_orphaned_private_temp_dirs, WebViewManager,
+};
+#[cfg(not(windows))]
+pub fn sweep_orphaned_private_temp_dirs() {}
 
 use std::path::PathBuf;
 

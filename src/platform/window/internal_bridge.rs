@@ -1,23 +1,20 @@
 use std::sync::atomic::Ordering;
 
 
-use crate::chrome_import;
 use crate::config::{
-    canonical_internal_url, CRASH_PAGE_URL, DOWNLOADS_PAGE_URL, HISTORY_PAGE_URL,
-    HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
+    canonical_internal_url, AnimationSpeed, SearchEngine, CRASH_PAGE_URL, DOWNLOADS_PAGE_URL,
+    HISTORY_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
 };
-use crate::home_page::{self, HomeBookmarkCard, HomeTopSite};
+use crate::home_page::{self, HomeBookmarkCard, HomeRenderOptions, HomeTopSite};
 use crate::internal_pages::{
     self, ChromeProfileOption, DownloadPageEntry, DownloadsPageData, HistoryPageData,
     HistoryPageEntry, InternalPageMessage, PasswordPageEntry, PasswordsPageData, SettingsPageData,
     SitePermissionEntry, UpdateBannerState, WorkspaceSummary,
 };
-use crate::passwords::{self};
 use crate::session::{
     TabId, TabLifecycleState,
 };
 use crate::ui::popups::{PopupAction, PopupKind};
-use crate::updater::{self};
 use crate::url_input::extract_domain;
 
 
@@ -54,9 +51,12 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::RefreshAdblockLists
                 | InternalPageMessage::SetCustomAdblockRules { .. }
                 | InternalPageMessage::RemoveAdblockPausedDomain { .. }
+                | InternalPageMessage::SetSitePermission { .. }
                 | InternalPageMessage::ResetSitePermission { .. }
+                | InternalPageMessage::OpenDefaultAppsSettings
                 | InternalPageMessage::ImportChromeAll { .. }
-                | InternalPageMessage::ImportChromeBookmarksAuto
+                | InternalPageMessage::ImportChromeBookmarksAuto { .. }
+                | InternalPageMessage::RefreshChromeProfiles
                 | InternalPageMessage::ImportChromeBookmarksHtml
                 | InternalPageMessage::ExportBookmarksHtml
                 | InternalPageMessage::ImportPasswordsCsv
@@ -64,6 +64,7 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::ResetDownloadDir
                 | InternalPageMessage::CheckForUpdates
                 | InternalPageMessage::InstallUpdate
+                | InternalPageMessage::RestartBrowser
                 | InternalPageMessage::CancelUpdateDownload
         ),
         PASSWORDS_PAGE_URL => matches!(
@@ -76,6 +77,7 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::CopyPassword { .. }
                 | InternalPageMessage::DeletePassword { .. }
                 | InternalPageMessage::ImportChromeAll { .. }
+                | InternalPageMessage::RefreshChromeProfiles
                 | InternalPageMessage::ImportPasswordsCsv
                 | InternalPageMessage::ExportPasswordsCsv
                 | InternalPageMessage::ClearAllPasswords
@@ -84,6 +86,7 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
             msg,
             InternalPageMessage::Navigate { .. }
                 | InternalPageMessage::OpenNewTab { .. }
+                | InternalPageMessage::SearchHistory { .. }
                 | InternalPageMessage::DeleteHistoryItem { .. }
                 | InternalPageMessage::ClearBrowsingData { .. }
         ),
@@ -108,6 +111,36 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
     }
 }
 
+pub(crate) fn search_engine_display_label(
+    engine: SearchEngine,
+    custom_search_url: Option<&str>,
+) -> String {
+    if let Some(raw) = custom_search_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let probe = raw.replace("{query}", "test");
+        let parsed = url::Url::parse(&probe)
+            .ok()
+            .or_else(|| url::Url::parse(&format!("https://{probe}")).ok());
+        if let Some(host) = parsed.and_then(|u| u.host_str().map(str::to_string)) {
+            let trimmed = host.trim_end_matches('.');
+            let clean = trimmed
+                .strip_prefix("www.")
+                .filter(|rest| rest.contains('.'))
+                .unwrap_or(trimmed);
+            if !clean.is_empty() {
+                return clean.to_string();
+            }
+        }
+        return "Özel Arama".to_string();
+    }
+    engine.name().to_string()
+}
+
+fn escape_js_json_payload(raw: String) -> String {
+    raw.replace("</", "<\\/")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 pub(crate) fn is_dangerous_download_ext(path: &str) -> bool {
     const DANGEROUS: &[&str] = &[
         "exe", "msi", "bat", "cmd", "ps1", "vbs", "scr", "com", "pif", "lnk", "hta", "js", "jse",
@@ -121,6 +154,38 @@ pub(crate) fn is_dangerous_download_ext(path: &str) -> bool {
 }
 
 impl BrowserApp {
+    pub(super) fn load_home_favicon_data_uri_cached(
+        &self,
+        fav_dir: &std::path::Path,
+        domain: &str,
+    ) -> Option<String> {
+        let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        let path = favicon_cache_path(fav_dir, &key);
+        let mtime = std::fs::metadata(&path).ok()?.modified().ok()?;
+        if let Some((cached_mtime, cached_uri)) = self.home_favicon_cache.borrow().get(&key) {
+            if *cached_mtime == mtime {
+                return cached_uri.clone();
+            }
+        }
+        let decoded = load_home_favicon_data_uri(fav_dir, &key);
+        let mut cache = self.home_favicon_cache.borrow_mut();
+        if cache.len() >= MAX_HOME_FAVICON_DATA_URI_CACHE && !cache.contains_key(&key) {
+            // Bounded eviction: drop oldest half by mtime to avoid repeated thrashing.
+            let mut entries: Vec<(String, std::time::SystemTime)> =
+                cache.iter().map(|(k, (t, _))| (k.clone(), *t)).collect();
+            entries.sort_by_key(|(_, t)| *t);
+            let remove_count = (cache.len() / 2).max(1);
+            for (old_key, _) in entries.into_iter().take(remove_count) {
+                cache.remove(&old_key);
+            }
+        }
+        cache.insert(key, (mtime, decoded.clone()));
+        decoded
+    }
+
     pub(super) fn render_current_home_html(&self) -> String {
         self.render_current_home_html_with_error(None)
     }
@@ -129,16 +194,17 @@ impl BrowserApp {
         &self,
         initial_error: Option<&str>,
     ) -> String {
-        let (bookmarks, groups, raw_top_sites) = if self.is_private {
-            (Vec::new(), Vec::new(), Vec::new())
+        let (bookmarks, groups, raw_top_sites, hidden_top_sites_count) = if self.is_private {
+            (Vec::new(), Vec::new(), Vec::new(), 0)
         } else if let Some(ref db) = self.db {
             (
                 db.list_bookmarks().unwrap_or_default(),
                 db.list_bookmark_groups().unwrap_or_default(),
                 db.top_visited_sites(8).unwrap_or_default(),
+                db.hidden_speed_dial_count().unwrap_or(0),
             )
         } else {
-            (Vec::new(), Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new(), 0)
         };
         let fav_dir = self.paths.favicons_dir();
         let top_sites: Vec<HomeTopSite> = raw_top_sites
@@ -151,7 +217,7 @@ impl BrowserApp {
                 if domain.is_empty() {
                     return None;
                 }
-                let favicon_data_uri = load_home_favicon_data_uri(&fav_dir, &domain);
+                let favicon_data_uri = self.load_home_favicon_data_uri_cached(&fav_dir, &domain);
                 let title = if site.title.trim().is_empty() {
                     domain
                 } else {
@@ -169,7 +235,7 @@ impl BrowserApp {
             .map(|bm| {
                 let domain = extract_domain(&bm.url).unwrap_or_default();
                 let favicon_data_uri = if !domain.is_empty() {
-                    load_home_favicon_data_uri(&fav_dir, &domain)
+                    self.load_home_favicon_data_uri_cached(&fav_dir, &domain)
                 } else {
                     None
                 };
@@ -182,15 +248,28 @@ impl BrowserApp {
                 }
             })
             .collect();
-        home_page::render_home_html_with_options(
+        let engine_label = search_engine_display_label(
+            self.settings.search_engine,
+            self.settings.custom_search_url.as_deref(),
+        );
+        let effective_anim = if self.settings.game_flow_mode {
+            AnimationSpeed::Off
+        } else {
+            self.settings.animation_speed
+        };
+        home_page::render_home_html_ex(
             self.theme(),
-            self.settings.search_engine.name(),
+            &engine_label,
             &cards,
             &groups,
             &top_sites,
             self.is_private,
             initial_error,
-            self.settings.animation_speed,
+            HomeRenderOptions {
+                animation_speed: effective_anim,
+                game_mode: self.settings.game_flow_mode,
+                hidden_top_sites_count,
+            },
         )
     }
 
@@ -244,9 +323,235 @@ impl BrowserApp {
         }
     }
 
+    pub(super) fn build_update_banner_state(&self) -> UpdateBannerState {
+        let (upd_status, avail_ver, upd_busy) = self.update_ui_fields();
+        let (release_notes, download_percent, restart_ready, integrity_note) =
+            match &self.update_state {
+                UpdateUiState::Available(info) => {
+                    let note = if info.expected_sha256.is_some() {
+                        Some("Doğrulama: SHA-256 özeti + Authenticode imza denetimi (imzasız topluluk derlemeleri SHA-256 ile doğrulanır).".to_string())
+                    } else {
+                        Some("Uyarı: Bu sürümde SHA-256 doğrulama özeti eksik; elle indirme önerilir.".to_string())
+                    };
+                    (Some(info.release_notes.clone()), None, false, note)
+                }
+                UpdateUiState::Downloading { info, percent } => {
+                    let note = Some("SHA-256 ve Authenticode imza doğrulaması indirildikten sonra çalıştırılacak.".to_string());
+                    (Some(info.release_notes.clone()), *percent, false, note)
+                }
+                UpdateUiState::InstalledPortable { authenticode_signed } => {
+                    let note = if *authenticode_signed {
+                        Some("Bütünlük: Authenticode dijital imza + SHA-256 doğrulandı.".to_string())
+                    } else {
+                        Some("Bütünlük: SHA-256 özeti doğrulandı (imzasız topluluk derlemesi).".to_string())
+                    };
+                    (None, None, true, note)
+                }
+                _ => (None, None, false, None),
+            };
+        UpdateBannerState {
+            status_text: upd_status,
+            available_version: avail_ver,
+            release_notes,
+            download_percent,
+            busy: upd_busy,
+            restart_ready,
+            integrity_note,
+        }
+    }
+
+    pub(super) fn build_update_patch_json(&self) -> serde_json::Value {
+        let upd = self.build_update_banner_state();
+        serde_json::json!({
+            "update": {
+                "status_text": upd.status_text,
+                "available_version": upd.available_version,
+                "release_notes": upd.release_notes,
+                "download_percent": upd.download_percent,
+                "busy": upd.busy,
+                "restart_ready": upd.restart_ready,
+                "integrity_note": upd.integrity_note,
+            }
+        })
+    }
+
+    pub(super) fn build_site_permissions_patch_json(&self) -> serde_json::Value {
+        let mut perms = Vec::new();
+        for (origin, map) in &self.settings.site_permissions {
+            for (permission, &allowed) in map {
+                perms.push(serde_json::json!({
+                    "origin": origin,
+                    "permission": permission,
+                    "label": crate::ui::popups::permission_label_tr(permission),
+                    "allowed": allowed,
+                }));
+            }
+        }
+        serde_json::json!({ "site_permissions": perms })
+    }
+
+    pub(super) fn build_chrome_profiles_patch_json(&self) -> serde_json::Value {
+        let profiles: Vec<serde_json::Value> = if self.is_private {
+            Vec::new()
+        } else {
+            self.cached_chrome_profiles
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "id": p.id,
+                        "label": p.display_label(),
+                    })
+                })
+                .collect()
+        };
+        serde_json::json!({
+            "chrome_profiles": profiles,
+            "chrome_profiles_loading": !self.is_private && self.chrome_profile_scanning,
+            "chrome_all_importing": self.chrome_all_importing,
+        })
+    }
+
+    pub(super) fn patch_open_settings_tabs(&mut self, patch: serde_json::Value) {
+        let targets: Vec<TabId> = self
+            .loaded_home_tabs
+            .iter()
+            .copied()
+            .filter(|&tid| {
+                self.session.tab(tid).is_some_and(|t| {
+                    t.lifecycle != TabLifecycleState::Sleeping
+                        && canonical_internal_url(&t.url) == Some(SETTINGS_PAGE_URL)
+                })
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let payload = escape_js_json_payload(patch.to_string());
+        let js = format!("window.__anvilPatchSettings&&window.__anvilPatchSettings({payload});");
+        for tid in targets {
+            self.webview.execute_script(tid, &js);
+        }
+    }
+
+    pub(super) fn refresh_non_settings_internal_tabs(&mut self) {
+        let targets: Vec<(TabId, String)> = self
+            .loaded_home_tabs
+            .iter()
+            .copied()
+            .filter_map(|tid| {
+                let tab = self.session.tab(tid)?;
+                if tab.lifecycle == TabLifecycleState::Sleeping {
+                    return None;
+                }
+                let route = canonical_internal_url(&tab.url)?;
+                if route == SETTINGS_PAGE_URL {
+                    return None;
+                }
+                Some((tid, route.to_string()))
+            })
+            .collect();
+        for (tid, route) in targets {
+            let html = self.render_internal_page(&route, tid);
+            self.webview.navigate_to_html(tid, &html);
+        }
+    }
+
+    pub(super) fn push_passwords_patch(&mut self, tab_id: TabId) {
+        let (entries, total_count) = if self.is_private {
+            (Vec::new(), 0usize)
+        } else if let Some(ref db) = self.db {
+            let total = db.count_passwords().unwrap_or(0);
+            let list: Vec<serde_json::Value> = db
+                .search_passwords(&self.password_search_query, 500)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "id": p.id,
+                        "site_name": p.site_name,
+                        "host": p.host,
+                        "url": p.url,
+                        "username": p.username,
+                        "note": p.note,
+                    })
+                })
+                .collect();
+            (list, total)
+        } else {
+            (Vec::new(), 0usize)
+        };
+        let payload = escape_js_json_payload(serde_json::Value::Array(entries).to_string());
+        let js = format!(
+            "window.__anvilPatchPasswords&&window.__anvilPatchPasswords({payload},{total_count});"
+        );
+        self.webview.execute_script(tab_id, &js);
+    }
+
+    pub(super) fn push_history_patch(&mut self, tab_id: TabId, query: &str) {
+        let entries: Vec<serde_json::Value> = if self.is_private {
+            Vec::new()
+        } else {
+            self.db
+                .as_ref()
+                .and_then(|db| db.search_history(query, 500).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|h| {
+                    let domain = extract_domain(&h.url).unwrap_or_default();
+                    serde_json::json!({
+                        "id": h.id,
+                        "url": h.url,
+                        "title": h.title,
+                        "domain": domain,
+                        "visit_count": h.visit_count,
+                        "last_visited_label": format_epoch_label(h.last_visited_ms),
+                    })
+                })
+                .collect()
+        };
+        let payload = escape_js_json_payload(serde_json::Value::Array(entries).to_string());
+        let js = format!("window.__anvilPatchHistory&&window.__anvilPatchHistory({payload});");
+        self.webview.execute_script(tab_id, &js);
+    }
+
+    pub(super) fn remove_history_row_in_open_tabs(&mut self, id: Option<i64>, url: &str) {
+        let targets: Vec<TabId> = self
+            .loaded_home_tabs
+            .iter()
+            .copied()
+            .filter(|&tid| {
+                self.session.tab(tid).is_some_and(|t| {
+                    t.lifecycle != TabLifecycleState::Sleeping
+                        && canonical_internal_url(&t.url) == Some(HISTORY_PAGE_URL)
+                })
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let arg = match id {
+            Some(row_id) if row_id > 0 => row_id.to_string(),
+            _ => escape_js_json_payload(
+                serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string()),
+            ),
+        };
+        let js = format!(
+            "window.__anvilRemoveHistoryRow&&window.__anvilRemoveHistoryRow({arg});"
+        );
+        for tid in targets {
+            self.webview.execute_script(tid, &js);
+        }
+    }
+
     pub(super) fn render_internal_page(&self, route: &str, tab_id: TabId) -> String {
         let theme = self.theme();
         let status = self.internal_status_msgs.get(route).map(String::as_str);
+        let game_mode = self.settings.game_flow_mode;
+        let effective_anim = if game_mode {
+            AnimationSpeed::Off
+        } else {
+            self.settings.animation_speed
+        };
         match route {
             HOME_PAGE_URL => self.render_current_home_html(),
             SETTINGS_PAGE_URL => {
@@ -271,27 +576,20 @@ impl BrowserApp {
                         });
                     }
                 }
-                let (upd_status, avail_ver, upd_busy) = self.update_ui_fields();
-                let (release_notes, download_percent) = match &self.update_state {
-                    UpdateUiState::Available(info) => {
-                        (Some(info.release_notes.clone()), None)
-                    }
-                    UpdateUiState::Downloading { info, percent } => {
-                        (Some(info.release_notes.clone()), *percent)
-                    }
-                    _ => (None, None),
-                };
+                let update = self.build_update_banner_state();
                 let chrome_profiles: Vec<ChromeProfileOption> = if self.is_private {
                     Vec::new()
                 } else {
-                    chrome_import::detect_all_chrome_profiles()
-                        .into_iter()
+                    self.cached_chrome_profiles
+                        .iter()
                         .map(|p| ChromeProfileOption {
                             label: p.display_label(),
-                            id: p.id,
+                            id: p.id.clone(),
                         })
                         .collect()
                 };
+                let chrome_profiles_loading = !self.is_private
+                    && (!self.chrome_profile_scan_done || self.chrome_profile_scanning);
                 let data = SettingsPageData {
                     theme,
                     settings: &self.settings,
@@ -299,16 +597,12 @@ impl BrowserApp {
                     site_permissions: &site_permissions,
                     adblock_refresh_status: self.adblock_refresh_status.as_deref(),
                     adblock_refreshing: self.adblock_refreshing,
-                    update: UpdateBannerState {
-                        status_text: upd_status,
-                        available_version: avail_ver,
-                        release_notes,
-                        download_percent,
-                        busy: upd_busy,
-                    },
+                    update,
                     is_private: self.is_private,
                     chrome_all_importing: self.chrome_all_importing,
+                    chrome_profiles_loading,
                     chrome_profiles: &chrome_profiles,
+                    is_default_browser: is_default_browser(),
                     status_message: status,
                 };
                 internal_pages::render_settings_html(&data)
@@ -344,7 +638,8 @@ impl BrowserApp {
                     is_private: self.is_private,
                     chrome_all_importing: self.chrome_all_importing,
                     status_message: pw_status,
-                    animation_speed: self.settings.animation_speed,
+                    animation_speed: effective_anim,
+                    game_mode,
                 };
                 internal_pages::render_passwords_html(&data)
             }
@@ -358,6 +653,7 @@ impl BrowserApp {
                         .unwrap_or_default()
                         .into_iter()
                         .map(|h| HistoryPageEntry {
+                            id: h.id,
                             domain: extract_domain(&h.url).unwrap_or_default(),
                             url: h.url,
                             title: h.title,
@@ -371,7 +667,8 @@ impl BrowserApp {
                     entries: &entries,
                     is_private: self.is_private,
                     status_message: status,
-                    animation_speed: self.settings.animation_speed,
+                    animation_speed: effective_anim,
+                    game_mode,
                 };
                 internal_pages::render_history_html(&data)
             }
@@ -389,8 +686,20 @@ impl BrowserApp {
                                 .download_rows
                                 .values()
                                 .find(|t| t.db_row_id == Some(d.id));
-                            let bytes_received = live.map(|l| l.bytes_received).unwrap_or(0);
-                            let total_bytes = live.and_then(|l| l.total_bytes);
+                            let mut bytes_received = live
+                                .map(|l| l.bytes_received)
+                                .unwrap_or_else(|| d.bytes_received.max(0) as u64);
+                            let mut total_bytes = live
+                                .and_then(|l| l.total_bytes)
+                                .or_else(|| d.total_bytes.filter(|&t| t > 0).map(|t| t as u64));
+                            if bytes_received == 0 && d.status == "completed" {
+                                if let Ok(meta) = std::fs::metadata(&d.dest_path) {
+                                    bytes_received = meta.len();
+                                    if total_bytes.is_none() && bytes_received > 0 {
+                                        total_bytes = Some(bytes_received);
+                                    }
+                                }
+                            }
                             let progress_percent =
                                 total_bytes.filter(|&tot| tot > 0).map(|tot| {
                                     ((bytes_received.saturating_mul(100)) / tot).min(100) as u8
@@ -414,7 +723,8 @@ impl BrowserApp {
                     entries: &entries,
                     is_private: self.is_private,
                     status_message: status,
-                    animation_speed: self.settings.animation_speed,
+                    animation_speed: effective_anim,
+                    game_mode,
                 };
                 internal_pages::render_downloads_html(&data)
             }
@@ -424,11 +734,12 @@ impl BrowserApp {
                     .get(&tab_id)
                     .map(|(u, r)| (u.as_str(), r.as_str()))
                     .unwrap_or(("", "Render süreci beklenmedik şekilde sonlandı."));
-                internal_pages::render_crash_html_with_anim(
+                internal_pages::render_crash_html_with_options(
                     theme,
                     url,
                     reason,
-                    self.settings.animation_speed,
+                    effective_anim,
+                    game_mode,
                 )
             }
             _ => self.render_current_home_html(),
@@ -488,6 +799,9 @@ impl BrowserApp {
         let Some(canon) = canonical_internal_url(route) else {
             return;
         };
+        if canon == SETTINGS_PAGE_URL || canon == PASSWORDS_PAGE_URL {
+            self.trigger_chrome_profile_scan_if_needed(false);
+        }
         let existing = self.session.workspaces().iter().find_map(|ws| {
             ws.tabs
                 .iter()
@@ -530,13 +844,17 @@ impl BrowserApp {
                 self.settings.startup_behavior = behavior;
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+                self.patch_open_settings_tabs(serde_json::json!({
+                    "startup_behavior": behavior,
+                }));
             }
             InternalPageMessage::SetNewTabBehavior { behavior } => {
                 self.settings.new_tab_behavior = behavior;
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+                self.patch_open_settings_tabs(serde_json::json!({
+                    "new_tab_behavior": behavior,
+                }));
             }
             InternalPageMessage::SetHomepage { url } => {
                 let trimmed = url.trim();
@@ -552,48 +870,64 @@ impl BrowserApp {
                     None
                 };
                 if let Some(clean_url) = safe_url {
-                    self.settings.homepage_url = clean_url;
+                    self.settings.homepage_url = clean_url.clone();
                     self.save_settings_if_normal();
+                    self.patch_open_settings_tabs(serde_json::json!({
+                        "homepage_url": clean_url,
+                        "status_message": "Anasayfa adresi kaydedildi.",
+                    }));
+                } else {
+                    let restored = self.settings.homepage_url.clone();
+                    self.patch_open_settings_tabs(serde_json::json!({
+                        "homepage_url": restored,
+                        "status_message": "Geçersiz anasayfa adresi (http://, https://, about:blank veya anvil:// kullanın).",
+                    }));
                 }
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             InternalPageMessage::SetSearchEngine { engine } => {
                 self.settings.search_engine = engine;
                 self.save_settings_if_normal();
                 self.refresh_open_internal_tabs(Some(HOME_PAGE_URL));
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+                self.patch_open_settings_tabs(serde_json::json!({
+                    "search_engine": engine,
+                }));
             }
             InternalPageMessage::SetCustomSearchUrl { url } => {
-                self.settings.custom_search_url = url;
+                self.settings.custom_search_url = url.clone();
                 self.save_settings_if_normal();
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+                self.refresh_open_internal_tabs(Some(HOME_PAGE_URL));
+                self.patch_open_settings_tabs(serde_json::json!({
+                    "custom_search_url": url,
+                    "status_message": "Özel arama motoru güncellendi.",
+                }));
             }
             InternalPageMessage::SetTabBarPosition { position } => {
                 self.handle_popup_action(PopupAction::SetTabBarPosition(position));
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             InternalPageMessage::SetSidebarExpanded { expanded } => {
                 self.handle_popup_action(PopupAction::SetSidebarExpanded(expanded));
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             InternalPageMessage::SetAnimationSpeed { speed } => {
                 self.set_animation_speed(speed);
             }
             InternalPageMessage::SetDefaultZoomPercent { percent } => {
                 self.handle_popup_action(PopupAction::SetDefaultZoomPercent(percent));
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             InternalPageMessage::SetAutoSleepMinutes { minutes } => {
                 self.settings.auto_sleep_minutes = minutes;
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+                self.patch_open_settings_tabs(serde_json::json!({
+                    "auto_sleep_minutes": minutes,
+                }));
             }
             InternalPageMessage::SetWorkspaceGraceSeconds { seconds } => {
                 self.settings.workspace_grace_seconds = seconds;
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+                self.patch_open_settings_tabs(serde_json::json!({
+                    "workspace_grace_seconds": seconds,
+                }));
             }
             InternalPageMessage::AddNeverSleepDomain { domain } => {
                 if !self.is_private && !domain.is_empty() {
@@ -601,7 +935,10 @@ impl BrowserApp {
                     self.save_settings_if_normal();
                 }
                 self.refresh_settings_popover();
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+                let domains: Vec<String> = self.settings.never_sleep_domains.iter().cloned().collect();
+                self.patch_open_settings_tabs(serde_json::json!({
+                    "never_sleep_domains": domains,
+                }));
             }
             InternalPageMessage::RemoveNeverSleepDomain { domain } => {
                 if !self.is_private {
@@ -609,7 +946,10 @@ impl BrowserApp {
                     self.save_settings_if_normal();
                 }
                 self.refresh_settings_popover();
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+                let domains: Vec<String> = self.settings.never_sleep_domains.iter().cloned().collect();
+                self.patch_open_settings_tabs(serde_json::json!({
+                    "never_sleep_domains": domains,
+                }));
             }
             InternalPageMessage::SetToggle { key, value } => {
                 if key == "game_flow_mode" {
@@ -636,17 +976,25 @@ impl BrowserApp {
                     }
                     "password_autosave_enabled" => {
                         self.settings.password_autosave_enabled = value;
-                        self.webview.apply_autofill_settings(
-                            self.settings.password_autosave_enabled,
-                            self.settings.general_autofill_enabled,
-                        );
+                        if self.is_private {
+                            self.webview.apply_autofill_settings(false, false);
+                        } else {
+                            self.webview.apply_autofill_settings(
+                                self.settings.password_autosave_enabled,
+                                self.settings.general_autofill_enabled,
+                            );
+                        }
                     }
                     "general_autofill_enabled" => {
                         self.settings.general_autofill_enabled = value;
-                        self.webview.apply_autofill_settings(
-                            self.settings.password_autosave_enabled,
-                            self.settings.general_autofill_enabled,
-                        );
+                        if self.is_private {
+                            self.webview.apply_autofill_settings(false, false);
+                        } else {
+                            self.webview.apply_autofill_settings(
+                                self.settings.password_autosave_enabled,
+                                self.settings.general_autofill_enabled,
+                            );
+                        }
                     }
                     "clear_history_on_exit" => self.settings.clear_history_on_exit = value,
                     "confirm_close_multiple_tabs" => {
@@ -658,7 +1006,9 @@ impl BrowserApp {
                 self.save_settings_if_normal();
                 self.sync_layout_and_views();
                 self.invalidate();
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+                self.patch_open_settings_tabs(serde_json::json!({
+                    "toggles": { key: value },
+                }));
             }
             InternalPageMessage::AddWorkspace { name } => {
                 self.session.add_workspace(name, now_ms);
@@ -674,16 +1024,40 @@ impl BrowserApp {
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             InternalPageMessage::DeleteWorkspace { id } => {
-                let deleted_tab_ids: Vec<TabId> = self
+                let deleted_tabs: Vec<(TabId, Option<String>)> = self
                     .session
                     .workspaces()
                     .iter()
                     .find(|w| w.id == id)
-                    .map(|w| w.tabs.iter().map(|t| t.id).collect())
+                    .map(|w| {
+                        w.tabs
+                            .iter()
+                            .map(|t| (t.id, t.preview_path.clone()))
+                            .collect()
+                    })
                     .unwrap_or_default();
+                let deleted_tab_ids: Vec<TabId> = deleted_tabs.iter().map(|(tid, _)| *tid).collect();
                 if self.session.delete_workspace(id, now_ms) {
-                    for &tid in &deleted_tab_ids {
+                    let mut interrupted_any = false;
+                    for (tid, preview_path) in &deleted_tabs {
+                        let tid = *tid;
+                        for track in self.download_rows.values() {
+                            if track.tab_id == tid && track.in_progress {
+                                interrupted_any = true;
+                                if !self.is_private {
+                                    if let (Some(ref db), Some(row_id)) = (&self.db, track.db_row_id) {
+                                        let _ = db.update_download_progress(
+                                            row_id,
+                                            track.bytes_received as i64,
+                                            track.total_bytes.map(|t| t as i64),
+                                        );
+                                        let _ = db.update_download_status(row_id, "interrupted");
+                                    }
+                                }
+                            }
+                        }
                         self.sleep.cancel_grace(tid);
+                        self.webview.cancel_downloads_for_tab(tid);
                         self.webview.close_tab(tid);
                         self.loaded_home_tabs.remove(&tid);
                         self.tab_favicons.remove(&tid);
@@ -692,12 +1066,19 @@ impl BrowserApp {
                         self.tab_loading_progress.remove(&tid);
                         self.pending_nav_dir.remove(&tid);
                         self.download_rows.retain(|_, track| track.tab_id != tid);
+                        if let Some(path) = preview_path {
+                            let _ = std::fs::remove_file(path);
+                        }
                     }
                     self.session_dirty = true;
                     self.sync_layout_and_views();
                     self.ensure_visible_tabs_mounted();
                     self.load_cached_favicons_for_active_workspace();
                     self.sync_url_display();
+                    if interrupted_any {
+                        self.refresh_downloads_popover_if_open();
+                        self.refresh_open_internal_tabs(Some(DOWNLOADS_PAGE_URL));
+                    }
                     self.invalidate();
                     self.clear_pending_permissions_for_tabs(&deleted_tab_ids);
                 }
@@ -711,121 +1092,58 @@ impl BrowserApp {
                 }
                 self.webview.sync_adblock_scripts();
                 self.save_settings_if_normal();
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+                self.patch_open_settings_tabs(serde_json::json!({
+                    "status_message": "Özel Adblock kuralları kaydedildi.",
+                }));
             }
             InternalPageMessage::RemoveAdblockPausedDomain { domain } => {
                 self.handle_popup_action(PopupAction::RemoveAdblockPausedDomain(domain));
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+            }
+            InternalPageMessage::SetSitePermission {
+                origin,
+                permission,
+                allowed,
+            } => {
+                if !self.is_private {
+                    self.settings
+                        .site_permissions
+                        .entry(origin.clone())
+                        .or_default()
+                        .insert(permission.clone(), allowed);
+                    self.webview.set_site_permission(&origin, &permission, Some(allowed));
+                    self.save_settings_if_normal();
+                    let patch = self.build_site_permissions_patch_json();
+                    self.patch_open_settings_tabs(patch);
+                }
             }
             InternalPageMessage::ResetSitePermission { origin, permission } => {
-                if let Some(map) = self.settings.site_permissions.get_mut(&origin) {
-                    map.remove(&permission);
-                    if map.is_empty() {
-                        self.settings.site_permissions.remove(&origin);
+                if !self.is_private {
+                    if let Some(map) = self.settings.site_permissions.get_mut(&origin) {
+                        map.remove(&permission);
+                        if map.is_empty() {
+                            self.settings.site_permissions.remove(&origin);
+                        }
                     }
+                    self.seen_permissions
+                        .remove(&(origin.clone(), permission.clone()));
+                    self.webview.set_site_permission(&origin, &permission, None);
+                    self.webview.reset_profile_permission(&origin, &permission);
+                    self.save_settings_if_normal();
+                    let patch = self.build_site_permissions_patch_json();
+                    self.patch_open_settings_tabs(patch);
                 }
-                self.seen_permissions.remove(&(origin.clone(), permission.clone()));
-                self.webview.set_site_permission(&origin, &permission, None);
-                self.webview.reset_profile_permission(&origin, &permission);
-                self.save_settings_if_normal();
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+            }
+            InternalPageMessage::OpenDefaultAppsSettings => {
+                self.deferred_ops.push(DeferredWinOp::OpenDefaultAppsSettings);
             }
             InternalPageMessage::ImportChromeAll { profile_id } => {
                 self.start_chrome_all_import_background(profile_id);
             }
-            InternalPageMessage::ImportChromeBookmarksAuto => {
-                if !self.is_private {
-                    let profiles = chrome_import::detect_all_chrome_profiles();
-                    let bm_profiles: Vec<&chrome_import::ChromeProfileDir> =
-                        profiles.iter().filter(|p| p.has_bookmarks).collect();
-                    let mut chosen: Option<(&chrome_import::ChromeProfileDir, Vec<chrome_import::ImportedBookmark>)> = None;
-                    let mut warnings = Vec::new();
-                    let mut found_any = false;
-                    for profile in &bm_profiles {
-                        let (items, read_any, bm_warnings) =
-                            chrome_import::import_bookmarks_from_profile(profile);
-                        if read_any {
-                            found_any = true;
-                        }
-                        if !items.is_empty() {
-                            chosen = Some((profile, items));
-                            break;
-                        }
-                        for w in bm_warnings {
-                            warnings.push(format!("{} ({}): {w}", profile.browser_name, profile.profile_name));
-                        }
-                    }
-
-                    if let Some((profile, items)) = chosen {
-                        if let Some(ref db) = self.db {
-                            match db.import_bookmarks(&items, now_ms as i64) {
-                                Ok((ins, upd)) => {
-                                    self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
-                                        title: "Yer İmi İçe Aktarma".to_string(),
-                                        text: format!(
-                                            "{} ({}) yer imleri aktarıldı: {ins} yeni, {upd} güncellendi.",
-                                            profile.browser_name, profile.profile_name
-                                        ),
-                                        is_error: false,
-                                    });
-                                }
-                                Err(err) => {
-                                    self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
-                                        title: "Yer İmi İçe Aktarma Hatası".to_string(),
-                                        text: format!("Veritabanı hatası:\n{err}"),
-                                        is_error: true,
-                                    });
-                                }
-                            }
-                            self.refresh_bookmark_state_cache();
-                            self.refresh_open_home_tabs();
-                            self.invalidate();
-                        }
-                    } else if found_any && !warnings.is_empty() {
-                        self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
-                            title: "Yer İmi İçe Aktarma".to_string(),
-                            text: format!(
-                                "Bulunan yer imi dosyaları okunamadı:\n{}",
-                                warnings.join("\n")
-                            ),
-                            is_error: false,
-                        });
-                    } else if found_any {
-                        let list = bm_profiles
-                            .iter()
-                            .map(|p| format!("• {}", p.display_label()))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
-                            title: "Yer İmi İçe Aktarma".to_string(),
-                            text: format!(
-                                "Yer imi dosyası bulundu ancak içe aktarılabilir (http/https) yer imi kaydı yok:\n{list}\n\nTarayıcınızdan HTML olarak dışa aktarabilir (Ctrl+Shift+O → Yer İmlerini Dışa Aktar) veya 'HTML İçe Aktar' düğmesiyle başka bir Bookmarks JSON / HTML dosyası seçebilirsiniz."
-                            ),
-                            is_error: false,
-                        });
-                    } else {
-                        let detail = if profiles.is_empty() {
-                            "Bilgisayarda otomatik Chromium tarayıcı profili (Chrome, Edge, Brave, Vivaldi, Chromium, Yandex, Opera, Opera GX) bulunamadı.".to_string()
-                        } else {
-                            let list = profiles
-                                .iter()
-                                .map(|p| format!("• {}", p.display_label()))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            format!(
-                                "Taranan profillerde yer imi dosyası (Bookmarks / Account Bookmarks) bulunamadı:\n{list}"
-                            )
-                        };
-                        self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
-                            title: "Yer İmi İçe Aktarma".to_string(),
-                            text: format!(
-                                "{detail}\n\nTarayıcınızdan HTML olarak dışa aktarabilir (Ctrl+Shift+O → Yer İmlerini Dışa Aktar) veya 'HTML İçe Aktar' düğmesiyle doğrudan Bookmarks JSON / HTML dosyasını seçebilirsiniz."
-                            ),
-                            is_error: false,
-                        });
-                    }
-                    self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
-                }
+            InternalPageMessage::RefreshChromeProfiles => {
+                self.trigger_chrome_profile_scan_if_needed(true);
+            }
+            InternalPageMessage::ImportChromeBookmarksAuto { profile_id } => {
+                self.start_chrome_bookmarks_auto_import_background(profile_id);
             }
             InternalPageMessage::ImportChromeBookmarksHtml => {
                 if !self.is_private {
@@ -847,16 +1165,16 @@ impl BrowserApp {
             }
             InternalPageMessage::ResetDownloadDir => {
                 self.handle_popup_action(PopupAction::ResetDownloadDir);
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             InternalPageMessage::CheckForUpdates => self.start_update_check(false),
             InternalPageMessage::InstallUpdate => self.start_update_install(),
+            InternalPageMessage::RestartBrowser => self.restart_browser_after_update(),
             InternalPageMessage::CancelUpdateDownload => {
                 self.update_cancel.store(true, Ordering::Release);
             }
             InternalPageMessage::SearchPasswords { query } => {
                 self.password_search_query = query;
-                self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
+                self.push_passwords_patch(tab_id);
             }
             InternalPageMessage::AddPassword {
                 site_name,
@@ -935,50 +1253,25 @@ impl BrowserApp {
                     .and_then(|t| canonical_internal_url(&t.url))
                     == Some(PASSWORDS_PAGE_URL);
                 if !self.is_private && on_passwords_route {
-                    if let Some(rec) = self
-                        .db
-                        .as_ref()
-                        .and_then(|db| db.get_password_by_id(id).ok())
-                        .flatten()
-                    {
-                        if let Ok(mut plain) = passwords::decrypt_password(&rec.password_blob) {
-                            let mut json_pw = serde_json::to_string(&plain)
-                                .unwrap_or_else(|_| "\"\"".to_string())
-                                .replace("</", "<\\/");
-                            let mut js = format!(
-                                "window.__anvilRevealPassword&&window.__anvilRevealPassword({id},{json_pw});"
-                            );
-                            if self
-                                .session
-                                .tab(tab_id)
-                                .and_then(|t| canonical_internal_url(&t.url))
-                                == Some(PASSWORDS_PAGE_URL)
-                            {
-                                self.webview.execute_script(tab_id, &js);
-                            }
-                            zeroize_string(&mut js);
-                            zeroize_string(&mut json_pw);
-                            zeroize_string(&mut plain);
-                        }
+                    let action = VaultGatedAction::RevealPassword { tab_id, id };
+                    if self.is_vault_unlocked() {
+                        self.execute_vault_gated_action(action);
+                    } else {
+                        self.deferred_ops.push(DeferredWinOp::VerifyVaultAndRun(action));
                     }
                 }
             }
             InternalPageMessage::CopyPassword { id } => {
                 if !self.is_private {
-                    if let Some(rec) = self
-                        .db
-                        .as_ref()
-                        .and_then(|db| db.get_password_by_id(id).ok())
-                        .flatten()
-                    {
-                        if let Ok(mut plain) = passwords::decrypt_password(&rec.password_blob) {
-                            if copy_text_to_clipboard_sensitive(self.hwnd, &plain) {
-                                self.last_copied_pw_sha256 =
-                                    Some(updater::sha256_hex(plain.as_bytes()));
-                                self.deferred_ops.push(DeferredWinOp::ArmClipboardClearTimer);
-                            }
-                            zeroize_string(&mut plain);
-                        }
+                    let action = VaultGatedAction::CopyPassword {
+                        tab_id: Some(tab_id),
+                        id,
+                        from_popover: false,
+                    };
+                    if self.is_vault_unlocked() {
+                        self.execute_vault_gated_action(action);
+                    } else {
+                        self.deferred_ops.push(DeferredWinOp::VerifyVaultAndRun(action));
                     }
                 }
             }
@@ -1004,7 +1297,13 @@ impl BrowserApp {
             }
             InternalPageMessage::ExportPasswordsCsv => {
                 if !self.is_private {
-                    self.deferred_ops.push(DeferredWinOp::ExportPasswordsCsv);
+                    if self.is_vault_unlocked() {
+                        self.deferred_ops.push(DeferredWinOp::ExportPasswordsCsv);
+                    } else {
+                        self.deferred_ops.push(DeferredWinOp::VerifyVaultAndRun(
+                            VaultGatedAction::ExportPasswordsCsv,
+                        ));
+                    }
                 }
             }
             InternalPageMessage::ClearAllPasswords => {
@@ -1021,25 +1320,51 @@ impl BrowserApp {
                     self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
                 }
             }
-            InternalPageMessage::DeleteHistoryItem { url } => {
+            InternalPageMessage::SearchHistory { query } => {
+                self.push_history_patch(tab_id, &query);
+            }
+            InternalPageMessage::DeleteHistoryItem { url, id } => {
                 if !self.is_private {
                     if let Some(ref db) = self.db {
                         let _ = db.delete_history_entry(&url);
                     }
-                    self.refresh_open_internal_tabs(Some(HISTORY_PAGE_URL));
+                    self.remove_history_row_in_open_tabs(id, &url);
                 }
             }
             InternalPageMessage::ClearBrowsingData {
                 history,
                 cookies,
                 cache,
+                range_hours,
             } => {
                 if history && !self.is_private {
                     if let Some(ref db) = self.db {
-                        let _ = db.clear_history();
+                        if let Some(hours) = range_hours {
+                            let cutoff_ms = (now_ms as i64)
+                                .saturating_sub((hours as i64).saturating_mul(3_600_000));
+                            let _ = db.clear_history_since(cutoff_ms);
+                        } else {
+                            let _ = db.clear_history();
+                        }
                     }
                 }
-                self.webview.clear_browsing_data(cookies, cache, history);
+                if cache && !self.is_private {
+                    self.clear_disk_caches_best_effort();
+                    self.home_favicon_cache.borrow_mut().clear();
+                }
+                if let Some(hours) = range_hours {
+                    let end_secs = (now_ms as f64) / 1000.0;
+                    let start_secs = (end_secs - (hours as f64) * 3600.0).max(0.0);
+                    self.webview.clear_browsing_data_in_time_range(
+                        cookies,
+                        cache,
+                        history,
+                        start_secs,
+                        end_secs,
+                    );
+                } else {
+                    self.webview.clear_browsing_data(cookies, cache, history);
+                }
                 self.internal_status_msgs.insert(
                     HISTORY_PAGE_URL,
                     "Seçili tarama verileri temizlendi.".to_string(),

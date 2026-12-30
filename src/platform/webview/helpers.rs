@@ -133,6 +133,18 @@ pub fn build_cosmetic_inject_js(css: &str) -> String {
     )
 }
 
+/// Removes the early document-start generic cosmetic stylesheet (`#__anvil_cosmetic_early`)
+/// when `$generichide`, `$elemhide`, `@@` allow rules, or `#@#` exceptions apply on the page.
+pub fn build_remove_early_cosmetic_js() -> &'static str {
+    "(function(){var e=document.getElementById(\"__anvil_cosmetic_early\");if(e)e.remove();})();"
+}
+
+/// Removes both early and page-specific cosmetic stylesheets when cosmetic hiding is disabled
+/// or suppressed on the current page.
+pub fn build_remove_all_cosmetic_js() -> &'static str {
+    "(function(){var e=document.getElementById(\"__anvil_cosmetic_early\");if(e)e.remove();var p=document.getElementById(\"__anvil_cosmetic\");if(p)p.remove();})();"
+}
+
 /// Builds a document-start JS snippet for zero-FOUC generic cosmetic CSS and host-gated YouTube
 /// mitigation while respecting paused domains and protected Google endpoints.
 pub fn build_early_adblock_doc_created_js(
@@ -410,15 +422,25 @@ pub(super) fn build_find_js(query: &str, forward: bool) -> String {
 }
 
 #[cfg(any(windows, test))]
-pub(super) fn build_find_count_js(query: &str, backwards: bool, case_sensitive: bool) -> String {
+pub(super) fn build_find_count_js(
+    query: &str,
+    backwards: bool,
+    case_sensitive: bool,
+    is_incremental: bool,
+) -> String {
     if query.is_empty() {
         return "(function(){try{window.getSelection&&window.getSelection().removeAllRanges();}catch(_){}return JSON.stringify({current:0,total:0});})();".to_string();
     }
     let q_json = encode_js_string(query);
     let bw = if backwards { "true" } else { "false" };
     let cs = if case_sensitive { "true" } else { "false" };
+    let collapse = if is_incremental {
+        "var sel0=window.getSelection&&window.getSelection();if(sel0&&sel0.rangeCount>0){sel0.collapseToStart();}"
+    } else {
+        ""
+    };
     format!(
-        r#"(function(){{try{{if(!document.body)return JSON.stringify({{current:0,total:0}});var q={q_json};var cs={cs};var found=!!(window.find&&window.find(q,cs,{bw},true,false,false,false));var nd=cs?q:q.toLowerCase();var full="";var nodes=[];var styleCache=new Map();var tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,{{acceptNode:function(n){{var p=n.parentElement;if(!p)return 2;var t=p.tagName;if(t==="SCRIPT"||t==="STYLE"||t==="NOSCRIPT"||t==="TEMPLATE")return 2;var st=styleCache.get(p);if(st===undefined){{st=window.getComputedStyle(p);styleCache.set(p,st);}}if(st&&(st.display==="none"||st.visibility==="hidden"))return 2;return 1;}}}});var curNode;while((curNode=tw.nextNode())){{var v=curNode.nodeValue||"";if(!v)continue;nodes.push([curNode,full.length]);full+=v;}}var hay=cs?full:full.toLowerCase();var total=0;var pos=0;var selStart=-1;var sel=window.getSelection&&window.getSelection();if(found&&sel&&sel.rangeCount>0){{var sr=sel.getRangeAt(0);for(var i=0;i<nodes.length;i++){{if(nodes[i][0]===sr.startContainer){{selStart=nodes[i][1]+sr.startOffset;break;}}}}}}var cur=0;if(nd.length>0){{while((pos=hay.indexOf(nd,pos))!==-1&&total<10000){{total++;if(selStart>=0&&pos<=selStart)cur=total;pos+=Math.max(1,nd.length);}}if(total>0&&found&&cur===0)cur=1;}}return JSON.stringify({{current:Math.min(cur,total),total:total}});}}catch(_){{return JSON.stringify({{current:0,total:0}});}}}})();"#
+        r#"(function(){{try{{if(!document.body)return JSON.stringify({{current:0,total:0}});var q={q_json};var cs={cs};{collapse}var found=!!(window.find&&window.find(q,cs,{bw},true,false,false,false));var nd=cs?q:q.toLowerCase();var full="";var nodes=[];var visited=0;var maxNodes=15000;var tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,{{acceptNode:function(n){{var p=n.parentElement;if(!p)return 2;var t=p.tagName;if(t==="SCRIPT"||t==="STYLE"||t==="NOSCRIPT"||t==="TEMPLATE")return 2;if(p.hidden||(p.hasAttribute&&p.hasAttribute("hidden")))return 2;if(p.checkVisibility?!p.checkVisibility({{checkOpacity:false,checkVisibilityCSS:true}}):(p.offsetParent===null&&t!=="BODY"&&t!=="HTML"))return 2;return 1;}}}});var curNode;while((curNode=tw.nextNode())){{if(++visited>maxNodes)break;var v=curNode.nodeValue||"";if(!v)continue;nodes.push([curNode,full.length]);full+=v;}}var hay=cs?full:full.toLowerCase();var total=0;var pos=0;var selStart=-1;var sel=window.getSelection&&window.getSelection();if(found&&sel&&sel.rangeCount>0){{var sr=sel.getRangeAt(0);for(var i=0;i<nodes.length;i++){{if(nodes[i][0]===sr.startContainer){{selStart=nodes[i][1]+sr.startOffset;break;}}}}}}var cur=0;if(nd.length>0){{while((pos=hay.indexOf(nd,pos))!==-1&&total<10000){{total++;if(selStart>=0&&pos<=selStart)cur=total;pos+=Math.max(1,nd.length);}}if(total>0&&found&&cur===0)cur=1;}}return JSON.stringify({{current:Math.min(cur,total),total:total}});}}catch(_){{return JSON.stringify({{current:0,total:0}});}}}})();"#
     )
 }
 

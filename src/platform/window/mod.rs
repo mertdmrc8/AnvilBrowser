@@ -14,8 +14,20 @@ mod wnd_proc;
 
 pub use self::actions::*;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 pub const MAIN_WINDOW_CLASS_NAME: &str = "AnvilBrowserMainWindow";
 pub const PRIVATE_WINDOW_CLASS_NAME: &str = "AnvilBrowserPrivateWindow";
+
+static RELAUNCH_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn request_relaunch_on_exit() {
+    RELAUNCH_REQUESTED.store(true, Ordering::Release);
+}
+
+pub fn take_relaunch_requested() -> bool {
+    RELAUNCH_REQUESTED.swap(false, Ordering::AcqRel)
+}
 
 #[cfg(windows)]
 pub(crate) use self::win32_helpers::load_app_icon;

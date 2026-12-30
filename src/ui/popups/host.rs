@@ -64,6 +64,8 @@ pub(super) const FIND_EDIT_SUBCLASS_ID: usize = 2;
 pub(super) const PALETTE_EDIT_CTRL_ID: usize = 2002;
 pub(super) const PALETTE_EDIT_SUBCLASS_ID: usize = 3;
 pub(super) const TIMER_ID_POPUP_ANIM: usize = 10;
+pub(super) const TIMER_ID_FIND_DEBOUNCE: usize = 11;
+pub(super) const FIND_DEBOUNCE_MS: u32 = 120;
 pub(super) const POPUP_ANIM_FRAME_MS: u32 = 16;
 pub(super) const POPUP_ANIM_DURATION_MS: u64 = 135;
 pub(super) const POPUP_START_ALPHA: u8 = 20;
@@ -182,9 +184,16 @@ pub(super) fn stop_reveal_timer(hwnd: HWND) {
     }
 }
 
+pub(super) fn stop_find_debounce_timer(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_ID_FIND_DEBOUNCE);
+    }
+}
+
 pub(super) const EM_GETSEL: u32 = 0x00B0;
 pub(super) const EM_SETSEL: u32 = 0x00B1;
 pub(super) const EM_REPLACESEL: u32 = 0x00C2;
+pub(super) const EM_SETCUEBANNER: u32 = 0x1501;
 pub(super) const EN_CHANGE: u32 = 0x0300;
 pub(super) const ES_AUTOHSCROLL: u32 = 0x0080;
 pub(super) const ES_LEFT: u32 = 0x0000;
@@ -417,6 +426,7 @@ pub(super) struct FindBarState {
     pub(super) last_query_nonempty: bool,
     pub(super) tracking_leave: bool,
     pub(super) suppress_en_change: bool,
+    pub(super) debounce_pending: bool,
     pub(super) bgra: Vec<u8>,
     pub(super) anim: PopupRevealAnim,
     pub(super) action_tx: Sender<PopupAction>,
@@ -444,6 +454,7 @@ pub struct PopupHost {
     pub(super) hover_visible_flag: Rc<Cell<bool>>,
     pub(super) find_visible_flag: Rc<Cell<bool>>,
     pub(super) status_visible_flag: Cell<bool>,
+    pub(super) animations_enabled: Cell<bool>,
     pub(super) last_deactivated: Rc<RefCell<Option<(PopupKind, Instant)>>>,
     pub(super) popover_kind: RefCell<Option<PopupKind>>,
     pub(super) destroyed: Cell<bool>,
@@ -595,6 +606,15 @@ impl PopupHost {
                 popover_hwnd.0 as usize,
             )
         };
+        let palette_cue = HSTRING::from("Komut, sekme veya yer imi ara...");
+        unsafe {
+            let _ = SendMessageW(
+                palette_edit,
+                EM_SETCUEBANNER,
+                Some(WPARAM(1)),
+                Some(LPARAM(palette_cue.as_ptr() as isize)),
+            );
+        }
 
         let find_edit = unsafe {
             CreateWindowExW(
@@ -636,6 +656,15 @@ impl PopupHost {
                 find_hwnd.0 as usize,
             )
         };
+        let find_cue = HSTRING::from("Sayfada bul...");
+        unsafe {
+            let _ = SendMessageW(
+                find_edit,
+                EM_SETCUEBANNER,
+                Some(WPARAM(1)),
+                Some(LPARAM(find_cue.as_ptr() as isize)),
+            );
+        }
 
         let popover_open_flag = Rc::new(Cell::new(false));
         let hover_visible_flag = Rc::new(Cell::new(false));
@@ -689,6 +718,7 @@ impl PopupHost {
             last_query_nonempty: false,
             tracking_leave: false,
             suppress_en_change: false,
+            debounce_pending: false,
             bgra: Vec::new(),
             anim: PopupRevealAnim::inactive(),
             action_tx,
@@ -739,10 +769,47 @@ impl PopupHost {
             hover_visible_flag,
             find_visible_flag,
             status_visible_flag: Cell::new(false),
+            animations_enabled: Cell::new(true),
             last_deactivated,
             popover_kind: RefCell::new(None),
             destroyed: Cell::new(false),
         })
+    }
+
+    pub fn set_animations_enabled(&self, enabled: bool) {
+        self.animations_enabled.set(enabled);
+        if !enabled && !self.destroyed.get() {
+            for hwnd in [self.hover_hwnd, self.popover_hwnd, self.find_hwnd] {
+                stop_reveal_timer(hwnd);
+            }
+            if let Some(target) = with_state::<HoverState, _>(self.hover_hwnd, |st| {
+                let was = st.anim.active;
+                st.anim.cancel();
+                was.then_some(st.anim.target_rect)
+            })
+            .flatten()
+            {
+                apply_reveal_step(self.hover_hwnd, Some((255, target, true)));
+            }
+            if let Some(target) = with_state::<PopoverState, _>(self.popover_hwnd, |st| {
+                let was = st.anim.active;
+                st.anim.cancel();
+                was.then_some(st.anim.target_rect)
+            })
+            .flatten()
+            {
+                apply_reveal_step(self.popover_hwnd, Some((255, target, true)));
+            }
+            if let Some(target) = with_state::<FindBarState, _>(self.find_hwnd, |st| {
+                let was = st.anim.active;
+                st.anim.cancel();
+                was.then_some(st.anim.target_rect)
+            })
+            .flatten()
+            {
+                apply_reveal_step(self.find_hwnd, Some((255, target, true)));
+            }
+        }
     }
 
     pub fn show_hover_preview_at(
@@ -762,13 +829,16 @@ impl PopupHost {
         let h = target.h.max(1) as u32;
 
         let was_visible = self.hover_visible_flag.get();
+        let animate = self.animations_enabled.get();
         let slide_y = scale_px(5, dpi_scale);
         let anim_active = with_state::<HoverState, _>(self.hover_hwnd, |st| {
             render_hover_preview_card_into(&data, theme, dpi_scale, w, h, &mut st.bgra);
             st.width = w;
             st.height = h;
-            if !was_visible {
+            if !was_visible && animate {
                 st.anim.begin(target, slide_y);
+            } else if !animate {
+                st.anim.cancel();
             } else if st.anim.active {
                 st.anim.target_rect = target;
             }
@@ -776,7 +846,7 @@ impl PopupHost {
         })
         .unwrap_or(false);
         apply_popup_dwm(self.hover_hwnd, theme);
-        if !was_visible {
+        if !was_visible && animate {
             apply_reveal_start(
                 self.hover_hwnd,
                 None,
@@ -785,6 +855,7 @@ impl PopupHost {
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         } else if !anim_active {
+            stop_reveal_timer(self.hover_hwnd);
             unsafe {
                 let _ = SetLayeredWindowAttributes(self.hover_hwnd, COLORREF(0), 255, LWA_ALPHA);
                 let _ = SetWindowPos(
@@ -830,13 +901,16 @@ impl PopupHost {
         let w = target.w.max(1) as u32;
         let h = target.h.max(1) as u32;
         let was_visible = self.hover_visible_flag.get();
+        let animate = self.animations_enabled.get();
         let slide_y = scale_px(5, dpi_scale);
         let anim_active = with_state::<HoverState, _>(self.hover_hwnd, |st| {
             render_tooltip_bgra_into(text, theme, dpi_scale, w, h, &mut st.bgra);
             st.width = w;
             st.height = h;
-            if !was_visible {
+            if !was_visible && animate {
                 st.anim.begin(target, slide_y);
+            } else if !animate {
+                st.anim.cancel();
             } else if st.anim.active {
                 st.anim.target_rect = target;
             }
@@ -844,7 +918,7 @@ impl PopupHost {
         })
         .unwrap_or(false);
         apply_popup_dwm(self.hover_hwnd, theme);
-        if !was_visible {
+        if !was_visible && animate {
             apply_reveal_start(
                 self.hover_hwnd,
                 None,
@@ -853,6 +927,7 @@ impl PopupHost {
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         } else if !anim_active {
+            stop_reveal_timer(self.hover_hwnd);
             unsafe {
                 let _ = SetLayeredWindowAttributes(self.hover_hwnd, COLORREF(0), 255, LWA_ALPHA);
                 let _ = SetWindowPos(
@@ -994,6 +1069,14 @@ impl PopupHost {
         let (pref_w, pref_h) = if is_auto {
             let (_, h) = popover_preferred_size(&kind, &data, dpi_scale);
             (screen_rect.w.max(scale_px(280, dpi_scale)), h)
+        } else if is_palette {
+            let (pw, ph) = popover_preferred_size(&kind, &data, dpi_scale);
+            let clamped_w = if screen_rect.w > 0 {
+                pw.min(screen_rect.w.max(scale_px(200, dpi_scale)))
+            } else {
+                pw
+            };
+            (clamped_w, ph)
         } else {
             popover_preferred_size(&kind, &data, dpi_scale)
         };
@@ -1010,6 +1093,7 @@ impl PopupHost {
         };
 
         let was_visible = self.popover_open_flag.get();
+        let animate = self.animations_enabled.get();
         let slide_y = scale_px(7, dpi_scale);
 
         let palette_edit = with_state::<PopoverState, _>(self.popover_hwnd, |st| {
@@ -1069,7 +1153,7 @@ impl PopupHost {
                     st.palette_suppress_en_change = false;
                 }
             }
-            if !was_visible {
+            if !was_visible && animate {
                 st.anim.begin(target, slide_y);
             } else {
                 st.anim.cancel();
@@ -1086,7 +1170,7 @@ impl PopupHost {
         } else {
             SWP_SHOWWINDOW
         };
-        if !was_visible {
+        if !was_visible && animate {
             apply_reveal_start(self.popover_hwnd, Some(HWND_TOP), target, slide_y, flags);
         } else {
             stop_reveal_timer(self.popover_hwnd);
@@ -1172,6 +1256,14 @@ impl PopupHost {
             let (pref_w, pref_h) = if is_auto {
                 let (_, h) = popover_preferred_size(kind, &data, dpi_scale);
                 (st.anchor_rect.w.max(scale_px(280, dpi_scale)), h)
+            } else if is_palette {
+                let (pw, ph) = popover_preferred_size(kind, &data, dpi_scale);
+                let clamped_w = if st.anchor_rect.w > 0 {
+                    pw.min(st.anchor_rect.w.max(scale_px(200, dpi_scale)))
+                } else {
+                    pw
+                };
+                (clamped_w, ph)
             } else {
                 popover_preferred_size(kind, &data, dpi_scale)
             };
@@ -1458,7 +1550,12 @@ impl PopupHost {
                 };
                 let data = st.data.as_ref()?;
                 st.anchor_rect = new_anchor;
-                let (pref_w, pref_h) = popover_preferred_size(kind, data, dpi_scale);
+                let (raw_w, pref_h) = popover_preferred_size(kind, data, dpi_scale);
+                let pref_w = if matches!(kind, PopupKind::CommandPalette) && new_anchor.w > 0 {
+                    raw_w.min(new_anchor.w.max(scale_px(200, dpi_scale)))
+                } else {
+                    raw_w
+                };
                 let mon = monitor_work_bounds(new_anchor);
                 let target = compute_anchored_popup_rect(new_anchor, pref_w, pref_h, mon);
                 st.anim.cancel();
@@ -1629,6 +1726,7 @@ impl PopupHost {
         let edit_r = compute_find_bar_edit_rect(bw, bh, dpi_scale);
 
         let was_visible = self.find_visible_flag.get();
+        let animate = self.animations_enabled.get();
         let slide_y = scale_px(7, dpi_scale);
         let target = Rect::new(x, y, bw, bh);
 
@@ -1650,7 +1748,7 @@ impl PopupHost {
                 &mut st.bgra,
             );
             st.edit_style.apply(st.edit_hwnd, theme, dpi_scale);
-            if !was_visible {
+            if !was_visible && animate {
                 st.anim.begin(target, slide_y);
             } else {
                 st.anim.cancel();
@@ -1659,7 +1757,7 @@ impl PopupHost {
         });
 
         apply_popup_dwm(self.find_hwnd, theme);
-        if !was_visible {
+        if !was_visible && animate {
             apply_reveal_start(
                 self.find_hwnd,
                 Some(HWND_TOP),
@@ -1736,8 +1834,10 @@ impl PopupHost {
             return;
         }
         stop_reveal_timer(self.find_hwnd);
+        stop_find_debounce_timer(self.find_hwnd);
         with_state::<FindBarState, _>(self.find_hwnd, |st| {
             st.anim.cancel();
+            st.debounce_pending = false;
             st.match_current = 0;
             st.match_total = 0;
             st.last_query_nonempty = false;
@@ -1810,6 +1910,9 @@ impl PopupHost {
             self.status_hwnd,
         ] {
             stop_reveal_timer(hwnd);
+            if hwnd == self.find_hwnd {
+                stop_find_debounce_timer(hwnd);
+            }
             if unsafe { IsWindow(Some(hwnd)).as_bool() } {
                 unsafe {
                     let _ = DestroyWindow(hwnd);

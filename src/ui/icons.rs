@@ -13,9 +13,11 @@ pub enum IconId {
     Home,
     Star,
     Lock,
+    LockWarn,
     Key,
     Shield,
     Split,
+    Swap,
     Plus,
     Close,
     Settings,
@@ -31,6 +33,7 @@ pub enum IconId {
     Sleep,
     WinMin,
     WinMax,
+    WinRestore,
     WinClose,
     WsGeneral,
     WsVideo,
@@ -38,7 +41,7 @@ pub enum IconId {
 }
 
 impl IconId {
-    pub const ALL: [IconId; 29] = [
+    pub const ALL: [IconId; 32] = [
         IconId::Sidebar,
         IconId::Back,
         IconId::Forward,
@@ -46,9 +49,11 @@ impl IconId {
         IconId::Home,
         IconId::Star,
         IconId::Lock,
+        IconId::LockWarn,
         IconId::Key,
         IconId::Shield,
         IconId::Split,
+        IconId::Swap,
         IconId::Plus,
         IconId::Close,
         IconId::Settings,
@@ -64,6 +69,7 @@ impl IconId {
         IconId::Sleep,
         IconId::WinMin,
         IconId::WinMax,
+        IconId::WinRestore,
         IconId::WinClose,
         IconId::WsGeneral,
         IconId::WsVideo,
@@ -79,9 +85,11 @@ impl IconId {
             IconId::Home => include_str!("../../assets/icons/home.svg"),
             IconId::Star => include_str!("../../assets/icons/star.svg"),
             IconId::Lock => include_str!("../../assets/icons/lock.svg"),
+            IconId::LockWarn => include_str!("../../assets/icons/lock_warn.svg"),
             IconId::Key => include_str!("../../assets/icons/key.svg"),
             IconId::Shield => include_str!("../../assets/icons/shield.svg"),
             IconId::Split => include_str!("../../assets/icons/split.svg"),
+            IconId::Swap => include_str!("../../assets/icons/swap.svg"),
             IconId::Plus => include_str!("../../assets/icons/plus.svg"),
             IconId::Close => include_str!("../../assets/icons/close.svg"),
             IconId::Settings => include_str!("../../assets/icons/settings.svg"),
@@ -97,6 +105,7 @@ impl IconId {
             IconId::Sleep => include_str!("../../assets/icons/sleep.svg"),
             IconId::WinMin => include_str!("../../assets/icons/win_min.svg"),
             IconId::WinMax => include_str!("../../assets/icons/win_max.svg"),
+            IconId::WinRestore => include_str!("../../assets/icons/win_restore.svg"),
             IconId::WinClose => include_str!("../../assets/icons/win_close.svg"),
             IconId::WsGeneral => include_str!("../../assets/icons/ws_general.svg"),
             IconId::WsVideo => include_str!("../../assets/icons/ws_video.svg"),
@@ -194,7 +203,7 @@ mod tests {
 
     #[test]
     fn svg_assets_have_no_emojis_and_use_1_8_stroke() {
-        assert_eq!(IconId::ALL.len(), 29);
+        assert_eq!(IconId::ALL.len(), 32);
         for id in IconId::ALL {
             let src = id.svg_source();
             assert!(

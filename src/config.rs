@@ -359,7 +359,7 @@ impl Default for Settings {
 
 impl Settings {
     pub fn default_zoom_factor(&self) -> f64 {
-        (self.default_zoom_percent.clamp(80, 150) as f64) / 100.0
+        (self.default_zoom_percent.clamp(50, 200) as f64) / 100.0
     }
 
     pub fn resolved_homepage_url(&self) -> String {
@@ -736,9 +736,9 @@ mod tests {
         );
 
         s.default_zoom_percent = 10;
-        assert!((s.default_zoom_factor() - 0.80).abs() < f64::EPSILON);
+        assert!((s.default_zoom_factor() - 0.50).abs() < f64::EPSILON);
         s.default_zoom_percent = 400;
-        assert!((s.default_zoom_factor() - 1.50).abs() < f64::EPSILON);
+        assert!((s.default_zoom_factor() - 2.00).abs() < f64::EPSILON);
 
         // Missing new fields fall back to safe defaults cleanly.
         let legacy: Settings = serde_json::from_str("{}").unwrap();
