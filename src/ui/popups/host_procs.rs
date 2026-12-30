@@ -235,6 +235,12 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                             return (false, true);
                         }
                         if let Some(prev_kind) = st.kind.take() {
+                            if let PopupKind::PermissionPopover(ref perm) = prev_kind {
+                                let _ = st
+                                    .action_tx
+                                    .send(PopupAction::PermissionDismissed(perm.request_id));
+                                (st.wake_ui)();
+                            }
                             *st.last_deactivated.borrow_mut() =
                                 Some((prev_kind, Instant::now()));
                         }
@@ -262,6 +268,12 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                     if !ok {
                         let _ = with_state::<PopoverState, _>(hwnd, |st| {
                             if let Some(prev_kind) = st.kind.take() {
+                                if let PopupKind::PermissionPopover(ref perm) = prev_kind {
+                                    let _ = st
+                                        .action_tx
+                                        .send(PopupAction::PermissionDismissed(perm.request_id));
+                                    (st.wake_ui)();
+                                }
                                 *st.last_deactivated.borrow_mut() =
                                     Some((prev_kind, Instant::now()));
                             }
@@ -488,7 +500,7 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
             if vk == 0x1B {
                 let should_hide = with_state::<PopoverState, _>(hwnd, |st| {
                     let was_open = st.open_flag.get();
-                    st.kind = None;
+                    let prev_kind = st.kind.take();
                     st.data = None;
                     st.hovered_idx = None;
                     st.selected_idx = None;
@@ -501,7 +513,13 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                     let _ = SetWindowTextW(st.palette_edit_hwnd, &HSTRING::from(""));
                     let _ = ShowWindow(st.palette_edit_hwnd, SW_HIDE);
                     st.palette_suppress_en_change = false;
-                    let _ = st.action_tx.send(PopupAction::Dismiss);
+                    if let Some(PopupKind::PermissionPopover(perm)) = prev_kind {
+                        let _ = st
+                            .action_tx
+                            .send(PopupAction::PermissionDismissed(perm.request_id));
+                    } else {
+                        let _ = st.action_tx.send(PopupAction::Dismiss);
+                    }
                     (st.wake_ui)();
                     was_open
                 })

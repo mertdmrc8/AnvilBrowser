@@ -62,6 +62,10 @@ impl BrowserApp {
         let mut internal_messages: Vec<(TabId, &'static str, InternalPageMessage)> = Vec::new();
         let mut dl_dom_pushes: std::collections::HashMap<i64, (Option<u8>, u64, Option<u64>)> =
             std::collections::HashMap::new();
+        let mut incoming_permissions: Vec<(u64, TabId, String, String)> = Vec::new();
+        let mut expired_permissions: Vec<u64> = Vec::new();
+        let mut refresh_dl_popover = false;
+        let mut dl_popover_dirty = false;
         let mut refresh_pw_badge = false;
         let mut browser_exited = false;
         let now_ms = now_epoch_ms();
@@ -106,6 +110,8 @@ impl BrowserApp {
                             self.session.focus_split_pane(pane);
                             self.sync_url_display();
                             self.refresh_password_match_cache();
+                            self.refresh_bookmark_state_cache();
+                            self.sync_layout_and_views();
                             self.sync_status_pill();
                             needs_paint = true;
                         }
@@ -283,6 +289,17 @@ impl BrowserApp {
                     // Track seen origin/permission transiently; do NOT auto-persist ALLOW before user choice.
                     self.seen_permissions.insert((origin, permission));
                 }
+                WebViewEvent::PermissionRequested {
+                    request_id,
+                    tab_id,
+                    origin,
+                    permission,
+                } => {
+                    incoming_permissions.push((request_id, tab_id, origin, permission));
+                }
+                WebViewEvent::PermissionExpired(request_id) => {
+                    expired_permissions.push(request_id);
+                }
                 WebViewEvent::DownloadProgress {
                     download_id,
                     bytes_received,
@@ -298,6 +315,7 @@ impl BrowserApp {
                             dl_dom_pushes.insert(db_id, (pct, track.bytes_received, track.total_bytes));
                         }
                     }
+                    dl_popover_dirty = true;
                     needs_paint = true;
                 }
                 WebViewEvent::AudioStateChanged(tab_id, playing) => {
@@ -386,6 +404,9 @@ impl BrowserApp {
                             DownloadTrack {
                                 tab_id,
                                 db_row_id,
+                                filename: filename.clone(),
+                                dest_path: dest_path.clone(),
+                                status: state.clone(),
                                 in_progress: true,
                                 bytes_received: prev.map(|p| p.bytes_received).unwrap_or(0),
                                 total_bytes: prev.and_then(|p| p.total_bytes),
@@ -402,6 +423,7 @@ impl BrowserApp {
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         tab.active_download = any_active;
                     }
+                    refresh_dl_popover = true;
                     self.sync_layout_and_views();
                     self.refresh_open_internal_tabs(Some(DOWNLOADS_PAGE_URL));
                     needs_paint = true;
@@ -568,6 +590,25 @@ impl BrowserApp {
         }
         if refresh_pw_badge {
             self.refresh_password_match_cache();
+            self.refresh_bookmark_state_cache();
+            if self.focused_shows_bookmark_star() != !self.layout.url_bookmark_btn.is_empty() {
+                self.sync_layout_and_views();
+            }
+        }
+        if refresh_dl_popover
+            || (dl_popover_dirty
+                && self
+                    .last_dl_popover_push
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(300)))
+        {
+            self.refresh_downloads_popover_if_open();
+            self.last_dl_popover_push = Some(Instant::now());
+        }
+        for req_id in expired_permissions {
+            self.handle_permission_expired(req_id);
+        }
+        for (req_id, tab_id, origin, permission) in incoming_permissions {
+            self.enqueue_permission_request(req_id, tab_id, origin, permission);
         }
         if let Some((_, entering)) = pending_fs {
             self.set_fullscreen_state(self.user_fullscreen, entering);
@@ -607,7 +648,11 @@ impl BrowserApp {
                             db.add_bookmark_in_group(&url, &title, &group_name, now_ms as i64)
                         });
                         match res {
-                            Some(Ok(())) => self.refresh_open_home_tabs(),
+                            Some(Ok(())) => {
+                                self.refresh_bookmark_state_cache();
+                                self.refresh_open_home_tabs();
+                                needs_paint = true;
+                            }
                             Some(Err(err)) => {
                                 self.push_home_error(
                                     tab_id,
@@ -624,7 +669,11 @@ impl BrowserApp {
                     if !self.is_private {
                         let res = self.db.as_ref().map(|db| db.remove_bookmark(&url));
                         match res {
-                            Some(Ok(_)) => self.refresh_open_home_tabs(),
+                            Some(Ok(_)) => {
+                                self.refresh_bookmark_state_cache();
+                                self.refresh_open_home_tabs();
+                                needs_paint = true;
+                            }
                             Some(Err(err)) => {
                                 self.push_home_error(
                                     tab_id,
@@ -644,7 +693,11 @@ impl BrowserApp {
                             .as_ref()
                             .map(|db| db.update_bookmark_group(&url, &group_name));
                         match res {
-                            Some(Ok(_)) => self.refresh_open_home_tabs(),
+                            Some(Ok(_)) => {
+                                self.refresh_bookmark_state_cache();
+                                self.refresh_open_home_tabs();
+                                needs_paint = true;
+                            }
                             Some(Err(err)) => {
                                 self.push_home_error(
                                     tab_id,
@@ -672,7 +725,11 @@ impl BrowserApp {
                             .as_ref()
                             .map(|db| db.update_bookmark(&old_url, &url, &title, &group_name));
                         match res {
-                            Some(Ok(true)) => self.refresh_open_home_tabs(),
+                            Some(Ok(true)) => {
+                                self.refresh_bookmark_state_cache();
+                                self.refresh_open_home_tabs();
+                                needs_paint = true;
+                            }
                             Some(Ok(false)) => {
                                 self.push_home_error(
                                     tab_id,
@@ -698,7 +755,11 @@ impl BrowserApp {
                             .as_ref()
                             .map(|db| db.reorder_bookmarks_in_group(&ordered_urls));
                         match res {
-                            Some(Ok(())) => self.refresh_open_home_tabs(),
+                            Some(Ok(())) => {
+                                self.refresh_bookmark_state_cache();
+                                self.refresh_open_home_tabs();
+                                needs_paint = true;
+                            }
                             Some(Err(err)) => {
                                 self.push_home_error(
                                     tab_id,
@@ -1014,7 +1075,9 @@ impl BrowserApp {
         let next_tip_target = match target {
             HitTarget::Workspace(_)
             | HitTarget::Home
+            | HitTarget::UrlBookmark
             | HitTarget::Passwords
+            | HitTarget::Downloads
             | HitTarget::Settings => target,
             _ => HitTarget::None,
         };
@@ -1096,11 +1159,12 @@ impl BrowserApp {
                     self.navigate_tab(focused, &target_url);
                 }
             }
+            HitTarget::UrlBookmark => self.on_bookmark_star_clicked(self.layout.url_bookmark_btn),
             HitTarget::UrlBox => self.focus_url_bar(),
             HitTarget::Shield => self.on_shield_clicked(self.layout.shield_btn),
             HitTarget::ZoomPill => self.adjust_zoom(None),
             HitTarget::Passwords => self.on_passwords_clicked(self.layout.passwords_btn),
-            HitTarget::Downloads => self.open_or_focus_internal_page(DOWNLOADS_PAGE_URL),
+            HitTarget::Downloads => self.on_downloads_clicked(self.layout.downloads_btn),
             HitTarget::GameMode => self.toggle_game_flow_mode(),
             HitTarget::SplitToggle => self.toggle_split_view(),
             HitTarget::RamPill => self.on_ram_pill_clicked(self.layout.ram_btn),
@@ -1169,6 +1233,7 @@ impl BrowserApp {
                     self.sync_layout_and_views();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
+                    self.refresh_bookmark_state_cache();
                     self.sync_status_pill();
                     self.invalidate();
                 }
@@ -1179,6 +1244,7 @@ impl BrowserApp {
                     self.sync_layout_and_views();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
+                    self.refresh_bookmark_state_cache();
                     self.sync_status_pill();
                     self.invalidate();
                 }
@@ -1310,6 +1376,8 @@ impl BrowserApp {
         self.window_alive.store(false, Ordering::Release);
         self.update_cancel.store(true, Ordering::Release);
         self.anim_timer_running = false;
+        self.active_permission_request = None;
+        self.pending_permission_queue.clear();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_MAINTENANCE);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_HOVER_PREVIEW);

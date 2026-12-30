@@ -15,6 +15,31 @@ use std::path::PathBuf;
 
 use crate::session::TabId;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDecision {
+    AllowOnce,
+    AllowAlways,
+    DenyOnce,
+    DenyAlways,
+    Dismiss,
+}
+
+impl PermissionDecision {
+    pub fn is_allow(self) -> bool {
+        matches!(
+            self,
+            PermissionDecision::AllowOnce | PermissionDecision::AllowAlways
+        )
+    }
+
+    pub fn should_remember(self) -> bool {
+        matches!(
+            self,
+            PermissionDecision::AllowAlways | PermissionDecision::DenyAlways
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum WebViewEvent {
     EnvironmentReady {
@@ -47,6 +72,13 @@ pub enum WebViewEvent {
         origin: String,
         permission: String,
     },
+    PermissionRequested {
+        request_id: u64,
+        tab_id: TabId,
+        origin: String,
+        permission: String,
+    },
+    PermissionExpired(u64),
     AudioStateChanged(TabId, bool),
     FullscreenChanged(TabId, bool),
     AcceleratorKey {

@@ -458,6 +458,18 @@ impl BrowserDb {
         )
     }
 
+    pub fn get_bookmark_group(&self, url: &str) -> Result<Option<String>, rusqlite::Error> {
+        match self.conn.query_row(
+            "SELECT group_name FROM bookmarks WHERE url = ?1",
+            params![url],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(group) => Ok(Some(normalize_bookmark_group(&group))),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn record_download(
         &self,
         url: &str,

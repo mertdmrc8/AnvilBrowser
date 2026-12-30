@@ -250,10 +250,15 @@ pub fn shortcut_to_action_with_char(
 }
 
 /// Computes the native child `EDIT` rectangle inset cleanly inside `url_box` so text
-/// never overlaps the left lock/globe icon or the right `"Gizli"` private badge.
+/// never overlaps the left lock/globe icon, bookmark star button, or the right `"Gizli"` badge.
 ///
-/// Mirrors `draw_url_box` geometry in `crate::ui::renderer`.
-pub fn compute_url_edit_rect(url_box: Rect, dpi_scale: f32, is_private: bool) -> Rect {
+/// Mirrors `draw_url_box` geometry in `crate::ui::renderer` and `compute_url_bookmark_btn`.
+pub fn compute_url_edit_rect(
+    url_box: Rect,
+    dpi_scale: f32,
+    is_private: bool,
+    show_bookmark_star: bool,
+) -> Rect {
     if url_box.is_empty() {
         return Rect::ZERO;
     }
@@ -269,6 +274,10 @@ pub fn compute_url_edit_rect(url_box: Rect, dpi_scale: f32, is_private: bool) ->
     if is_private && url_box.w >= scale_px(170, dpi) {
         let badge_w = scale_px(42, dpi);
         right_limit = right_limit - badge_w - scale_px(6, dpi);
+    }
+    let star_rect = crate::ui::layout::compute_url_bookmark_btn(url_box, dpi, show_bookmark_star);
+    if !star_rect.is_empty() {
+        right_limit = right_limit.min(star_rect.x - scale_px(4, dpi));
     }
     let text_w = right_limit - text_x;
     let v_inset = scale_px(3, dpi);

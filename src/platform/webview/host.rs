@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller2,
-    ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, ICoreWebView2DownloadOperation,
-    ICoreWebView2Environment, ICoreWebView2Environment10, ICoreWebView2Profile2,
+    ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, ICoreWebView2Deferral,
+    ICoreWebView2DownloadOperation, ICoreWebView2Environment, ICoreWebView2Environment10,
+    ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Profile2,
     ICoreWebView2Profile4, ICoreWebView2Settings4, ICoreWebView2_12, ICoreWebView2_13,
     ICoreWebView2_14, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_19, ICoreWebView2_2,
     ICoreWebView2_25, ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_BROWSING_DATA_KINDS,
@@ -26,10 +27,16 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
-    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
-    COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
-    COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
-    COREWEBVIEW2_PERMISSION_STATE_DEFAULT, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER,
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY,
+    COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+    COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+    COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+    COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES,
+    COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
+    COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS,
+    COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT, COREWEBVIEW2_PERMISSION_STATE,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER,
     COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
@@ -69,13 +76,14 @@ use super::helpers::{
 };
 
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
-use super::WebViewEvent;
+use super::{PermissionDecision, WebViewEvent};
 
 use super::handlers::wire_tab_handlers;
 use super::popups::*;
 
 pub(super) const MAX_WEB_MESSAGE_BYTES: usize = 256 * 1024;
 pub(super) const SLEEP_OP_TIMEOUT: Duration = Duration::from_secs(8);
+pub(super) const PERMISSION_PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const MAX_PREVIEW_QUEUE_DEPTH: usize = 8;
 pub(super) const POPUP_CLASS_NAME: PCWSTR = w!("AnvilBrowserOAuthPopup");
 pub(super) const MIN_ZOOM: f64 = 0.25;
@@ -92,12 +100,22 @@ pub(super) struct ActiveDownloadEntry {
     pub(super) state_token: i64,
 }
 
+pub(super) struct PendingPermissionEntry {
+    pub(super) args: ICoreWebView2PermissionRequestedEventArgs,
+    pub(super) deferral: ICoreWebView2Deferral,
+    pub(super) tab_id: TabId,
+    pub(super) origin: String,
+    pub(super) permission: String,
+    pub(super) created_at: Instant,
+}
+
 pub(super) type SharedQueue = Rc<RefCell<VecDeque<InternalMsg>>>;
 pub(super) type WeakQueue = Weak<RefCell<VecDeque<InternalMsg>>>;
 pub(super) type SharedPendingPopups = Rc<RefCell<HashMap<u64, isize>>>;
 pub(super) type SharedCancelledPopups = Rc<RefCell<HashSet<u64>>>;
 pub(super) type SharedDownloads = Rc<RefCell<HashMap<u64, ActiveDownloadEntry>>>;
 pub(super) type SharedPermissions = Arc<RwLock<HashMap<(String, String), bool>>>;
+pub(super) type SharedPendingPermissions = Rc<RefCell<HashMap<u64, PendingPermissionEntry>>>;
 pub(super) type PendingMainNav = Rc<RefCell<Option<String>>>;
 
 /// Checks whether the Evergreen WebView2 Runtime is installed and returns its version string.
@@ -397,6 +415,7 @@ pub struct WebViewManager {
     pub(super) next_op_id: u64,
     pub(super) next_popup_id: Rc<Cell<u64>>,
     pub(super) next_download_id: Rc<Cell<u64>>,
+    pub(super) next_permission_id: Rc<Cell<u64>>,
     pub(super) pending_tabs: HashMap<TabId, PendingTabRequest>,
     pub(super) creating_tabs: HashMap<TabId, PendingTabRequest>,
     pub(super) tabs: HashMap<TabId, LiveTab>,
@@ -405,6 +424,7 @@ pub struct WebViewManager {
     pub(super) popups: HashMap<u64, PopupEntry>,
     pub(super) active_downloads: SharedDownloads,
     pub(super) site_permissions: SharedPermissions,
+    pub(super) pending_permissions: SharedPendingPermissions,
     pub(super) default_bg: Rc<Cell<(u8, u8, u8, u8)>>,
     pub(super) autofill_state: Rc<Cell<(bool, bool)>>,
     pub(super) pending_clear_data: Option<i32>,
@@ -443,6 +463,7 @@ impl WebViewManager {
             next_op_id: 1,
             next_popup_id: Rc::new(Cell::new(1)),
             next_download_id: Rc::new(Cell::new(1)),
+            next_permission_id: Rc::new(Cell::new(1)),
             pending_tabs: HashMap::new(),
             creating_tabs: HashMap::new(),
             tabs: HashMap::new(),
@@ -451,6 +472,7 @@ impl WebViewManager {
             popups: HashMap::new(),
             active_downloads: Rc::new(RefCell::new(HashMap::new())),
             site_permissions: Arc::new(RwLock::new(HashMap::new())),
+            pending_permissions: Rc::new(RefCell::new(HashMap::new())),
             default_bg: Rc::new(Cell::new((18, 18, 22, 255))),
             autofill_state: Rc::new(Cell::new((true, true))),
             pending_clear_data: None,
@@ -889,6 +911,7 @@ impl WebViewManager {
         if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
             req.cancelled = true;
         }
+        self.drain_pending_permissions_for_tab(tab_id);
         self.cancel_downloads_for_tab(tab_id);
         if let Some(tab) = self.tabs.remove(&tab_id) {
             teardown_live_tab(tab);
@@ -915,6 +938,7 @@ impl WebViewManager {
         for req in self.creating_tabs.values_mut() {
             req.cancelled = true;
         }
+        self.drain_all_pending_permissions();
         let tabs: Vec<LiveTab> = self.tabs.drain().map(|(_, t)| t).collect();
         for tab in tabs {
             teardown_live_tab(tab);
@@ -1045,7 +1069,12 @@ impl WebViewManager {
         }
     }
 
-    pub fn reset_profile_permission(&mut self, origin: &str, permission: &str) {
+    pub fn set_profile_permission_state(
+        &mut self,
+        origin: &str,
+        permission: &str,
+        state: COREWEBVIEW2_PERMISSION_STATE,
+    ) {
         let Some(norm_origin) = normalize_permission_origin(origin) else {
             return;
         };
@@ -1066,12 +1095,56 @@ impl WebViewManager {
         };
         let origin_w = HSTRING::from(norm_origin);
         unsafe {
-            let _ = profile4.SetPermissionState(
-                kind,
-                &origin_w,
-                COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
-                None,
-            );
+            let _ = profile4.SetPermissionState(kind, &origin_w, state, None);
+        }
+    }
+
+    pub fn reset_profile_permission(&mut self, origin: &str, permission: &str) {
+        self.set_profile_permission_state(origin, permission, COREWEBVIEW2_PERMISSION_STATE_DEFAULT);
+    }
+
+    pub fn resolve_permission(&mut self, request_id: u64, decision: PermissionDecision) -> bool {
+        let Some(entry) = self.pending_permissions.borrow_mut().remove(&request_id) else {
+            return false;
+        };
+        let allow = decision.is_allow();
+        if decision.should_remember() {
+            self.set_site_permission(&entry.origin, &entry.permission, Some(allow));
+            let state = if allow {
+                COREWEBVIEW2_PERMISSION_STATE_ALLOW
+            } else {
+                COREWEBVIEW2_PERMISSION_STATE_DENY
+            };
+            self.set_profile_permission_state(&entry.origin, &entry.permission, state);
+        }
+        complete_pending_permission(entry, allow);
+        true
+    }
+
+    pub(super) fn drain_pending_permissions_for_tab(&self, tab_id: TabId) {
+        let entries: Vec<PendingPermissionEntry> = {
+            let mut map = self.pending_permissions.borrow_mut();
+            let ids: Vec<u64> = map
+                .iter()
+                .filter(|(_, e)| e.tab_id == tab_id)
+                .map(|(&id, _)| id)
+                .collect();
+            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+        };
+        for entry in entries {
+            complete_pending_permission(entry, false);
+        }
+    }
+
+    pub(super) fn drain_all_pending_permissions(&self) {
+        let entries: Vec<PendingPermissionEntry> = self
+            .pending_permissions
+            .borrow_mut()
+            .drain()
+            .map(|(_, e)| e)
+            .collect();
+        for entry in entries {
+            complete_pending_permission(entry, false);
         }
     }
 
@@ -1547,11 +1620,28 @@ impl WebViewManager {
             }
             self.maybe_finish_sleep(tid);
         }
+
+        let expired_perms: Vec<(u64, PendingPermissionEntry)> = {
+            let mut map = self.pending_permissions.borrow_mut();
+            let ids: Vec<u64> = map
+                .iter()
+                .filter(|(_, e)| e.created_at.elapsed() >= PERMISSION_PROMPT_TIMEOUT)
+                .map(|(&id, _)| id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| map.remove(&id).map(|e| (id, e)))
+                .collect()
+        };
+        for (req_id, entry) in expired_perms {
+            complete_pending_permission(entry, false);
+            self.emit_event(WebViewEvent::PermissionExpired(req_id));
+        }
     }
 
     pub(super) fn reset_state_on_browser_process_exit(&mut self) {
         self.pending_tabs.clear();
         self.creating_tabs.clear();
+        self.drain_all_pending_permissions();
         let tabs: Vec<LiveTab> = self.tabs.drain().map(|(_, t)| t).collect();
         for tab in tabs {
             teardown_live_tab(tab);
@@ -1759,6 +1849,7 @@ impl WebViewManager {
             &self.download_dir,
             &self.active_downloads,
             &self.site_permissions,
+            &self.pending_permissions,
             &self.default_bg,
             &self.autofill_state,
             &self.event_tx,
@@ -1768,6 +1859,7 @@ impl WebViewManager {
             &self.cancelled_popups,
             &self.next_popup_id,
             &self.next_download_id,
+            &self.next_permission_id,
             Rc::clone(&scroll_cell),
             Rc::clone(&is_home_cell),
             Rc::clone(&pending_home_cell),
@@ -1850,6 +1942,7 @@ impl WebViewManager {
             return;
         };
         let op = tab.sleep_op.take().expect("sleep_op verified");
+        self.drain_pending_permissions_for_tab(tab_id);
         teardown_live_tab(tab);
         self.emit_event(WebViewEvent::TabSlept {
             tab_id,
@@ -2061,13 +2154,34 @@ pub(super) fn map_process_failed_kind(
     }
 }
 
+pub(super) fn complete_pending_permission(entry: PendingPermissionEntry, allow: bool) {
+    let state = if allow {
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW
+    } else {
+        COREWEBVIEW2_PERMISSION_STATE_DENY
+    };
+    unsafe {
+        let _ = entry.args.SetState(state);
+        let _ = entry.deferral.Complete();
+    }
+}
+
 pub(super) fn parse_permission_kind(permission: &str) -> Option<COREWEBVIEW2_PERMISSION_KIND> {
     match permission.trim().to_ascii_lowercase().as_str() {
         "camera" => Some(COREWEBVIEW2_PERMISSION_KIND_CAMERA),
         "microphone" => Some(COREWEBVIEW2_PERMISSION_KIND_MICROPHONE),
         "geolocation" => Some(COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION),
         "notifications" => Some(COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS),
-        "clipboard" => Some(COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ),
+        "clipboard_read" | "clipboard" => Some(COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ),
+        "autoplay" => Some(COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY),
+        "local_fonts" => Some(COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS),
+        "window_management" => Some(COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT),
+        "file_read_write" => Some(COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE),
+        "midi" => Some(COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES),
+        "multiple_automatic_downloads" => {
+            Some(COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS)
+        }
+        "other_sensors" => Some(COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS),
         _ => None,
     }
 }
@@ -2082,7 +2196,21 @@ pub(super) fn map_permission_kind(kind: COREWEBVIEW2_PERMISSION_KIND) -> &'stati
     } else if kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS {
         "notifications"
     } else if kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ {
-        "clipboard"
+        "clipboard_read"
+    } else if kind == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY {
+        "autoplay"
+    } else if kind == COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS {
+        "local_fonts"
+    } else if kind == COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT {
+        "window_management"
+    } else if kind == COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE {
+        "file_read_write"
+    } else if kind == COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES {
+        "midi"
+    } else if kind == COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS {
+        "multiple_automatic_downloads"
+    } else if kind == COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS {
+        "other_sensors"
     } else {
         "other"
     }

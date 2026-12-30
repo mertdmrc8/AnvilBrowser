@@ -606,7 +606,11 @@ pub(super) fn exec_deferred_ops(
                 theme_id,
                 dpi_scale,
             } => {
-                if popup_host.current_popover_kind().as_ref() == Some(&kind) {
+                if popup_host
+                    .current_popover_kind()
+                    .as_ref()
+                    .is_some_and(|cur| cur.same_slot(&kind))
+                {
                     popup_host.hide_popover();
                 } else if !popup_host.recently_deactivated_kind(&kind) {
                     popup_host.hide_hover_preview();
@@ -805,7 +809,9 @@ pub(super) fn exec_deferred_ops(
                                             }
                                         }
                                     }
+                                    app.refresh_bookmark_state_cache();
                                     app.refresh_open_home_tabs();
+                                    app.invalidate();
                                 }
                                 Err(err) => {
                                     msg_box =
@@ -1185,6 +1191,7 @@ unsafe extern "system" fn main_wnd_proc(
                             | HitTarget::Forward
                             | HitTarget::Reload
                             | HitTarget::Home
+                            | HitTarget::UrlBookmark
                             | HitTarget::Shield
                             | HitTarget::Passwords
                             | HitTarget::SplitToggle

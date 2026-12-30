@@ -223,39 +223,55 @@ fn shortcut_to_action_ignores_unmodified_edit_and_mismatched_modifiers() {
 fn compute_url_edit_rect_clears_lock_icon_and_private_badge() {
     let url_box = Rect::new(200, 5, 400, 26);
 
-    let normal = compute_url_edit_rect(url_box, 1.0, false);
+    let normal = compute_url_edit_rect(url_box, 1.0, false, false);
     assert_eq!(normal.x, 229);
     assert_eq!(normal.right(), 591);
     assert!(normal.y > url_box.y && normal.bottom() < url_box.bottom());
     assert_eq!(normal.h, 20);
 
-    let private = compute_url_edit_rect(url_box, 1.0, true);
+    let with_star = compute_url_edit_rect(url_box, 1.0, false, true);
+    assert_eq!(with_star.x, normal.x);
+    assert_eq!(with_star.right(), 572);
+    let star_btn = crate::ui::layout::compute_url_bookmark_btn(url_box, 1.0, true);
+    assert!(with_star.right() <= star_btn.x - 4);
+
+    let private = compute_url_edit_rect(url_box, 1.0, true, false);
     assert_eq!(private.x, normal.x);
     assert_eq!(private.right(), 543);
     assert_eq!(private.w, normal.w - 48);
 
     let hidpi_box = Rect::new(300, 8, 600, 39);
-    let hidpi_priv = compute_url_edit_rect(hidpi_box, 1.5, true);
+    let hidpi_priv = compute_url_edit_rect(hidpi_box, 1.5, true, false);
     assert_eq!(hidpi_priv.x, 300 + 14 + 20 + 11);
     assert_eq!(hidpi_priv.right(), 900 - 14 - 63 - 9);
     assert!(hidpi_priv.y > hidpi_box.y && hidpi_priv.bottom() < hidpi_box.bottom());
 
+    let hidpi_star = compute_url_edit_rect(hidpi_box, 1.5, false, true);
+    let hidpi_star_btn = crate::ui::layout::compute_url_bookmark_btn(hidpi_box, 1.5, true);
+    assert!(hidpi_star.right() <= hidpi_star_btn.x - 6);
+
     let narrow = Rect::new(100, 5, 160, 26);
     assert_eq!(
-        compute_url_edit_rect(narrow, 1.0, true),
-        compute_url_edit_rect(narrow, 1.0, false)
+        compute_url_edit_rect(narrow, 1.0, true, false),
+        compute_url_edit_rect(narrow, 1.0, false, false)
     );
 
-    assert_eq!(compute_url_edit_rect(Rect::ZERO, 1.0, false), Rect::ZERO);
+    let ultra_narrow = Rect::new(100, 5, 120, 26);
     assert_eq!(
-        compute_url_edit_rect(Rect::new(0, 0, 30, 26), 1.0, false),
+        compute_url_edit_rect(ultra_narrow, 1.0, false, true),
+        compute_url_edit_rect(ultra_narrow, 1.0, false, false)
+    );
+
+    assert_eq!(compute_url_edit_rect(Rect::ZERO, 1.0, false, false), Rect::ZERO);
+    assert_eq!(
+        compute_url_edit_rect(Rect::new(0, 0, 30, 26), 1.0, false, false),
         Rect::ZERO
     );
     assert_eq!(
-        compute_url_edit_rect(Rect::new(0, 0, 200, 1), 1.0, false),
+        compute_url_edit_rect(Rect::new(0, 0, 200, 1), 1.0, false, false),
         Rect::ZERO
     );
-    assert_eq!(compute_url_edit_rect(url_box, f32::NAN, false), normal);
+    assert_eq!(compute_url_edit_rect(url_box, f32::NAN, false, false), normal);
 }
 
 #[test]

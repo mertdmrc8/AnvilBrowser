@@ -64,6 +64,7 @@ pub(super) fn wire_tab_handlers(
     download_dir: &Arc<RwLock<Option<PathBuf>>>,
     active_downloads: &SharedDownloads,
     site_permissions: &SharedPermissions,
+    pending_permissions: &SharedPendingPermissions,
     default_bg: &Rc<Cell<(u8, u8, u8, u8)>>,
     autofill_state: &Rc<Cell<(bool, bool)>>,
     event_tx: &Sender<WebViewEvent>,
@@ -73,6 +74,7 @@ pub(super) fn wire_tab_handlers(
     cancelled_popups: &SharedCancelledPopups,
     next_popup_id: &Rc<Cell<u64>>,
     next_download_id: &Rc<Cell<u64>>,
+    next_permission_id: &Rc<Cell<u64>>,
     pending_scroll_restore: Rc<Cell<Option<f64>>>,
     is_home_page: Rc<Cell<bool>>,
     pending_home_loads: Rc<Cell<u32>>,
@@ -367,6 +369,8 @@ pub(super) fn wire_tab_handlers(
         let tx = event_tx.clone();
         let wake = Arc::clone(wake_ui);
         let perms = Arc::clone(site_permissions);
+        let pending_perms = Rc::clone(pending_permissions);
+        let perm_counter = Rc::clone(next_permission_id);
         let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else {
                 return Ok(());
@@ -385,11 +389,19 @@ pub(super) fn wire_tab_handlers(
                 return Ok(());
             };
             let permission = map_permission_kind(kind);
-            let decision = perms
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&(origin.clone(), permission.to_string()))
-                .copied();
+            let decision = {
+                let guard = perms.read().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .get(&(origin.clone(), permission.to_string()))
+                    .copied()
+                    .or_else(|| {
+                        if permission == "clipboard_read" {
+                            guard.get(&(origin.clone(), "clipboard".to_string())).copied()
+                        } else {
+                            None
+                        }
+                    })
+            };
             match decision {
                 Some(true) => unsafe {
                     let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
@@ -397,14 +409,38 @@ pub(super) fn wire_tab_handlers(
                 Some(false) => unsafe {
                     let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
                 },
-                None => {
-                    let _ = tx.send(WebViewEvent::PermissionSeen {
-                        tab_id,
-                        origin,
-                        permission: permission.to_string(),
-                    });
-                    wake();
-                }
+                None => match unsafe { args.GetDeferral() } {
+                    Ok(deferral) => {
+                        let request_id = perm_counter.get();
+                        perm_counter.set(request_id.wrapping_add(1).max(1));
+                        pending_perms.borrow_mut().insert(
+                            request_id,
+                            PendingPermissionEntry {
+                                args: args.clone(),
+                                deferral,
+                                tab_id,
+                                origin: origin.clone(),
+                                permission: permission.to_string(),
+                                created_at: std::time::Instant::now(),
+                            },
+                        );
+                        let _ = tx.send(WebViewEvent::PermissionRequested {
+                            request_id,
+                            tab_id,
+                            origin,
+                            permission: permission.to_string(),
+                        });
+                        wake();
+                    }
+                    Err(_) => {
+                        let _ = tx.send(WebViewEvent::PermissionSeen {
+                            tab_id,
+                            origin,
+                            permission: permission.to_string(),
+                        });
+                        wake();
+                    }
+                },
             }
             Ok(())
         }));

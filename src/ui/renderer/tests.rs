@@ -818,3 +818,55 @@ fn wave3_text_cache_glass_alpha_and_new_chrome_indicators() {
         "status_text must not render occluded inside primary_webview (rendered by floating status_hwnd)"
     );
 }
+
+#[test]
+fn url_bookmark_star_renders_muted_accent_and_hover_states() {
+    use crate::ui::layout::{compute_layout_with_options, LayoutOptions};
+
+    let mut renderer = ChromeRenderer::new();
+    let theme = theme_by_id(ThemeId::LiquidGlass);
+    let layout = compute_layout_with_options(
+        1280,
+        720,
+        1.0,
+        false,
+        false,
+        None,
+        &[1],
+        0,
+        &[1],
+        LayoutOptions {
+            show_bookmark_star: true,
+            ..LayoutOptions::default()
+        },
+    );
+    assert!(!layout.url_bookmark_btn.is_empty());
+
+    let mut s_un = ChromeRenderState::sample(theme, &layout);
+    s_un.is_bookmarked = false;
+    let b_un = renderer.render_to_bgra(1280, 720, &s_un).to_vec();
+
+    let mut s_bm = ChromeRenderState::sample(theme, &layout);
+    s_bm.is_bookmarked = true;
+    let b_bm = renderer.render_to_bgra(1280, 720, &s_bm).to_vec();
+
+    let mut s_hov = ChromeRenderState::sample(theme, &layout);
+    s_hov.is_bookmarked = false;
+    s_hov.hovered_target = HitTarget::UrlBookmark;
+    let b_hov = renderer.render_to_bgra(1280, 720, &s_hov).to_vec();
+
+    let star_differs = |a: &[u8], b: &[u8]| -> bool {
+        let r = layout.url_bookmark_btn;
+        for y in r.y..r.bottom() {
+            for x in r.x..r.right() {
+                let o = (y as usize * 1280 + x as usize) * 4;
+                if a[o..o + 4] != b[o..o + 4] {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    assert!(star_differs(&b_un, &b_bm), "bookmarked star must tint with accent");
+    assert!(star_differs(&b_un, &b_hov), "hovered star must paint hover pill");
+}

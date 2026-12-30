@@ -79,6 +79,7 @@ pub struct LayoutOptions {
     pub show_zoom_pill: bool,
     pub show_downloads_btn: bool,
     pub show_game_mode_btn: bool,
+    pub show_bookmark_star: bool,
     pub audio_tab_ids: Vec<TabId>,
     pub pinned_tab_ids: Vec<TabId>,
     pub sidebar_width_override_logical: Option<i32>,
@@ -95,6 +96,7 @@ impl Default for LayoutOptions {
             show_zoom_pill: false,
             show_downloads_btn: false,
             show_game_mode_btn: false,
+            show_bookmark_star: false,
             audio_tab_ids: Vec::new(),
             pinned_tab_ids: Vec::new(),
             sidebar_width_override_logical: None,
@@ -114,6 +116,7 @@ pub struct ChromeLayout {
     pub reload_btn: Rect,
     pub home_btn: Rect,
     pub url_box: Rect,
+    pub url_bookmark_btn: Rect,
     pub shield_btn: Rect,
     pub zoom_btn: Rect,
     pub passwords_btn: Rect,
@@ -154,6 +157,7 @@ pub enum HitTarget {
     Reload,
     Home,
     UrlBox,
+    UrlBookmark,
     Shield,
     ZoomPill,
     Passwords,
@@ -186,6 +190,27 @@ pub fn scale_px(logical: i32, dpi_scale: f32) -> i32 {
     };
     let scaled = (logical as f64 * scale as f64).round();
     scaled.clamp(i32::MIN as f64, i32::MAX as f64) as i32
+}
+
+/// Computes the bookmark star button rectangle tucked inside the right end of `url_box`
+/// when `show_bookmark_star` is enabled and `url_box` is wide enough (`>= 140` logical px).
+pub fn compute_url_bookmark_btn(
+    url_box: Rect,
+    dpi_scale: f32,
+    show_bookmark_star: bool,
+) -> Rect {
+    if !show_bookmark_star || url_box.is_empty() || url_box.w < scale_px(140, dpi_scale) {
+        return Rect::ZERO;
+    }
+    let btn_sz = scale_px(20, dpi_scale).min((url_box.h - scale_px(4, dpi_scale)).max(1));
+    let right_pad = scale_px(4, dpi_scale);
+    let x = url_box.right() - right_pad - btn_sz;
+    let y = url_box.y + (url_box.h - btn_sz) / 2;
+    if btn_sz <= 0 || x <= url_box.x {
+        Rect::ZERO
+    } else {
+        Rect::new(x, y, btn_sz, btn_sz)
+    }
 }
 
 /// Computes the complete zero-occlusion N1 Zen Precision chrome and webview layout
@@ -249,6 +274,7 @@ pub fn compute_layout_with_options(
             reload_btn: Rect::ZERO,
             home_btn: Rect::ZERO,
             url_box: Rect::ZERO,
+            url_bookmark_btn: Rect::ZERO,
             shield_btn: Rect::ZERO,
             zoom_btn: Rect::ZERO,
             passwords_btn: Rect::ZERO,
@@ -325,6 +351,11 @@ pub fn compute_layout_with_options(
             reload_btn: toolbar_items.reload_btn,
             home_btn: toolbar_items.home_btn,
             url_box: toolbar_items.url_box,
+            url_bookmark_btn: compute_url_bookmark_btn(
+                toolbar_items.url_box,
+                dpi_scale,
+                options.show_bookmark_star,
+            ),
             shield_btn: toolbar_items.shield_btn,
             zoom_btn: toolbar_items.zoom_btn,
             passwords_btn: toolbar_items.passwords_btn,
@@ -412,6 +443,11 @@ pub fn compute_layout_with_options(
         reload_btn: top_items.reload_btn,
         home_btn: top_items.home_btn,
         url_box: top_items.url_box,
+        url_bookmark_btn: compute_url_bookmark_btn(
+            top_items.url_box,
+            dpi_scale,
+            options.show_bookmark_star,
+        ),
         shield_btn: top_items.shield_btn,
         zoom_btn: top_items.zoom_btn,
         passwords_btn: top_items.passwords_btn,
@@ -488,6 +524,7 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
             (layout.forward_btn, HitTarget::Forward),
             (layout.reload_btn, HitTarget::Reload),
             (layout.home_btn, HitTarget::Home),
+            (layout.url_bookmark_btn, HitTarget::UrlBookmark),
             (layout.url_box, HitTarget::UrlBox),
             (layout.shield_btn, HitTarget::Shield),
             (layout.zoom_btn, HitTarget::ZoomPill),
@@ -535,6 +572,7 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
         (layout.forward_btn, HitTarget::Forward),
         (layout.reload_btn, HitTarget::Reload),
         (layout.home_btn, HitTarget::Home),
+        (layout.url_bookmark_btn, HitTarget::UrlBookmark),
         (layout.url_box, HitTarget::UrlBox),
         (layout.shield_btn, HitTarget::Shield),
         (layout.zoom_btn, HitTarget::ZoomPill),
@@ -1948,6 +1986,7 @@ mod tests {
             layout.tab_list_clip,
             layout.new_tab_btn,
             layout.settings_btn,
+            layout.url_bookmark_btn,
             layout.canvas_outer,
             layout.primary_webview,
             layout.split_left_header,
@@ -1975,6 +2014,7 @@ mod tests {
             layout.canvas_outer,
             layout.primary_webview
         ));
+        assert!(rect_contains_rect(layout.url_box, layout.url_bookmark_btn));
 
         if layout.is_top_tabs {
             assert!(layout.left_rail.is_empty());
@@ -2642,6 +2682,7 @@ mod tests {
             show_ram_pill: true,
             show_workspaces: true,
             show_passwords_btn: true,
+            show_bookmark_star: true,
             ..LayoutOptions::default()
         };
 
@@ -2689,6 +2730,7 @@ mod tests {
             (layout.forward_btn, HitTarget::Forward),
             (layout.reload_btn, HitTarget::Reload),
             (layout.home_btn, HitTarget::Home),
+            (layout.url_bookmark_btn, HitTarget::UrlBookmark),
             (layout.url_box, HitTarget::UrlBox),
             (layout.shield_btn, HitTarget::Shield),
             (layout.passwords_btn, HitTarget::Passwords),
@@ -2990,5 +3032,50 @@ mod tests {
         assert!(fs_split.split_right_header.is_empty());
         assert_eq!(fs_split.primary_webview.y, 0);
         assert_eq!(fs_split.primary_webview.h, 720);
+    }
+
+    #[test]
+    fn url_bookmark_star_places_inside_url_box_and_hits_before_url_box() {
+        let workspaces = [1u64, 2, 3];
+        for pos in [TabBarPosition::Left, TabBarPosition::Top] {
+            for dpi in [1.0_f32, 1.5, 2.0] {
+                let l = compute_layout_with_options(
+                    1280,
+                    720,
+                    dpi,
+                    true,
+                    false,
+                    None,
+                    &[1, 2],
+                    0,
+                    &workspaces,
+                    LayoutOptions {
+                        tab_bar_position: pos,
+                        show_bookmark_star: true,
+                        ..LayoutOptions::default()
+                    },
+                );
+                assert_layout_invariants(&l);
+                assert!(!l.url_bookmark_btn.is_empty());
+                assert!(rect_contains_rect(l.url_box, l.url_bookmark_btn));
+                let (sx, sy) = rect_center(l.url_bookmark_btn);
+                assert_eq!(
+                    hit_test(&l, sx, sy),
+                    HitTarget::UrlBookmark,
+                    "star must hit before UrlBox in {pos:?} @ {dpi}x"
+                );
+                let (ux, uy) = (l.url_box.x + scale_px(32, dpi), l.url_box.y + l.url_box.h / 2);
+                assert_eq!(hit_test(&l, ux, uy), HitTarget::UrlBox);
+            }
+        }
+
+        // Disabled by default and hidden when url_box is narrower than 140 logical px.
+        let default_l = compute_layout(1280, 720, 1.0, false, false, None, &[1], 0, &workspaces);
+        assert!(default_l.url_bookmark_btn.is_empty());
+        assert_eq!(
+            compute_url_bookmark_btn(Rect::new(100, 5, 139, 26), 1.0, true),
+            Rect::ZERO
+        );
+        assert!(!compute_url_bookmark_btn(Rect::new(100, 5, 140, 26), 1.0, true).is_empty());
     }
 }

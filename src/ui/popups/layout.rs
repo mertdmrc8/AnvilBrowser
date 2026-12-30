@@ -8,6 +8,73 @@ use crate::url_input::extract_domain;
 
 use super::*;
 
+pub(super) fn download_item_height_logical(status: &str) -> i32 {
+    match status {
+        "in_progress" | "paused" => 78,
+        "completed" => 64,
+        _ => 46,
+    }
+}
+
+pub(super) fn download_flyout_content_height(items: &[DownloadFlyoutItem]) -> i32 {
+    if items.is_empty() {
+        return 72;
+    }
+    let count = items.len().min(MAX_DOWNLOAD_FLYOUT_ITEMS);
+    let mut total = 0i32;
+    for (idx, item) in items.iter().take(count).enumerate() {
+        if idx > 0 {
+            total += 6;
+        }
+        total += download_item_height_logical(&item.status);
+    }
+    total
+}
+
+pub(super) fn format_download_flyout_subtitle(item: &DownloadFlyoutItem) -> String {
+    match item.status.as_str() {
+        "in_progress" => {
+            if let Some(tot) = item.total_bytes.filter(|&t| t > 0) {
+                let pct = item.progress_percent.unwrap_or_else(|| {
+                    ((item.bytes_received.saturating_mul(100)) / tot).min(100) as u8
+                });
+                format!(
+                    "{} / {} · %{}",
+                    format_bytes_tr(item.bytes_received),
+                    format_bytes_tr(tot),
+                    pct
+                )
+            } else {
+                format!("{} · İndiriliyor", format_bytes_tr(item.bytes_received))
+            }
+        }
+        "paused" => {
+            if let Some(tot) = item.total_bytes.filter(|&t| t > 0) {
+                let pct = item.progress_percent.unwrap_or_else(|| {
+                    ((item.bytes_received.saturating_mul(100)) / tot).min(100) as u8
+                });
+                format!(
+                    "Duraklatıldı · {} / {} · %{}",
+                    format_bytes_tr(item.bytes_received),
+                    format_bytes_tr(tot),
+                    pct
+                )
+            } else {
+                "Duraklatıldı".to_string()
+            }
+        }
+        "completed" => {
+            if item.file_exists {
+                "Tamamlandı".to_string()
+            } else {
+                "Tamamlandı (dosya taşınmış)".to_string()
+            }
+        }
+        "interrupted" => "Kesildi".to_string(),
+        other => other.to_string(),
+    }
+}
+
 pub(super) fn safe_dpi(dpi_scale: f32) -> f32 {
     if dpi_scale.is_finite() {
         dpi_scale.clamp(1.0, 4.0)
@@ -297,6 +364,24 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
                 (count as i32) * 76 + ((count as i32 - 1).max(0)) * 8
             };
             let h = (66 + body_h + 14).min(460);
+            (s(320), s(h))
+        }
+        PopupKind::BookmarkPopover(model) => {
+            let group_count = model.groups.len().clamp(1, MAX_BOOKMARK_GROUPS_VISIBLE) as i32;
+            let list_h = group_count * 32 + (group_count - 1).max(0) * 4;
+            let h = 12 + 24 + 8 + 44 + 10 + 18 + 4 + list_h + 10 + 1 + 8 + 30 + 12;
+            (s(300), s(h))
+        }
+        PopupKind::DownloadsPopover(model) => {
+            let body_h = download_flyout_content_height(&model.items);
+            let h = (10 + 28 + 8 + 1 + 8 + body_h + 8 + 1 + 8 + 30 + 12).min(540);
+            (s(340), s(h))
+        }
+        PopupKind::PermissionPopover(model) => {
+            let priv_extra = if model.is_private { 22 } else { 0 };
+            let btn_count = if model.is_private { 2 } else { 3 };
+            let btns_h = btn_count * 32 + (btn_count - 1) * 6;
+            let h = 12 + 24 + 10 + 52 + 8 + priv_extra + btns_h + 12;
             (s(320), s(h))
         }
         PopupKind::LibraryDrawer(_) => (s(364), s(418)),
@@ -816,6 +901,568 @@ pub(super) fn build_popover_regions_with_scroll(
                 regions.extend(list_regions);
                 max_scroll = calc_max;
             }
+        }
+
+        PopupKind::BookmarkPopover(model) => {
+            let mut y = s(12);
+            let close_sz = s(24);
+            let heading = if model.just_added {
+                "Yer İmi Eklendi"
+            } else {
+                "Yer İmini Düzenle"
+            };
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w - close_sz - s(6), s(24)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: heading.to_string(),
+                    font_logical: 13,
+                    bold: true,
+                    mono: false,
+                    muted: false,
+                    align: TextAlign::Left,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + inner_w - close_sz, y, close_sz, close_sz),
+                action: Some(PopupAction::Dismiss),
+                kind: RegionKind::IconButton {
+                    icon: IconId::Close,
+                },
+            });
+            y += s(32);
+
+            let card_h = s(44);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, card_h),
+                action: None,
+                kind: RegionKind::CardBg,
+            });
+            let bm_title = if model.title.trim().is_empty() {
+                if model.domain.is_empty() {
+                    model.url.clone()
+                } else {
+                    model.domain.clone()
+                }
+            } else {
+                model.title.clone()
+            };
+            let bm_sub = if model.domain.is_empty() {
+                model.url.clone()
+            } else {
+                model.domain.clone()
+            };
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + s(10), y + s(5), (inner_w - s(20)).max(20), s(18)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: bm_title,
+                    font_logical: 11,
+                    bold: true,
+                    mono: false,
+                    muted: false,
+                    align: TextAlign::Left,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + s(10), y + s(23), (inner_w - s(20)).max(20), s(16)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: bm_sub,
+                    font_logical: 9,
+                    bold: false,
+                    mono: true,
+                    muted: true,
+                    align: TextAlign::Left,
+                },
+            });
+            y += card_h + s(10);
+
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, s(18)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: "KLASÖR / GRUP".to_string(),
+                    font_logical: 9,
+                    bold: true,
+                    mono: false,
+                    muted: true,
+                    align: TextAlign::Left,
+                },
+            });
+            y += s(22);
+
+            let footer_h = s(30) + s(12);
+            let footer_div_y = height - footer_h - s(8) - 1;
+            let list_clip = Rect::new(0, y, width, (footer_div_y - s(10) - y).max(s(32)));
+            content_clip = Some(list_clip);
+
+            let groups_owned: Vec<String> = if model.groups.is_empty() {
+                vec![crate::storage::DEFAULT_BOOKMARK_GROUP.to_string()]
+            } else {
+                model.groups.clone()
+            };
+            let row_h = s(32);
+            let row_gap = s(4);
+            let mut list_regions = Vec::with_capacity(groups_owned.len());
+            let mut cur_y = y;
+            for grp in &groups_owned {
+                list_regions.push(HitRegion {
+                    clip: Some(list_clip),
+                    rect: Rect::new(pad, cur_y, inner_w, row_h),
+                    action: Some(PopupAction::SetBookmarkGroup {
+                        url: model.url.clone(),
+                        group_name: grp.clone(),
+                    }),
+                    kind: RegionKind::CategoryRow {
+                        icon: IconId::Star,
+                        label: grp.clone(),
+                        active: *grp == model.current_group,
+                    },
+                });
+                cur_y += row_h + row_gap;
+            }
+            let total_h = (cur_y - row_gap) - list_clip.y;
+            let calc_max = (total_h - list_clip.h).max(0);
+            let clamped = scroll_offset.clamp(0, calc_max);
+            for r in &mut list_regions {
+                r.rect.y -= clamped;
+            }
+            regions.extend(list_regions);
+            max_scroll = calc_max;
+
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, footer_div_y, inner_w, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            let btn_y = footer_div_y + 1 + s(8);
+            let gap = s(8);
+            let rm_w = (inner_w - gap) * 2 / 5;
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, btn_y, rm_w, s(30)),
+                action: Some(PopupAction::RemoveBookmarkByUrl(model.url.clone())),
+                kind: RegionKind::PillButton {
+                    label: "Kaldır".to_string(),
+                    active: false,
+                    primary: false,
+                    disabled: false,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + rm_w + gap, btn_y, inner_w - rm_w - gap, s(30)),
+                action: Some(PopupAction::OpenHomeFromBookmark),
+                kind: RegionKind::PillButton {
+                    label: "Anasayfada Aç".to_string(),
+                    active: true,
+                    primary: true,
+                    disabled: false,
+                },
+            });
+        }
+
+        PopupKind::DownloadsPopover(model) => {
+            let mut y = s(10);
+            let close_sz = s(24);
+            let badge_w = if model.active_count > 0 { s(62) } else { 0 };
+            let title_w = (inner_w - close_sz - badge_w - s(12)).max(40);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, title_w, s(28)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: "İndirmeler".to_string(),
+                    font_logical: 13,
+                    bold: true,
+                    mono: false,
+                    muted: false,
+                    align: TextAlign::Left,
+                },
+            });
+            if model.active_count > 0 {
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(
+                        pad + inner_w - close_sz - s(6) - badge_w,
+                        y + s(4),
+                        badge_w,
+                        s(20),
+                    ),
+                    action: None,
+                    kind: RegionKind::Chip {
+                        label: format!("{} aktif", model.active_count),
+                        removable: false,
+                    },
+                });
+            }
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + inner_w - close_sz, y + s(2), close_sz, close_sz),
+                action: Some(PopupAction::Dismiss),
+                kind: RegionKind::IconButton {
+                    icon: IconId::Close,
+                },
+            });
+            y += s(36);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            y += 1 + s(8);
+
+            let footer_h = s(30) + s(12);
+            let footer_div_y = height - footer_h - s(8) - 1;
+            let list_clip = Rect::new(0, y, width, (footer_div_y - s(8) - y).max(s(40)));
+            content_clip = Some(list_clip);
+
+            if model.items.is_empty() {
+                regions.push(HitRegion {
+                    clip: Some(list_clip),
+                    rect: Rect::new(pad, y + s(24), inner_w, s(24)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: "Henüz indirme yok.".to_string(),
+                        font_logical: 11,
+                        bold: false,
+                        mono: false,
+                        muted: true,
+                        align: TextAlign::Center,
+                    },
+                });
+            } else {
+                let mut list_regions = Vec::new();
+                let mut cur_y = y;
+                let row_gap = s(6);
+                let btn_h = s(24);
+                let btn_gap = s(6);
+                let card_pad = s(8);
+                for item in model.items.iter().take(MAX_DOWNLOAD_FLYOUT_ITEMS) {
+                    let is_active = item.status == "in_progress";
+                    let is_paused = item.status == "paused";
+                    let is_completed = item.status == "completed";
+                    let card_h = s(download_item_height_logical(&item.status));
+                    let inner_x = pad + card_pad;
+                    let card_inner_w = (inner_w - 2 * card_pad).max(20);
+
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(pad, cur_y, inner_w, card_h),
+                        action: None,
+                        kind: RegionKind::CardBg,
+                    });
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(inner_x, cur_y + s(5), card_inner_w, s(17)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: if item.filename.trim().is_empty() {
+                                "download".to_string()
+                            } else {
+                                item.filename.clone()
+                            },
+                            font_logical: 11,
+                            bold: true,
+                            mono: false,
+                            muted: false,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(inner_x, cur_y + s(22), card_inner_w, s(15)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: format_download_flyout_subtitle(item),
+                            font_logical: 9,
+                            bold: false,
+                            mono: is_active || is_paused,
+                            muted: true,
+                            align: TextAlign::Left,
+                        },
+                    });
+
+                    if is_active || is_paused {
+                        list_regions.push(HitRegion {
+                            clip: Some(list_clip),
+                            rect: Rect::new(inner_x, cur_y + s(40), card_inner_w, s(4).max(3)),
+                            action: None,
+                            kind: RegionKind::DownloadProgressBar {
+                                percent: item.progress_percent,
+                                paused: is_paused,
+                            },
+                        });
+                        let by = cur_y + card_h - btn_h - s(6);
+                        let half_w = (card_inner_w - btn_gap) / 2;
+                        let primary_action = if is_active {
+                            PopupAction::DownloadPause {
+                                download_id: item.download_id,
+                                db_id: item.db_id,
+                            }
+                        } else {
+                            PopupAction::DownloadResume {
+                                download_id: item.download_id,
+                                db_id: item.db_id,
+                            }
+                        };
+                        let primary_label = if is_active { "Duraklat" } else { "Devam" };
+                        list_regions.push(HitRegion {
+                            clip: Some(list_clip),
+                            rect: Rect::new(inner_x, by, half_w, btn_h),
+                            action: Some(primary_action),
+                            kind: RegionKind::PillButton {
+                                label: primary_label.to_string(),
+                                active: false,
+                                primary: is_paused,
+                                disabled: false,
+                            },
+                        });
+                        list_regions.push(HitRegion {
+                            clip: Some(list_clip),
+                            rect: Rect::new(
+                                inner_x + half_w + btn_gap,
+                                by,
+                                card_inner_w - half_w - btn_gap,
+                                btn_h,
+                            ),
+                            action: Some(PopupAction::DownloadCancel {
+                                download_id: item.download_id,
+                                db_id: item.db_id,
+                            }),
+                            kind: RegionKind::PillButton {
+                                label: "İptal".to_string(),
+                                active: false,
+                                primary: false,
+                                disabled: false,
+                            },
+                        });
+                    } else if is_completed {
+                        let by = cur_y + card_h - btn_h - s(6);
+                        let half_w = (card_inner_w - btn_gap) / 2;
+                        let can_open = item.file_exists && !item.dest_path.is_empty();
+                        list_regions.push(HitRegion {
+                            clip: Some(list_clip),
+                            rect: Rect::new(inner_x, by, half_w, btn_h),
+                            action: can_open.then(|| PopupAction::DownloadOpen {
+                                db_id: item.db_id,
+                                dest_path: item.dest_path.clone(),
+                            }),
+                            kind: RegionKind::PillButton {
+                                label: "Aç".to_string(),
+                                active: false,
+                                primary: can_open,
+                                disabled: !can_open,
+                            },
+                        });
+                        let can_reveal = !item.dest_path.is_empty() && item.file_exists;
+                        list_regions.push(HitRegion {
+                            clip: Some(list_clip),
+                            rect: Rect::new(
+                                inner_x + half_w + btn_gap,
+                                by,
+                                card_inner_w - half_w - btn_gap,
+                                btn_h,
+                            ),
+                            action: can_reveal.then(|| PopupAction::DownloadReveal {
+                                db_id: item.db_id,
+                                dest_path: item.dest_path.clone(),
+                            }),
+                            kind: RegionKind::PillButton {
+                                label: "Klasör".to_string(),
+                                active: false,
+                                primary: false,
+                                disabled: !can_reveal,
+                            },
+                        });
+                    }
+                    cur_y += card_h + row_gap;
+                }
+                let total_h = (cur_y - row_gap) - list_clip.y;
+                let calc_max = (total_h - list_clip.h).max(0);
+                let clamped = scroll_offset.clamp(0, calc_max);
+                for r in &mut list_regions {
+                    r.rect.y -= clamped;
+                }
+                regions.extend(list_regions);
+                max_scroll = calc_max;
+            }
+
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, footer_div_y, inner_w, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, footer_div_y + 1 + s(8), inner_w, s(30)),
+                action: Some(PopupAction::OpenAllDownloads),
+                kind: RegionKind::PillButton {
+                    label: "Tüm İndirmeleri Aç".to_string(),
+                    active: false,
+                    primary: false,
+                    disabled: false,
+                },
+            });
+        }
+
+        PopupKind::PermissionPopover(model) => {
+            let mut y = s(12);
+            let close_sz = s(24);
+            let icon_sz = s(20);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y + s(2), icon_sz, icon_sz),
+                action: None,
+                kind: RegionKind::IconButton {
+                    icon: IconId::Shield,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(
+                    pad + icon_sz + s(6),
+                    y,
+                    (inner_w - icon_sz - close_sz - s(12)).max(40),
+                    s(24),
+                ),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: "Site İzni İsteği".to_string(),
+                    font_logical: 13,
+                    bold: true,
+                    mono: false,
+                    muted: false,
+                    align: TextAlign::Left,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + inner_w - close_sz, y, close_sz, close_sz),
+                action: Some(PopupAction::ResolvePermission {
+                    request_id: model.request_id,
+                    allow: false,
+                    remember: false,
+                }),
+                kind: RegionKind::IconButton {
+                    icon: IconId::Close,
+                },
+            });
+            y += s(34);
+
+            let card_h = s(52);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, card_h),
+                action: None,
+                kind: RegionKind::CardBg,
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + s(10), y + s(7), (inner_w - s(20)).max(20), s(18)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: model.origin.clone(),
+                    font_logical: 11,
+                    bold: true,
+                    mono: true,
+                    muted: false,
+                    align: TextAlign::Left,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + s(10), y + s(27), (inner_w - s(20)).max(20), s(18)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: format!("{} erişimi istiyor.", model.permission_label),
+                    font_logical: 11,
+                    bold: false,
+                    mono: false,
+                    muted: true,
+                    align: TextAlign::Left,
+                },
+            });
+            y += card_h + s(8);
+
+            if model.is_private {
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, inner_w, s(18)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: "Gizli pencerede izinler hatırlanmaz.".to_string(),
+                        font_logical: 9,
+                        bold: false,
+                        mono: false,
+                        muted: true,
+                        align: TextAlign::Left,
+                    },
+                });
+                y += s(22);
+            }
+
+            let btn_h = s(32);
+            let btn_gap = s(6);
+            if !model.is_private {
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, inner_w, btn_h),
+                    action: Some(PopupAction::ResolvePermission {
+                        request_id: model.request_id,
+                        allow: true,
+                        remember: true,
+                    }),
+                    kind: RegionKind::PillButton {
+                        label: "Her Zaman İzin Ver".to_string(),
+                        active: false,
+                        primary: true,
+                        disabled: false,
+                    },
+                });
+                y += btn_h + btn_gap;
+            }
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, btn_h),
+                action: Some(PopupAction::ResolvePermission {
+                    request_id: model.request_id,
+                    allow: true,
+                    remember: false,
+                }),
+                kind: RegionKind::PillButton {
+                    label: "Bu Seferlik İzin Ver".to_string(),
+                    active: false,
+                    primary: model.is_private,
+                    disabled: false,
+                },
+            });
+            y += btn_h + btn_gap;
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, btn_h),
+                action: Some(PopupAction::ResolvePermission {
+                    request_id: model.request_id,
+                    allow: false,
+                    remember: false,
+                }),
+                kind: RegionKind::PillButton {
+                    label: "Reddet".to_string(),
+                    active: false,
+                    primary: false,
+                    disabled: false,
+                },
+            });
         }
 
         PopupKind::LibraryDrawer(active_tab) => {

@@ -560,12 +560,48 @@ fn webview_manager_sleep_uninitialized_tab_emits_tab_slept() {
     assert!(!mgr.pause_download(999));
     assert!(!mgr.resume_download(999));
     assert!(!mgr.cancel_download(999));
+    assert!(!mgr.resolve_permission(999, PermissionDecision::Dismiss));
+    assert!(PermissionDecision::AllowOnce.is_allow());
+    assert!(!PermissionDecision::AllowOnce.should_remember());
+    assert!(PermissionDecision::AllowAlways.is_allow());
+    assert!(PermissionDecision::AllowAlways.should_remember());
+    assert!(!PermissionDecision::DenyOnce.is_allow());
+    assert!(!PermissionDecision::DenyOnce.should_remember());
+    assert!(!PermissionDecision::DenyAlways.is_allow());
+    assert!(PermissionDecision::DenyAlways.should_remember());
+    assert!(!PermissionDecision::Dismiss.is_allow());
+    assert!(!PermissionDecision::Dismiss.should_remember());
     mgr.sync_adblock_scripts();
     assert_eq!(mgr.current_download_dir(), None);
     let custom_dir = PathBuf::from(r"C:\Temp\AnvilDownloads");
     mgr.set_download_dir(Some(custom_dir.clone()));
     assert_eq!(mgr.current_download_dir(), Some(custom_dir));
     mgr.execute_script(999, "1+1");
+
+    // Permission kind round-trip + legacy "clipboard" alias.
+    for perm in [
+        "camera",
+        "microphone",
+        "geolocation",
+        "notifications",
+        "clipboard_read",
+        "autoplay",
+        "local_fonts",
+        "window_management",
+        "file_read_write",
+        "midi",
+        "multiple_automatic_downloads",
+        "other_sensors",
+    ] {
+        let kind = host::parse_permission_kind(perm)
+            .unwrap_or_else(|| panic!("missing permission kind for {perm}"));
+        assert_eq!(host::map_permission_kind(kind), perm);
+    }
+    assert_eq!(
+        host::parse_permission_kind("clipboard").map(host::map_permission_kind),
+        Some("clipboard_read")
+    );
+    assert_eq!(host::parse_permission_kind("unknown_kind"), None);
 }
 
 #[test]

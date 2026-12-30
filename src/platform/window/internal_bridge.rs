@@ -688,7 +688,9 @@ impl BrowserApp {
                                         }
                                     }
                                 }
+                                self.refresh_bookmark_state_cache();
                                 self.refresh_open_home_tabs();
+                                self.invalidate();
                             }
                             Err(err) => {
                                 self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
