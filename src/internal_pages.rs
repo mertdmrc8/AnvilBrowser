@@ -74,6 +74,7 @@ pub struct SettingsPageData<'a> {
     pub chrome_all_importing: bool,
     pub chrome_profiles_loading: bool,
     pub chrome_profiles: &'a [ChromeProfileOption],
+    pub is_default_browser: bool,
     pub status_message: Option<&'a str>,
 }
 
@@ -100,10 +101,12 @@ pub struct PasswordsPageData<'a> {
     pub chrome_all_importing: bool,
     pub status_message: Option<&'a str>,
     pub animation_speed: AnimationSpeed,
+    pub game_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryPageEntry {
+    pub id: i64,
     pub url: String,
     pub title: String,
     pub domain: String,
@@ -117,6 +120,7 @@ pub struct HistoryPageData<'a> {
     pub is_private: bool,
     pub status_message: Option<&'a str>,
     pub animation_speed: AnimationSpeed,
+    pub game_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +142,7 @@ pub struct DownloadsPageData<'a> {
     pub is_private: bool,
     pub status_message: Option<&'a str>,
     pub animation_speed: AnimationSpeed,
+    pub game_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -212,10 +217,16 @@ pub enum InternalPageMessage {
     RemoveAdblockPausedDomain {
         domain: String,
     },
+    SetSitePermission {
+        origin: String,
+        permission: String,
+        allowed: bool,
+    },
     ResetSitePermission {
         origin: String,
         permission: String,
     },
+    OpenDefaultAppsSettings,
     ImportChromeAll {
         #[serde(default)]
         profile_id: Option<String>,
@@ -263,13 +274,20 @@ pub enum InternalPageMessage {
     ImportPasswordsCsv,
     ExportPasswordsCsv,
     ClearAllPasswords,
+    SearchHistory {
+        query: String,
+    },
     DeleteHistoryItem {
         url: String,
+        #[serde(default)]
+        id: Option<i64>,
     },
     ClearBrowsingData {
         history: bool,
         cookies: bool,
         cache: bool,
+        #[serde(default)]
+        range_hours: Option<u64>,
     },
     PauseDownload {
         id: i64,
@@ -356,7 +374,7 @@ pub fn parse_internal_message(raw_json: &str) -> Option<InternalPageMessage> {
             }
         },
         InternalPageMessage::SetDefaultZoomPercent { percent } => {
-            if (80..=150).contains(&percent) {
+            if (50..=200).contains(&percent) {
                 Some(InternalPageMessage::SetDefaultZoomPercent { percent })
             } else {
                 None
@@ -397,6 +415,19 @@ pub fn parse_internal_message(raw_json: &str) -> Option<InternalPageMessage> {
         InternalPageMessage::RemoveAdblockPausedDomain { domain } => {
             let domain = clean_short_text(&domain, 255)?;
             Some(InternalPageMessage::RemoveAdblockPausedDomain { domain })
+        }
+        InternalPageMessage::SetSitePermission {
+            origin,
+            permission,
+            allowed,
+        } => {
+            let origin = clean_short_text(&origin, 512)?;
+            let permission = clean_short_text(&permission, 64)?;
+            Some(InternalPageMessage::SetSitePermission {
+                origin,
+                permission,
+                allowed,
+            })
         }
         InternalPageMessage::ResetSitePermission { origin, permission } => {
             let origin = clean_short_text(&origin, 512)?;
@@ -489,20 +520,35 @@ pub fn parse_internal_message(raw_json: &str) -> Option<InternalPageMessage> {
                 None
             }
         }
-        InternalPageMessage::DeleteHistoryItem { url } => {
+        InternalPageMessage::SearchHistory { query } => {
+            let trimmed = query.trim();
+            if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+                return None;
+            }
+            Some(InternalPageMessage::SearchHistory {
+                query: trimmed.chars().take(256).collect(),
+            })
+        }
+        InternalPageMessage::DeleteHistoryItem { url, id } => {
             let url = validate_nav_url(&url)?;
-            Some(InternalPageMessage::DeleteHistoryItem { url })
+            Some(InternalPageMessage::DeleteHistoryItem {
+                url,
+                id: id.filter(|&v| v > 0),
+            })
         }
         InternalPageMessage::ClearBrowsingData {
             history,
             cookies,
             cache,
+            range_hours,
         } => {
-            if history || cookies || cache {
+            let valid_range = range_hours.is_none_or(|h| h > 0 && h <= 87_600);
+            if (history || cookies || cache) && valid_range {
                 Some(InternalPageMessage::ClearBrowsingData {
                     history,
                     cookies,
                     cache,
+                    range_hours,
                 })
             } else {
                 None
@@ -532,7 +578,8 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
         &mut html,
         "AnvilBrowser — Ayarlar",
         theme,
-        s.animation_speed.duration_scale(),
+        s.animation_speed,
+        s.game_flow_mode,
         SETTINGS_CSS,
     );
 
@@ -586,16 +633,39 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     if let Some(msg) = data.status_message.filter(|m| !m.trim().is_empty()) {
         let _ = writeln!(
             html,
-            r#"    <div class="status-banner">{}</div>"#,
+            r#"    <div class="status-banner" id="settingsStatusBanner">{}</div>"#,
             escape_html(msg)
+        );
+    } else {
+        html.push_str(
+            r#"    <div class="status-banner" id="settingsStatusBanner" hidden></div>
+"#,
         );
     }
 
     // Section 1: Genel
+    let default_browser_row = if data.is_default_browser {
+        r#"      <div class="row" id="defaultBrowserRow">
+        <div class="row-meta">
+          <div class="row-title">Varsayılan Tarayıcı</div>
+          <div class="row-sub"><span class="pill-badge default-ok-badge">AnvilBrowser şu anda varsayılan tarayıcınız</span></div>
+        </div>
+        <button type="button" class="btn" id="openDefaultAppsBtn">Windows Ayarlarını Aç</button>
+      </div>"#
+    } else {
+        r#"      <div class="row" id="defaultBrowserRow">
+        <div class="row-meta">
+          <div class="row-title">Varsayılan Tarayıcı</div>
+          <div class="row-sub">AnvilBrowser varsayılan tarayıcınız değil</div>
+        </div>
+        <button type="button" class="btn btn-primary" id="openDefaultAppsBtn">Varsayılan Tarayıcı Yap</button>
+      </div>"#
+    };
     let _ = write!(
         html,
-        r#"    <section class="panel" id="genel" data-search="genel baslangic yeni sekme anasayfa arama motoru custom search homepage startup">
+        r#"    <section class="panel" id="genel" data-search="genel varsayilan tarayici default browser baslangic yeni sekme anasayfa arama motoru custom search homepage startup">
       <h2>Genel</h2>
+{default_browser_row}
       <div class="row">
         <div class="row-meta">
           <div class="row-title">Başlangıç Davranışı</div>
@@ -784,20 +854,29 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
             r#"          <button type="button" class="seg-btn{active}" data-animspeed="{val}">{label}</button>"#
         );
     }
+    let clamped_zoom = s.default_zoom_percent.clamp(50, 200);
     let _ = write!(
         html,
         r#"        </div>
       </div>
       <div class="row">
-        <div class="row-meta"><div class="row-title">Varsayılan Yakınlaştırma</div><div class="row-sub">Yeni açılan sekmeler için %80 - %150 arası</div></div>
-        <div class="row-inline">
-          <input id="zoomRange" type="range" min="80" max="150" step="5" value="{zoom}">
-          <span class="mono-pill" id="zoomVal">{zoom}%</span>
-        </div>
-      </div>
+        <div class="row-meta"><div class="row-title">Varsayılan Yakınlaştırma</div><div class="row-sub">Yeni açılan sekmeler için %50 - %200 arası</div></div>
+        <div class="stack-end">
+          <div class="row-inline">
+            <input id="zoomRange" type="range" min="50" max="200" step="5" value="{clamped_zoom}">
+            <span class="mono-pill" id="zoomVal">{clamped_zoom}%</span>
+          </div>
+          <div class="seg" id="zoomPresets">
 "#,
-        zoom = s.default_zoom_percent.clamp(80, 150),
     );
+    for pct in [75u16, 90, 100, 110, 125, 150, 175, 200] {
+        let active = if clamped_zoom == pct { " active" } else { "" };
+        let _ = writeln!(
+            html,
+            r#"            <button type="button" class="seg-btn{active}" data-zoom-preset="{pct}">{pct}%</button>"#
+        );
+    }
+    html.push_str("          </div>\n        </div>\n      </div>\n");
     write_toggle_row(
         &mut html,
         "hover_preview_enabled",
@@ -878,7 +957,7 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
           <button type="button" class="btn btn-primary" id="addNeverSleepBtn"{priv_dis}>Ekle</button>
         </div>
         <div class="form-err" id="neverSleepErr" hidden></div>
-        <div class="chips">
+        <div class="chips" id="neverSleepChips">
 "#
     );
     if s.never_sleep_domains.is_empty() {
@@ -951,7 +1030,7 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     let _ = write!(
         html,
         r#"      <div class="row">
-        <div class="row-meta"><div class="row-title">Filtre Listeleri</div><div class="row-sub">{refresh_status}</div></div>
+        <div class="row-meta"><div class="row-title">Filtre Listeleri</div><div class="row-sub" id="adblockRefreshStatus">{refresh_status}</div></div>
         <button type="button" class="btn" id="refreshAdblockBtn"{refresh_disabled}>{refresh_label}</button>
       </div>
       <div class="stack">
@@ -961,7 +1040,7 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
       </div>
       <div class="stack">
         <div class="row-title">Duraklatılan Alan Adları</div>
-        <div class="chips">
+        <div class="chips" id="adblockPausedChips">
 "#
     );
     if s.adblock_paused_domains.is_empty() {
@@ -980,7 +1059,7 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
       </div>
       <div class="stack">
         <div class="row-title">Site İzinleri</div>
-        <div class="list">
+        <div class="list" id="sitePermsList">
 "#,
     );
     if data.site_permissions.is_empty() {
@@ -989,13 +1068,18 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
         for perm in data.site_permissions {
             let esc_origin = escape_html(&perm.origin);
             let esc_perm = escape_html(&perm.permission);
+            let perm_label = escape_html(crate::ui::popups::permission_label_tr(&perm.permission));
             let state_label = if perm.allowed { "İzin Verildi" } else { "Engellendi" };
+            let allow_cls = if perm.allowed { "btn btn-sm btn-primary" } else { "btn btn-sm" };
+            let block_cls = if !perm.allowed { "btn btn-sm btn-danger" } else { "btn btn-sm" };
             let _ = write!(
                 html,
                 r#"          <div class="list-row">
-            <span class="grow"><strong>{esc_origin}</strong> <span class="muted">- {esc_perm}</span></span>
+            <span class="grow"><strong>{esc_origin}</strong> <span class="muted">· {perm_label}</span></span>
             <span class="pill-badge">{state_label}</span>
-            <button type="button" class="btn btn-sm" data-reset-origin="{esc_origin}" data-reset-perm="{esc_perm}">Sıfırla</button>
+            <button type="button" class="{allow_cls}" data-set-perm-origin="{esc_origin}" data-set-perm-key="{esc_perm}" data-set-perm-allow="true"{priv_dis}>İzin Ver</button>
+            <button type="button" class="{block_cls}" data-set-perm-origin="{esc_origin}" data-set-perm-key="{esc_perm}" data-set-perm-allow="false"{priv_dis}>Engelle</button>
+            <button type="button" class="btn btn-sm" data-reset-origin="{esc_origin}" data-reset-perm="{esc_perm}"{priv_dis}>Sıfırla</button>
           </div>
 "#
             );
@@ -1122,7 +1206,7 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     let _ = write!(
         html,
         r#"      <div class="row">
-        <div class="row-meta"><div class="row-title">İndirme Klasörü</div><div class="row-sub mono">{esc_dl_dir}</div></div>
+        <div class="row-meta"><div class="row-title">İndirme Klasörü</div><div class="row-sub mono" id="dlDirSub">{esc_dl_dir}</div></div>
         <div class="row-inline">
           <button type="button" class="btn" id="pickDownloadDirBtn">Klasör Seç</button>
           <button type="button" class="btn" id="resetDownloadDirBtn">Varsayılan</button>
@@ -1142,13 +1226,14 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     } else {
         &data.update.status_text
     });
-    let integrity_sub = data
+    let integrity_text = data
         .update
         .integrity_note
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| format!(r#"<div class="row-sub">{}</div>"#, escape_html(s)))
-        .unwrap_or_default();
+        .map(str::trim)
+        .unwrap_or("");
+    let integrity_hidden = if integrity_text.is_empty() { " hidden" } else { "" };
+    let esc_integrity = escape_html(integrity_text);
     let action_btn = if data.update.restart_ready {
         r#"<button type="button" class="btn btn-primary" id="restartBrowserBtn">Yeniden Başlat</button>"#.to_string()
     } else if let Some(ver) = &data.update.available_version {
@@ -1163,8 +1248,8 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     let _ = write!(
         html,
         r#"      <div class="row">
-        <div class="row-meta"><div class="row-title">Sürüm Durumu</div><div class="row-sub">{esc_upd_status}</div>{integrity_sub}</div>
-        <div class="row-inline">
+        <div class="row-meta"><div class="row-title">Sürüm Durumu</div><div class="row-sub" id="updStatusText">{esc_upd_status}</div><div class="row-sub" id="updIntegrityNote"{integrity_hidden}>{esc_integrity}</div></div>
+        <div class="row-inline" id="updActions">
           <button type="button" class="btn" id="checkUpdatesBtn"{chk_dis}>Kontrol Et</button>
           {action_btn}
         </div>
@@ -1172,179 +1257,417 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
 "#,
         chk_dis = if data.update.busy { " disabled" } else { "" },
     );
-    if let Some(pct) = data.update.download_percent {
-        let p = pct.min(100);
-        let _ = write!(
-            html,
-            r#"      <div class="row">
+    let (prog_hidden, prog_pct) = match data.update.download_percent {
+        Some(pct) => ("", pct.min(100)),
+        None => (" hidden", 0u8),
+    };
+    let _ = write!(
+        html,
+        r#"      <div class="row" id="updProgressRow"{prog_hidden}>
         <div class="grow">
-          <div class="progress-track"><div class="progress-fill" style="width:{p}%"></div></div>
-          <div class="row-sub">İndiriliyor: %{p}</div>
+          <div class="progress-track"><div class="progress-fill" id="updProgressFill" style="width:{prog_pct}%"></div></div>
+          <div class="row-sub" id="updProgressLabel">İndiriliyor: %{prog_pct}</div>
         </div>
         <button type="button" class="btn btn-sm btn-danger" id="cancelUpdateBtn">İptal</button>
       </div>
 "#
-        );
-    }
-    if let Some(notes) = data.update.release_notes.as_deref().filter(|n| !n.trim().is_empty()) {
-        let _ = writeln!(
-            html,
-            r#"      <div class="notes-box">{}</div>"#,
-            escape_html(notes)
-        );
-    }
-    html.push_str(
+    );
+    let notes_text = data
+        .update
+        .release_notes
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    let notes_hidden = if notes_text.is_empty() { " hidden" } else { "" };
+    let _ = writeln!(
+        html,
+        r#"      <div class="notes-box" id="updNotesBox"{notes_hidden}>{}</div>"#,
+        escape_html(notes_text)
+    );
+    let is_priv_js = if data.is_private { "true" } else { "false" };
+    let _ = write!(
+        html,
         r##"    </section>
   </main>
 </div>
 <script>
-(function(){
+(function(){{
+  const IS_PRIVATE={is_priv_js};
   const SCROLL_KEY="anvil_scroll_settings";
-  const saveScroll=()=>{try{sessionStorage.setItem(SCROLL_KEY,String(window.scrollY||0));}catch(_){}};
-  const restoreScroll=()=>{try{const y=Number(sessionStorage.getItem(SCROLL_KEY)||0);if(y>0)window.scrollTo(0,y);}catch(_){}};
-  window.addEventListener("scroll",saveScroll,{passive:true});
+  const SEC_KEY="anvil_active_sec_settings";
+  const setActiveNav=(secId)=>{{
+    if(!secId)return;
+    document.querySelectorAll("#navLinks .nav-item").forEach((x)=>x.classList.toggle("active",x.getAttribute("data-sec")===secId));
+    try{{sessionStorage.setItem(SEC_KEY,secId);}}catch(_){{}}
+  }};
+  const saveScroll=()=>{{try{{sessionStorage.setItem(SCROLL_KEY,String(window.scrollY||0));}}catch(_){{}}}};
+  const restoreScroll=()=>{{
+    try{{
+      const sec=sessionStorage.getItem(SEC_KEY);
+      if(sec)setActiveNav(sec);
+      const y=Number(sessionStorage.getItem(SCROLL_KEY)||0);
+      if(y>0)window.scrollTo(0,y);
+    }}catch(_){{}}
+  }};
+  window.addEventListener("scroll",saveScroll,{{passive:true}});
   if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",restoreScroll);else restoreScroll();
-  const post=(m)=>{saveScroll();try{window.chrome.webview.postMessage(JSON.stringify(m));}catch(_){}};
-  const normalizeHttpOrBare=(raw)=>{
+  if(typeof IntersectionObserver==="function"){{
+    const spy=new IntersectionObserver((entries)=>{{
+      let best=null;
+      for(const en of entries){{
+        if(en.isIntersecting&&(!best||en.intersectionRatio>best.intersectionRatio))best=en;
+      }}
+      if(best&&best.target&&best.target.id)setActiveNav(best.target.id);
+    }},{{rootMargin:"-12% 0px -62% 0px",threshold:[0,0.2,0.5]}});
+    document.querySelectorAll("main .panel[id]").forEach((p)=>spy.observe(p));
+  }}
+  const post=(m)=>{{saveScroll();try{{window.chrome.webview.postMessage(JSON.stringify(m));}}catch(_){{}}}};
+  const normalizeHttpOrBare=(raw)=>{{
     let u=(raw||"").trim();
     if(!u)return null;
-    if(!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(u)&&u.includes(".")&&!/\s/.test(u)){u="https://"+u;}
-    try{const p=new URL(u);if((p.protocol==="http:"||p.protocol==="https:")&&p.hostname)return u;}catch(_){}
+    if(!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(u)&&u.includes(".")&&!/\s/.test(u)){{u="https://"+u;}}
+    try{{const p=new URL(u);if((p.protocol==="http:"||p.protocol==="https:")&&p.hostname)return u;}}catch(_){{}}
     return null;
-  };
-  const showErr=(el,msg)=>{if(!el)return;if(msg){el.textContent=msg;el.hidden=false;}else{el.hidden=true;}};
+  }};
+  const showErr=(el,msg)=>{{if(!el)return;if(msg){{el.textContent=msg;el.hidden=false;}}else{{el.hidden=true;}}}};
+  const renderChips=(containerId,domains,attrName,emptyText,disabled)=>{{
+    const el=document.getElementById(containerId);
+    if(!el)return;
+    el.textContent="";
+    if(!Array.isArray(domains)||domains.length===0){{
+      const m=document.createElement("span");m.className="muted";m.textContent=emptyText;el.appendChild(m);return;
+    }}
+    domains.forEach((dom)=>{{
+      const chip=document.createElement("span");chip.className="chip";
+      chip.appendChild(document.createTextNode(dom+" "));
+      const btn=document.createElement("button");btn.type="button";btn.className="chip-x";btn.setAttribute(attrName,dom);btn.title="Kaldır";btn.textContent="x";
+      if(disabled)btn.disabled=true;
+      chip.appendChild(btn);
+      el.appendChild(chip);
+    }});
+  }};
+  const renderSitePerms=(perms)=>{{
+    const list=document.getElementById("sitePermsList");
+    if(!list)return;
+    list.textContent="";
+    if(!Array.isArray(perms)||perms.length===0){{
+      const m=document.createElement("div");m.className="muted";m.textContent="Kaydedilmiş özel site izni yok.";list.appendChild(m);return;
+    }}
+    perms.forEach((p)=>{{
+      const row=document.createElement("div");row.className="list-row";
+      const sp=document.createElement("span");sp.className="grow";
+      const st=document.createElement("strong");st.textContent=p.origin||"";
+      const mu=document.createElement("span");mu.className="muted";mu.textContent=" · "+(p.label||p.permission||"");
+      sp.appendChild(st);sp.appendChild(mu);
+      const badge=document.createElement("span");badge.className="pill-badge";badge.textContent=p.allowed?"İzin Verildi":"Engellendi";
+      const allowBtn=document.createElement("button");allowBtn.type="button";allowBtn.className=p.allowed?"btn btn-sm btn-primary":"btn btn-sm";allowBtn.textContent="İzin Ver";
+      allowBtn.setAttribute("data-set-perm-origin",p.origin||"");allowBtn.setAttribute("data-set-perm-key",p.permission||"");allowBtn.setAttribute("data-set-perm-allow","true");
+      if(IS_PRIVATE)allowBtn.disabled=true;
+      const blockBtn=document.createElement("button");blockBtn.type="button";blockBtn.className=!p.allowed?"btn btn-sm btn-danger":"btn btn-sm";blockBtn.textContent="Engelle";
+      blockBtn.setAttribute("data-set-perm-origin",p.origin||"");blockBtn.setAttribute("data-set-perm-key",p.permission||"");blockBtn.setAttribute("data-set-perm-allow","false");
+      if(IS_PRIVATE)blockBtn.disabled=true;
+      const rstBtn=document.createElement("button");rstBtn.type="button";rstBtn.className="btn btn-sm";rstBtn.textContent="Sıfırla";
+      rstBtn.setAttribute("data-reset-origin",p.origin||"");rstBtn.setAttribute("data-reset-perm",p.permission||"");
+      if(IS_PRIVATE)rstBtn.disabled=true;
+      row.appendChild(sp);row.appendChild(badge);row.appendChild(allowBtn);row.appendChild(blockBtn);row.appendChild(rstBtn);
+      list.appendChild(row);
+    }});
+  }};
+  const ANIM_SCALE_MAP={{off:0,fast:0.6,normal:1.0,smooth:1.45,cinematic:1.95}};
+  window.__anvilPatchSettings=(patch)=>{{
+    if(!patch||typeof patch!=="object")return;
+    if(patch.toggles&&typeof patch.toggles==="object"){{
+      Object.keys(patch.toggles).forEach((k)=>{{
+        const on=Boolean(patch.toggles[k]);
+        const btn=document.querySelector('[data-toggle="'+k+'"]');
+        if(btn){{btn.classList.toggle("on",on);btn.setAttribute("aria-checked",on?"true":"false");}}
+      }});
+    }}
+    if(typeof patch.startup_behavior==="string"){{
+      document.querySelectorAll("[data-startup]").forEach((b)=>b.classList.toggle("active",b.getAttribute("data-startup")===patch.startup_behavior));
+    }}
+    if(typeof patch.new_tab_behavior==="string"){{
+      document.querySelectorAll("[data-newtab]").forEach((b)=>b.classList.toggle("active",b.getAttribute("data-newtab")===patch.new_tab_behavior));
+    }}
+    if(typeof patch.homepage_url==="string"){{
+      const hi=document.getElementById("homepageInput");
+      if(hi&&document.activeElement!==hi)hi.value=patch.homepage_url;
+    }}
+    if(typeof patch.search_engine==="string"){{
+      const es=document.getElementById("engineSelect");
+      if(es)es.value=patch.search_engine;
+    }}
+    if(Object.prototype.hasOwnProperty.call(patch,"custom_search_url")){{
+      const ci=document.getElementById("customSearchInput");
+      if(ci&&document.activeElement!==ci)ci.value=patch.custom_search_url||"";
+    }}
+    if(typeof patch.tab_bar_position==="string"){{
+      document.querySelectorAll("[data-tabpos]").forEach((b)=>b.classList.toggle("active",b.getAttribute("data-tabpos")===patch.tab_bar_position));
+    }}
+    if(typeof patch.sidebar_expanded==="boolean"){{
+      const want=patch.sidebar_expanded?"true":"false";
+      document.querySelectorAll("[data-sidebar]").forEach((b)=>b.classList.toggle("active",b.getAttribute("data-sidebar")===want));
+    }}
+    if(typeof patch.animation_speed==="string"){{
+      document.querySelectorAll("[data-animspeed]").forEach((b)=>b.classList.toggle("active",b.getAttribute("data-animspeed")===patch.animation_speed));
+      const sc=ANIM_SCALE_MAP[patch.animation_speed];
+      if(typeof sc==="number"){{
+        const eff=document.body.classList.contains("game-mode")?0:sc;
+        document.documentElement.style.setProperty("--anim-scale",eff.toFixed(2));
+        document.body.classList.toggle("anim-off",eff<=0.001);
+      }}
+    }}
+    if(typeof patch.game_flow_mode==="boolean"){{
+      document.body.classList.toggle("game-mode",patch.game_flow_mode);
+      if(patch.game_flow_mode){{
+        document.documentElement.style.setProperty("--anim-scale","0.00");
+        document.body.classList.add("anim-off");
+      }}
+    }}
+    if(typeof patch.default_zoom_percent==="number"){{
+      const z=Math.max(50,Math.min(200,Math.round(patch.default_zoom_percent)));
+      const zr=document.getElementById("zoomRange"),zv=document.getElementById("zoomVal");
+      if(zr)zr.value=String(z);
+      if(zv)zv.textContent=z+"%";
+      document.querySelectorAll("[data-zoom-preset]").forEach((b)=>b.classList.toggle("active",Number(b.getAttribute("data-zoom-preset"))===z));
+    }}
+    if(typeof patch.auto_sleep_minutes==="number"){{
+      document.querySelectorAll("[data-autosleep]").forEach((b)=>b.classList.toggle("active",Number(b.getAttribute("data-autosleep"))===patch.auto_sleep_minutes));
+    }}
+    if(typeof patch.workspace_grace_seconds==="number"){{
+      document.querySelectorAll("[data-wsgrace]").forEach((b)=>b.classList.toggle("active",Number(b.getAttribute("data-wsgrace"))===patch.workspace_grace_seconds));
+    }}
+    if(Array.isArray(patch.never_sleep_domains)){{
+      renderChips("neverSleepChips",patch.never_sleep_domains,"data-rm-never-sleep","Korunan alan adı yok.",IS_PRIVATE);
+    }}
+    if(Array.isArray(patch.adblock_paused_domains)){{
+      renderChips("adblockPausedChips",patch.adblock_paused_domains,"data-unpause-domain","Duraklatılan site yok.",false);
+    }}
+    if(typeof patch.adblock_refresh_status==="string"){{
+      const st=document.getElementById("adblockRefreshStatus");
+      if(st)st.textContent=patch.adblock_refresh_status;
+    }}
+    if(typeof patch.adblock_refreshing==="boolean"){{
+      const rb=document.getElementById("refreshAdblockBtn");
+      if(rb){{rb.disabled=patch.adblock_refreshing;rb.textContent=patch.adblock_refreshing?"Güncelleniyor...":"Listeleri Yenile";}}
+    }}
+    if(Array.isArray(patch.site_permissions)){{
+      renderSitePerms(patch.site_permissions);
+    }}
+    if(typeof patch.download_dir==="string"){{
+      const d=document.getElementById("dlDirSub");
+      if(d)d.textContent=patch.download_dir||"Varsayılan (İndirilenler)";
+    }}
+    if(Object.prototype.hasOwnProperty.call(patch,"status_message")){{
+      const b=document.getElementById("settingsStatusBanner");
+      if(b){{
+        const m=patch.status_message?String(patch.status_message).trim():"";
+        b.textContent=m;b.hidden=!m;
+      }}
+    }}
+    if(patch.update&&typeof patch.update==="object"){{
+      const u=patch.update;
+      const st=document.getElementById("updStatusText");
+      if(st&&typeof u.status_text==="string")st.textContent=u.status_text||"Güncel";
+      const note=document.getElementById("updIntegrityNote");
+      if(note){{
+        const nt=(u.integrity_note&&String(u.integrity_note).trim())||"";
+        note.textContent=nt;note.hidden=!nt;
+      }}
+      const acts=document.getElementById("updActions");
+      const chk=document.getElementById("checkUpdatesBtn");
+      if(chk)chk.disabled=Boolean(u.busy);
+      if(acts){{
+        const oldInst=document.getElementById("installUpdateBtn");if(oldInst)oldInst.remove();
+        const oldRest=document.getElementById("restartBrowserBtn");if(oldRest)oldRest.remove();
+        if(u.restart_ready){{
+          const b=document.createElement("button");b.type="button";b.className="btn btn-primary";b.id="restartBrowserBtn";b.textContent="Yeniden Başlat";
+          acts.appendChild(b);
+        }}else if(u.available_version){{
+          const b=document.createElement("button");b.type="button";b.className="btn btn-primary";b.id="installUpdateBtn";b.textContent="v"+String(u.available_version)+" Yükle";
+          if(u.busy)b.disabled=true;
+          acts.appendChild(b);
+        }}
+      }}
+      const pr=document.getElementById("updProgressRow"),pf=document.getElementById("updProgressFill"),pl=document.getElementById("updProgressLabel");
+      if(pr){{
+        if(typeof u.download_percent==="number"&&isFinite(u.download_percent)){{
+          const p=Math.max(0,Math.min(100,Math.round(u.download_percent)));
+          pr.hidden=false;
+          if(pf)pf.style.width=p+"%";
+          if(pl)pl.textContent="İndiriliyor: %"+p;
+        }}else{{
+          pr.hidden=true;
+        }}
+      }}
+      const nb=document.getElementById("updNotesBox");
+      if(nb){{
+        const rn=(u.release_notes&&String(u.release_notes).trim())||"";
+        nb.textContent=rn;nb.hidden=!rn;
+      }}
+    }}
+  }};
   const q=document.getElementById("settingsSearch");
-  const clearFilter=()=>{
+  const clearFilter=()=>{{
     if(q)q.value="";
-    document.querySelectorAll(".panel").forEach((p)=>{p.hidden=false;});
-  };
-  if(q)q.addEventListener("input",()=>{
+    document.querySelectorAll(".panel").forEach((p)=>{{p.hidden=false;}});
+  }};
+  if(q)q.addEventListener("input",()=>{{
     const needle=q.value.trim().toLocaleLowerCase("tr-TR");
-    document.querySelectorAll(".panel").forEach((p)=>{
+    document.querySelectorAll(".panel").forEach((p)=>{{
       const hay=((p.getAttribute("data-search")||"")+" "+p.textContent).toLocaleLowerCase("tr-TR");
       p.hidden=Boolean(needle)&&!hay.includes(needle);
-    });
-  });
-  document.querySelectorAll("#navLinks .nav-item").forEach((a)=>a.addEventListener("click",(e)=>{
+    }});
+  }});
+  document.querySelectorAll("#navLinks .nav-item").forEach((a)=>a.addEventListener("click",(e)=>{{
     e.preventDefault();
     clearFilter();
-    document.querySelectorAll("#navLinks .nav-item").forEach((x)=>x.classList.toggle("active",x===a));
     const secId=a.getAttribute("data-sec");
+    setActiveNav(secId);
     const target=secId&&document.getElementById(secId);
-    if(target)target.scrollIntoView({behavior:"smooth",block:"start"});
-  }));
-  document.querySelectorAll("[data-nav]").forEach((b)=>b.addEventListener("click",()=>post({type:"navigate",url:b.getAttribute("data-nav")})));
-  document.querySelectorAll("[data-startup]").forEach((b)=>b.addEventListener("click",()=>post({type:"set_startup_behavior",behavior:b.getAttribute("data-startup")})));
-  document.querySelectorAll("[data-newtab]").forEach((b)=>b.addEventListener("click",()=>post({type:"set_new_tab_behavior",behavior:b.getAttribute("data-newtab")})));
-  document.querySelectorAll("[data-autosleep]").forEach((b)=>b.addEventListener("click",()=>post({type:"set_auto_sleep_minutes",minutes:Number(b.getAttribute("data-autosleep"))})));
-  document.querySelectorAll("[data-wsgrace]").forEach((b)=>b.addEventListener("click",()=>post({type:"set_workspace_grace_seconds",seconds:Number(b.getAttribute("data-wsgrace"))})));
+    if(target)target.scrollIntoView({{behavior:"smooth",block:"start"}});
+  }}));
+  document.querySelectorAll("[data-nav]").forEach((b)=>b.addEventListener("click",()=>post({{type:"navigate",url:b.getAttribute("data-nav")}})));
+  document.querySelectorAll("[data-startup]").forEach((b)=>b.addEventListener("click",()=>post({{type:"set_startup_behavior",behavior:b.getAttribute("data-startup")}})));
+  document.querySelectorAll("[data-newtab]").forEach((b)=>b.addEventListener("click",()=>post({{type:"set_new_tab_behavior",behavior:b.getAttribute("data-newtab")}})));
+  document.querySelectorAll("[data-autosleep]").forEach((b)=>b.addEventListener("click",()=>post({{type:"set_auto_sleep_minutes",minutes:Number(b.getAttribute("data-autosleep"))}})));
+  document.querySelectorAll("[data-wsgrace]").forEach((b)=>b.addEventListener("click",()=>post({{type:"set_workspace_grace_seconds",seconds:Number(b.getAttribute("data-wsgrace"))}})));
   const sh=document.getElementById("saveHomepageBtn"),hi=document.getElementById("homepageInput"),hErr=document.getElementById("homepageErr");
-  const submitHomepage=()=>{
+  const submitHomepage=()=>{{
     if(!hi)return;
     const raw=hi.value.trim();
     const lc=raw.toLowerCase();
     const validInternal=["anvil://home","anvil://settings","anvil://passwords","anvil://history","anvil://downloads","about:blank"].includes(lc);
     const u=validInternal?lc:normalizeHttpOrBare(raw);
-    if(!u){showErr(hErr,"Geçerli bir adres girin (örn: anvil://home veya https://example.com).");return;}
+    if(!u){{showErr(hErr,"Geçerli bir adres girin (örn: anvil://home veya https://example.com).");return;}}
     showErr(hErr,"");
-    post({type:"set_homepage",url:u});
-  };
-  if(sh&&hi){
+    post({{type:"set_homepage",url:u}});
+  }};
+  if(sh&&hi){{
     sh.addEventListener("click",submitHomepage);
-    hi.addEventListener("keydown",(e)=>{if(e.key==="Enter"){e.preventDefault();submitHomepage();}});
-  }
+    hi.addEventListener("keydown",(e)=>{{if(e.key==="Enter"){{e.preventDefault();submitHomepage();}}}});
+  }}
   const es=document.getElementById("engineSelect");
-  if(es)es.addEventListener("change",()=>post({type:"set_search_engine",engine:es.value}));
+  if(es)es.addEventListener("change",()=>post({{type:"set_search_engine",engine:es.value}}));
   const sc=document.getElementById("saveCustomSearchBtn"),ci=document.getElementById("customSearchInput"),cErr=document.getElementById("customSearchErr");
-  const submitCustomSearch=()=>{
+  const submitCustomSearch=()=>{{
     if(!ci)return;
     const u=ci.value.trim();
-    if(!u){showErr(cErr,"");post({type:"set_custom_search_url",url:null});return;}
-    if(!u.includes("{query}")){showErr(cErr,"URL içinde {query} yer tutucusu bulunmalıdır.");return;}
-    const probe=normalizeHttpOrBare(u.replace("{query}","test"));
-    if(!probe){showErr(cErr,"Geçerli bir http/https arama URL'si girin.");return;}
+    if(!u){{showErr(cErr,"");post({{type:"set_custom_search_url",url:null}});return;}}
+    if(!u.includes("{{query}}")){{showErr(cErr,"URL içinde {{query}} yer tutucusu bulunmalıdır.");return;}}
+    const probe=normalizeHttpOrBare(u.replace("{{query}}","test"));
+    if(!probe){{showErr(cErr,"Geçerli bir http/https arama URL'si girin.");return;}}
     showErr(cErr,"");
-    post({type:"set_custom_search_url",url:u.includes("://")?u:("https://"+u)});
-  };
-  if(sc&&ci){
+    post({{type:"set_custom_search_url",url:u.includes("://")?u:("https://"+u)}});
+  }};
+  if(sc&&ci){{
     sc.addEventListener("click",submitCustomSearch);
-    ci.addEventListener("keydown",(e)=>{if(e.key==="Enter"){e.preventDefault();submitCustomSearch();}});
-  }
+    ci.addEventListener("keydown",(e)=>{{if(e.key==="Enter"){{e.preventDefault();submitCustomSearch();}}}});
+  }}
   const nsi=document.getElementById("neverSleepInput"),nsb=document.getElementById("addNeverSleepBtn"),nsErr=document.getElementById("neverSleepErr");
-  const submitNeverSleep=()=>{
+  const submitNeverSleep=()=>{{
     if(!nsi)return;
     const raw=nsi.value.trim();
-    if(!raw||/\s/.test(raw)||(!raw.includes(".")&&raw.toLowerCase()!=="localhost")){
+    if(!raw||/\s/.test(raw)||(!raw.includes(".")&&raw.toLowerCase()!=="localhost")){{
       showErr(nsErr,"Geçerli bir alan adı girin (örn: labs.google veya *.example.com).");
       return;
-    }
+    }}
     showErr(nsErr,"");
-    post({type:"add_never_sleep_domain",domain:raw});
+    post({{type:"add_never_sleep_domain",domain:raw}});
     nsi.value="";
-  };
-  if(nsb&&nsi){
+  }};
+  if(nsb&&nsi){{
     nsb.addEventListener("click",submitNeverSleep);
-    nsi.addEventListener("keydown",(e)=>{if(e.key==="Enter"){e.preventDefault();submitNeverSleep();}});
-  }
-  document.querySelectorAll("[data-rm-never-sleep]").forEach((b)=>b.addEventListener("click",()=>post({type:"remove_never_sleep_domain",domain:b.getAttribute("data-rm-never-sleep")})));
-  document.querySelectorAll("[data-theme]").forEach((b)=>b.addEventListener("click",()=>post({type:"set_theme",theme_id:b.getAttribute("data-theme")})));
-  document.querySelectorAll("[data-tabpos]").forEach((b)=>b.addEventListener("click",()=>post({type:"set_tab_bar_position",position:b.getAttribute("data-tabpos")})));
-  document.querySelectorAll("[data-sidebar]").forEach((b)=>b.addEventListener("click",()=>post({type:"set_sidebar_expanded",expanded:b.getAttribute("data-sidebar")==="true"})));
-  document.querySelectorAll("[data-animspeed]").forEach((b)=>b.addEventListener("click",()=>post({type:"set_animation_speed",speed:b.getAttribute("data-animspeed")})));
+    nsi.addEventListener("keydown",(e)=>{{if(e.key==="Enter"){{e.preventDefault();submitNeverSleep();}}}});
+  }}
+  const nsChips=document.getElementById("neverSleepChips");
+  if(nsChips)nsChips.addEventListener("click",(e)=>{{
+    const b=e.target.closest("[data-rm-never-sleep]");
+    if(b&&!b.disabled)post({{type:"remove_never_sleep_domain",domain:b.getAttribute("data-rm-never-sleep")}});
+  }});
+  document.querySelectorAll("[data-theme]").forEach((b)=>b.addEventListener("click",()=>post({{type:"set_theme",theme_id:b.getAttribute("data-theme")}})));
+  document.querySelectorAll("[data-tabpos]").forEach((b)=>b.addEventListener("click",()=>post({{type:"set_tab_bar_position",position:b.getAttribute("data-tabpos")}})));
+  document.querySelectorAll("[data-sidebar]").forEach((b)=>b.addEventListener("click",()=>post({{type:"set_sidebar_expanded",expanded:b.getAttribute("data-sidebar")==="true"}})));
+  document.querySelectorAll("[data-animspeed]").forEach((b)=>b.addEventListener("click",()=>post({{type:"set_animation_speed",speed:b.getAttribute("data-animspeed")}})));
   const zr=document.getElementById("zoomRange"),zv=document.getElementById("zoomVal");
-  if(zr&&zv){
-    zr.addEventListener("input",()=>{zv.textContent=zr.value+"%";});
-    zr.addEventListener("change",()=>post({type:"set_default_zoom_percent",percent:Number(zr.value)}));
-  }
-  document.querySelectorAll("[data-toggle]").forEach((b)=>b.addEventListener("click",()=>{
+  if(zr&&zv){{
+    zr.addEventListener("input",()=>{{zv.textContent=zr.value+"%";}});
+    zr.addEventListener("change",()=>post({{type:"set_default_zoom_percent",percent:Number(zr.value)}}));
+  }}
+  document.querySelectorAll("[data-zoom-preset]").forEach((b)=>b.addEventListener("click",()=>{{
+    const pct=Number(b.getAttribute("data-zoom-preset"));
+    if(zr)zr.value=String(pct);
+    if(zv)zv.textContent=pct+"%";
+    post({{type:"set_default_zoom_percent",percent:pct}});
+  }}));
+  document.querySelectorAll("[data-toggle]").forEach((b)=>b.addEventListener("click",()=>{{
     const on=b.getAttribute("aria-checked")==="true";
-    post({type:"set_toggle",key:b.getAttribute("data-toggle"),value:!on});
-  }));
+    post({{type:"set_toggle",key:b.getAttribute("data-toggle"),value:!on}});
+  }}));
   const aw=document.getElementById("addWsBtn"),wn=document.getElementById("newWsName");
-  const submitAddWs=()=>{if(wn&&wn.value.trim()){post({type:"add_workspace",name:wn.value.trim()});wn.value="";}};
-  if(aw&&wn){
+  const submitAddWs=()=>{{if(wn&&wn.value.trim()){{post({{type:"add_workspace",name:wn.value.trim()}});wn.value="";}}}};
+  if(aw&&wn){{
     aw.addEventListener("click",submitAddWs);
-    wn.addEventListener("keydown",(e)=>{if(e.key==="Enter"){e.preventDefault();submitAddWs();}});
-  }
-  document.querySelectorAll("[data-ws-rename]").forEach((b)=>{
+    wn.addEventListener("keydown",(e)=>{{if(e.key==="Enter"){{e.preventDefault();submitAddWs();}}}});
+  }}
+  document.querySelectorAll("[data-ws-rename]").forEach((b)=>{{
     const row=b.closest("[data-ws-id]"),inp=row&&row.querySelector(".ws-name-inp");
-    const submitRename=()=>{const id=Number(b.getAttribute("data-ws-rename"));if(inp&&inp.value.trim())post({type:"rename_workspace",id,name:inp.value.trim()});};
+    const submitRename=()=>{{const id=Number(b.getAttribute("data-ws-rename"));if(inp&&inp.value.trim())post({{type:"rename_workspace",id,name:inp.value.trim()}});}};
     b.addEventListener("click",submitRename);
-    if(inp)inp.addEventListener("keydown",(e)=>{if(e.key==="Enter"){e.preventDefault();submitRename();}});
-  });
-  document.querySelectorAll("[data-ws-del]").forEach((b)=>b.addEventListener("click",()=>{
+    if(inp)inp.addEventListener("keydown",(e)=>{{if(e.key==="Enter"){{e.preventDefault();submitRename();}}}});
+  }});
+  document.querySelectorAll("[data-ws-del]").forEach((b)=>b.addEventListener("click",()=>{{
     if(b.disabled)return;
-    if(b.getAttribute("data-armed")==="1"){
+    if(b.getAttribute("data-armed")==="1"){{
       b.setAttribute("data-armed","0");b.textContent="Sil";
-      post({type:"delete_workspace",id:Number(b.getAttribute("data-ws-del"))});
-    }else{
+      post({{type:"delete_workspace",id:Number(b.getAttribute("data-ws-del"))}});
+    }}else{{
       b.setAttribute("data-armed","1");b.textContent="Emin misiniz?";
-      setTimeout(()=>{if(b.getAttribute("data-armed")==="1"){b.setAttribute("data-armed","0");b.textContent="Sil";}},4000);
-    }
-  }));
+      setTimeout(()=>{{if(b.getAttribute("data-armed")==="1"){{b.setAttribute("data-armed","0");b.textContent="Sil";}}}},4000);
+    }}
+  }}));
   const rb=document.getElementById("refreshAdblockBtn");
-  if(rb)rb.addEventListener("click",()=>post({type:"refresh_adblock_lists"}));
+  if(rb)rb.addEventListener("click",()=>post({{type:"refresh_adblock_lists"}}));
   const sr=document.getElementById("saveAdblockRulesBtn"),rt=document.getElementById("customAdblockRules");
-  if(sr&&rt)sr.addEventListener("click",()=>post({type:"set_custom_adblock_rules",rules:rt.value.split(/\r?\n/)}));
-  document.querySelectorAll("[data-unpause-domain]").forEach((b)=>b.addEventListener("click",()=>post({type:"remove_adblock_paused_domain",domain:b.getAttribute("data-unpause-domain")})));
-  document.querySelectorAll("[data-reset-origin]").forEach((b)=>b.addEventListener("click",()=>post({type:"reset_site_permission",origin:b.getAttribute("data-reset-origin"),permission:b.getAttribute("data-reset-perm")})));
-  const bind=(id,msg)=>{const el=document.getElementById(id);if(el)el.addEventListener("click",()=>post(msg));};
+  if(sr&&rt)sr.addEventListener("click",()=>post({{type:"set_custom_adblock_rules",rules:rt.value.split(/\r?\n/)}}));
+  const apChips=document.getElementById("adblockPausedChips");
+  if(apChips)apChips.addEventListener("click",(e)=>{{
+    const b=e.target.closest("[data-unpause-domain]");
+    if(b)post({{type:"remove_adblock_paused_domain",domain:b.getAttribute("data-unpause-domain")}});
+  }});
+  const spList=document.getElementById("sitePermsList");
+  if(spList)spList.addEventListener("click",(e)=>{{
+    const setBtn=e.target.closest("[data-set-perm-origin]");
+    if(setBtn&&!setBtn.disabled){{
+      post({{type:"set_site_permission",origin:setBtn.getAttribute("data-set-perm-origin"),permission:setBtn.getAttribute("data-set-perm-key"),allowed:setBtn.getAttribute("data-set-perm-allow")==="true"}});
+      return;
+    }}
+    const rst=e.target.closest("[data-reset-origin]");
+    if(rst&&!rst.disabled)post({{type:"reset_site_permission",origin:rst.getAttribute("data-reset-origin"),permission:rst.getAttribute("data-reset-perm")}});
+  }});
+  const bind=(id,msg)=>{{const el=document.getElementById(id);if(el)el.addEventListener("click",()=>post(msg));}};
   const ica=document.getElementById("importChromeAllBtn"),cps=document.getElementById("chromeProfileSelect");
   const selectedProfileId=()=>(cps&&cps.value)?cps.value:null;
-  if(ica)ica.addEventListener("click",()=>post({type:"import_chrome_all",profile_id:selectedProfileId()}));
+  if(ica)ica.addEventListener("click",()=>post({{type:"import_chrome_all",profile_id:selectedProfileId()}}));
   const icAuto=document.getElementById("importChromeAutoBtn");
-  if(icAuto)icAuto.addEventListener("click",()=>post({type:"import_chrome_bookmarks_auto",profile_id:selectedProfileId()}));
-  bind("refreshChromeProfilesBtn",{type:"refresh_chrome_profiles"});
-  bind("importPasswordsCsvSettingsBtn",{type:"import_passwords_csv"});
-  bind("importChromeHtmlBtn",{type:"import_chrome_bookmarks_html"});
-  bind("exportBookmarksBtn",{type:"export_bookmarks_html"});
-  bind("pickDownloadDirBtn",{type:"pick_download_dir"});
-  bind("resetDownloadDirBtn",{type:"reset_download_dir"});
-  bind("checkUpdatesBtn",{type:"check_for_updates"});
-  bind("installUpdateBtn",{type:"install_update"});
-  bind("restartBrowserBtn",{type:"restart_browser"});
-  bind("cancelUpdateBtn",{type:"cancel_update_download"});
-})();
+  if(icAuto)icAuto.addEventListener("click",()=>post({{type:"import_chrome_bookmarks_auto",profile_id:selectedProfileId()}}));
+  bind("openDefaultAppsBtn",{{type:"open_default_apps_settings"}});
+  bind("refreshChromeProfilesBtn",{{type:"refresh_chrome_profiles"}});
+  bind("importPasswordsCsvSettingsBtn",{{type:"import_passwords_csv"}});
+  bind("importChromeHtmlBtn",{{type:"import_chrome_bookmarks_html"}});
+  bind("exportBookmarksBtn",{{type:"export_bookmarks_html"}});
+  bind("pickDownloadDirBtn",{{type:"pick_download_dir"}});
+  bind("resetDownloadDirBtn",{{type:"reset_download_dir"}});
+  bind("cancelUpdateBtn",{{type:"cancel_update_download"}});
+  const updActs=document.getElementById("updActions");
+  if(updActs)updActs.addEventListener("click",(e)=>{{
+    const b=e.target.closest("button");
+    if(!b||b.disabled)return;
+    if(b.id==="checkUpdatesBtn")post({{type:"check_for_updates"}});
+    else if(b.id==="installUpdateBtn")post({{type:"install_update"}});
+    else if(b.id==="restartBrowserBtn")post({{type:"restart_browser"}});
+  }});
+}})();
 </script>
 </body>
 </html>
@@ -1359,7 +1682,8 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
         &mut html,
         "AnvilBrowser — Şifre Kasası",
         data.theme,
-        data.animation_speed.duration_scale(),
+        data.animation_speed,
+        data.game_mode,
         INTERNAL_LIST_CSS,
     );
     let priv_banner = if data.is_private {
@@ -1391,7 +1715,7 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
             data.total_count
         )
     } else {
-        String::new()
+        r#"<span class="mono-pill" id="pwCountBadge" hidden></span>"#.to_string()
     };
 
     let _ = write!(
@@ -1415,7 +1739,11 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
     <input id="pwSite" class="inp" type="text" placeholder="Site adı">
     <input id="pwUrl" class="inp" type="text" placeholder="https://example.com veya github.com" required>
     <input id="pwUser" class="inp" type="text" placeholder="Kullanıcı adı / E-posta">
-    <input id="pwPass" class="inp" type="password" placeholder="Şifre" required>
+    <div class="pw-input-wrap">
+      <input id="pwPass" class="inp grow" type="password" placeholder="Şifre" required>
+      <button type="button" class="btn btn-sm" id="pwEyeBtn" aria-label="Şifreyi göster veya gizle" title="Göster / Gizle">Göster</button>
+      <button type="button" class="btn btn-sm" id="pwGenBtn" title="Güçlü rastgele şifre üret (20 karakter)">Üret</button>
+    </div>
     <input id="pwNote" class="inp span-2" type="text" placeholder="Not (isteğe bağlı)">
     <div class="form-err span-2" id="addPwErr" hidden></div>
     <div class="row-inline end span-2">
@@ -1462,156 +1790,258 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
         }
     }
 
-    html.push_str(
+    let is_priv_js = if data.is_private { "true" } else { "false" };
+    let _ = write!(
+        html,
         r##"  </div>
 </div>
 <script>
-(function(){
+(function(){{
+  const IS_PRIVATE={is_priv_js};
   const SCROLL_KEY="anvil_scroll_passwords";
-  const FOCUS_KEY="anvil_pw_search_focus";
-  const saveScroll=()=>{try{sessionStorage.setItem(SCROLL_KEY,String(window.scrollY||0));}catch(_){}};
-  const restoreScroll=()=>{
-    try{
+  const saveScroll=()=>{{try{{sessionStorage.setItem(SCROLL_KEY,String(window.scrollY||0));}}catch(_){{}}}};
+  const restoreScroll=()=>{{
+    try{{
       const y=Number(sessionStorage.getItem(SCROLL_KEY)||0);
       if(y>0)window.scrollTo(0,y);
-      if(sessionStorage.getItem(FOCUS_KEY)==="1"){
-        sessionStorage.removeItem(FOCUS_KEY);
-        const inp=document.getElementById("pwSearch");
-        if(inp){inp.focus();const len=inp.value.length;inp.setSelectionRange(len,len);}
-      }
-    }catch(_){}
-  };
-  window.addEventListener("scroll",saveScroll,{passive:true});
+    }}catch(_){{}}
+  }};
+  window.addEventListener("scroll",saveScroll,{{passive:true}});
   if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",restoreScroll);else restoreScroll();
-  const post=(m)=>{saveScroll();try{window.chrome.webview.postMessage(JSON.stringify(m));}catch(_){}};
-  const normalizeHttp=(raw)=>{
+  const post=(m)=>{{saveScroll();try{{window.chrome.webview.postMessage(JSON.stringify(m));}}catch(_){{}}}};
+  const normalizeHttp=(raw)=>{{
     let u=(raw||"").trim();
     if(!u)return null;
-    if(!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(u)&&u.includes(".")&&!/\s/.test(u)){u="https://"+u;}
-    try{const p=new URL(u);if((p.protocol==="http:"||p.protocol==="https:")&&p.hostname)return u;}catch(_){}
+    if(!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(u)&&u.includes(".")&&!/\s/.test(u)){{u="https://"+u;}}
+    try{{const p=new URL(u);if((p.protocol==="http:"||p.protocol==="https:")&&p.hostname)return u;}}catch(_){{}}
     return null;
-  };
+  }};
+  const generateStrongPassword=(len)=>{{
+    const n=Math.max(16,len||20);
+    const sets=["ABCDEFGHJKLMNPQRSTUVWXYZ","abcdefghijkmnopqrstuvwxyz","23456789","!@#$%^&*-_=+?"];
+    const all=sets.join("");
+    const buf=new Uint32Array(n*2);
+    crypto.getRandomValues(buf);
+    const out=[];
+    for(let i=0;i<sets.length;i++)out.push(sets[i][buf[i]%sets[i].length]);
+    for(let i=sets.length;i<n;i++)out.push(all[buf[i]%all.length]);
+    for(let i=out.length-1;i>0;i--){{
+      const j=buf[n+i]%(i+1);
+      const tmp=out[i];out[i]=out[j];out[j]=tmp;
+    }}
+    return out.join("");
+  }};
+  const bindPasswordHelpers=(inp,eyeBtn,genBtn)=>{{
+    if(eyeBtn&&inp)eyeBtn.addEventListener("click",()=>{{
+      const show=inp.type==="password";
+      inp.type=show?"text":"password";
+      eyeBtn.textContent=show?"Gizle":"Göster";
+    }});
+    if(genBtn&&inp)genBtn.addEventListener("click",()=>{{
+      inp.value=generateStrongPassword(20);
+      inp.type="text";
+      if(eyeBtn)eyeBtn.textContent="Gizle";
+      inp.focus();
+    }});
+  }};
+  bindPasswordHelpers(document.getElementById("pwPass"),document.getElementById("pwEyeBtn"),document.getElementById("pwGenBtn"));
   const revealTimers=new Map();
-  const maskPassword=(id)=>{
+  const copyTimers=new Map();
+  const maskPassword=(id)=>{{
     const t=revealTimers.get(id);
-    if(t){clearTimeout(t);revealTimers.delete(id);}
+    if(t){{clearTimeout(t);revealTimers.delete(id);}}
     const el=document.getElementById("pw-val-"+id);
     if(el)el.textContent="••••••••";
     const btn=document.querySelector('[data-act="reveal"][data-id="'+id+'"]');
-    if(btn){btn.setAttribute("data-revealed","0");btn.textContent="Göster";}
-  };
-  window.__anvilShowStatus=(msg)=>{
+    if(btn){{btn.setAttribute("data-revealed","0");btn.textContent="Göster";}}
+  }};
+  window.__anvilShowStatus=(msg,isErr)=>{{
     const el=document.getElementById("pwStatusBanner");
     if(!el)return;
-    if(msg&&String(msg).trim()){el.textContent=String(msg);el.hidden=false;}else{el.textContent="";el.hidden=true;}
-  };
-  window.__anvilRevealPassword=(id,plain)=>{
+    el.classList.toggle("status-err",Boolean(isErr));
+    if(msg&&String(msg).trim()){{el.textContent=String(msg);el.hidden=false;}}else{{el.textContent="";el.hidden=true;}}
+  }};
+  window.__anvilPasswordFeedback=(id,ok,message)=>{{
+    if(ok){{
+      const btn=document.querySelector('[data-act="copy"][data-id="'+id+'"]');
+      if(btn){{
+        btn.textContent="Kopyalandı (30 sn)";
+        const prev=copyTimers.get(id);
+        if(prev)clearTimeout(prev);
+        copyTimers.set(id,setTimeout(()=>{{btn.textContent="Kopyala";copyTimers.delete(id);}},3000));
+      }}
+      if(message)window.__anvilShowStatus(message,false);
+    }}else{{
+      window.__anvilShowStatus(message||"Şifre işlemi başarısız oldu.",true);
+    }}
+  }};
+  window.__anvilRevealPassword=(id,plain)=>{{
     const el=document.getElementById("pw-val-"+id);
     if(el)el.textContent=plain||"";
     const btn=document.querySelector('[data-act="reveal"][data-id="'+id+'"]');
-    if(btn){btn.setAttribute("data-revealed","1");btn.textContent="Gizle";}
+    if(btn){{btn.setAttribute("data-revealed","1");btn.textContent="Gizle";}}
     const prev=revealTimers.get(id);
     if(prev)clearTimeout(prev);
     revealTimers.set(id,setTimeout(()=>maskPassword(id),15000));
-  };
+  }};
+  window.__anvilPatchPasswords=(entries,totalCount)=>{{
+    revealTimers.forEach((t)=>clearTimeout(t));revealTimers.clear();
+    copyTimers.forEach((t)=>clearTimeout(t));copyTimers.clear();
+    const list=document.getElementById("pwList");
+    if(!list)return;
+    list.textContent="";
+    const items=Array.isArray(entries)?entries:[];
+    const badge=document.getElementById("pwCountBadge");
+    if(badge){{
+      if(typeof totalCount==="number"&&totalCount>items.length){{
+        badge.textContent=items.length+" / "+totalCount;
+        badge.hidden=false;
+      }}else{{
+        badge.hidden=true;
+      }}
+    }}
+    if(items.length===0){{
+      const empty=document.createElement("div");empty.className="empty-msg";empty.textContent="Eşleşen kayıtlı şifre yok.";
+      list.appendChild(empty);
+      return;
+    }}
+    items.forEach((e)=>{{
+      const id=String(e.id);
+      const row=document.createElement("div");row.className="entry";
+      row.setAttribute("data-id",id);
+      row.setAttribute("data-search",(e.site_name||"")+" "+(e.host||"")+" "+(e.username||""));
+      row.setAttribute("data-site",e.site_name||"");
+      row.setAttribute("data-url",e.url||"");
+      row.setAttribute("data-user",e.username||"");
+      row.setAttribute("data-note",e.note||"");
+      const grow=document.createElement("div");grow.className="grow";
+      const title=document.createElement("div");title.className="entry-title";
+      title.appendChild(document.createTextNode((e.site_name||"")+" "));
+      const hostSpan=document.createElement("span");hostSpan.className="muted";hostSpan.textContent="("+(e.host||"")+")";
+      title.appendChild(hostSpan);
+      const sub=document.createElement("div");sub.className="entry-sub";sub.textContent=e.username||"";
+      const rev=document.createElement("div");rev.className="pw-reveal mono";rev.id="pw-val-"+id;rev.textContent="••••••••";
+      grow.appendChild(title);grow.appendChild(sub);grow.appendChild(rev);
+      const acts=document.createElement("div");acts.className="row-inline";
+      const mkBtn=(act,label,cls,dis)=>{{
+        const b=document.createElement("button");b.type="button";b.className=cls;b.setAttribute("data-act",act);b.setAttribute("data-id",id);b.textContent=label;
+        if(act==="reveal")b.setAttribute("data-revealed","0");
+        if(dis)b.disabled=true;
+        return b;
+      }};
+      acts.appendChild(mkBtn("reveal","Göster","btn btn-sm",false));
+      acts.appendChild(mkBtn("copy","Kopyala","btn btn-sm",false));
+      acts.appendChild(mkBtn("edit","Düzenle","btn btn-sm",IS_PRIVATE));
+      acts.appendChild(mkBtn("delete","Sil","btn btn-sm btn-danger",IS_PRIVATE));
+      row.appendChild(grow);row.appendChild(acts);
+      list.appendChild(row);
+    }});
+  }};
   const af=document.getElementById("addPwForm"),tb=document.getElementById("toggleAddPwBtn"),cb=document.getElementById("cancelAddPwBtn"),ape=document.getElementById("addPwErr");
-  if(tb&&af)tb.addEventListener("click",()=>{af.hidden=!af.hidden;if(ape)ape.hidden=true;});
-  if(cb&&af)cb.addEventListener("click",()=>{af.hidden=true;if(ape)ape.hidden=true;});
-  if(af)af.addEventListener("submit",(e)=>{
+  if(tb&&af)tb.addEventListener("click",()=>{{af.hidden=!af.hidden;if(ape)ape.hidden=true;}});
+  if(cb&&af)cb.addEventListener("click",()=>{{af.hidden=true;if(ape)ape.hidden=true;}});
+  if(af)af.addEventListener("submit",(e)=>{{
     e.preventDefault();
     const url=normalizeHttp(document.getElementById("pwUrl").value);
     const pw=document.getElementById("pwPass").value;
-    if(!url){if(ape){ape.textContent="Geçerli bir web adresi girin (örn: github.com veya https://example.com).";ape.hidden=false;}return;}
-    if(!pw){if(ape){ape.textContent="Şifre alanı boş bırakılamaz.";ape.hidden=false;}return;}
+    if(!url){{if(ape){{ape.textContent="Geçerli bir web adresi girin (örn: github.com veya https://example.com).";ape.hidden=false;}}return;}}
+    if(!pw){{if(ape){{ape.textContent="Şifre alanı boş bırakılamaz.";ape.hidden=false;}}return;}}
     if(ape)ape.hidden=true;
-    post({
+    post({{
       type:"add_password",
       site_name:document.getElementById("pwSite").value.trim(),
       url,
       username:document.getElementById("pwUser").value.trim(),
       password:pw,
       note:document.getElementById("pwNote").value.trim(),
-    });
-    af.reset();af.hidden=true;
-  });
+    }});
+    af.reset();
+    const pp=document.getElementById("pwPass"),pe=document.getElementById("pwEyeBtn");
+    if(pp)pp.type="password";if(pe)pe.textContent="Göster";
+    af.hidden=true;
+  }});
   const sr=document.getElementById("pwSearch");
   let srTimer=null;
-  const sendPwSearch=()=>{
+  const sendPwSearch=()=>{{
     if(!sr)return;
-    try{sessionStorage.setItem(FOCUS_KEY,"1");}catch(_){}
-    post({type:"search_passwords",query:sr.value.trim()});
-  };
-  if(sr){
-    sr.addEventListener("input",()=>{
+    post({{type:"search_passwords",query:sr.value.trim()}});
+  }};
+  if(sr){{
+    sr.addEventListener("input",()=>{{
       const n=sr.value.trim().toLocaleLowerCase("tr-TR");
-      document.querySelectorAll("#pwList .entry").forEach((el)=>{
+      document.querySelectorAll("#pwList .entry").forEach((el)=>{{
         el.hidden=Boolean(n)&&!(el.getAttribute("data-search")||"").toLocaleLowerCase("tr-TR").includes(n);
-      });
+      }});
       if(srTimer)clearTimeout(srTimer);
       srTimer=setTimeout(sendPwSearch,250);
-    });
-    sr.addEventListener("keydown",(e)=>{
-      if(e.key==="Enter"){e.preventDefault();if(srTimer)clearTimeout(srTimer);sendPwSearch();}
-    });
-  }
+    }});
+    sr.addEventListener("keydown",(e)=>{{
+      if(e.key==="Enter"){{e.preventDefault();if(srTimer)clearTimeout(srTimer);sendPwSearch();}}
+    }});
+  }}
   const icAll=document.getElementById("importChromeAllPwBtn"),ic=document.getElementById("importCsvBtn"),ec=document.getElementById("exportCsvBtn");
-  if(icAll)icAll.addEventListener("click",()=>post({type:"import_chrome_all",profile_id:"__all__"}));
-  if(ic)ic.addEventListener("click",()=>post({type:"import_passwords_csv"}));
-  if(ec)ec.addEventListener("click",()=>post({type:"export_passwords_csv"}));
+  if(icAll)icAll.addEventListener("click",()=>post({{type:"import_chrome_all",profile_id:"__all__"}}));
+  if(ic)ic.addEventListener("click",()=>post({{type:"import_passwords_csv"}}));
+  if(ec)ec.addEventListener("click",()=>post({{type:"export_passwords_csv"}}));
   const ca=document.getElementById("clearAllPwBtn");
-  if(ca)ca.addEventListener("click",()=>{
+  if(ca)ca.addEventListener("click",()=>{{
     if(ca.disabled)return;
-    if(ca.getAttribute("data-armed")==="1"){
-      post({type:"clear_all_passwords"});
+    if(ca.getAttribute("data-armed")==="1"){{
+      post({{type:"clear_all_passwords"}});
       ca.setAttribute("data-armed","0");ca.textContent="Tüm Şifreleri Sil";
-    }else{
+    }}else{{
       ca.setAttribute("data-armed","1");ca.textContent="Onayla: Tümünü Sil";
-      setTimeout(()=>{if(ca.getAttribute("data-armed")==="1"){ca.setAttribute("data-armed","0");ca.textContent="Tüm Şifreleri Sil";}},5000);
-    }
-  });
+      setTimeout(()=>{{if(ca.getAttribute("data-armed")==="1"){{ca.setAttribute("data-armed","0");ca.textContent="Tüm Şifreleri Sil";}}}},5000);
+    }}
+  }});
   const list=document.getElementById("pwList");
-  if(list)list.addEventListener("click",(e)=>{
+  if(list)list.addEventListener("click",(e)=>{{
     const btn=e.target.closest("[data-act]");
     if(!btn||btn.disabled)return;
     const id=Number(btn.getAttribute("data-id"));
     const act=btn.getAttribute("data-act");
     const entry=btn.closest(".entry");
-    if(act==="reveal"){
-      if(btn.getAttribute("data-revealed")==="1"){maskPassword(id);}else{post({type:"reveal_password",id});}
+    if(act==="reveal"){{
+      if(btn.getAttribute("data-revealed")==="1"){{maskPassword(id);}}else{{post({{type:"reveal_password",id}});}}
       return;
-    }
-    if(act==="copy"){post({type:"copy_password",id});return;}
-    if(act==="delete"){post({type:"delete_password",id});return;}
-    if(act==="edit"&&entry){
-      const ex=entry.querySelector(".edit-inline");if(ex){ex.remove();return;}
+    }}
+    if(act==="copy"){{post({{type:"copy_password",id}});return;}}
+    if(act==="delete"){{post({{type:"delete_password",id}});return;}}
+    if(act==="edit"&&entry){{
+      const ex=entry.querySelector(".edit-inline");if(ex){{ex.remove();return;}}
       const box=document.createElement("div");box.className="edit-inline form-grid";
-      const mk=(ph,val,type)=>{const i=document.createElement("input");i.className="inp";i.type=type||"text";i.placeholder=ph;i.value=val||"";return i;};
+      const mk=(ph,val,type)=>{{const i=document.createElement("input");i.className="inp";i.type=type||"text";i.placeholder=ph;i.value=val||"";return i;}};
       const si=mk("Site adı",entry.getAttribute("data-site"));
       const ui=mk("URL",entry.getAttribute("data-url"));
       const usi=mk("Kullanıcı",entry.getAttribute("data-user"));
-      const pi=mk("Yeni şifre (değiştirmek için)","" ,"password");
+      const pwWrap=document.createElement("div");pwWrap.className="pw-input-wrap";
+      const pi=mk("Yeni şifre (değiştirmek için)","" ,"password");pi.classList.add("grow");
+      const eyeB=document.createElement("button");eyeB.type="button";eyeB.className="btn btn-sm";eyeB.textContent="Göster";eyeB.setAttribute("aria-label","Şifreyi göster veya gizle");
+      const genB=document.createElement("button");genB.type="button";genB.className="btn btn-sm";genB.textContent="Üret";genB.title="Güçlü rastgele şifre üret (20 karakter)";
+      bindPasswordHelpers(pi,eyeB,genB);
+      pwWrap.appendChild(pi);pwWrap.appendChild(eyeB);pwWrap.appendChild(genB);
       const ni=mk("Not",entry.getAttribute("data-note"));ni.classList.add("span-2");
       const errEl=document.createElement("div");errEl.className="form-err span-2";errEl.hidden=true;
       const acts=document.createElement("div");acts.className="row-inline end span-2";
       const cancel=document.createElement("button");cancel.type="button";cancel.className="btn btn-sm";cancel.textContent="Vazgeç";cancel.addEventListener("click",()=>box.remove());
       const save=document.createElement("button");save.type="button";save.className="btn btn-sm btn-primary";save.textContent="Kaydet";
-      const submitEdit=()=>{
+      const submitEdit=()=>{{
         const nu=normalizeHttp(ui.value);
-        if(!nu){errEl.textContent="Geçerli bir web adresi girin (örn: github.com veya https://example.com).";errEl.hidden=false;return;}
+        if(!nu){{errEl.textContent="Geçerli bir web adresi girin (örn: github.com veya https://example.com).";errEl.hidden=false;return;}}
         errEl.hidden=true;
-        post({type:"update_password",id,site_name:si.value.trim(),url:nu,username:usi.value.trim(),password:pi.value||null,note:ni.value.trim()});
+        post({{type:"update_password",id,site_name:si.value.trim(),url:nu,username:usi.value.trim(),password:pi.value||null,note:ni.value.trim()}});
         box.remove();
-      };
-      const onKey=(ev)=>{if(ev.key==="Enter"){ev.preventDefault();submitEdit();}else if(ev.key==="Escape"){ev.preventDefault();box.remove();}};
+      }};
+      const onKey=(ev)=>{{if(ev.key==="Enter"){{ev.preventDefault();submitEdit();}}else if(ev.key==="Escape"){{ev.preventDefault();box.remove();}}}};
       [si,ui,usi,pi,ni].forEach((el)=>el.addEventListener("keydown",onKey));
       save.addEventListener("click",submitEdit);
       acts.appendChild(cancel);acts.appendChild(save);
-      box.appendChild(si);box.appendChild(ui);box.appendChild(usi);box.appendChild(pi);box.appendChild(ni);box.appendChild(errEl);box.appendChild(acts);
+      box.appendChild(si);box.appendChild(ui);box.appendChild(usi);box.appendChild(pwWrap);box.appendChild(ni);box.appendChild(errEl);box.appendChild(acts);
       entry.appendChild(box);
       si.focus();
-    }
-  });
-})();
+    }}
+  }});
+}})();
 </script>
 </body>
 </html>
@@ -1626,7 +2056,8 @@ pub fn render_history_html(data: &HistoryPageData<'_>) -> String {
         &mut html,
         "AnvilBrowser — Geçmiş",
         data.theme,
-        data.animation_speed.duration_scale(),
+        data.animation_speed,
+        data.game_mode,
         INTERNAL_LIST_CSS,
     );
     let priv_banner = if data.is_private {
@@ -1653,6 +2084,13 @@ pub fn render_history_html(data: &HistoryPageData<'_>) -> String {
   <section class="panel clear-panel">
     <div class="row-title">Tarama Verilerini Temizle</div>
     <div class="row-inline">
+      <select id="clrRange" class="sel" aria-label="Zaman aralığı">
+        <option value="1">Son 1 saat</option>
+        <option value="24">Son 24 saat</option>
+        <option value="168">Son 7 gün</option>
+        <option value="672">Son 4 hafta</option>
+        <option value="all" selected>Tüm zamanlar</option>
+      </select>
       <label class="chk"><input type="checkbox" id="clrHistory" {hist_chk_attrs}> Geçmiş</label>
       <label class="chk"><input type="checkbox" id="clrCookies"> Çerezler</label>
       <label class="chk"><input type="checkbox" id="clrCache"> Önbellek</label>
@@ -1676,66 +2114,144 @@ pub fn render_history_html(data: &HistoryPageData<'_>) -> String {
             let esc_time = escape_html(&e.last_visited_label);
             let _ = write!(
                 html,
-                r#"    <div class="entry" data-search="{esc_title} {esc_domain} {esc_url}">
+                r#"    <div class="entry" data-hist-id="{id}" data-hist-url="{esc_url}" data-search="{esc_title} {esc_domain} {esc_url}">
       <a class="grow entry-link" href="{esc_url}" data-nav="{esc_url}">
         <div class="entry-title">{esc_title}</div>
         <div class="entry-sub">{esc_domain} · {esc_time} · {count} ziyaret</div>
       </a>
-      <button type="button" class="btn btn-sm btn-danger" data-del-url="{esc_url}" title="Sil"{priv_dis}>x</button>
+      <button type="button" class="btn btn-sm btn-danger" data-del-url="{esc_url}" data-del-id="{id}" title="Sil"{priv_dis}>x</button>
     </div>
 "#,
+                id = e.id,
                 count = e.visit_count
             );
         }
     }
 
-    html.push_str(
+    let is_priv_js = if data.is_private { "true" } else { "false" };
+    let _ = write!(
+        html,
         r##"  </div>
 </div>
 <script>
-(function(){
+(function(){{
+  const IS_PRIVATE={is_priv_js};
   const SCROLL_KEY="anvil_scroll_history";
-  const saveScroll=()=>{try{sessionStorage.setItem(SCROLL_KEY,String(window.scrollY||0));}catch(_){}};
-  const restoreScroll=()=>{try{const y=Number(sessionStorage.getItem(SCROLL_KEY)||0);if(y>0)window.scrollTo(0,y);}catch(_){}};
-  window.addEventListener("scroll",saveScroll,{passive:true});
+  const saveScroll=()=>{{try{{sessionStorage.setItem(SCROLL_KEY,String(window.scrollY||0));}}catch(_){{}}}};
+  const restoreScroll=()=>{{try{{const y=Number(sessionStorage.getItem(SCROLL_KEY)||0);if(y>0)window.scrollTo(0,y);}}catch(_){{}}}};
+  window.addEventListener("scroll",saveScroll,{{passive:true}});
   if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",restoreScroll);else restoreScroll();
-  const post=(m)=>{saveScroll();try{window.chrome.webview.postMessage(JSON.stringify(m));}catch(_){}};
+  const post=(m)=>{{saveScroll();try{{window.chrome.webview.postMessage(JSON.stringify(m));}}catch(_){{}}}};
+  const ensureEmptyHistory=()=>{{
+    const hl=document.getElementById("histList");
+    if(!hl||hl.querySelector(".entry"))return;
+    if(!hl.querySelector(".empty-msg")){{
+      const m=document.createElement("div");m.className="empty-msg";m.textContent="Tarama geçmişi boş.";
+      hl.appendChild(m);
+    }}
+  }};
+  window.__anvilRemoveHistoryRow=(idOrUrl)=>{{
+    const hl=document.getElementById("histList");
+    if(!hl)return;
+    let row=null;
+    if(typeof idOrUrl==="number"&&isFinite(idOrUrl)){{
+      row=hl.querySelector('.entry[data-hist-id="'+idOrUrl+'"]');
+    }}else if(typeof idOrUrl==="string"&&idOrUrl){{
+      row=Array.from(hl.querySelectorAll(".entry")).find((el)=>el.getAttribute("data-hist-url")===idOrUrl||el.getAttribute("data-hist-id")===idOrUrl)||null;
+    }}
+    if(row)row.remove();
+    ensureEmptyHistory();
+  }};
+  window.__anvilPatchHistory=(entries)=>{{
+    const hl=document.getElementById("histList");
+    if(!hl)return;
+    hl.textContent="";
+    const items=Array.isArray(entries)?entries:[];
+    if(items.length===0){{
+      const m=document.createElement("div");m.className="empty-msg";m.textContent="Eşleşen geçmiş kaydı bulunamadı.";
+      hl.appendChild(m);
+      return;
+    }}
+    items.forEach((e)=>{{
+      const id=String(e.id||0);
+      const url=String(e.url||"");
+      const title=(e.title&&String(e.title).trim())?String(e.title):url;
+      const domain=String(e.domain||"");
+      const time=String(e.last_visited_label||"");
+      const count=Number(e.visit_count||1);
+      const row=document.createElement("div");row.className="entry";
+      row.setAttribute("data-hist-id",id);
+      row.setAttribute("data-hist-url",url);
+      row.setAttribute("data-search",title+" "+domain+" "+url);
+      const a=document.createElement("a");a.className="grow entry-link";a.href=url;a.setAttribute("data-nav",url);
+      const tEl=document.createElement("div");tEl.className="entry-title";tEl.textContent=title;
+      const sEl=document.createElement("div");sEl.className="entry-sub";sEl.textContent=domain+" · "+time+" · "+count+" ziyaret";
+      a.appendChild(tEl);a.appendChild(sEl);
+      const del=document.createElement("button");del.type="button";del.className="btn btn-sm btn-danger";
+      del.setAttribute("data-del-url",url);del.setAttribute("data-del-id",id);del.title="Sil";del.textContent="x";
+      if(IS_PRIVATE)del.disabled=true;
+      row.appendChild(a);row.appendChild(del);
+      hl.appendChild(row);
+    }});
+  }};
   const sr=document.getElementById("histSearch");
-  if(sr)sr.addEventListener("input",()=>{
-    const n=sr.value.trim().toLocaleLowerCase("tr-TR");
-    document.querySelectorAll("#histList .entry").forEach((el)=>{
-      el.hidden=Boolean(n)&&!(el.getAttribute("data-search")||"").toLocaleLowerCase("tr-TR").includes(n);
-    });
-  });
+  let histTimer=null;
+  const sendHistSearch=()=>{{
+    if(!sr)return;
+    post({{type:"search_history",query:sr.value.trim()}});
+  }};
+  if(sr){{
+    sr.addEventListener("input",()=>{{
+      const n=sr.value.trim().toLocaleLowerCase("tr-TR");
+      document.querySelectorAll("#histList .entry").forEach((el)=>{{
+        el.hidden=Boolean(n)&&!(el.getAttribute("data-search")||"").toLocaleLowerCase("tr-TR").includes(n);
+      }});
+      if(histTimer)clearTimeout(histTimer);
+      histTimer=setTimeout(sendHistSearch,250);
+    }});
+    sr.addEventListener("keydown",(e)=>{{
+      if(e.key==="Enter"){{e.preventDefault();if(histTimer)clearTimeout(histTimer);sendHistSearch();}}
+    }});
+  }}
   const cd=document.getElementById("clearDataBtn");
-  if(cd)cd.addEventListener("click",()=>{
+  if(cd)cd.addEventListener("click",()=>{{
     const history=document.getElementById("clrHistory").checked;
     const cookies=document.getElementById("clrCookies").checked;
     const cache=document.getElementById("clrCache").checked;
+    const rangeSel=document.getElementById("clrRange");
+    const rangeVal=rangeSel?rangeSel.value:"all";
+    const range_hours=rangeVal==="all"?null:Number(rangeVal);
     if(!(history||cookies||cache))return;
-    if(cd.getAttribute("data-armed")==="1"){
+    if(cd.getAttribute("data-armed")==="1"){{
       cd.setAttribute("data-armed","0");cd.textContent="Seçili Verileri Temizle";
-      post({type:"clear_browsing_data",history,cookies,cache});
-    }else{
+      post({{type:"clear_browsing_data",history,cookies,cache,range_hours}});
+    }}else{{
       cd.setAttribute("data-armed","1");cd.textContent="Emin misiniz?";
-      setTimeout(()=>{if(cd.getAttribute("data-armed")==="1"){cd.setAttribute("data-armed","0");cd.textContent="Seçili Verileri Temizle";}},4000);
-    }
-  });
+      setTimeout(()=>{{if(cd.getAttribute("data-armed")==="1"){{cd.setAttribute("data-armed","0");cd.textContent="Seçili Verileri Temizle";}}}},4000);
+    }}
+  }});
   const hl=document.getElementById("histList");
-  if(hl){
-    hl.addEventListener("click",(e)=>{
+  if(hl){{
+    hl.addEventListener("click",(e)=>{{
       const del=e.target.closest("[data-del-url]");
-      if(del){if(!del.disabled)post({type:"delete_history_item",url:del.getAttribute("data-del-url")});return;}
+      if(del){{
+        if(!del.disabled){{
+          const rawId=Number(del.getAttribute("data-del-id"));
+          const id=isFinite(rawId)&&rawId>0?rawId:null;
+          post({{type:"delete_history_item",url:del.getAttribute("data-del-url"),id}});
+        }}
+        return;
+      }}
       const a=e.target.closest("[data-nav]");
-      if(a){e.preventDefault();post({type:(e.ctrlKey||e.metaKey)?"open_new_tab":"navigate",url:a.getAttribute("data-nav")});}
-    });
-    hl.addEventListener("auxclick",(e)=>{
+      if(a){{e.preventDefault();post({{type:(e.ctrlKey||e.metaKey)?"open_new_tab":"navigate",url:a.getAttribute("data-nav")}});}}
+    }});
+    hl.addEventListener("auxclick",(e)=>{{
       if(e.button!==1)return;
       const a=e.target.closest("[data-nav]");
-      if(a){e.preventDefault();post({type:"open_new_tab",url:a.getAttribute("data-nav")});}
-    });
-  }
-})();
+      if(a){{e.preventDefault();post({{type:"open_new_tab",url:a.getAttribute("data-nav")}});}}
+    }});
+  }}
+}})();
 </script>
 </body>
 </html>
@@ -1767,7 +2283,8 @@ pub fn render_downloads_html(data: &DownloadsPageData<'_>) -> String {
         &mut html,
         "AnvilBrowser — İndirmeler",
         data.theme,
-        data.animation_speed.duration_scale(),
+        data.animation_speed,
+        data.game_mode,
         INTERNAL_LIST_CSS,
     );
     let priv_banner = if data.is_private {
@@ -1979,7 +2496,7 @@ pub fn render_downloads_html(data: &DownloadsPageData<'_>) -> String {
 }
 
 pub fn render_crash_html(theme: &ThemeTokens, crashed_url: &str, reason: &str) -> String {
-    render_crash_html_with_anim(theme, crashed_url, reason, AnimationSpeed::Normal)
+    render_crash_html_with_options(theme, crashed_url, reason, AnimationSpeed::Normal, false)
 }
 
 pub fn render_crash_html_with_anim(
@@ -1988,12 +2505,23 @@ pub fn render_crash_html_with_anim(
     reason: &str,
     animation_speed: AnimationSpeed,
 ) -> String {
+    render_crash_html_with_options(theme, crashed_url, reason, animation_speed, false)
+}
+
+pub fn render_crash_html_with_options(
+    theme: &ThemeTokens,
+    crashed_url: &str,
+    reason: &str,
+    animation_speed: AnimationSpeed,
+    game_mode: bool,
+) -> String {
     let mut html = String::with_capacity(6 * 1024);
     write_page_head(
         &mut html,
         "AnvilBrowser — Sekme Hata Verdi",
         theme,
-        animation_speed.duration_scale(),
+        animation_speed,
+        game_mode,
         CRASH_CSS,
     );
     let esc_url = escape_html(crashed_url);
@@ -2051,19 +2579,31 @@ fn write_page_head(
     html: &mut String,
     title: &str,
     theme: &ThemeTokens,
-    anim_scale: f32,
+    animation_speed: AnimationSpeed,
+    game_mode: bool,
     extra_css: &str,
 ) {
+    let effective_anim = if game_mode {
+        AnimationSpeed::Off
+    } else {
+        animation_speed
+    };
+    let anim_scale = effective_anim.duration_scale();
     let scale = if anim_scale.is_finite() {
         anim_scale.max(0.0)
     } else {
         1.0
     };
-    let body_cls = if scale <= 0.001 {
-        r#" class="anim-off""#
-    } else {
-        ""
-    };
+    let theme_cls = crate::home_page::theme_body_class(theme.id);
+    let mut body_classes = String::from(theme_cls);
+    if scale <= 0.001 {
+        body_classes.push_str(" anim-off");
+    }
+    if game_mode {
+        body_classes.push_str(" game-mode");
+    }
+    let body_cls = format!(r#" class="{body_classes}""#);
+    let theme_signature_css = crate::home_page::render_internal_theme_signature_css(theme.id);
     let base_backdrop = if theme.is_dark {
         Color::hex(0x000000)
     } else {
@@ -2090,6 +2630,16 @@ fn write_page_head(
     } else {
         "rgba(185,28,28,.45)"
     };
+    let private_border = if theme.is_dark {
+        "rgba(167,139,250,.55)"
+    } else {
+        "rgba(109,40,217,.45)"
+    };
+    let private_bg = if theme.is_dark {
+        "rgba(139,92,246,.16)"
+    } else {
+        "rgba(124,58,237,.10)"
+    };
     let backdrop_opacity = if theme.is_swiss() { "0" } else { "1" };
     let glass_blur = if theme.is_swiss() {
         "none"
@@ -2099,7 +2649,7 @@ fn write_page_head(
     let card_radius = if theme.is_swiss() {
         theme.ctrl_radius.max(0.0)
     } else {
-        14.0
+        theme.canvas_radius.clamp(12.0, 18.0)
     };
     let spec_shadow = if theme.is_swiss() {
         "none"
@@ -2118,7 +2668,7 @@ fn write_page_head(
 <meta http-equiv="Content-Security-Policy" content="{INTERNAL_PAGE_CSP}">
 <title>{esc_title}</title>
 <style>
-:root{{color-scheme:{color_scheme};--anim-scale:{scale:.2};--bg-base:{bg_base};--surface:{surface};--fg:{fg};--muted:{muted};--border:{border};--input-bg:{input_bg};--hover:{hover};--accent:{accent};--accent-fg:{accent_fg};--accent-soft:{accent_soft};--accent-border:{accent_border};--danger-fg:{danger_fg};--danger-border:{danger_border};--spec-top:{spec_top};--glow-a:{glow_a};--glow-b:{glow_b};--backdrop-op:{backdrop_opacity};--glass-blur:{glass_blur};--spec-shadow:{spec_shadow};--card-r:{card_radius}px;--ctrl-r:{ctrl_r}px;}}
+:root{{color-scheme:{color_scheme};--anim-scale:{scale:.2};--bg-base:{bg_base};--surface:{surface};--fg:{fg};--muted:{muted};--border:{border};--input-bg:{input_bg};--hover:{hover};--accent:{accent};--accent-fg:{accent_fg};--accent-soft:{accent_soft};--accent-border:{accent_border};--danger-fg:{danger_fg};--danger-border:{danger_border};--private-border:{private_border};--private-bg:{private_bg};--spec-top:{spec_top};--glow-a:{glow_a};--glow-b:{glow_b};--backdrop-op:{backdrop_opacity};--glass-blur:{glass_blur};--spec-shadow:{spec_shadow};--card-r:{card_radius}px;--ctrl-r:{ctrl_r}px;}}
 *{{box-sizing:border-box;margin:0;padding:0;}}
 ::-webkit-scrollbar{{width:8px;height:8px;}}
 ::-webkit-scrollbar-track{{background:transparent;}}
@@ -2127,9 +2677,11 @@ fn write_page_head(
 html{{min-height:100%;background:var(--bg-base);}}
 body{{min-height:100vh;color:var(--fg);font-family:"Segoe UI Variable","Segoe UI",system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;background:transparent;}}
 body.anim-off *,body.anim-off *::before,body.anim-off *::after{{animation-duration:.01ms!important;animation-delay:0ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important;}}
+body.game-mode *,body.game-mode *::before,body.game-mode *::after{{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;}}
 @keyframes anvilPanelIn{{from{{opacity:0;transform:translateY(12px) scale(.985);}}to{{opacity:1;transform:translateY(0) scale(1);}}}}
-.backdrop{{position:fixed;inset:0;pointer-events:none;z-index:0;opacity:var(--backdrop-op);background:radial-gradient(960px 460px at 50% -140px,var(--glow-a),transparent 72%),radial-gradient(760px 420px at 88% 12%,var(--glow-b),transparent 74%);}}
+.backdrop{{position:fixed;inset:0;pointer-events:none;z-index:0;opacity:var(--backdrop-op);background:radial-gradient(960px 460px at 50% -140px,var(--glow-a),transparent 72%),radial-gradient(760px 420px at 88% 12%,var(--glow-b),transparent 74%),radial-gradient(640px 360px at 10% 88%,var(--glow-b),transparent 76%);}}
 button,input,select,textarea{{font:inherit;color:inherit;}}
+select option,select optgroup{{background-color:var(--bg-base);color:var(--fg);}}
 .mono{{font-family:"JetBrains Mono","Consolas",monospace;}}
 .muted{{color:var(--muted);font-size:12px;}}
 .grow{{flex:1;min-width:0;}}
@@ -2147,20 +2699,28 @@ button,input,select,textarea{{font:inherit;color:inherit;}}
 .btn-primary:hover:not(:disabled){{filter:brightness(.94);background:var(--accent);}}
 .btn-danger{{border-color:var(--danger-border);color:var(--danger-fg);background:rgba(239,68,68,.09);}}
 .btn-danger:hover:not(:disabled){{background:rgba(239,68,68,.18);border-color:var(--danger-fg);}}
-.inp,.sel,.textarea{{padding:7px 10px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:12.5px;outline:none;transition:border-color calc(150ms * var(--anim-scale)) ease,box-shadow calc(160ms * var(--anim-scale)) ease;}}
-.inp:focus,.sel:focus,.textarea:focus{{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);}}
+.btn:focus-visible,.seg-btn:focus-visible,.toggle:focus-visible,.theme-card:focus-visible,.nav-item:focus-visible,.nav-link-btn:focus-visible,.chip-x:focus-visible,.entry-link:focus-visible,.filter-chip:focus-visible{{outline:2px solid var(--accent);outline-offset:2px;}}
+.inp,.sel,.textarea,.search-box{{padding:7px 10px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:12.5px;outline:none;transition:border-color calc(150ms * var(--anim-scale)) ease,box-shadow calc(160ms * var(--anim-scale)) ease;}}
+.inp:focus,.sel:focus,.textarea:focus,.search-box:focus{{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);}}
 .sel{{max-width:380px;cursor:pointer;}}
 .sel:disabled{{opacity:.55;cursor:not-allowed;}}
 .inp-sm{{min-width:140px;}}
 .textarea{{width:100%;resize:vertical;font-family:"JetBrains Mono","Consolas",monospace;font-size:12px;}}
 .panel{{position:relative;z-index:1;border:1px solid var(--border);border-radius:var(--card-r);background:var(--surface);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);box-shadow:var(--spec-shadow);padding:18px;display:flex;flex-direction:column;gap:14px;animation:anvilPanelIn calc(300ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) backwards;}}
 .pill-badge{{padding:2px 8px;border-radius:999px;background:var(--accent-soft);border:1px solid var(--accent-border);font-size:11px;font-weight:600;}}
+.default-ok-badge{{background:rgba(16,185,129,.16);border-color:rgba(16,185,129,.48);color:var(--fg);}}
 .progress-track{{width:100%;height:6px;border-radius:999px;background:var(--input-bg);overflow:hidden;border:1px solid var(--border);margin-top:6px;}}
 .progress-fill{{height:100%;background:var(--accent);transition:width calc(200ms * var(--anim-scale)) ease;}}
 .status-banner{{padding:10px 14px;border-radius:var(--ctrl-r);border:1px solid var(--accent-border);background:var(--accent-soft);font-size:12.5px;animation:anvilPanelIn calc(240ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) backwards;}}
+.status-banner[hidden]{{display:none;}}
+.status-banner.status-err{{border-color:var(--danger-border);background:rgba(239,68,68,.10);color:var(--danger-fg);}}
+.private-banner{{border-color:var(--private-border);background:var(--private-bg);color:var(--fg);font-weight:500;}}
+.pw-input-wrap{{display:flex;align-items:center;gap:6px;}}
+.row[hidden],.notes-box[hidden],.row-sub[hidden],.mono-pill[hidden]{{display:none;}}
 .empty-msg{{padding:28px;text-align:center;color:var(--muted);font-size:13px;}}
 @media(prefers-reduced-motion:reduce){{*,*::before,*::after{{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important;}}}}
 {extra_css}
+{theme_signature_css}
 </style>
 </head>
 <body{body_cls}>
@@ -2436,6 +2996,7 @@ mod tests {
             note: "work".to_string(),
         }];
         let hist_entries = vec![HistoryPageEntry {
+            id: 42,
             url: "https://doc.rust-lang.org/".to_string(),
             title: "Rust Docs".to_string(),
             domain: "doc.rust-lang.org".to_string(),
@@ -2491,6 +3052,7 @@ mod tests {
                 chrome_all_importing: false,
                 chrome_profiles_loading: false,
                 chrome_profiles: &[],
+                is_default_browser: false,
                 status_message: None,
             };
             let p_data = PasswordsPageData {
@@ -2502,6 +3064,7 @@ mod tests {
                 chrome_all_importing: false,
                 status_message: Some("Kasa hazır"),
                 animation_speed: AnimationSpeed::Normal,
+                game_mode: false,
             };
             let h_data = HistoryPageData {
                 theme,
@@ -2509,6 +3072,7 @@ mod tests {
                 is_private: false,
                 status_message: None,
                 animation_speed: AnimationSpeed::Normal,
+                game_mode: false,
             };
             let d_data = DownloadsPageData {
                 theme,
@@ -2516,6 +3080,7 @@ mod tests {
                 is_private: false,
                 status_message: None,
                 animation_speed: AnimationSpeed::Normal,
+                game_mode: false,
             };
             let settings_html = render_settings_html(&s_data);
             assert!(settings_html.contains("D1 · Swiss Editorial"));
@@ -2584,6 +3149,7 @@ mod tests {
             chrome_all_importing: false,
             status_message: Some(xss),
             animation_speed: AnimationSpeed::Normal,
+            game_mode: false,
         });
         assert!(!pw_html.contains("<script>alert("));
         assert!(pw_html.contains("window.__anvilRevealPassword"));
@@ -2610,6 +3176,7 @@ mod tests {
             chrome_all_importing: false,
             chrome_profiles_loading: false,
             chrome_profiles: &[],
+            is_default_browser: false,
             status_message: None,
         });
         assert!(light_settings.contains("--danger-fg:#B91C1C;"));
@@ -2650,6 +3217,7 @@ mod tests {
             is_private: false,
             status_message: None,
             animation_speed: AnimationSpeed::Normal,
+            game_mode: false,
         });
         assert!(dl_html.contains("window.__anvilUpdateDownloadProgress"));
         assert!(dl_html.contains("data-dl-id=\"9\""));
@@ -2672,9 +3240,10 @@ mod tests {
             is_private: false,
             status_message: None,
             animation_speed: AnimationSpeed::Off,
+            game_mode: false,
         });
         assert!(hist_html.contains("--anim-scale:0.00;"));
-        assert!(hist_html.contains(r#"<body class="anim-off">"#));
+        assert!(hist_html.contains(r#"<body class="theme-sunset-glass anim-off">"#));
         assert!(hist_html.contains("open_new_tab"));
         assert!(hist_html.contains("auxclick"));
         assert!(hist_html.contains("Emin misiniz?"));
@@ -2817,7 +3386,8 @@ mod tests {
             Some(InternalPageMessage::ClearBrowsingData {
                 history: true,
                 cookies: false,
-                cache: true
+                cache: true,
+                range_hours: None,
             })
         );
         assert_eq!(
@@ -2903,6 +3473,7 @@ mod tests {
             chrome_all_importing: false,
             chrome_profiles_loading: false,
             chrome_profiles: &profile_opts,
+            is_default_browser: true,
             status_message: None,
         });
         assert!(multi_settings.contains(r#"id="chromeProfileSelect""#));
@@ -2951,11 +3522,177 @@ mod tests {
             chrome_all_importing: false,
             chrome_profiles_loading: true,
             chrome_profiles: &[],
+            is_default_browser: false,
             status_message: None,
         });
         assert!(restart_settings.contains(r#"id="restartBrowserBtn""#));
         assert!(restart_settings.contains("Yeniden Başlat"));
         assert!(restart_settings.contains("Profiller taranıyor..."));
         assert!(restart_settings.contains("SHA-256 doğrulandı"));
+    }
+
+    #[test]
+    fn wave3a_internal_pages_dom_patches_theme_parity_permissions_default_browser_and_zoom() {
+        let settings = Settings {
+            game_flow_mode: true,
+            default_zoom_percent: 175,
+            ..Default::default()
+        };
+        let perms = vec![
+            SitePermissionEntry {
+                origin: "https://meet.example".to_string(),
+                permission: "microphone".to_string(),
+                allowed: true,
+            },
+            SitePermissionEntry {
+                origin: "https://video.example".to_string(),
+                permission: "media_autoplay".to_string(),
+                allowed: false,
+            },
+        ];
+
+        // D1c comic-paper theme parity + game-mode + zoom 50..200 + default browser states.
+        let s_not_default = render_settings_html(&SettingsPageData {
+            theme: theme_by_id(ThemeId::SwissNewsprint),
+            settings: &settings,
+            workspaces: &[],
+            site_permissions: &perms,
+            adblock_refresh_status: None,
+            adblock_refreshing: false,
+            update: UpdateBannerState::default(),
+            is_private: false,
+            chrome_all_importing: false,
+            chrome_profiles_loading: false,
+            chrome_profiles: &[],
+            is_default_browser: false,
+            status_message: None,
+        });
+        assert!(s_not_default.contains(r#"<body class="comic-paper anim-off game-mode">"#));
+        assert!(s_not_default.contains("box-shadow:4px 4px 0 #1F1A17"));
+        assert!(s_not_default.contains("select option,select optgroup{background-color:var(--bg-base);color:var(--fg);}"));
+        assert!(s_not_default.contains("window.__anvilPatchSettings"));
+        assert!(s_not_default.contains("IntersectionObserver"));
+        assert!(s_not_default.contains("Varsayılan Tarayıcı Yap"));
+        assert!(s_not_default.contains("AnvilBrowser varsayılan tarayıcınız değil"));
+        assert!(s_not_default.contains("Mikrofon"));
+        assert!(s_not_default.contains("Otomatik Oynatma"));
+        assert!(s_not_default.contains("data-set-perm-allow=\"true\""));
+        assert!(s_not_default.contains("data-set-perm-allow=\"false\""));
+        assert!(s_not_default.contains(r#"min="50" max="200""#));
+        for pct in [75, 90, 100, 110, 125, 150, 175, 200] {
+            assert!(s_not_default.contains(&format!(r#"data-zoom-preset="{pct}""#)));
+        }
+
+        let s_default = render_settings_html(&SettingsPageData {
+            theme: theme_by_id(ThemeId::SwissBlueprint),
+            settings: &Settings::default(),
+            workspaces: &[],
+            site_permissions: &[],
+            adblock_refresh_status: None,
+            adblock_refreshing: false,
+            update: UpdateBannerState::default(),
+            is_private: false,
+            chrome_all_importing: false,
+            chrome_profiles_loading: false,
+            chrome_profiles: &[],
+            is_default_browser: true,
+            status_message: None,
+        });
+        assert!(s_default.contains(r#"<body class="theme-swiss-blueprint">"#));
+        assert!(s_default.contains("AnvilBrowser şu anda varsayılan tarayıcınız"));
+        assert!(s_default.contains("Windows Ayarlarını Aç"));
+
+        // Passwords DOM patching, feedback, eye toggle, generator.
+        let pw_html = render_passwords_html(&PasswordsPageData {
+            theme: theme_by_id(ThemeId::SunsetGlass),
+            entries: &[],
+            total_count: 0,
+            search_query: "",
+            is_private: false,
+            chrome_all_importing: false,
+            status_message: None,
+            animation_speed: AnimationSpeed::Normal,
+            game_mode: true,
+        });
+        assert!(pw_html.contains(r#"<body class="theme-sunset-glass anim-off game-mode">"#));
+        assert!(pw_html.contains("window.__anvilPatchPasswords"));
+        assert!(pw_html.contains("window.__anvilPasswordFeedback"));
+        assert!(pw_html.contains("Kopyalandı (30 sn)"));
+        assert!(pw_html.contains("crypto.getRandomValues"));
+        assert!(pw_html.contains(r#"id="pwEyeBtn""#));
+        assert!(pw_html.contains(r#"id="pwGenBtn""#));
+
+        // History backend search, time range select, in-place row remove.
+        let hist_html = render_history_html(&HistoryPageData {
+            theme: theme_by_id(ThemeId::DuskSplitGlass),
+            entries: &[HistoryPageEntry {
+                id: 99,
+                url: "https://example.org/".to_string(),
+                title: "Example".to_string(),
+                domain: "example.org".to_string(),
+                visit_count: 2,
+                last_visited_label: "Az önce".to_string(),
+            }],
+            is_private: false,
+            status_message: None,
+            animation_speed: AnimationSpeed::Normal,
+            game_mode: false,
+        });
+        assert!(hist_html.contains(r#"<body class="theme-dusk-split">"#));
+        assert!(hist_html.contains("window.__anvilPatchHistory"));
+        assert!(hist_html.contains("window.__anvilRemoveHistoryRow"));
+        assert!(hist_html.contains(r#"id="clrRange""#));
+        assert!(hist_html.contains("Son 1 saat"));
+        assert!(hist_html.contains("Son 4 hafta"));
+        assert!(hist_html.contains(r#"data-hist-id="99""#));
+
+        // Message parsing for Wave 3A variants.
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_default_zoom_percent","percent":50}"#),
+            Some(InternalPageMessage::SetDefaultZoomPercent { percent: 50 })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_default_zoom_percent","percent":200}"#),
+            Some(InternalPageMessage::SetDefaultZoomPercent { percent: 200 })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_default_zoom_percent","percent":45}"#),
+            None
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_default_zoom_percent","percent":205}"#),
+            None
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"open_default_apps_settings"}"#),
+            Some(InternalPageMessage::OpenDefaultAppsSettings)
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_site_permission","origin":"https://a.test","permission":"camera","allowed":false}"#),
+            Some(InternalPageMessage::SetSitePermission {
+                origin: "https://a.test".to_string(),
+                permission: "camera".to_string(),
+                allowed: false,
+            })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"search_history","query":"  rust  "}"#),
+            Some(InternalPageMessage::SearchHistory {
+                query: "rust".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"clear_browsing_data","history":true,"cookies":false,"cache":false,"range_hours":24}"#),
+            Some(InternalPageMessage::ClearBrowsingData {
+                history: true,
+                cookies: false,
+                cache: false,
+                range_hours: Some(24),
+            })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"clear_browsing_data","history":true,"cookies":false,"cache":false,"range_hours":0}"#),
+            None
+        );
     }
 }

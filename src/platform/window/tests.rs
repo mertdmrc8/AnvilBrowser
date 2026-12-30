@@ -453,6 +453,7 @@ fn internal_page_message_route_authorization_blocks_cross_route_access() {
         history: true,
         cookies: false,
         cache: false,
+        range_hours: None,
     };
     let toggle_adblock = InternalPageMessage::SetToggle {
         key: "adblock_enabled".to_string(),
@@ -566,6 +567,55 @@ fn internal_page_message_route_authorization_blocks_cross_route_access() {
     assert!(!is_message_allowed_for_route(HISTORY_PAGE_URL, &import_csv));
     assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &import_csv));
     assert!(!is_message_allowed_for_route(HOME_PAGE_URL, &import_csv));
+
+    // Wave 3A route authorization & helper checks.
+    let set_perm = InternalPageMessage::SetSitePermission {
+        origin: "https://meet.example".to_string(),
+        permission: "microphone".to_string(),
+        allowed: false,
+    };
+    assert!(is_message_allowed_for_route(SETTINGS_PAGE_URL, &set_perm));
+    assert!(!is_message_allowed_for_route(HISTORY_PAGE_URL, &set_perm));
+
+    let open_default = InternalPageMessage::OpenDefaultAppsSettings;
+    assert!(is_message_allowed_for_route(SETTINGS_PAGE_URL, &open_default));
+    assert!(!is_message_allowed_for_route(PASSWORDS_PAGE_URL, &open_default));
+
+    let search_hist = InternalPageMessage::SearchHistory {
+        query: "rust".to_string(),
+    };
+    assert!(is_message_allowed_for_route(HISTORY_PAGE_URL, &search_hist));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &search_hist));
+    assert!(!is_message_allowed_for_route(PASSWORDS_PAGE_URL, &search_hist));
+}
+
+#[cfg(windows)]
+#[test]
+fn wave3a_search_engine_display_label_and_default_browser_prog_id() {
+    use crate::config::SearchEngine;
+    use super::internal_bridge::search_engine_display_label;
+    use super::win32_helpers::is_anvil_prog_id;
+
+    assert_eq!(search_engine_display_label(SearchEngine::Google, None), "Google");
+    assert_eq!(
+        search_engine_display_label(SearchEngine::Google, Some("https://kagi.com/search?q={query}")),
+        "kagi.com"
+    );
+    assert_eq!(
+        search_engine_display_label(SearchEngine::Brave, Some("https://www.startpage.com/do/search?q={query}")),
+        "startpage.com"
+    );
+    assert_eq!(
+        search_engine_display_label(SearchEngine::Bing, Some("not valid ::: url")),
+        "Özel Arama"
+    );
+
+    assert!(is_anvil_prog_id("AnvilBrowserURL"));
+    assert!(is_anvil_prog_id("anvilbrowserurl"));
+    assert!(is_anvil_prog_id("AnvilBrowserHTML"));
+    assert!(!is_anvil_prog_id("ChromeHTML"));
+    assert!(!is_anvil_prog_id("MSEdgeHTM"));
+    assert!(!is_anvil_prog_id(""));
 }
 
 #[cfg(windows)]

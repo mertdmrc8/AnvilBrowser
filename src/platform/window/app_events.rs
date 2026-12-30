@@ -882,6 +882,51 @@ impl BrowserApp {
                         }
                     }
                 }
+                HomeBridgeMessage::RenameBookmarkGroup { old_name, new_name } => {
+                    if !self.is_private {
+                        let res = self
+                            .db
+                            .as_ref()
+                            .map(|db| db.rename_bookmark_group(&old_name, &new_name));
+                        match res {
+                            Some(Ok(_)) => {
+                                self.refresh_bookmark_state_cache();
+                                self.refresh_open_home_tabs();
+                                needs_paint = true;
+                            }
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Grup adı değiştirilemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
+                        }
+                    }
+                }
+                HomeBridgeMessage::DeleteBookmarkGroup { name } => {
+                    if !self.is_private {
+                        let res = self.db.as_ref().map(|db| db.delete_bookmark_group(&name));
+                        match res {
+                            Some(Ok(_)) => {
+                                self.refresh_bookmark_state_cache();
+                                self.refresh_open_home_tabs();
+                                needs_paint = true;
+                            }
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Grup silinemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
+                        }
+                    }
+                }
                 HomeBridgeMessage::RemoveTopSite { url } => {
                     if !self.is_private {
                         let res = self
@@ -900,6 +945,50 @@ impl BrowserApp {
                             }
                             None => {
                                 self.refresh_home_with_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
+                        }
+                    }
+                }
+                HomeBridgeMessage::UnhideTopSite { url } => {
+                    if !self.is_private {
+                        let res = self
+                            .db
+                            .as_ref()
+                            .map(|db| db.unhide_speed_dial_domain(&url));
+                        match res {
+                            Some(Ok(_)) => {
+                                self.refresh_open_home_tabs();
+                            }
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Hızlı erişim öğesi geri yüklenemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
+                        }
+                    }
+                }
+                HomeBridgeMessage::RestoreHiddenTopSites => {
+                    if !self.is_private {
+                        let res = self
+                            .db
+                            .as_ref()
+                            .map(|db| db.restore_hidden_speed_dial_domains());
+                        match res {
+                            Some(Ok(_)) => {
+                                self.refresh_open_home_tabs();
+                            }
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Gizlenen öğeler geri yüklenemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
                             }
                         }
                     }

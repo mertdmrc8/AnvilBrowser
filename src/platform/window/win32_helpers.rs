@@ -355,6 +355,240 @@ pub(super) fn shell_open_path(path: &str) -> bool {
     res > 32
 }
 
+pub(crate) fn is_anvil_prog_id(prog_id: &str) -> bool {
+    let trimmed = prog_id.trim();
+    trimmed.eq_ignore_ascii_case("AnvilBrowserURL")
+        || trimmed.eq_ignore_ascii_case("AnvilBrowserHTML")
+}
+
+fn reg_read_sz(root: windows::Win32::System::Registry::HKEY, subkey: &str, value_name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegGetValueW, RegOpenKeyExW, HKEY, KEY_READ, RRF_RT_REG_SZ,
+    };
+
+    let sub_h = HSTRING::from(subkey);
+    let val_h = HSTRING::from(value_name);
+    let mut hkey = HKEY::default();
+    if unsafe { RegOpenKeyExW(root, &sub_h, Some(0), KEY_READ, &mut hkey) }.is_err()
+        || hkey.is_invalid()
+    {
+        return None;
+    }
+    let mut byte_len: u32 = 0;
+    let size_res = unsafe {
+        RegGetValueW(
+            hkey,
+            None,
+            &val_h,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    let out = if size_res.is_ok() && (2..=16 * 1024).contains(&byte_len) {
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let mut out_bytes = (buf.len() * 2) as u32;
+        if unsafe {
+            RegGetValueW(
+                hkey,
+                None,
+                &val_h,
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut _),
+                Some(&mut out_bytes),
+            )
+        }
+        .is_ok()
+        {
+            let units = (out_bytes as usize / 2).min(buf.len());
+            let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+            Some(String::from_utf16_lossy(&buf[..end]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    out
+}
+
+fn reg_write_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) -> bool {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+
+    let sub_h = HSTRING::from(subkey);
+    let mut hkey = HKEY::default();
+    if unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &sub_h,
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+    }
+    .is_err()
+        || hkey.is_invalid()
+    {
+        return false;
+    }
+    let val_h = value_name.map(HSTRING::from);
+    let wide: Vec<u16> = data.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = unsafe {
+        std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len().saturating_mul(2))
+    };
+    let ok = unsafe {
+        RegSetValueExW(
+            hkey,
+            PCWSTR(val_h.as_ref().map_or(std::ptr::null(), |h| h.as_ptr())),
+            Some(0),
+            REG_SZ,
+            Some(bytes),
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    ok
+}
+
+pub(crate) fn is_default_browser() -> bool {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    reg_read_sz(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+        "ProgId",
+    )
+    .is_some_and(|prog_id| is_anvil_prog_id(&prog_id))
+}
+
+pub(super) fn ensure_default_browser_registration() {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    let already_registered = reg_read_sz(
+        HKEY_LOCAL_MACHINE,
+        r"Software\RegisteredApplications",
+        "AnvilBrowser",
+    )
+    .is_some()
+        || reg_read_sz(
+            HKEY_CURRENT_USER,
+            r"Software\RegisteredApplications",
+            "AnvilBrowser",
+        )
+        .is_some();
+    if already_registered {
+        return;
+    }
+    let Ok(exe_path) = std::env::current_exe() else {
+        return;
+    };
+    let exe_str = exe_path.to_string_lossy().to_string();
+    if exe_str.trim().is_empty() {
+        return;
+    }
+    let icon_val = format!("{exe_str},0");
+    let open_url_cmd = format!(r#""{exe_str}" -- "%1""#);
+    let open_exe_cmd = format!(r#""{exe_str}""#);
+
+    let _ = reg_write_hkcu_sz(r"Software\Classes\AnvilBrowserURL", None, "AnvilBrowser URL");
+    let _ = reg_write_hkcu_sz(r"Software\Classes\AnvilBrowserURL", Some("URL Protocol"), "");
+    let _ = reg_write_hkcu_sz(r"Software\Classes\AnvilBrowserURL\DefaultIcon", None, &icon_val);
+    let _ = reg_write_hkcu_sz(
+        r"Software\Classes\AnvilBrowserURL\shell\open\command",
+        None,
+        &open_url_cmd,
+    );
+
+    let _ = reg_write_hkcu_sz(
+        r"Software\Classes\AnvilBrowserHTML",
+        None,
+        "AnvilBrowser HTML Document",
+    );
+    let _ = reg_write_hkcu_sz(r"Software\Classes\AnvilBrowserHTML\DefaultIcon", None, &icon_val);
+    let _ = reg_write_hkcu_sz(
+        r"Software\Classes\AnvilBrowserHTML\shell\open\command",
+        None,
+        &open_url_cmd,
+    );
+
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser",
+        None,
+        "AnvilBrowser",
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\DefaultIcon",
+        None,
+        &icon_val,
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\shell\open\command",
+        None,
+        &open_exe_cmd,
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities",
+        Some("ApplicationName"),
+        "AnvilBrowser",
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities",
+        Some("ApplicationDescription"),
+        "AnvilBrowser - Hızlı ve hafif Windows web tarayıcısı",
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities",
+        Some("ApplicationIcon"),
+        &icon_val,
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\URLAssociations",
+        Some("http"),
+        "AnvilBrowserURL",
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\URLAssociations",
+        Some("https"),
+        "AnvilBrowserURL",
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\FileAssociations",
+        Some(".html"),
+        "AnvilBrowserHTML",
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\FileAssociations",
+        Some(".htm"),
+        "AnvilBrowserHTML",
+    );
+    let _ = reg_write_hkcu_sz(
+        r"Software\RegisteredApplications",
+        Some("AnvilBrowser"),
+        r"Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities",
+    );
+}
+
+pub(super) fn open_default_apps_settings() {
+    ensure_default_browser_registration();
+    if !shell_open_path("ms-settings:defaultapps?registeredAppUser=AnvilBrowser") {
+        let _ = shell_open_path("ms-settings:defaultapps");
+    }
+}
+
 pub(super) fn shell_reveal_in_explorer(path: &str) -> bool {
     #[link(name = "shell32")]
     extern "system" {

@@ -49,7 +49,7 @@ use windows_core::{w, HSTRING, PCWSTR};
 
 use crate::chrome_import;
 use crate::config::{
-    atomic_write_bytes, AppPaths, Settings, SETTINGS_PAGE_URL,
+    atomic_write_bytes, AppPaths, Settings,
 };
 use crate::passwords::{self};
 use crate::platform::webview::check_webview2_runtime_version;
@@ -1171,6 +1171,9 @@ pub(super) fn exec_deferred_ops(
                     });
                 }
             }
+            DeferredWinOp::OpenDefaultAppsSettings => {
+                open_default_apps_settings();
+            }
             DeferredWinOp::ShowMessageBox {
                 title,
                 text,
@@ -1186,10 +1189,13 @@ pub(super) fn exec_deferred_ops(
                         let Ok(mut app) = ctx.app.try_borrow_mut() else {
                             return None;
                         };
-                        app.settings.download_dir = Some(dir.to_string_lossy().to_string());
+                        let dir_str = dir.to_string_lossy().to_string();
+                        app.settings.download_dir = Some(dir_str.clone());
                         app.webview.set_download_dir(Some(dir));
                         app.save_settings_if_normal();
-                        app.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+                        app.patch_open_settings_tabs(serde_json::json!({
+                            "download_dir": dir_str,
+                        }));
                         if !reopen_drawer {
                             return None;
                         }

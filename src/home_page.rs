@@ -14,8 +14,15 @@ const MAX_FAVICON_DATA_URI_BUDGET_BYTES: usize = 700 * 1024;
 const MAX_FAVICON_DIM: u32 = 32;
 
 const MONOGRAM_COLORS: [&str; 6] = [
-    "#2563EB", "#0D9488", "#7C3AED", "#D97706", "#DC2626", "#059669",
+    "#2563EB", "#0F766E", "#7C3AED", "#B45309", "#DC2626", "#047857",
 ];
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HomeRenderOptions {
+    pub animation_speed: AnimationSpeed,
+    pub game_mode: bool,
+    pub hidden_top_sites_count: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HomeTopSite {
@@ -68,9 +75,20 @@ pub enum HomeBridgeMessage {
     ReorderBookmarks {
         ordered_urls: Vec<String>,
     },
+    RenameBookmarkGroup {
+        old_name: String,
+        new_name: String,
+    },
+    DeleteBookmarkGroup {
+        name: String,
+    },
     RemoveTopSite {
         url: String,
     },
+    UnhideTopSite {
+        url: String,
+    },
+    RestoreHiddenTopSites,
     ReorderTopSites {
         ordered_urls: Vec<String>,
     },
@@ -223,10 +241,33 @@ pub fn parse_home_message(raw_json: &str) -> Option<HomeBridgeMessage> {
                 ordered_urls: clean,
             })
         }
+        HomeBridgeMessage::RenameBookmarkGroup { old_name, new_name } => {
+            let old_clean = clean_group_strict(&old_name)?;
+            let new_clean = clean_group_strict(&new_name)?;
+            if old_clean == DEFAULT_BOOKMARK_GROUP || old_clean == new_clean {
+                return None;
+            }
+            Some(HomeBridgeMessage::RenameBookmarkGroup {
+                old_name: old_clean,
+                new_name: new_clean,
+            })
+        }
+        HomeBridgeMessage::DeleteBookmarkGroup { name } => {
+            let clean = clean_group_strict(&name)?;
+            if clean == DEFAULT_BOOKMARK_GROUP {
+                return None;
+            }
+            Some(HomeBridgeMessage::DeleteBookmarkGroup { name: clean })
+        }
         HomeBridgeMessage::RemoveTopSite { url } => {
             let url = validate_http_url(&url)?;
             Some(HomeBridgeMessage::RemoveTopSite { url })
         }
+        HomeBridgeMessage::UnhideTopSite { url } => {
+            let url = validate_http_url(&url)?;
+            Some(HomeBridgeMessage::UnhideTopSite { url })
+        }
+        HomeBridgeMessage::RestoreHiddenTopSites => Some(HomeBridgeMessage::RestoreHiddenTopSites),
         HomeBridgeMessage::ReorderTopSites { ordered_urls } => {
             let clean = validate_reorder_urls(ordered_urls)?;
             Some(HomeBridgeMessage::ReorderTopSites {
@@ -305,8 +346,40 @@ pub fn render_home_html_with_options(
     initial_error: Option<&str>,
     animation_speed: AnimationSpeed,
 ) -> String {
-    let anim_scale = animation_speed.duration_scale();
-    let is_anim_off = animation_speed == AnimationSpeed::Off;
+    render_home_html_ex(
+        theme,
+        search_engine_name,
+        bookmarks,
+        groups,
+        top_sites,
+        is_private,
+        initial_error,
+        HomeRenderOptions {
+            animation_speed,
+            game_mode: false,
+            hidden_top_sites_count: 0,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_home_html_ex(
+    theme: &ThemeTokens,
+    search_engine_name: &str,
+    bookmarks: &[HomeBookmarkCard],
+    groups: &[String],
+    top_sites: &[HomeTopSite],
+    is_private: bool,
+    initial_error: Option<&str>,
+    opts: HomeRenderOptions,
+) -> String {
+    let effective_anim = if opts.game_mode {
+        AnimationSpeed::Off
+    } else {
+        opts.animation_speed
+    };
+    let anim_scale = effective_anim.duration_scale();
+    let is_anim_off = effective_anim == AnimationSpeed::Off;
     let base_backdrop = if theme.is_dark {
         Color::hex(0x000000)
     } else {
@@ -330,11 +403,14 @@ pub fn render_home_html_with_options(
     let hover_css = color_to_css(theme.hover);
     let is_swiss = theme.is_swiss();
     let theme_class = theme_body_class(theme.id);
-    let body_class = if is_anim_off {
-        format!(r#" class="{theme_class} anim-off""#)
-    } else {
-        format!(r#" class="{theme_class}""#)
-    };
+    let mut body_classes = String::from(theme_class);
+    if is_anim_off {
+        body_classes.push_str(" anim-off");
+    }
+    if opts.game_mode {
+        body_classes.push_str(" game-mode");
+    }
+    let body_class = format!(r#" class="{body_classes}""#);
     let theme_signature_css = render_theme_signature_css(theme.id);
     let card_shadow = if is_swiss {
         "none"
@@ -397,6 +473,15 @@ pub fn render_home_html_with_options(
         theme.canvas_radius.clamp(14.0, 18.0)
     };
 
+    let safe_cards: Vec<&HomeBookmarkCard> = bookmarks
+        .iter()
+        .filter(|card| validate_http_url(&card.url).is_some())
+        .collect();
+    let safe_top_sites: Vec<&HomeTopSite> = top_sites
+        .iter()
+        .filter(|site| validate_http_url(&site.url).is_some())
+        .take(12)
+        .collect();
     let effective_groups = collect_groups(groups, bookmarks);
     let groups_json = json_for_script_tag(&effective_groups);
     let esc_engine = escape_html(search_engine_name);
@@ -407,7 +492,12 @@ pub fn render_home_html_with_options(
         "0 18px 40px rgba(0, 0, 0, 0.34), 0 0 0 1px var(--accent)"
     };
     let danger_fg = if theme.is_dark { "#F87171" } else { "#B91C1C" };
-    let mut html = String::with_capacity(20 * 1024);
+    let danger_border = if theme.is_dark {
+        "rgba(248,113,113,.55)"
+    } else {
+        "rgba(185,28,28,.45)"
+    };
+    let mut html = String::with_capacity(24 * 1024);
     let _ = write!(
         html,
         r#"<!DOCTYPE html>
@@ -418,7 +508,7 @@ pub fn render_home_html_with_options(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none';">
 <title>AnvilBrowser — Anasayfa</title>
 <style>
-:root{{color-scheme:{color_scheme};--anim-scale:{anim_scale:.2};--bg:{bg_css};--bg-base:{bg_base};--surface:{surface_css};--fg:{fg_css};--muted:{muted_fg_css};--border:{border_css};--input-bg:{input_bg_css};--hover:{hover_css};--hover-border:{hover_border};--accent:{accent_css};--accent-fg:{accent_fg_css};--accent-soft:{accent_soft_css};--accent-border:{accent_border_css};--danger-fg:{danger_fg};--spec-top:{spec_top_css};--glow-a:{glow_a_css};--glow-b:{glow_b_css};--sheen:{sheen_top};--glass:{glass_filter};--glass-sm:{glass_filter_sm};--spec-shadow:{spec_shadow};--shadow:{card_shadow};--shadow-hover:{card_shadow_hover};--drag-shadow:{drag_shadow};--backdrop-op:{backdrop_opacity};--url-r:{url_radius}px;--ctrl-r:{ctrl_radius}px;--card-r:{card_radius}px;--empty-r:{empty_radius}px;}}
+:root{{color-scheme:{color_scheme};--anim-scale:{anim_scale:.2};--bg:{bg_css};--bg-base:{bg_base};--surface:{surface_css};--fg:{fg_css};--muted:{muted_fg_css};--border:{border_css};--input-bg:{input_bg_css};--hover:{hover_css};--hover-border:{hover_border};--accent:{accent_css};--accent-fg:{accent_fg_css};--accent-soft:{accent_soft_css};--accent-border:{accent_border_css};--danger-fg:{danger_fg};--danger-border:{danger_border};--spec-top:{spec_top_css};--glow-a:{glow_a_css};--glow-b:{glow_b_css};--sheen:{sheen_top};--glass:{glass_filter};--glass-sm:{glass_filter_sm};--spec-shadow:{spec_shadow};--shadow:{card_shadow};--shadow-hover:{card_shadow_hover};--drag-shadow:{drag_shadow};--backdrop-op:{backdrop_opacity};--url-r:{url_radius}px;--ctrl-r:{ctrl_radius}px;--card-r:{card_radius}px;--empty-r:{empty_radius}px;}}
 *{{box-sizing:border-box;margin:0;padding:0;}}
 ::-webkit-scrollbar{{width:8px;height:8px;}}
 ::-webkit-scrollbar-track{{background:transparent;}}
@@ -427,12 +517,15 @@ pub fn render_home_html_with_options(
 html{{height:100%;background:var(--bg-base);}}
 body{{min-height:100vh;width:100%;background:transparent;position:relative;color:var(--fg);font-family:"Segoe UI Variable","Segoe UI",system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden;}}
 body.anim-off *,body.anim-off *::before,body.anim-off *::after{{animation-duration:.01ms!important;animation-delay:0ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important;}}
+body.game-mode *,body.game-mode *::before,body.game-mode *::after{{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;}}
+.sr-only{{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;}}
 .backdrop{{position:fixed;inset:0;pointer-events:none;z-index:0;background:radial-gradient(960px 460px at 50% -140px,var(--glow-a),transparent 72%),radial-gradient(760px 420px at 88% 10%,var(--glow-b),transparent 74%),radial-gradient(640px 360px at 10% 88%,var(--glow-b),transparent 76%);opacity:var(--backdrop-op);}}
 @keyframes anvilFadeUp{{from{{opacity:0;transform:translateY(10px);}}to{{opacity:1;transform:translateY(0);}}}}
 @keyframes anvilSlideDown{{from{{opacity:0;transform:translateY(-10px);}}to{{opacity:1;transform:translateY(0);}}}}
 @keyframes anvilTileIn{{from{{opacity:0;transform:translateY(14px) scale(.93);}}to{{opacity:1;transform:translateY(0) scale(1);}}}}
 @keyframes anvilPanelDrop{{from{{opacity:0;transform:translateY(-8px) scale(.98);}}to{{opacity:1;transform:translateY(0) scale(1);}}}}
 button,input,select{{font:inherit;color:inherit;}}
+select option,select optgroup{{background-color:var(--bg-base);color:var(--fg);}}
 .page{{position:relative;z-index:1;max-width:960px;margin:0 auto;padding:28px 32px 64px;display:flex;flex-direction:column;gap:28px;}}
 .topbar{{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;animation:anvilSlideDown calc(280ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) backwards;}}
 .brand{{display:flex;align-items:center;gap:11px;font-weight:600;font-size:15px;letter-spacing:-0.015em;}}
@@ -444,14 +537,19 @@ button,input,select{{font:inherit;color:inherit;}}
 .greeting{{font-size:12px;color:var(--muted);}}
 .clock{{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:0.01em;}}
 .btn{{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:7px 13px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent),var(--surface);backdrop-filter:var(--glass-sm);-webkit-backdrop-filter:var(--glass-sm);box-shadow:var(--spec-shadow);color:var(--fg);font-size:12.5px;font-weight:500;cursor:pointer;transition:border-color calc(160ms * var(--anim-scale)) ease,background calc(160ms * var(--anim-scale)) ease,box-shadow calc(160ms * var(--anim-scale)) ease,transform calc(170ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}}
-.btn:hover,.btn:focus-visible{{border-color:var(--hover-border);background:linear-gradient(180deg,var(--sheen),transparent),var(--hover);box-shadow:var(--spec-shadow);outline:none;transform:translateY(-1px);}}
+.btn:hover,.btn:focus-visible{{border-color:var(--hover-border);background:linear-gradient(180deg,var(--sheen),transparent),var(--hover);box-shadow:var(--spec-shadow);transform:translateY(-1px);}}
 .btn:active{{transform:scale(.96);}}
 .btn-accent{{background:linear-gradient(180deg,var(--sheen),transparent),var(--accent-soft);border-color:var(--accent-border);}}
 .btn-accent:hover,.btn-accent:focus-visible{{border-color:var(--accent);background:var(--accent-soft);}}
 .btn-primary{{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);box-shadow:var(--spec-shadow);font-weight:600;padding:8px 16px;}}
-.btn-primary:hover,.btn-primary:focus-visible{{filter:brightness(0.94);border-color:var(--accent);background:var(--accent);outline:none;}}
+.btn-primary:hover,.btn-primary:focus-visible{{filter:brightness(0.94);border-color:var(--accent);background:var(--accent);}}
 .btn-sm{{padding:4px 9px;font-size:11px;}}
-.hero{{display:flex;flex-direction:column;align-items:center;gap:12px;padding:40px 0 18px;animation:anvilFadeUp calc(320ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) calc(45ms * var(--anim-scale)) backwards;}}
+.btn:focus-visible,.pill:focus-visible,.group-hdr:focus-visible,.card-link:focus-visible,.top-tile-link:focus-visible,.act-btn:focus-visible,.top-tile-rm:focus-visible,.grp-act-btn:focus-visible{{outline:2px solid var(--accent);outline-offset:2px;}}
+.home-err{{color:var(--danger-fg);border:1px solid var(--danger-border);background:rgba(239,68,68,.10);padding:10px 14px;border-radius:var(--ctrl-r);margin-bottom:14px;font-size:12.5px;line-height:1.4;}}
+.home-err[hidden]{{display:none;}}
+.undo-banner{{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 14px;border-radius:var(--ctrl-r);border:1px solid var(--accent-border);background:var(--accent-soft);font-size:12.5px;}}
+.undo-banner[hidden]{{display:none;}}
+.hero{{display:flex;flex-direction:column;align-items:center;gap:10px;padding:40px 0 18px;animation:anvilFadeUp calc(320ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) calc(45ms * var(--anim-scale)) backwards;}}
 .search-form{{width:100%;max-width:640px;position:relative;display:flex;align-items:center;}}
 .search-ico{{position:absolute;left:20px;color:var(--muted);pointer-events:none;display:grid;place-items:center;z-index:2;transition:color calc(180ms * var(--anim-scale)) ease;}}
 .search-form:focus-within .search-ico{{color:var(--accent);}}
@@ -459,18 +557,20 @@ button,input,select{{font:inherit;color:inherit;}}
 .search-input::placeholder{{color:var(--muted);}}
 .search-input:focus{{border-color:var(--accent);box-shadow:var(--spec-shadow),0 0 0 2px var(--accent-soft),var(--shadow-hover);transform:scale(1.012);}}
 .engine-chip{{position:absolute;right:12px;padding:4px 10px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--surface);color:var(--muted);font-size:11.5px;font-weight:500;pointer-events:none;max-width:104px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;z-index:2;}}
+.search-hints{{font-size:11px;color:var(--muted);letter-spacing:0.01em;}}
+.search-hints code{{font-family:"JetBrains Mono","Consolas",monospace;font-size:10.5px;padding:1px 4px;border-radius:3px;border:1px solid var(--border);background:var(--surface);color:var(--fg);}}
 .private-hint{{font-size:12px;color:var(--muted);}}
 .top-sites{{display:flex;flex-direction:column;gap:12px;}}
+.top-sites-head{{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}}
 .top-sites-grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:10px;}}
 .top-tile{{position:relative;border-radius:var(--card-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--surface);box-shadow:var(--spec-shadow),var(--shadow);animation:anvilTileIn calc(340ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) calc(var(--i,0) * 28ms * var(--anim-scale)) backwards;transition:border-color calc(170ms * var(--anim-scale)) ease,background calc(170ms * var(--anim-scale)) ease,box-shadow calc(190ms * var(--anim-scale)) ease,transform calc(210ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1),opacity calc(185ms * var(--anim-scale)) ease;}}
 .top-tile:hover,.top-tile:focus-within{{transform:translateY(-3px);border-color:var(--hover-border);background:linear-gradient(180deg,var(--sheen),transparent 62%),var(--hover);box-shadow:var(--spec-shadow),var(--shadow-hover);}}
 .top-tile:active{{transform:scale(.965);}}
 .top-tile-link{{display:flex;flex-direction:column;align-items:center;text-align:center;gap:7px;padding:14px 8px 12px;border-radius:var(--card-r);text-decoration:none;color:inherit;width:100%;min-width:0;user-select:none;-webkit-user-select:none;}}
-.top-tile-link:focus-visible{{outline:none;}}
 .top-tile-title{{font-size:11.5px;font-weight:500;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--fg);}}
 .top-tile-rm{{position:absolute;top:5px;right:5px;width:20px;height:20px;border-radius:999px;border:1px solid var(--border);background:var(--input-bg);color:var(--fg);display:grid;place-items:center;cursor:pointer;opacity:0;pointer-events:none;transform:translateY(-3px) scale(.92);transition:opacity calc(150ms * var(--anim-scale)) ease,border-color calc(140ms * var(--anim-scale)) ease,color calc(140ms * var(--anim-scale)) ease,background calc(140ms * var(--anim-scale)) ease,transform calc(180ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);z-index:2;}}
 .top-tile:hover .top-tile-rm,.top-tile:focus-within .top-tile-rm{{opacity:1;pointer-events:auto;transform:translateY(0) scale(1);}}
-.top-tile-rm:hover,.top-tile-rm:focus-visible{{border-color:var(--danger-fg);background:var(--input-bg);color:var(--danger-fg);outline:none;transform:scale(1.08);}}
+.top-tile-rm:hover,.top-tile-rm:focus-visible{{border-color:var(--danger-fg);background:var(--input-bg);color:var(--danger-fg);transform:scale(1.08);}}
 .section-head{{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px;animation:anvilFadeUp calc(280ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) calc(80ms * var(--anim-scale)) backwards;}}
 .section-title{{font-size:15px;font-weight:600;color:var(--fg);letter-spacing:-0.015em;}}
 .pills{{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1;justify-content:center;}}
@@ -490,14 +590,23 @@ button,input,select{{font:inherit;color:inherit;}}
 .group-section.drag-over{{outline:2px solid var(--accent);outline-offset:4px;border-radius:var(--card-r);}}
 .group-section.collapsed .grid{{display:none;}}
 .group-section.collapsed .group-chev{{transform:rotate(-90deg);}}
-.group-hdr{{display:flex;align-items:center;gap:8px;margin-bottom:11px;font-size:13px;font-weight:600;color:var(--fg);cursor:pointer;user-select:none;width:fit-content;padding:2px 6px 2px 2px;border-radius:var(--ctrl-r);transition:background calc(140ms * var(--anim-scale)) ease;}}
+.group-hdr-bar{{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:11px;}}
+.group-hdr{{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--fg);cursor:pointer;user-select:none;width:fit-content;padding:2px 6px 2px 2px;border-radius:var(--ctrl-r);transition:background calc(140ms * var(--anim-scale)) ease;}}
 .group-hdr:hover{{background:var(--hover);}}
+.group-actions{{display:inline-flex;align-items:center;gap:4px;opacity:0;pointer-events:none;transition:opacity calc(150ms * var(--anim-scale)) ease;}}
+.group-hdr-bar:hover .group-actions,.group-hdr-bar:focus-within .group-actions{{opacity:1;pointer-events:auto;}}
+.grp-act-btn{{padding:2px 7px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--surface);color:var(--muted);font-size:11px;cursor:pointer;transition:border-color calc(140ms * var(--anim-scale)) ease,color calc(140ms * var(--anim-scale)) ease,background calc(140ms * var(--anim-scale)) ease;}}
+.grp-act-btn:hover,.grp-act-btn:focus-visible{{border-color:var(--hover-border);color:var(--fg);background:var(--hover);}}
+.grp-act-btn[data-grp-act="delete"]:hover,.grp-act-btn[data-grp-act="delete"]:focus-visible{{border-color:var(--danger-fg);color:var(--danger-fg);}}
+.grp-rename-box{{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;}}
+.grp-rename-box input{{padding:4px 8px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:12px;outline:none;}}
+.grp-rename-box input:focus{{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);}}
 .group-chev{{width:14px;height:14px;color:var(--muted);transition:transform calc(180ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1);flex:none;}}
 .group-count{{font-size:11px;color:var(--muted);padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--surface);}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(118px,1fr));gap:10px;}}
 .card{{position:relative;border-radius:var(--card-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 54%),var(--surface);box-shadow:var(--spec-shadow),var(--shadow);animation:anvilTileIn calc(340ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) calc(var(--i,0) * 28ms * var(--anim-scale)) backwards;transition:border-color calc(170ms * var(--anim-scale)) ease,background calc(170ms * var(--anim-scale)) ease,transform calc(210ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1),box-shadow calc(190ms * var(--anim-scale)) ease,opacity calc(185ms * var(--anim-scale)) ease;}}
 .card:hover,.card:focus-within{{transform:translateY(-3px);border-color:var(--hover-border);background:linear-gradient(180deg,var(--sheen),transparent 62%),var(--hover);box-shadow:var(--spec-shadow),var(--shadow-hover);}}
-.card:active{{transform:scale(.965);}}
+.card:not(:has(.edit-box,.move-box)):active{{transform:scale(.965);}}
 .card:has(.edit-box,.move-box){{grid-column:span 2;z-index:4;}}
 .drag-placeholder{{border-radius:var(--card-r);border:2px solid var(--accent-border);background:var(--accent-soft);opacity:.72;pointer-events:none;box-sizing:border-box;}}
 .is-dragging-float{{position:fixed!important;z-index:1000!important;pointer-events:none!important;margin:0!important;will-change:transform;border-color:var(--accent)!important;box-shadow:var(--drag-shadow)!important;transition:none!important;animation:none!important;}}
@@ -509,7 +618,6 @@ body.anvil-dragging .card:not(.is-dragging-float):hover .ico-box,body.anvil-drag
 body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragging .card:not(.is-dragging-float):focus-within::before,body.anvil-dragging .card:not(.is-dragging-float):hover::after,body.anvil-dragging .card:not(.is-dragging-float):focus-within::after,body.anvil-dragging .top-tile:not(.is-dragging-float):hover::before,body.anvil-dragging .top-tile:not(.is-dragging-float):focus-within::before,body.anvil-dragging .top-tile:not(.is-dragging-float):hover::after,body.anvil-dragging .top-tile:not(.is-dragging-float):focus-within::after{{transition:none!important;}}
 .card-top{{position:relative;}}
 .card-link{{display:flex;flex-direction:column;align-items:center;text-align:center;gap:7px;padding:24px 10px 12px;text-decoration:none;color:inherit;width:100%;min-width:0;border-radius:var(--card-r);user-select:none;-webkit-user-select:none;}}
-.card-link:focus-visible{{outline:none;}}
 .ico-box{{width:40px;height:40px;border-radius:var(--ctrl-r);display:grid;place-items:center;flex:none;overflow:hidden;border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent),var(--input-bg);box-shadow:var(--spec-shadow);transition:transform calc(220ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}}
 .card:hover .ico-box,.top-tile:hover .ico-box{{transform:translateY(-2px) scale(1.08);}}
 .ico-box img{{width:22px;height:22px;object-fit:contain;display:block;}}
@@ -521,25 +629,29 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
 .card:hover .card-actions,.card:focus-within .card-actions{{opacity:1;pointer-events:auto;transform:translateY(0) scale(1);}}
 .card:has(.edit-box,.move-box) .card-actions{{opacity:0!important;pointer-events:none!important;}}
 .act-btn{{width:20px;height:20px;padding:0;display:grid;place-items:center;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);box-shadow:var(--spec-shadow);color:var(--fg);cursor:pointer;transition:border-color calc(140ms * var(--anim-scale)) ease,background calc(140ms * var(--anim-scale)) ease,color calc(140ms * var(--anim-scale)) ease,transform calc(140ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}}
-.act-btn:hover,.act-btn:focus-visible{{border-color:var(--hover-border);background:var(--accent-soft);outline:none;transform:scale(1.08);}}
+.act-btn:hover,.act-btn:focus-visible{{border-color:var(--hover-border);background:var(--accent-soft);transform:scale(1.08);}}
 .act-btn[data-act="remove"]:hover,.act-btn[data-act="remove"]:focus-visible{{border-color:var(--danger-fg);color:var(--danger-fg);background:var(--input-bg);}}
 .form-err{{grid-column:1/-1;font-size:11.5px;color:var(--danger-fg);margin-top:2px;}}
 .form-err[hidden]{{display:none;}}
 .move-box,.edit-box{{padding:8px 10px 10px;border-top:1px solid var(--border);display:flex;gap:6px;flex-wrap:wrap;align-items:center;animation:anvilPanelDrop calc(180ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) backwards;}}
 .edit-box{{flex-direction:column;align-items:stretch;}}
-.edit-box input,.edit-box select,.move-box select,.move-box input{{flex:1;min-width:95px;padding:5px 8px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:11.5px;outline:none;}}
+.edit-box input,.edit-box select,.move-box select,.move-box input{{flex:1;min-width:95px;padding:5px 8px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:11.5px;outline:none;transition:border-color calc(150ms * var(--anim-scale)) ease,box-shadow calc(150ms * var(--anim-scale)) ease;}}
+.edit-box input:focus,.edit-box select:focus,.move-box select:focus,.move-box input:focus{{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);}}
 .edit-box input[hidden],.move-box input[hidden]{{display:none;}}
 .edit-row{{display:flex;gap:6px;justify-content:flex-end;}}
 .empty{{border:1px solid var(--border);border-radius:var(--empty-r);padding:44px 28px;text-align:center;background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--surface);backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);box-shadow:var(--spec-shadow),var(--shadow);display:flex;flex-direction:column;align-items:center;gap:14px;animation:anvilFadeUp calc(320ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) calc(100ms * var(--anim-scale)) backwards;}}
 .empty-ico{{width:48px;height:48px;border-radius:var(--card-r);display:grid;place-items:center;border:1px solid var(--border);background:var(--accent-soft);color:var(--accent);box-shadow:var(--spec-shadow);}}
 .empty p{{font-size:13.5px;color:var(--muted);max-width:380px;line-height:1.5;}}
+@media(hover:none),(pointer:coarse){{.card-actions,.top-tile-rm,.group-actions{{opacity:1;pointer-events:auto;transform:none;}}}}
 @media(max-width:720px){{.page{{padding:22px 18px 48px;}}.hero{{padding:24px 0 10px;}}.add-form{{grid-template-columns:1fr;}}}}
 @media(max-width:420px){{.card:has(.edit-box,.move-box){{grid-column:span 1;}}}}
 @media(prefers-reduced-motion:reduce){{*,*::before,*::after{{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important;}}}}{theme_signature_css}
+.card:has(.edit-box,.move-box),.card:has(.edit-box,.move-box):hover,.card:has(.edit-box,.move-box):focus-within,.card:has(.edit-box,.move-box):active{{transform:none!important;}}
 </style>
 </head>
 <body{body_class}>
 <div class="backdrop" aria-hidden="true"></div>
+<div class="sr-only" id="homeLive" aria-live="polite" aria-atomic="true"></div>
 <div class="page">
   <header class="topbar">
     <div class="brand">
@@ -585,9 +697,45 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
           <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
         </svg>
       </span>
-      <input class="search-input" id="searchInput" type="text" placeholder="{esc_engine} ile ara veya URL yaz...">
+      <input class="search-input" id="searchInput" type="text" list="homeSuggestions" placeholder="{esc_engine} ile ara veya URL yaz...">
       <span class="engine-chip" aria-hidden="true">{esc_engine}</span>
+      <datalist id="homeSuggestions">"#,
+        private_badge = if is_private {
+            r#"<span class="badge">Gizli Sekme</span>"#
+        } else {
+            ""
+        },
+    );
+
+    let mut seen_suggestions = HashSet::new();
+    for card in &safe_cards {
+        let u = card.url.trim();
+        if seen_suggestions.insert(u.to_string()) {
+            let _ = write!(
+                html,
+                r#"<option value="{}" label="{}"></option>"#,
+                escape_html(u),
+                escape_html(display_title(card))
+            );
+        }
+    }
+    for site in &safe_top_sites {
+        let u = site.url.trim();
+        if seen_suggestions.insert(u.to_string()) {
+            let _ = write!(
+                html,
+                r#"<option value="{}" label="{}"></option>"#,
+                escape_html(u),
+                escape_html(if site.title.trim().is_empty() { u } else { site.title.trim() })
+            );
+        }
+    }
+
+    let _ = write!(
+        html,
+        r#"</datalist>
     </form>
+    <div class="search-hints" aria-label="Arama kısayolları">Kısayollar: <code>!g</code> Google · <code>!d</code> DuckDuckGo · <code>!y</code> Yandex · <code>!yt</code> YouTube · <code>!w</code> Vikipedi</div>
     {private_hint}
   </section>
 
@@ -597,11 +745,6 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
       <div class="pills" id="groupPills">
         <button type="button" class="pill active" data-group="*">Tümü</button>
 "#,
-        private_badge = if is_private {
-            r#"<span class="badge">Gizli Sekme</span>"#
-        } else {
-            ""
-        },
         private_hint = if is_private {
             r#"<div class="private-hint">Geçmiş ve çerezler bu gizli sekmede kaydedilmez.</div>"#
         } else {
@@ -609,7 +752,14 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
         },
     );
 
+    let populated_groups: HashSet<String> = safe_cards
+        .iter()
+        .map(|card| normalize_group(&card.group_name))
+        .collect();
     for group in &effective_groups {
+        if !populated_groups.contains(group) {
+            continue;
+        }
         let esc_group = escape_html(group);
         let _ = writeln!(
             html,
@@ -619,10 +769,10 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
 
     let home_err_html = match initial_error.map(str::trim).filter(|s| !s.is_empty()) {
         Some(err) => format!(
-            r#"    <div class="home-err" id="homeErr">{}</div>"#,
+            r#"    <div class="home-err" id="homeErr" role="alert">{}</div>"#,
             escape_html(err)
         ),
-        None => r#"    <div class="home-err" id="homeErr" hidden></div>"#.to_string(),
+        None => r#"    <div class="home-err" id="homeErr" role="alert" hidden></div>"#.to_string(),
     };
     let _ = writeln!(
         html,
@@ -667,10 +817,6 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
     );
 
     let mut favicon_budget_left: usize = MAX_FAVICON_DATA_URI_BUDGET_BYTES;
-    let safe_cards: Vec<&HomeBookmarkCard> = bookmarks
-        .iter()
-        .filter(|card| validate_http_url(&card.url).is_some())
-        .collect();
 
     if safe_cards.is_empty() {
         html.push_str(
@@ -697,10 +843,20 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
                 continue;
             }
             let esc_group = escape_html(group);
+            let group_actions_html = if !is_private && group != DEFAULT_BOOKMARK_GROUP {
+                format!(
+                    r#"<div class="group-actions"><button type="button" class="grp-act-btn" data-grp-act="rename" data-group="{esc_group}" title="Grubu yeniden adlandır">Ad Değiştir</button><button type="button" class="grp-act-btn" data-grp-act="delete" data-group="{esc_group}" data-armed="0" title="Grubu sil (yer imleri Genel'e taşınır)">Grubu Sil</button></div>"#
+                )
+            } else {
+                String::new()
+            };
             let _ = write!(
                 html,
                 r#"      <div class="group-section" data-group="{esc_group}">
-        <div class="group-hdr" role="button" tabindex="0" aria-expanded="true"><svg class="group-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg><span>{esc_group}</span><span class="group-count">{count}</span></div>
+        <div class="group-hdr-bar">
+          <div class="group-hdr" role="button" tabindex="0" aria-expanded="true"><svg class="group-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg><span>{esc_group}</span><span class="group-count">{count}</span></div>
+          {group_actions_html}
+        </div>
         <div class="grid">
 "#,
                 count = group_cards.len(),
@@ -764,13 +920,26 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
 
     html.push_str("  </section>\n");
 
-    let safe_top_sites: Vec<&HomeTopSite> = top_sites
-        .iter()
-        .filter(|site| validate_http_url(&site.url).is_some())
-        .take(12)
-        .collect();
-    if !safe_top_sites.is_empty() {
-        html.push_str("  <section class=\"top-sites\" id=\"topSitesWrap\" aria-label=\"Hızlı Erişim\">\n    <h2 class=\"section-title\">Hızlı Erişim</h2>\n    <div class=\"top-sites-grid\">\n");
+    let hidden_top_count = if is_private { 0 } else { opts.hidden_top_sites_count };
+    if !safe_top_sites.is_empty() || hidden_top_count > 0 {
+        let restore_btn_html = if hidden_top_count > 0 {
+            format!(
+                r#"<button type="button" class="btn btn-sm" id="restoreTopSitesBtn">Gizlenenleri Geri Yükle ({hidden_top_count})</button>"#
+            )
+        } else {
+            r#"<button type="button" class="btn btn-sm" id="restoreTopSitesBtn" hidden>Gizlenenleri Geri Yükle (0)</button>"#.to_string()
+        };
+        let _ = write!(
+            html,
+            r#"  <section class="top-sites" id="topSitesWrap" data-hidden-count="{hidden_top_count}" aria-label="Hızlı Erişim">
+    <div class="top-sites-head">
+      <h2 class="section-title">Hızlı Erişim</h2>
+      {restore_btn_html}
+    </div>
+    <div class="undo-banner" id="topUndoBanner" hidden><span id="topUndoText"></span><button type="button" class="btn btn-sm btn-accent" id="topUndoBtn">Geri Al</button></div>
+    <div class="top-sites-grid">
+"#
+        );
         for (top_idx, site) in safe_top_sites.into_iter().enumerate() {
             let esc_url = escape_html(site.url.trim());
             let domain = url::Url::parse(site.url.trim())
@@ -825,7 +994,52 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
 (function(){{
   const GROUPS={groups_json};
   const ANIM_SCALE={anim_scale:.2};
-  const post=(m)=>{{try{{window.chrome.webview.postMessage(JSON.stringify(m));}}catch(_){{}}}};
+  const SCROLL_KEY="anvil_home_scroll";
+  const GROUP_KEY="anvil_home_active_group";
+  const COLLAPSED_KEY="anvil_home_collapsed_groups";
+  const liveEl=document.getElementById("homeLive");
+  const announce=(msg)=>{{if(liveEl){{liveEl.textContent="";setTimeout(()=>{{liveEl.textContent=msg||"";}},20);}}}};
+  const saveHomeState=()=>{{
+    try{{
+      sessionStorage.setItem(SCROLL_KEY,String(window.scrollY||0));
+      const activePill=document.querySelector("#groupPills .pill.active");
+      sessionStorage.setItem(GROUP_KEY,(activePill&&activePill.getAttribute("data-group"))||"*");
+      const collapsed=Array.from(document.querySelectorAll(".group-section.collapsed")).map((s)=>s.getAttribute("data-group")).filter(Boolean);
+      sessionStorage.setItem(COLLAPSED_KEY,JSON.stringify(collapsed));
+    }}catch(_){{}}
+  }};
+  const restoreHomeState=()=>{{
+    try{{
+      const rawCol=sessionStorage.getItem(COLLAPSED_KEY);
+      if(rawCol){{
+        const arr=JSON.parse(rawCol);
+        if(Array.isArray(arr)){{
+          const set=new Set(arr);
+          document.querySelectorAll(".group-section").forEach((sec)=>{{
+            const g=sec.getAttribute("data-group");
+            if(g&&set.has(g)){{
+              sec.classList.add("collapsed");
+              const hdr=sec.querySelector(".group-hdr");
+              if(hdr)hdr.setAttribute("aria-expanded","false");
+            }}
+          }});
+        }}
+      }}
+      const savedGroup=sessionStorage.getItem(GROUP_KEY);
+      if(savedGroup&&savedGroup!=="*"){{
+        const pill=Array.from(document.querySelectorAll("#groupPills .pill")).find((p)=>p.getAttribute("data-group")===savedGroup);
+        if(pill){{
+          document.querySelectorAll("#groupPills .pill").forEach((x)=>x.classList.toggle("active",x===pill));
+          document.querySelectorAll(".group-section").forEach((sec)=>{{sec.hidden=sec.getAttribute("data-group")!==savedGroup;}});
+        }}
+      }}
+      const y=Number(sessionStorage.getItem(SCROLL_KEY)||0);
+      if(y>0)window.scrollTo(0,y);
+    }}catch(_){{}}
+  }};
+  window.addEventListener("scroll",saveHomeState,{{passive:true}});
+  if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",restoreHomeState);else restoreHomeState();
+  const post=(m)=>{{saveHomeState();try{{window.chrome.webview.postMessage(JSON.stringify(m));}}catch(_){{}}}};
   let homeErrTimer=null;
   const homeErr=document.getElementById("homeErr");
   window.__anvilHomeError=(msg)=>{{
@@ -906,8 +1120,22 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
       if(cnt)cnt.textContent=String(sec.querySelectorAll(".card:not(.is-removing)").length);
     }});
   }};
+  const syncGroupSelect=()=>{{
+    if(!gs)return;
+    const prev=gs.value;
+    gs.textContent="";
+    GROUPS.forEach((g)=>{{
+      const o=document.createElement("option");
+      o.value=g;o.textContent=g;
+      gs.appendChild(o);
+    }});
+    const no=document.createElement("option");
+    no.value="__new__";no.textContent="+ Yeni grup...";
+    gs.appendChild(no);
+    if(prev&&(prev==="__new__"||GROUPS.includes(prev)))gs.value=prev;
+    else gs.value="Genel";
+  }};
   const removeGroupPill=(group)=>{{
-    if(group==="Genel")return;
     document.querySelectorAll("#groupPills .pill").forEach((p)=>{{
       if(p.getAttribute("data-group")===group)p.remove();
     }});
@@ -917,6 +1145,12 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
       if(allPill)allPill.classList.add("active");
       document.querySelectorAll(".group-section").forEach((sec)=>{{sec.hidden=false;}});
     }}
+    if(group!=="Genel"){{
+      const idx=GROUPS.indexOf(group);
+      if(idx!==-1)GROUPS.splice(idx,1);
+      syncGroupSelect();
+    }}
+    saveHomeState();
   }};
   const renderEmptyBookmarks=()=>{{
     const bmSec=document.querySelector('section[aria-label="Yer İmleri"]');
@@ -1009,33 +1243,62 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
     post({{type:"add_bookmark",url,title,group_name:group||"Genel"}});
     af.reset();if(ng)ng.hidden=true;af.hidden=true;
   }});
-  const pills=document.querySelectorAll("#groupPills .pill");
-  pills.forEach((p)=>p.addEventListener("click",()=>{{
+  const groupPillsEl=document.getElementById("groupPills");
+  if(groupPillsEl)groupPillsEl.addEventListener("click",(e)=>{{
+    const p=e.target.closest(".pill");
+    if(!p)return;
     const target=p.getAttribute("data-group");
-    pills.forEach((x)=>x.classList.toggle("active",x===p));
+    groupPillsEl.querySelectorAll(".pill").forEach((x)=>x.classList.toggle("active",x===p));
     document.querySelectorAll(".group-section").forEach((sec)=>{{
       sec.hidden=target!=="*"&&sec.getAttribute("data-group")!==target;
     }});
-  }}));
+    saveHomeState();
+  }});
   const openLink=(u,newTab)=>{{if(!u)return;post({{type:newTab?"open_new_tab":"navigate",url:u}});}};
   const topWrap=document.getElementById("topSitesWrap");
+  let lastHiddenTopUrl=null;
+  let undoTimer=null;
+  const restoreTopBtn=document.getElementById("restoreTopSitesBtn");
+  const topUndoBanner=document.getElementById("topUndoBanner");
+  const topUndoText=document.getElementById("topUndoText");
+  const topUndoBtn=document.getElementById("topUndoBtn");
+  if(restoreTopBtn)restoreTopBtn.addEventListener("click",()=>post({{type:"restore_hidden_top_sites"}}));
+  if(topUndoBtn)topUndoBtn.addEventListener("click",()=>{{
+    if(lastHiddenTopUrl){{
+      const u=lastHiddenTopUrl;lastHiddenTopUrl=null;
+      if(topUndoBanner)topUndoBanner.hidden=true;
+      post({{type:"unhide_top_site",url:u}});
+    }}
+  }});
   if(topWrap){{
     topWrap.addEventListener("click",(e)=>{{
       if(Date.now()<suppressClickUntil){{e.preventDefault();e.stopPropagation();return;}}
+      if(e.target.closest("#restoreTopSitesBtn,#topUndoBtn,#topUndoBanner"))return;
       const rm=e.target.closest(".top-tile-rm");
       if(rm){{
         e.preventDefault();e.stopPropagation();
         const url=rm.getAttribute("data-rm-top");
         const tile=rm.closest(".top-tile");
         if(!url||!tile||tile.classList.contains("is-removing"))return;
+        const titleEl=tile.querySelector(".top-tile-title");
+        const tileTitle=(titleEl&&titleEl.textContent)||url;
         post({{type:"remove_top_site",url}});
+        lastHiddenTopUrl=url;
+        const nextHidden=Number(topWrap.getAttribute("data-hidden-count")||0)+1;
+        topWrap.setAttribute("data-hidden-count",String(nextHidden));
+        if(restoreTopBtn){{restoreTopBtn.textContent="Gizlenenleri Geri Yükle ("+nextHidden+")";restoreTopBtn.hidden=false;}}
+        if(topUndoBanner&&topUndoText){{
+          topUndoText.textContent=tileTitle+" hızlı erişimden gizlendi.";
+          topUndoBanner.hidden=false;
+          if(undoTimer)clearTimeout(undoTimer);
+          undoTimer=setTimeout(()=>{{topUndoBanner.hidden=true;}},8000);
+        }}
         tile.classList.add("is-removing");
         const delay=reducedMotion()?0:animMs(185);
         setTimeout(()=>{{
           const grid=tile.parentElement;
           const siblings=grid?Array.from(grid.querySelectorAll(".top-tile")).filter((el)=>el!==tile):[];
           animateFlip(siblings,()=>{{tile.remove();}});
-          if(topWrap.querySelectorAll(".top-tile").length===0)topWrap.remove();
         }},delay);
         return;
       }}
@@ -1051,17 +1314,81 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
       e.preventDefault();
       openLink(a.getAttribute("data-nav"),true);
     }});
+    topWrap.addEventListener("keydown",(e)=>{{
+      if(!e.altKey||(e.key!=="ArrowLeft"&&e.key!=="ArrowRight"))return;
+      const link=e.target.closest(".top-tile-link");
+      if(!link)return;
+      const tile=link.closest(".top-tile");
+      const grid=tile&&tile.parentElement;
+      if(!tile||!grid)return;
+      e.preventDefault();
+      const tiles=Array.from(grid.querySelectorAll(".top-tile:not(.is-removing)"));
+      const idx=tiles.indexOf(tile);
+      const nextIdx=e.key==="ArrowLeft"?idx-1:idx+1;
+      if(nextIdx<0||nextIdx>=tiles.length)return;
+      const target=tiles[nextIdx];
+      animateFlip(tiles,()=>{{
+        if(e.key==="ArrowLeft")grid.insertBefore(tile,target);
+        else grid.insertBefore(tile,target.nextSibling);
+      }});
+      link.focus();
+      const urls=Array.from(grid.querySelectorAll(".top-tile:not(.is-removing)")).map((el)=>el.getAttribute("data-nav")).filter(Boolean);
+      if(urls.length>0)post({{type:"reorder_top_sites",ordered_urls:urls}});
+      const titleEl=tile.querySelector(".top-tile-title");
+      announce(((titleEl&&titleEl.textContent)||"Öğe")+" "+(nextIdx+1)+". sıraya taşındı.");
+    }});
   }}
   const gw=document.getElementById("groupsWrap");
   if(gw){{
     gw.addEventListener("click",(e)=>{{
       if(Date.now()<suppressClickUntil){{e.preventDefault();e.stopPropagation();return;}}
+      const grpBtn=e.target.closest(".grp-act-btn");
+      if(grpBtn){{
+        e.stopPropagation();
+        const act=grpBtn.getAttribute("data-grp-act");
+        const groupName=grpBtn.getAttribute("data-group");
+        const bar=grpBtn.closest(".group-hdr-bar");
+        if(!groupName||groupName==="Genel"||!bar)return;
+        if(act==="delete"){{
+          if(grpBtn.getAttribute("data-armed")==="1"){{
+            grpBtn.setAttribute("data-armed","0");
+            post({{type:"delete_bookmark_group",name:groupName}});
+          }}else{{
+            grpBtn.setAttribute("data-armed","1");
+            grpBtn.textContent="Emin misiniz?";
+            setTimeout(()=>{{if(grpBtn.getAttribute("data-armed")==="1"){{grpBtn.setAttribute("data-armed","0");grpBtn.textContent="Grubu Sil";}}}},4000);
+          }}
+          return;
+        }}
+        if(act==="rename"){{
+          const ex=bar.querySelector(".grp-rename-box");
+          if(ex){{ex.remove();return;}}
+          const box=document.createElement("div");box.className="grp-rename-box";
+          const inp=document.createElement("input");inp.type="text";inp.value=groupName;inp.maxLength=64;inp.setAttribute("aria-label","Yeni grup adı");
+          const ok=document.createElement("button");ok.type="button";ok.className="btn btn-sm btn-accent";ok.textContent="Kaydet";
+          const cancel=document.createElement("button");cancel.type="button";cancel.className="btn btn-sm";cancel.textContent="Vazgeç";
+          const submit=()=>{{
+            const nn=inp.value.trim();
+            if(nn&&nn!==groupName)post({{type:"rename_bookmark_group",old_name:groupName,new_name:nn}});
+            box.remove();
+          }};
+          ok.addEventListener("click",submit);
+          cancel.addEventListener("click",()=>box.remove());
+          inp.addEventListener("keydown",(ev)=>{{if(ev.key==="Enter"){{ev.preventDefault();submit();}}else if(ev.key==="Escape"){{ev.preventDefault();box.remove();}}}});
+          box.appendChild(inp);box.appendChild(ok);box.appendChild(cancel);
+          bar.appendChild(box);
+          inp.focus();inp.select();
+          return;
+        }}
+        return;
+      }}
       const hdr=e.target.closest(".group-hdr");
       if(hdr){{
         const sec=hdr.closest(".group-section");
         if(sec){{
           const collapsed=sec.classList.toggle("collapsed");
           hdr.setAttribute("aria-expanded",collapsed?"false":"true");
+          saveHomeState();
         }}
         return;
       }}
@@ -1164,7 +1491,29 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
     gw.addEventListener("keydown",(e)=>{{
       const hdr=e.target.closest(".group-hdr");
       if(hdr&&(e.key==="Enter"||e.key===" ")){{
-        e.preventDefault();hdr.click();
+        e.preventDefault();hdr.click();return;
+      }}
+      if(e.altKey&&(e.key==="ArrowLeft"||e.key==="ArrowRight")){{
+        const link=e.target.closest(".card-link");
+        if(!link)return;
+        const card=link.closest(".card");
+        const grid=card&&card.parentElement;
+        if(!card||!grid)return;
+        e.preventDefault();
+        const cards=Array.from(grid.querySelectorAll(".card:not(.is-removing)"));
+        const idx=cards.indexOf(card);
+        const nextIdx=e.key==="ArrowLeft"?idx-1:idx+1;
+        if(nextIdx<0||nextIdx>=cards.length)return;
+        const target=cards[nextIdx];
+        animateFlip(cards,()=>{{
+          if(e.key==="ArrowLeft")grid.insertBefore(card,target);
+          else grid.insertBefore(card,target.nextSibling);
+        }});
+        link.focus();
+        const urls=Array.from(gw.querySelectorAll(".card:not(.is-removing)")).map((el)=>el.getAttribute("data-url")).filter(Boolean);
+        if(urls.length>0)post({{type:"reorder_bookmarks",ordered_urls:urls}});
+        const title=card.getAttribute("data-title")||"Yer imi";
+        announce(title+" "+(nextIdx+1)+". sıraya taşındı.");
       }}
     }});
   }}
@@ -1368,7 +1717,7 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
     html
 }
 
-fn theme_body_class(theme_id: crate::theme::ThemeId) -> &'static str {
+pub(crate) fn theme_body_class(theme_id: crate::theme::ThemeId) -> &'static str {
     use crate::theme::ThemeId;
     match theme_id {
         ThemeId::SwissInk => "theme-swiss-ink",
@@ -1379,6 +1728,59 @@ fn theme_body_class(theme_id: crate::theme::ThemeId) -> &'static str {
         ThemeId::DawnApricotGlass => "theme-dawn-apricot",
         ThemeId::VelvetEspressoGlass => "theme-velvet-espresso",
         ThemeId::DuskSplitGlass => "theme-dusk-split",
+    }
+}
+
+pub(crate) fn render_internal_theme_signature_css(theme_id: crate::theme::ThemeId) -> &'static str {
+    use crate::theme::ThemeId;
+    match theme_id {
+        ThemeId::SwissInk => r#"
+.theme-swiss-ink .backdrop{opacity:1;background:repeating-linear-gradient(90deg,transparent 0,transparent 119px,rgba(20,20,19,0.035) 119px,rgba(20,20,19,0.035) 120px);}
+.theme-swiss-ink .panel,.theme-swiss-ink .nav,.theme-swiss-ink .crash-card{background:#FAF9F6;border:1px solid #D6D3CB;}
+.theme-swiss-ink .panel h2,.theme-swiss-ink .hdr h1{border-left:3px solid var(--accent);padding-left:9px;}
+.theme-swiss-ink .entry:hover,.theme-swiss-ink .theme-card:hover,.theme-swiss-ink .btn:hover:not(:disabled){border-color:#141413;}
+"#,
+        ThemeId::SwissNocturne => r#"
+.theme-swiss-nocturne .backdrop{opacity:1;background:radial-gradient(rgba(242,239,233,0.045) 1px,transparent 1px);background-size:18px 18px;}
+.theme-swiss-nocturne .panel,.theme-swiss-nocturne .nav,.theme-swiss-nocturne .crash-card{background:#171715;border:1px solid #2C2B27;}
+.theme-swiss-nocturne .panel h2::before,.theme-swiss-nocturne .hdr h1::before{content:"";display:inline-block;width:6px;height:6px;background:#FF4500;margin-right:8px;vertical-align:middle;}
+.theme-swiss-nocturne .entry:hover,.theme-swiss-nocturne .theme-card:hover{background:#1F1F1C;border-color:#3A3934;}
+"#,
+        ThemeId::SwissBlueprint => r#"
+.theme-swiss-blueprint .backdrop{opacity:1;background:linear-gradient(rgba(0,71,171,0.045) 1px,transparent 1px),linear-gradient(90deg,rgba(0,71,171,0.045) 1px,transparent 1px),linear-gradient(rgba(0,71,171,0.085) 1px,transparent 1px),linear-gradient(90deg,rgba(0,71,171,0.085) 1px,transparent 1px);background-size:16px 16px,16px 16px,80px 80px,80px 80px;}
+.theme-swiss-blueprint .panel,.theme-swiss-blueprint .nav,.theme-swiss-blueprint .crash-card{background:#FFFFFF;border:1.5px solid #CBD5E1;}
+.theme-swiss-blueprint .panel h2,.theme-swiss-blueprint .hdr h1{color:#0047AB;border-bottom:1.5px solid #0047AB;padding-bottom:6px;}
+.theme-swiss-blueprint .entry:hover,.theme-swiss-blueprint .theme-card:hover{border-color:#0047AB;box-shadow:3px 3px 0 rgba(0,71,171,0.16);}
+"#,
+        ThemeId::SwissNewsprint => r#"
+.comic-paper .backdrop{opacity:1;background:radial-gradient(rgba(31,26,23,0.085) 1.15px,transparent 1.15px);background-size:11px 11px;}
+.comic-paper .panel,.comic-paper .nav,.comic-paper .crash-card{border:2px solid #1F1A17;border-radius:4px;background:#F6F2EA;box-shadow:4px 4px 0 #1F1A17;}
+.comic-paper .entry,.comic-paper .list-row,.comic-paper .theme-card{border:2px solid #1F1A17;border-radius:4px;background:#FFFDF7;box-shadow:3px 3px 0 #1F1A17;}
+.comic-paper .entry:hover,.comic-paper .theme-card:hover{transform:translate(-1px,-1px);box-shadow:4px 4px 0 #1F1A17;border-color:#1F1A17;}
+.comic-paper .btn,.comic-paper .filter-chip,.comic-paper .seg,.comic-paper .pill-badge,.comic-paper .status-banner{border:2px solid #1F1A17;border-radius:4px;box-shadow:2px 2px 0 #1F1A17;font-weight:700;}
+.comic-paper .btn:hover:not(:disabled),.comic-paper .filter-chip:hover{transform:translate(-1px,-1px);box-shadow:3px 3px 0 #1F1A17;border-color:#1F1A17;background:#FFFDF7;}
+.comic-paper .btn:active:not(:disabled){transform:translate(1px,1px);box-shadow:1px 1px 0 #1F1A17;}
+.comic-paper .btn-primary,.comic-paper .filter-chip.active,.comic-paper .seg-btn.active{background:#26533B;border-color:#1F1A17;color:#FFFFFF;}
+.comic-paper .btn-primary:hover:not(:disabled){background:#1F4531;color:#FFFFFF;filter:none;}
+.comic-paper .inp,.comic-paper .sel,.comic-paper .textarea,.comic-paper .search-box{border:2px solid #1F1A17;border-radius:3px;background:#FFFDF7;box-shadow:2px 2px 0 #1F1A17;}
+.comic-paper .panel h2,.comic-paper .hdr h1{text-transform:uppercase;letter-spacing:0.04em;font-weight:800;border-bottom:2px solid #1F1A17;}
+"#,
+        ThemeId::SunsetGlass => r#"
+.theme-sunset-glass .panel,.theme-sunset-glass .nav,.theme-sunset-glass .crash-card{box-shadow:var(--spec-shadow),0 10px 28px rgba(0,0,0,0.30);}
+.theme-sunset-glass .entry:hover,.theme-sunset-glass .theme-card:hover{box-shadow:var(--spec-shadow),0 8px 22px rgba(249,115,22,0.16);}
+"#,
+        ThemeId::DawnApricotGlass => r#"
+.theme-dawn-apricot .panel,.theme-dawn-apricot .nav,.theme-dawn-apricot .crash-card{box-shadow:inset 0 1px 0 rgba(255,255,255,0.95),0 8px 24px rgba(45,24,30,0.08);}
+.theme-dawn-apricot .entry:hover,.theme-dawn-apricot .theme-card:hover{box-shadow:inset 0 1px 0 rgba(255,255,255,0.98),0 8px 20px rgba(234,88,12,0.12);}
+"#,
+        ThemeId::VelvetEspressoGlass => r#"
+.theme-velvet-espresso .panel,.theme-velvet-espresso .nav,.theme-velvet-espresso .crash-card{box-shadow:inset 0 1px 0 rgba(245,158,11,0.28),0 10px 28px rgba(0,0,0,0.38);}
+.theme-velvet-espresso .entry:hover,.theme-velvet-espresso .theme-card:hover{border-color:rgba(245,158,11,0.62);box-shadow:0 8px 22px rgba(245,158,11,0.15);}
+"#,
+        ThemeId::DuskSplitGlass => r#"
+.theme-dusk-split .panel,.theme-dusk-split .nav,.theme-dusk-split .crash-card{box-shadow:var(--spec-shadow),0 10px 28px rgba(0,0,0,0.36);}
+.theme-dusk-split .entry:hover,.theme-dusk-split .theme-card:hover{box-shadow:var(--spec-shadow),-4px 0 14px rgba(168,85,247,0.18),4px 0 14px rgba(251,146,60,0.18);}
+"#,
     }
 }
 
@@ -1431,7 +1833,8 @@ body.theme-swiss-blueprint.anvil-dragging .card:not(.is-dragging-float):hover,bo
 .comic-paper .top-tile::after,.comic-paper .card::after{content:"";position:absolute;inset:0;border-radius:2px;pointer-events:none;background:radial-gradient(rgba(31,26,23,0.06) 1px,transparent 1px);background-size:8px 8px;opacity:.45;mask-image:linear-gradient(135deg,transparent 62%,#000 100%);-webkit-mask-image:linear-gradient(135deg,transparent 62%,#000 100%);}
 .comic-paper .top-tile:hover,.comic-paper .top-tile:focus-within,.comic-paper .card:hover,.comic-paper .card:focus-within{transform:translate(-2px,-2px);box-shadow:6px 6px 0 #1F1A17;border-color:#1F1A17;background:#FFFDF7;}
 .comic-paper .top-tile:hover .ico-box,.comic-paper .card:hover .ico-box{transform:translateY(-2px) scale(1.08) rotate(-3deg);}
-.comic-paper .top-tile:active,.comic-paper .card:active{transform:translate(2px,2px);box-shadow:1px 1px 0 #1F1A17;}
+.comic-paper .top-tile:active,.comic-paper .card:not(:has(.edit-box,.move-box)):active{transform:translate(2px,2px);box-shadow:1px 1px 0 #1F1A17;}
+.comic-paper .card:has(.edit-box,.move-box):hover,.comic-paper .card:has(.edit-box,.move-box):focus-within{box-shadow:4px 4px 0 #1F1A17;background:#F6F2EA;}
 .comic-paper .is-dragging-float{box-shadow:8px 8px 0 #1F1A17!important;border:2.5px solid #1F1A17!important;background:#FFFDF7!important;}
 .comic-paper .drag-placeholder{border:2px dashed #1F1A17;background:radial-gradient(rgba(38,83,59,0.16) 1.2px,transparent 1.2px),rgba(38,83,59,0.08);background-size:8px 8px;border-radius:4px;opacity:1;}
 .comic-paper .ico-box{border:2px solid #1F1A17;border-radius:4px;box-shadow:2px 2px 0 #1F1A17;background:#FFFDF7;}
@@ -1563,6 +1966,14 @@ fn clean_group(raw: &str) -> String {
     } else {
         trimmed.chars().take(64).collect()
     }
+}
+
+fn clean_group_strict(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return None;
+    }
+    Some(trimmed.chars().take(64).collect())
 }
 
 fn validate_reorder_urls(ordered_urls: Vec<String>) -> Option<Vec<String>> {
@@ -2205,5 +2616,101 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wave3a_home_a11y_monograms_empty_genel_pill_game_mode_and_group_ops() {
+        // 1. All 6 MONOGRAM_COLORS pass WCAG AA >= 4.5:1 against #FFFFFF.
+        fn rel_lum(hex: &str) -> f64 {
+            let h = hex.trim_start_matches('#');
+            let r = u8::from_str_radix(&h[0..2], 16).unwrap() as f64 / 255.0;
+            let g = u8::from_str_radix(&h[2..4], 16).unwrap() as f64 / 255.0;
+            let b = u8::from_str_radix(&h[4..6], 16).unwrap() as f64 / 255.0;
+            let lin = |c: f64| if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+            0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+        }
+        for color in MONOGRAM_COLORS {
+            let ratio = (1.0 + 0.05) / (rel_lum(color) + 0.05);
+            assert!(ratio >= 4.5, "monogram {color} contrast {ratio:.2} < 4.5");
+        }
+
+        // 2. Empty "Genel" group is NOT rendered in #groupPills, but IS present in #bmGroup.
+        let work_only = vec![HomeBookmarkCard {
+            url: "https://github.com/".to_string(),
+            title: "GitHub".to_string(),
+            domain: "github.com".to_string(),
+            group_name: "İş".to_string(),
+            favicon_data_uri: None,
+        }];
+        let html = render_home_html_ex(
+            theme_by_id(ThemeId::SunsetGlass),
+            "kagi.com",
+            &work_only,
+            &["Genel".to_string(), "İş".to_string()],
+            &[],
+            false,
+            Some("Test hata"),
+            HomeRenderOptions {
+                animation_speed: AnimationSpeed::Normal,
+                game_mode: true,
+                hidden_top_sites_count: 3,
+            },
+        );
+        let pills_block = html
+            .split(r#"id="groupPills""#)
+            .nth(1)
+            .and_then(|s| s.split("</div>").next())
+            .unwrap_or("");
+        assert!(pills_block.contains(r#"data-group="*""#));
+        assert!(pills_block.contains(r#"data-group="İş""#));
+        assert!(!pills_block.contains(r#"data-group="Genel""#));
+        assert!(html.contains(r#"<option value="Genel">Genel</option>"#));
+        assert!(html.contains(r#"class="theme-sunset-glass anim-off game-mode""#));
+        assert!(html.contains("backdrop-filter:none!important;"));
+        assert!(html.contains(".home-err{color:var(--danger-fg);"));
+        assert!(html.contains("select option,select optgroup{background-color:var(--bg-base);color:var(--fg);}"));
+        assert!(html.contains("Gizlenenleri Geri Yükle (3)"));
+        assert!(html.contains(r#"data-grp-act="rename""#));
+        assert!(html.contains(r#"data-grp-act="delete""#));
+        assert!(html.contains(r#"list="homeSuggestions""#));
+        assert!(html.contains(r#"id="homeSuggestions""#));
+        assert!(html.contains("!yt"));
+        assert!(html.contains("@media(hover:none),(pointer:coarse)"));
+        assert!(html.contains(".card:not(:has(.edit-box,.move-box)):active"));
+        assert!(html.contains("aria-live=\"polite\""));
+        assert!(html.contains("anvil_home_collapsed_groups"));
+
+        // 3. New HomeBridgeMessage parsing & validation.
+        assert_eq!(
+            parse_home_message(r#"{"type":"rename_bookmark_group","old_name":"İş","new_name":"Projeler"}"#),
+            Some(HomeBridgeMessage::RenameBookmarkGroup {
+                old_name: "İş".to_string(),
+                new_name: "Projeler".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"rename_bookmark_group","old_name":"Genel","new_name":"Other"}"#),
+            None
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"delete_bookmark_group","name":"İş"}"#),
+            Some(HomeBridgeMessage::DeleteBookmarkGroup {
+                name: "İş".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"delete_bookmark_group","name":"Genel"}"#),
+            None
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"restore_hidden_top_sites"}"#),
+            Some(HomeBridgeMessage::RestoreHiddenTopSites)
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"unhide_top_site","url":"https://example.com/"}"#),
+            Some(HomeBridgeMessage::UnhideTopSite {
+                url: "https://example.com/".to_string(),
+            })
+        );
     }
 }

@@ -321,6 +321,7 @@ pub(super) enum DeferredWinOp {
     OpenScreenshotFile(String),
     RevealScreenshotFile(String),
     CopyScreenshotImage(String),
+    OpenDefaultAppsSettings,
     ShowMessageBox {
         title: String,
         text: String,
@@ -1156,7 +1157,13 @@ impl BrowserApp {
             Some(Instant::now() + std::time::Duration::from_secs(VAULT_UNLOCK_DURATION_SECS));
     }
 
-    pub(super) fn push_passwords_status(&mut self, tab_id: Option<TabId>, msg: &str) {
+    pub(super) fn push_password_feedback(
+        &mut self,
+        tab_id: Option<TabId>,
+        id: i64,
+        ok: bool,
+        msg: &str,
+    ) {
         self.internal_status_msgs
             .insert(crate::config::PASSWORDS_PAGE_URL, msg.to_string());
         self.show_toast(msg.to_string());
@@ -1168,9 +1175,14 @@ impl BrowserApp {
                 == Some(crate::config::PASSWORDS_PAGE_URL);
             if on_pw {
                 let json_msg = serde_json::to_string(msg)
-                    .unwrap_or_else(|_| "\"Kimlik doğrulaması başarısız oldu.\"".to_string())
-                    .replace("</", "<\\/");
-                let js = format!("window.__anvilShowStatus&&window.__anvilShowStatus({json_msg});");
+                    .unwrap_or_else(|_| "\"İşlem tamamlanamadı.\"".to_string())
+                    .replace("</", "<\\/")
+                    .replace('\u{2028}', "\\u2028")
+                    .replace('\u{2029}', "\\u2029");
+                let ok_js = if ok { "true" } else { "false" };
+                let js = format!(
+                    "window.__anvilPasswordFeedback&&window.__anvilPasswordFeedback({id},{ok_js},{json_msg});"
+                );
                 self.webview.execute_script(tid, &js);
             }
         }
@@ -1190,64 +1202,139 @@ impl BrowserApp {
                 if !on_passwords_route {
                     return;
                 }
-                if let Some(rec) = self
-                    .db
-                    .as_ref()
-                    .and_then(|db| db.get_password_by_id(id).ok())
-                    .flatten()
-                {
-                    if let Ok(mut plain) = crate::passwords::decrypt_password(&rec.password_blob) {
-                        let mut json_pw = serde_json::to_string(&plain)
-                            .unwrap_or_else(|_| "\"\"".to_string())
-                            .replace("</", "<\\/");
-                        let mut js = format!(
-                            "window.__anvilRevealPassword&&window.__anvilRevealPassword({id},{json_pw});"
-                        );
-                        if self
-                            .session
-                            .tab(tab_id)
-                            .and_then(|t| canonical_internal_url(&t.url))
-                            == Some(crate::config::PASSWORDS_PAGE_URL)
-                        {
-                            self.webview.execute_script(tab_id, &js);
+                let Some(ref db) = self.db else {
+                    self.push_password_feedback(
+                        Some(tab_id),
+                        id,
+                        false,
+                        "Veritabanı kullanılamıyor.",
+                    );
+                    return;
+                };
+                match db.get_password_by_id(id) {
+                    Ok(Some(rec)) => match crate::passwords::decrypt_password(&rec.password_blob) {
+                        Ok(mut plain) => {
+                            let mut json_pw = serde_json::to_string(&plain)
+                                .unwrap_or_else(|_| "\"\"".to_string())
+                                .replace("</", "<\\/")
+                                .replace('\u{2028}', "\\u2028")
+                                .replace('\u{2029}', "\\u2029");
+                            let mut js = format!(
+                                "window.__anvilRevealPassword&&window.__anvilRevealPassword({id},{json_pw});"
+                            );
+                            if self
+                                .session
+                                .tab(tab_id)
+                                .and_then(|t| canonical_internal_url(&t.url))
+                                == Some(crate::config::PASSWORDS_PAGE_URL)
+                            {
+                                self.webview.execute_script(tab_id, &js);
+                            }
+                            zeroize_string(&mut js);
+                            zeroize_string(&mut json_pw);
+                            zeroize_string(&mut plain);
                         }
-                        zeroize_string(&mut js);
-                        zeroize_string(&mut json_pw);
-                        zeroize_string(&mut plain);
+                        Err(err) => {
+                            self.push_password_feedback(
+                                Some(tab_id),
+                                id,
+                                false,
+                                &format!("Şifre çözülemedi: {err}"),
+                            );
+                        }
+                    },
+                    Ok(None) => {
+                        self.push_password_feedback(
+                            Some(tab_id),
+                            id,
+                            false,
+                            "Şifre kaydı bulunamadı.",
+                        );
+                    }
+                    Err(err) => {
+                        self.push_password_feedback(
+                            Some(tab_id),
+                            id,
+                            false,
+                            &format!("Şifre okunamadı: {err}"),
+                        );
                     }
                 }
             }
             VaultGatedAction::CopyPassword {
-                tab_id: _,
+                tab_id,
                 id,
                 from_popover,
             } => {
-                let rec_opt = if from_popover {
+                let rec_res = if from_popover {
                     let focused = self.session.focused_tab_id();
                     let current_url = self
                         .session
                         .tab(focused)
                         .map(|t| t.url.clone())
                         .unwrap_or_default();
-                    self.db
-                        .as_ref()
-                        .and_then(|db| db.find_passwords_for_url(&current_url).ok())
-                        .and_then(|rows| rows.into_iter().find(|r| r.id == id))
+                    self.db.as_ref().map(|db| {
+                        db.find_passwords_for_url(&current_url)
+                            .map(|rows| rows.into_iter().find(|r| r.id == id))
+                    })
                 } else {
-                    self.db
-                        .as_ref()
-                        .and_then(|db| db.get_password_by_id(id).ok())
-                        .flatten()
+                    self.db.as_ref().map(|db| db.get_password_by_id(id))
                 };
-                if let Some(rec) = rec_opt {
-                    if let Ok(mut plain) = crate::passwords::decrypt_password(&rec.password_blob) {
-                        if copy_text_to_clipboard_sensitive(self.hwnd, &plain) {
-                            self.last_copied_pw_sha256 =
-                                Some(crate::updater::sha256_hex(plain.as_bytes()));
-                            self.deferred_ops.push(DeferredWinOp::ArmClipboardClearTimer);
-                            self.show_toast("Şifre panoya kopyalandı (30 sn sonra temizlenir).");
+                match rec_res {
+                    Some(Ok(Some(rec))) => match crate::passwords::decrypt_password(&rec.password_blob) {
+                        Ok(mut plain) => {
+                            if copy_text_to_clipboard_sensitive(self.hwnd, &plain) {
+                                self.last_copied_pw_sha256 =
+                                    Some(crate::updater::sha256_hex(plain.as_bytes()));
+                                self.deferred_ops.push(DeferredWinOp::ArmClipboardClearTimer);
+                                self.push_password_feedback(
+                                    tab_id,
+                                    id,
+                                    true,
+                                    "Şifre panoya kopyalandı (30 sn sonra temizlenir).",
+                                );
+                            } else {
+                                self.push_password_feedback(
+                                    tab_id,
+                                    id,
+                                    false,
+                                    "Şifre panoya kopyalanamadı.",
+                                );
+                            }
+                            zeroize_string(&mut plain);
                         }
-                        zeroize_string(&mut plain);
+                        Err(err) => {
+                            self.push_password_feedback(
+                                tab_id,
+                                id,
+                                false,
+                                &format!("Şifre çözülemedi: {err}"),
+                            );
+                        }
+                    },
+                    Some(Ok(None)) => {
+                        self.push_password_feedback(
+                            tab_id,
+                            id,
+                            false,
+                            "Şifre kaydı bulunamadı.",
+                        );
+                    }
+                    Some(Err(err)) => {
+                        self.push_password_feedback(
+                            tab_id,
+                            id,
+                            false,
+                            &format!("Şifre okunamadı: {err}"),
+                        );
+                    }
+                    None => {
+                        self.push_password_feedback(
+                            tab_id,
+                            id,
+                            false,
+                            "Veritabanı kullanılamıyor.",
+                        );
                     }
                 }
                 if from_popover {
@@ -1262,11 +1349,11 @@ impl BrowserApp {
 
     pub(super) fn notify_vault_auth_failure(&mut self, action: &VaultGatedAction, msg: &str) {
         match action {
-            VaultGatedAction::RevealPassword { tab_id, .. } => {
-                self.push_passwords_status(Some(*tab_id), msg);
+            VaultGatedAction::RevealPassword { tab_id, id } => {
+                self.push_password_feedback(Some(*tab_id), *id, false, msg);
             }
-            VaultGatedAction::CopyPassword { tab_id, .. } => {
-                self.push_passwords_status(*tab_id, msg);
+            VaultGatedAction::CopyPassword { tab_id, id, .. } => {
+                self.push_password_feedback(*tab_id, *id, false, msg);
             }
             VaultGatedAction::ExportPasswordsCsv => {
                 self.internal_status_msgs
@@ -2752,7 +2839,10 @@ impl BrowserApp {
         self.sync_layout_and_views();
         self.invalidate();
         self.refresh_settings_popover();
-        self.refresh_open_internal_tabs(None);
+        self.patch_open_settings_tabs(serde_json::json!({
+            "animation_speed": speed,
+        }));
+        self.refresh_non_settings_internal_tabs();
     }
 
     pub(super) fn set_game_flow_mode(&mut self, enabled: bool) {
@@ -2779,7 +2869,7 @@ impl BrowserApp {
             }
         }
         self.sync_layout_and_views();
-        self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+        self.refresh_open_internal_tabs(None);
         self.invalidate();
     }
 

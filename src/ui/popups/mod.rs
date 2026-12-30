@@ -167,7 +167,7 @@ pub fn permission_label_tr(perm: &str) -> &'static str {
         "geolocation" => "Konum",
         "notifications" => "Bildirimler",
         "clipboard_read" | "clipboard" => "Pano Okuma",
-        "autoplay" => "Otomatik Oynatma",
+        "autoplay" | "media_autoplay" => "Otomatik Oynatma",
         "local_fonts" => "Yerel Yazı Tipleri",
         "window_management" => "Pencere Yönetimi",
         "file_read_write" => "Dosya Erişimi",

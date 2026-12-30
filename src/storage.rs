@@ -328,11 +328,38 @@ impl BrowserDb {
     pub fn clear_history(&self) -> Result<(), rusqlite::Error> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM history", [])?;
-        tx.execute("DELETE FROM speed_dial_hidden", [])?;
-        tx.execute("DELETE FROM speed_dial_order", [])?;
         tx.commit()?;
         let _ = self.conn.execute_batch("VACUUM;");
         Ok(())
+    }
+
+    pub fn clear_history_since(&self, cutoff_ms: i64) -> Result<usize, rusqlite::Error> {
+        self.conn.execute(
+            "DELETE FROM history WHERE last_visited_ms >= ?1",
+            params![cutoff_ms],
+        )
+    }
+
+    pub fn hidden_speed_dial_count(&self) -> Result<usize, rusqlite::Error> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM speed_dial_hidden", [], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn restore_hidden_speed_dial_domains(&self) -> Result<usize, rusqlite::Error> {
+        self.conn.execute("DELETE FROM speed_dial_hidden", [])
+    }
+
+    pub fn unhide_speed_dial_domain(&self, url_or_domain: &str) -> Result<bool, rusqlite::Error> {
+        let Some(domain) = normalize_speed_dial_key(url_or_domain) else {
+            return Ok(false);
+        };
+        let deleted = self.conn.execute(
+            "DELETE FROM speed_dial_hidden WHERE domain = ?1",
+            params![domain],
+        )?;
+        Ok(deleted > 0)
     }
 
     pub fn hide_speed_dial_domain(
@@ -2787,18 +2814,38 @@ mod tests {
             .unwrap();
         assert_eq!(hidden_order_count, 0);
 
-        // clear_history wipes speed_dial_hidden and speed_dial_order too (no privacy leak).
+        // clear_history preserves curated speed_dial_hidden and speed_dial_order preferences.
         db.clear_history().unwrap();
-        let remaining_hidden: i64 = db
-            .conn
-            .query_row("SELECT COUNT(*) FROM speed_dial_hidden", [], |r| r.get(0))
-            .unwrap();
+        assert_eq!(db.hidden_speed_dial_count().unwrap(), 1);
         let remaining_order: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM speed_dial_order", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(remaining_hidden, 0);
-        assert_eq!(remaining_order, 0);
+        assert_eq!(remaining_order, 1);
+
+        // unhide_speed_dial_domain & restore_hidden_speed_dial_domains work cleanly.
+        assert!(db
+            .unhide_speed_dial_domain("https://www.gamma.example/path")
+            .unwrap());
+        assert_eq!(db.hidden_speed_dial_count().unwrap(), 0);
+        assert!(db
+            .hide_speed_dial_domain("https://alpha.example/", 1000)
+            .unwrap());
+        assert!(db
+            .hide_speed_dial_domain("https://beta.example/", 1001)
+            .unwrap());
+        assert_eq!(db.hidden_speed_dial_count().unwrap(), 2);
+        assert_eq!(db.restore_hidden_speed_dial_domains().unwrap(), 2);
+        assert_eq!(db.hidden_speed_dial_count().unwrap(), 0);
+
+        // clear_history_since deletes only entries at or after cutoff_ms.
+        db.add_history("https://old.example/", "Old", 1_000).unwrap();
+        db.add_history("https://recent.example/", "Recent", 5_000)
+            .unwrap();
+        assert_eq!(db.clear_history_since(3_000).unwrap(), 1);
+        let left = db.search_history("", 10).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].url, "https://old.example/");
     }
 
     #[test]

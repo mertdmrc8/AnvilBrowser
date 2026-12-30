@@ -1222,7 +1222,7 @@ pub fn apply_imported_chrome_settings(
         count += 1;
     }
     if let Some(pct) = imported.default_zoom_percent {
-        settings.default_zoom_percent = pct.clamp(80, 150);
+        settings.default_zoom_percent = pct.clamp(50, 200);
         count += 1;
     }
     for (origin, perm, allow) in &imported.site_permissions {
