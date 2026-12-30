@@ -145,7 +145,8 @@ fn resolve_search_bang(trimmed: &str) -> Option<String> {
     }
     let encoded_url = match bang.to_ascii_lowercase().as_str() {
         "!g" => url::Url::parse_with_params("https://www.google.com/search", [("q", query)]),
-        "!ddg" => url::Url::parse_with_params("https://duckduckgo.com/", [("q", query)]),
+        "!d" | "!ddg" => url::Url::parse_with_params("https://duckduckgo.com/", [("q", query)]),
+        "!y" => url::Url::parse_with_params("https://yandex.com/search/", [("text", query)]),
         "!b" => url::Url::parse_with_params("https://www.bing.com/search", [("q", query)]),
         "!br" => url::Url::parse_with_params("https://search.brave.com/search", [("q", query)]),
         "!yt" => {
@@ -784,6 +785,22 @@ mod tests {
         assert_eq!(
             resolve_omnibox("!ddg anvil", SearchEngine::Google),
             "https://duckduckgo.com/?q=anvil"
+        );
+        assert_eq!(
+            resolve_omnibox("!d anvil browser", SearchEngine::Google),
+            "https://duckduckgo.com/?q=anvil+browser"
+        );
+        assert_eq!(
+            resolve_omnibox("!D rust", SearchEngine::Google),
+            "https://duckduckgo.com/?q=rust"
+        );
+        assert_eq!(
+            resolve_omnibox("!y istanbul hava", SearchEngine::Google),
+            "https://yandex.com/search/?text=istanbul+hava"
+        );
+        assert_eq!(
+            resolve_omnibox("!Y rust", SearchEngine::Google),
+            "https://yandex.com/search/?text=rust"
         );
         assert_eq!(
             resolve_omnibox("!b windows", SearchEngine::Google),

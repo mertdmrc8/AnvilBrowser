@@ -326,12 +326,11 @@ impl BrowserDb {
     }
 
     pub fn clear_history(&self) -> Result<(), rusqlite::Error> {
+        let _ = self.conn.execute_batch("PRAGMA secure_delete = ON;");
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM history", [])?;
         tx.commit()?;
-        let _ = self
-            .conn
-            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
 
@@ -1167,10 +1166,9 @@ impl BrowserDb {
     }
 
     pub fn clear_passwords(&self) -> Result<usize, rusqlite::Error> {
+        let _ = self.conn.execute_batch("PRAGMA secure_delete = ON;");
         let deleted = self.conn.execute("DELETE FROM saved_passwords", [])?;
-        let _ = self
-            .conn
-            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(deleted)
     }
 

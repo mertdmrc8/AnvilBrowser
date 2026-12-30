@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use cosmic_text::{
     Align, Attrs, Buffer, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Metrics, Shaping,
@@ -10,6 +12,11 @@ use crate::ui::layout::Rect;
 
 
 use super::*;
+
+thread_local! {
+    static SHARED_UI_TEXT_PAINTER: Rc<RefCell<TextPainter>> =
+        Rc::new(RefCell::new(TextPainter::new()));
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct TextCacheKey {
@@ -47,6 +54,10 @@ pub(super) struct TextPainter {
 }
 
 impl TextPainter {
+    pub(super) fn shared_ui_thread() -> Rc<RefCell<Self>> {
+        SHARED_UI_TEXT_PAINTER.with(Rc::clone)
+    }
+
     pub(super) fn new() -> Self {
         let mut font_system = FontSystem::new();
         let ui_family_name = pick_font_family(&font_system, &["Inter", "Segoe UI"]);

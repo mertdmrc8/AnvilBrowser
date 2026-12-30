@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use image::imageops::FilterType;
@@ -19,6 +18,7 @@ pub(super) struct PopupRenderer {
     pixmap: Option<tiny_skia::Pixmap>,
     clip_scratch: Option<tiny_skia::Pixmap>,
     bgra: Vec<u8>,
+    preview_cache: Vec<(PreviewCacheKey, tiny_skia::Pixmap)>,
 }
 
 impl PopupRenderer {
@@ -28,6 +28,7 @@ impl PopupRenderer {
             pixmap: None,
             clip_scratch: None,
             bgra: Vec::new(),
+            preview_cache: Vec::new(),
         }
     }
 
@@ -196,17 +197,52 @@ pub(super) fn render_tooltip_bgra_into(
         };
         let mut pm = px_buf.as_mut();
         draw_popover_glass_frame(&mut pm, full, 7.0 * dpi, theme, pop_bg, pop_border);
-        chrome.draw_text_line(
-            &mut pm,
-            text,
-            tx,
-            10.5 * dpi,
-            theme.fg,
-            false,
-            true,
-            TextAlign::Center,
-            tx,
-        );
+        if let Some((line1, line2)) = text
+            .split_once('\n')
+            .filter(|(_, l2)| !l2.trim().is_empty())
+        {
+            let pad_y = scale_px(5, dpi);
+            let avail_h = (height as i32 - 2 * pad_y).max(2);
+            let top_h = (avail_h * 54 / 100).max(1);
+            let bot_h = (avail_h - top_h).max(1);
+            let r1 = Rect::new(tx.x, pad_y, tx.w, top_h);
+            let r2 = Rect::new(tx.x, pad_y + top_h, tx.w, bot_h);
+            chrome.draw_text_line(
+                &mut pm,
+                line1.trim(),
+                r1,
+                10.5 * dpi,
+                theme.fg,
+                false,
+                true,
+                TextAlign::Left,
+                r1,
+            );
+            chrome.draw_text_line(
+                &mut pm,
+                line2.trim(),
+                r2,
+                9.5 * dpi,
+                theme.muted_fg,
+                false,
+                false,
+                TextAlign::Left,
+                r2,
+            );
+        } else {
+            let single = text.split_once('\n').map_or(text, |(l1, _)| l1).trim();
+            chrome.draw_text_line(
+                &mut pm,
+                single,
+                tx,
+                10.5 * dpi,
+                theme.fg,
+                false,
+                true,
+                TextAlign::Center,
+                tx,
+            );
+        }
         PopupRenderer::copy_pixmap_to_bgra(px_buf, bgra, byte_len, out);
     });
 }
@@ -345,17 +381,13 @@ pub(super) fn render_hover_preview_card_into(
     let thumb_h = (height as i32 - scale_px(56, dpi)).max(24);
     let thumb_rect = Rect::new(pad, pad, (width as i32 - 2 * pad).max(1), thumb_h);
 
-    let thumb_loaded = data
-        .preview_path
-        .as_deref()
-        .and_then(|path| load_preview_pixmap(path, thumb_rect.w as u32, thumb_rect.h as u32));
-
     POPUP_RENDERER.with(|cell| {
         let mut r = cell.borrow_mut();
         let PopupRenderer {
             chrome,
             pixmap,
             bgra,
+            preview_cache,
             ..
         } = &mut *r;
         if !PopupRenderer::ensure_pixmap(pixmap, width, height) {
@@ -369,8 +401,17 @@ pub(super) fn render_hover_preview_card_into(
         let mut pm = px_buf.as_mut();
         draw_popover_glass_frame(&mut pm, full, 10.0 * dpi, theme, pop_bg, pop_border);
 
-        if let Some(img_pm) = thumb_loaded {
-            draw_rounded_pixmap(&mut pm, &img_pm, thumb_rect, 6.0 * dpi);
+        let thumb_ref = data.preview_path.as_deref().and_then(|path| {
+            load_preview_pixmap_cached(
+                preview_cache,
+                path,
+                thumb_rect.w as u32,
+                thumb_rect.h as u32,
+            )
+        });
+
+        if let Some(img_pm) = thumb_ref {
+            draw_rounded_pixmap(&mut pm, img_pm, thumb_rect, 6.0 * dpi);
             if data.is_sleeping {
                 let veil = Color::rgba(pop_bg.r, pop_bg.g, pop_bg.b, 0x7A);
                 draw_rounded_rect(&mut pm, thumb_rect, 6.0 * dpi, Some(veil), None);
@@ -593,6 +634,7 @@ pub(super) fn render_popover_bgra_scrolled_sel_into(
             pixmap,
             clip_scratch,
             bgra,
+            ..
         } = &mut *r;
         if !PopupRenderer::ensure_pixmap(pixmap, width, height) {
             out.clear();
@@ -1636,14 +1678,14 @@ pub(super) fn draw_checkmark(pm: &mut tiny_skia::PixmapMut<'_>, cx: i32, cy: i32
 }
 
 type PreviewCacheKey = (PathBuf, u64, u128, u32, u32);
-const MAX_PREVIEW_CACHE_ENTRIES: usize = 16;
+const MAX_PREVIEW_CACHE_ENTRIES: usize = 8;
 
-thread_local! {
-    static PREVIEW_CACHE: RefCell<Vec<(PreviewCacheKey, tiny_skia::Pixmap)>> =
-        const { RefCell::new(Vec::new()) };
-}
-
-pub(super) fn load_preview_pixmap(path: &Path, dst_w: u32, dst_h: u32) -> Option<tiny_skia::Pixmap> {
+pub(super) fn load_preview_pixmap_cached<'a>(
+    cache: &'a mut Vec<(PreviewCacheKey, tiny_skia::Pixmap)>,
+    path: &Path,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<&'a tiny_skia::Pixmap> {
     if dst_w == 0 || dst_h == 0 {
         return None;
     }
@@ -1659,13 +1701,13 @@ pub(super) fn load_preview_pixmap(path: &Path, dst_w: u32, dst_h: u32) -> Option
         .unwrap_or(0);
     let cache_key: PreviewCacheKey = (path.to_path_buf(), meta.len(), modified_ns, dst_w, dst_h);
 
-    if let Some(cached) = PREVIEW_CACHE.with(|cell| {
-        cell.borrow()
-            .iter()
-            .find(|(k, _)| k == &cache_key)
-            .map(|(_, pm)| pm.clone())
-    }) {
-        return Some(cached);
+    if let Some(pos) = cache.iter().position(|(k, _)| k == &cache_key) {
+        let last = cache.len() - 1;
+        if pos != last {
+            let entry = cache.remove(pos);
+            cache.push(entry);
+        }
+        return cache.last().map(|(_, pm)| pm);
     }
 
     let bytes = std::fs::read(path).ok()?;
@@ -1697,14 +1739,11 @@ pub(super) fn load_preview_pixmap(path: &Path, dst_w: u32, dst_h: u32) -> Option
         d[3] = 255;
     }
 
-    PREVIEW_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        if cache.len() >= MAX_PREVIEW_CACHE_ENTRIES {
-            cache.remove(0);
-        }
-        cache.push((cache_key, pm.clone()));
-    });
-    Some(pm)
+    if cache.len() >= MAX_PREVIEW_CACHE_ENTRIES {
+        cache.remove(0);
+    }
+    cache.push((cache_key, pm));
+    cache.last().map(|(_, pm)| pm)
 }
 
 pub(super) fn draw_rounded_pixmap(

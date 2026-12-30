@@ -1,4 +1,5 @@
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 
 use crate::config::{
@@ -76,6 +77,7 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::RevealPassword { .. }
                 | InternalPageMessage::CopyPassword { .. }
                 | InternalPageMessage::DeletePassword { .. }
+                | InternalPageMessage::OpenPasswordSite { .. }
                 | InternalPageMessage::ImportChromeAll { .. }
                 | InternalPageMessage::RefreshChromeProfiles
                 | InternalPageMessage::ImportPasswordsCsv
@@ -457,6 +459,32 @@ impl BrowserApp {
     }
 
     pub(super) fn push_passwords_patch(&mut self, tab_id: TabId) {
+        self.push_passwords_patch_to_tabs(&[tab_id], None);
+    }
+
+    pub(super) fn patch_open_passwords_tabs(&mut self, status_msg: Option<(&str, bool)>) {
+        let targets: Vec<TabId> = self
+            .loaded_home_tabs
+            .iter()
+            .copied()
+            .filter(|&tid| {
+                self.session.tab(tid).is_some_and(|t| {
+                    t.lifecycle != TabLifecycleState::Sleeping
+                        && canonical_internal_url(&t.url) == Some(PASSWORDS_PAGE_URL)
+                })
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        self.push_passwords_patch_to_tabs(&targets, status_msg);
+    }
+
+    fn push_passwords_patch_to_tabs(
+        &mut self,
+        targets: &[TabId],
+        status_msg: Option<(&str, bool)>,
+    ) {
         let (entries, total_count) = if self.is_private {
             (Vec::new(), 0usize)
         } else if let Some(ref db) = self.db {
@@ -466,11 +494,13 @@ impl BrowserApp {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|p| {
+                    let nav_url = internal_pages::password_entry_nav_url(&p.url, &p.host);
                     serde_json::json!({
                         "id": p.id,
                         "site_name": p.site_name,
                         "host": p.host,
                         "url": p.url,
+                        "nav_url": nav_url,
                         "username": p.username,
                         "note": p.note,
                     })
@@ -481,10 +511,71 @@ impl BrowserApp {
             (Vec::new(), 0usize)
         };
         let payload = escape_js_json_payload(serde_json::Value::Array(entries).to_string());
-        let js = format!(
+        let mut js = format!(
             "window.__anvilPatchPasswords&&window.__anvilPatchPasswords({payload},{total_count});"
         );
-        self.webview.execute_script(tab_id, &js);
+        if let Some((msg, is_err)) = status_msg {
+            let msg_json = escape_js_json_payload(
+                serde_json::to_string(msg).unwrap_or_else(|_| "\"\"".to_string()),
+            );
+            let err_js = if is_err { "true" } else { "false" };
+            let _ = std::fmt::Write::write_fmt(
+                &mut js,
+                format_args!(
+                    "window.__anvilShowStatus&&window.__anvilShowStatus({msg_json},{err_js});"
+                ),
+            );
+        }
+        for &tid in targets {
+            self.webview.execute_script(tid, &js);
+        }
+    }
+
+    pub(super) fn remove_password_row_in_open_tabs(
+        &mut self,
+        id: i64,
+        status_msg: Option<(&str, bool)>,
+    ) {
+        let targets: Vec<TabId> = self
+            .loaded_home_tabs
+            .iter()
+            .copied()
+            .filter(|&tid| {
+                self.session.tab(tid).is_some_and(|t| {
+                    t.lifecycle != TabLifecycleState::Sleeping
+                        && canonical_internal_url(&t.url) == Some(PASSWORDS_PAGE_URL)
+                })
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let remaining_count = if self.is_private {
+            0usize
+        } else {
+            self.db
+                .as_ref()
+                .and_then(|db| db.count_passwords().ok())
+                .unwrap_or(0)
+        };
+        let mut js = format!(
+            "window.__anvilRemovePasswordRow&&window.__anvilRemovePasswordRow({id},{remaining_count});"
+        );
+        if let Some((msg, is_err)) = status_msg {
+            let msg_json = escape_js_json_payload(
+                serde_json::to_string(msg).unwrap_or_else(|_| "\"\"".to_string()),
+            );
+            let err_js = if is_err { "true" } else { "false" };
+            let _ = std::fmt::Write::write_fmt(
+                &mut js,
+                format_args!(
+                    "window.__anvilShowStatus&&window.__anvilShowStatus({msg_json},{err_js});"
+                ),
+            );
+        }
+        for tid in targets {
+            self.webview.execute_script(tid, &js);
+        }
     }
 
     pub(super) fn push_history_patch(&mut self, tab_id: TabId, query: &str) {
@@ -693,8 +784,8 @@ impl BrowserApp {
                                 .and_then(|l| l.total_bytes)
                                 .or_else(|| d.total_bytes.filter(|&t| t > 0).map(|t| t as u64));
                             if bytes_received == 0 && d.status == "completed" {
-                                if let Ok(meta) = std::fs::metadata(&d.dest_path) {
-                                    bytes_received = meta.len();
+                                if let Some(len) = self.cached_download_file_size(&d.dest_path) {
+                                    bytes_received = len;
                                     if total_bytes.is_none() && bytes_received > 0 {
                                         total_bytes = Some(bytes_received);
                                     }
@@ -886,10 +977,13 @@ impl BrowserApp {
             }
             InternalPageMessage::SetSearchEngine { engine } => {
                 self.settings.search_engine = engine;
+                self.settings.custom_search_url = None;
                 self.save_settings_if_normal();
                 self.refresh_open_internal_tabs(Some(HOME_PAGE_URL));
+                self.refresh_settings_popover();
                 self.patch_open_settings_tabs(serde_json::json!({
                     "search_engine": engine,
+                    "custom_search_url": "",
                 }));
             }
             InternalPageMessage::SetCustomSearchUrl { url } => {
@@ -967,6 +1061,12 @@ impl BrowserApp {
                         }
                     }
                     "show_home_button" => self.settings.show_home_button = value,
+                    "show_bookmarks_bar" => {
+                        if !self.is_private {
+                            self.settings.show_bookmarks_bar = value;
+                            self.reload_bookmark_bar_entries();
+                        }
+                    }
                     "show_ram_pill" => self.settings.show_ram_pill = value,
                     "show_workspaces" => self.settings.show_workspaces = value,
                     "adblock_enabled" => {
@@ -1006,6 +1106,7 @@ impl BrowserApp {
                 self.save_settings_if_normal();
                 self.sync_layout_and_views();
                 self.invalidate();
+                self.refresh_settings_popover();
                 self.patch_open_settings_tabs(serde_json::json!({
                     "toggles": { key: value },
                 }));
@@ -1064,6 +1165,7 @@ impl BrowserApp {
                         self.crashed_tab_info.remove(&tid);
                         self.tab_status_text.remove(&tid);
                         self.tab_loading_progress.remove(&tid);
+                        self.last_preview_capture.remove(&tid);
                         self.pending_nav_dir.remove(&tid);
                         self.download_rows.retain(|_, track| track.tab_id != tid);
                         if let Some(path) = preview_path {
@@ -1071,24 +1173,25 @@ impl BrowserApp {
                         }
                     }
                     self.session_dirty = true;
-                    self.sync_layout_and_views();
-                    self.ensure_visible_tabs_mounted();
-                    self.load_cached_favicons_for_active_workspace();
-                    self.sync_url_display();
+                    self.clear_pending_permissions_for_tabs(&deleted_tab_ids);
+                    self.sync_after_workspace_change();
                     if interrupted_any {
                         self.refresh_downloads_popover_if_open();
                         self.refresh_open_internal_tabs(Some(DOWNLOADS_PAGE_URL));
                     }
-                    self.invalidate();
-                    self.clear_pending_permissions_for_tabs(&deleted_tab_ids);
                 }
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             InternalPageMessage::RefreshAdblockLists => self.start_adblock_refresh_background(),
             InternalPageMessage::SetCustomAdblockRules { rules } => {
                 self.settings.custom_adblock_rules = rules.clone();
-                if let Ok(mut guard) = self.adblock_shared.write() {
-                    guard.apply_custom_rules(&rules);
+                // F2: Compile custom rules off-lock and swap the Arc pointer in ~10ns.
+                let current = self.adblock_shared.read().ok().map(|g| Arc::clone(&g));
+                if let Some(cur) = current {
+                    let updated = Arc::new(cur.with_custom_rules(&rules));
+                    if let Ok(mut guard) = self.adblock_shared.write() {
+                        *guard = updated;
+                    }
                 }
                 self.webview.sync_adblock_scripts();
                 self.save_settings_if_normal();
@@ -1111,6 +1214,8 @@ impl BrowserApp {
                         .or_default()
                         .insert(permission.clone(), allowed);
                     self.webview.set_site_permission(&origin, &permission, Some(allowed));
+                    self.webview
+                        .set_profile_permission_state(&origin, &permission, allowed);
                     self.save_settings_if_normal();
                     let patch = self.build_site_permissions_patch_json();
                     self.patch_open_settings_tabs(patch);
@@ -1185,7 +1290,7 @@ impl BrowserApp {
             } => {
                 if !self.is_private {
                     self.password_import_status = None;
-                    if let Some(ref db) = self.db {
+                    let (msg, is_err) = if let Some(ref db) = self.db {
                         match db.upsert_single_password(
                             &site_name,
                             &url,
@@ -1194,23 +1299,17 @@ impl BrowserApp {
                             &note,
                             now_ms as i64,
                         ) {
-                            Ok(_) => {
-                                self.internal_status_msgs.insert(
-                                    PASSWORDS_PAGE_URL,
-                                    "Şifre kaydedildi.".to_string(),
-                                );
-                            }
-                            Err(err) => {
-                                self.internal_status_msgs.insert(
-                                    PASSWORDS_PAGE_URL,
-                                    format!("Kaydetme hatası: {err}"),
-                                );
-                            }
+                            Ok(_) => ("Şifre kaydedildi.".to_string(), false),
+                            Err(err) => (format!("Kaydetme hatası: {err}"), true),
                         }
-                    }
+                    } else {
+                        ("Veritabanı kullanılamıyor.".to_string(), true)
+                    };
                     zeroize_string(&mut password);
+                    self.internal_status_msgs
+                        .insert(PASSWORDS_PAGE_URL, msg.clone());
                     self.refresh_password_match_cache();
-                    self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
+                    self.patch_open_passwords_tabs(Some((&msg, is_err)));
                 }
             }
             InternalPageMessage::UpdatePassword {
@@ -1223,8 +1322,8 @@ impl BrowserApp {
             } => {
                 if !self.is_private {
                     self.password_import_status = None;
-                    if let Some(ref db) = self.db {
-                        let msg = match db.update_password_by_id(
+                    let (msg, is_err) = if let Some(ref db) = self.db {
+                        match db.update_password_by_id(
                             id,
                             &site_name,
                             &url,
@@ -1233,17 +1332,20 @@ impl BrowserApp {
                             &note,
                             now_ms as i64,
                         ) {
-                            Ok(true) => "Şifre güncellendi.".to_string(),
-                            Ok(false) => "Güncellenecek şifre bulunamadı.".to_string(),
-                            Err(err) => format!("Güncelleme hatası: {err}"),
-                        };
-                        self.internal_status_msgs.insert(PASSWORDS_PAGE_URL, msg);
-                    }
+                            Ok(true) => ("Şifre güncellendi.".to_string(), false),
+                            Ok(false) => ("Güncellenecek şifre bulunamadı.".to_string(), true),
+                            Err(err) => (format!("Güncelleme hatası: {err}"), true),
+                        }
+                    } else {
+                        ("Veritabanı kullanılamıyor.".to_string(), true)
+                    };
                     if let Some(ref mut p) = password {
                         zeroize_string(p);
                     }
+                    self.internal_status_msgs
+                        .insert(PASSWORDS_PAGE_URL, msg.clone());
                     self.refresh_password_match_cache();
-                    self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
+                    self.patch_open_passwords_tabs(Some((&msg, is_err)));
                 }
             }
             InternalPageMessage::RevealPassword { id } => {
@@ -1278,16 +1380,28 @@ impl BrowserApp {
             InternalPageMessage::DeletePassword { id } => {
                 if !self.is_private {
                     self.password_import_status = None;
-                    if let Some(ref db) = self.db {
-                        let msg = match db.delete_password(id) {
-                            Ok(true) => "Şifre silindi.".to_string(),
-                            Ok(false) => "Silinecek şifre bulunamadı.".to_string(),
-                            Err(err) => format!("Silme hatası: {err}"),
-                        };
-                        self.internal_status_msgs.insert(PASSWORDS_PAGE_URL, msg);
-                    }
+                    let (msg, is_err, deleted) = if let Some(ref db) = self.db {
+                        match db.delete_password(id) {
+                            Ok(true) => ("Şifre silindi.".to_string(), false, true),
+                            Ok(false) => ("Silinecek şifre bulunamadı.".to_string(), true, false),
+                            Err(err) => (format!("Silme hatası: {err}"), true, false),
+                        }
+                    } else {
+                        ("Veritabanı kullanılamıyor.".to_string(), true, false)
+                    };
+                    self.internal_status_msgs
+                        .insert(PASSWORDS_PAGE_URL, msg.clone());
                     self.refresh_password_match_cache();
-                    self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
+                    if deleted {
+                        self.remove_password_row_in_open_tabs(id, Some((&msg, is_err)));
+                    } else {
+                        self.patch_open_passwords_tabs(Some((&msg, is_err)));
+                    }
+                }
+            }
+            InternalPageMessage::OpenPasswordSite { url } => {
+                if let Some(valid_url) = crate::home_page::validate_http_url(&url) {
+                    self.open_new_tab(valid_url);
                 }
             }
             InternalPageMessage::ImportPasswordsCsv => {

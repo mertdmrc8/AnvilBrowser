@@ -62,6 +62,10 @@ fn resize_preview_jpeg_downscales_and_rejects_corrupt_bytes() {
         .expect("decode small JPEG");
     assert_eq!((small_decoded.width(), small_decoded.height()), (120, 80));
 
+    // Also verifies JPEG input (CapturePreview JPEG format) decodes & downscales cleanly.
+    let reencoded = resize_preview_jpeg(&jpeg).expect("valid JPEG should resize cleanly");
+    assert!(reencoded.starts_with(&[0xFF, 0xD8, 0xFF]));
+
     assert!(resize_preview_jpeg(b"").is_err());
     assert!(resize_preview_jpeg(b"not a png at all").is_err());
 }
@@ -161,6 +165,76 @@ fn is_oauth_or_popup_request_distinguishes_oauth_and_popups() {
     ));
     assert!(!is_oauth_or_popup_request("about:blank", false));
     assert!(!is_oauth_or_popup_request("not a url", false));
+
+    // Wave 2A [B8]: Payment / SSO hosts & user-initiated popup paths.
+    assert!(is_oauth_or_popup_request(
+        "https://checkout.stripe.com/c/pay/cs_test_123",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://www.paypal.com/checkoutnow?token=abc",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://discord.com/oauth2/authorize?client_id=1",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://slack.com/oauth/v2/authorize",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://steamcommunity.com/openid/login",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://idmsa.apple.com/appleauth/auth/signin",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://acs.bank.example/3ds/challenge",
+        false
+    ));
+    assert!(is_oauth_or_popup_request_ex(
+        "https://shop.example.com/checkout/pay",
+        false,
+        true
+    ));
+    assert!(!is_oauth_or_popup_request_ex(
+        "https://shop.example.com/checkout/pay",
+        false,
+        false
+    ));
+    assert!(is_oauth_or_popup_request_ex(
+        "https://sso.corp.example/oauth/authorize",
+        false,
+        true
+    ));
+}
+
+#[test]
+fn urls_equivalent_strips_fragments_for_document_classification() {
+    assert!(urls_equivalent(
+        "https://app.example.com/dashboard#section-2",
+        "https://app.example.com/dashboard"
+    ));
+    assert!(urls_equivalent(
+        "https://app.example.com/callback#access_token=xyz",
+        "https://app.example.com/callback#other"
+    ));
+    assert!(!urls_equivalent(
+        "https://app.example.com/a#same",
+        "https://app.example.com/b#same"
+    ));
+    assert_eq!(
+        classify_document_request(
+            "https://app.example.com/dashboard",
+            "https://prev.example.com/",
+            Some("https://app.example.com/dashboard#section-2"),
+            true
+        ),
+        ("document", "https://app.example.com/dashboard")
+    );
 }
 
 #[test]
@@ -407,8 +481,8 @@ fn webview_manager_sleep_uninitialized_tab_emits_tab_slept() {
     let mut mgr = WebViewManager::new(
         AppPaths::from_base(std::env::temp_dir().join("anvil_wv_unit")),
         false,
-        Arc::new(RwLock::new(AdblockService::from_rules_for_test(&[]))),
-        Arc::new(RwLock::new(std::collections::BTreeSet::new())),
+        Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
+        Arc::new(RwLock::new(Arc::new(std::collections::BTreeSet::new()))),
         Arc::new(AtomicBool::new(true)),
         tx,
         Arc::new(|| {}),
@@ -659,7 +733,39 @@ fn deduplicate_download_path_auto_numbers_collisions() {
     let reserved = deduplicate_download_path(&dir, "CON.txt");
     assert_eq!(reserved, dir.join("_CON.txt"));
 
+    // Wave 2A [B7]: Avoid colliding with `.crdownload` siblings and reserved in-flight paths.
+    let cr_target = dir.join("video.mp4.crdownload");
+    std::fs::write(&cr_target, b"partial").expect("write crdownload");
+    let p_cr = deduplicate_download_path_with_reserved(&dir, "video.mp4", &[]);
+    assert_eq!(p_cr, dir.join("video (1).mp4"));
+
+    let in_flight = vec![dir.join("video (1).mp4")];
+    let p_res = deduplicate_download_path_with_reserved(&dir, "video.mp4", &in_flight);
+    assert_eq!(p_res, dir.join("video (2).mp4"));
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn map_process_failed_kind_treats_unresponsive_non_destructively() {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+    };
+    assert_eq!(
+        host::map_process_failed_kind(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE),
+        ("unresponsive", false, false)
+    );
+    assert_eq!(
+        host::map_process_failed_kind(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED),
+        ("renderer", false, true)
+    );
+    assert_eq!(
+        host::map_process_failed_kind(COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED),
+        ("browser", true, true)
+    );
 }
 
 #[test]
@@ -808,8 +914,8 @@ fn wave1_private_webview_manager_uses_isolated_temp_dir_and_cleans_up() {
     let mgr_normal = WebViewManager::new(
         paths.clone(),
         false,
-        Arc::new(RwLock::new(AdblockService::from_rules_for_test(&[]))),
-        Arc::new(RwLock::new(std::collections::BTreeSet::new())),
+        Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
+        Arc::new(RwLock::new(Arc::new(std::collections::BTreeSet::new()))),
         Arc::new(AtomicBool::new(true)),
         tx1,
         Arc::new(|| {}),
@@ -820,8 +926,8 @@ fn wave1_private_webview_manager_uses_isolated_temp_dir_and_cleans_up() {
     let mut mgr_private = WebViewManager::new(
         paths,
         true,
-        Arc::new(RwLock::new(AdblockService::from_rules_for_test(&[]))),
-        Arc::new(RwLock::new(std::collections::BTreeSet::new())),
+        Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
+        Arc::new(RwLock::new(Arc::new(std::collections::BTreeSet::new()))),
         Arc::new(AtomicBool::new(true)),
         tx2,
         Arc::new(|| {}),
@@ -855,8 +961,12 @@ fn sleep_probe_parser_and_dirty_form_abort_rules_work() {
     assert!(js.contains("scrollY"));
     assert!(js.contains("formDirty"));
     assert!(js.contains("contenteditable"));
+    assert!(js.contains("__anvilUserEdited"));
     assert!(js.contains("defaultValue"));
     assert!(js.contains("200"));
+    let tracker = build_dirty_edit_tracker_doc_created_js();
+    assert!(tracker.contains("__anvilUserEdited"));
+    assert!(tracker.contains("isContentEditable"));
 
     assert_eq!(
         parse_sleep_probe_json(r#"{"scrollY":123.5,"formDirty":true}"#),
@@ -970,8 +1080,8 @@ fn browser_process_exited_clears_pending_creating_and_emits_event_and_missing_sc
     let mut mgr = WebViewManager::new(
         AppPaths::from_base(std::env::temp_dir().join("anvil_wv_exit_test")),
         false,
-        Arc::new(RwLock::new(AdblockService::from_rules_for_test(&[]))),
-        Arc::new(RwLock::new(BTreeSet::new())),
+        Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
+        Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
         Arc::new(AtomicBool::new(true)),
         tx,
         Arc::new(|| {}),
@@ -1289,8 +1399,8 @@ fn live_webview2_internal_bridge_home_and_settings() {
     let mut mgr = WebViewManager::new(
         paths,
         false,
-        Arc::new(RwLock::new(AdblockService::from_rules_for_test(&[]))),
-        Arc::new(RwLock::new(BTreeSet::new())),
+        Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
+        Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
         Arc::new(AtomicBool::new(true)),
         tx,
         Arc::new(|| {}),

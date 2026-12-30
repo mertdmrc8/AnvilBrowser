@@ -72,6 +72,8 @@ impl<'a> ChromeRenderState<'a> {
             active_workspace_id: 1,
             active_tab_id: 1,
             tab_favicons: empty_favicons(),
+            bookmark_bar_entries: &[],
+            domain_favicons: empty_domain_favicons(),
             split_focused_pane: layout.secondary_webview.map(|_| SplitPane::Left),
             url_display: "https://example.com/istanbul/şekerleme",
             url_edit_active: false,
@@ -307,9 +309,35 @@ pub(super) fn draw_icon(
     clip: Rect,
     opacity: f32,
 ) {
-    if let Some(icon_pm) = icons.get_pixmap(id, size_px, tint) {
-        blit_pixmap_clipped(pm, icon_pm, dst_x, dst_y, clip, opacity);
+    let eff_alpha = if opacity.is_finite() {
+        ((tint.a as f32 * opacity.clamp(0.0, 1.0)).round()).clamp(0.0, 255.0) as u8
+    } else {
+        tint.a
+    };
+    if eff_alpha == 0 {
+        return;
     }
+    let Some(mask) = icons.get_mask(id, size_px) else {
+        return;
+    };
+    let pm_rect = Rect::new(0, 0, pm.width() as i32, pm.height() as i32);
+    let eff_clip = intersect_rect(clip, pm_rect);
+    if eff_clip.is_empty() {
+        return;
+    }
+    let pm_w = pm.width() as i32;
+    let tinted = Color::rgba(tint.r, tint.g, tint.b, eff_alpha);
+    blend_mask_glyph(
+        pm.data_mut(),
+        pm_w,
+        dst_x,
+        dst_y,
+        mask.size as i32,
+        mask.size as i32,
+        &mask.alpha,
+        tinted,
+        eff_clip,
+    );
 }
 
 pub(super) fn workspace_icon(name: &str) -> IconId {
@@ -930,6 +958,32 @@ pub(crate) fn to_skia_color(c: Color) -> tiny_skia::Color {
     tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a)
 }
 
+/// Overwrites pixels inside `rect` directly (no blending) with raw premultiplied RGBA bytes.
+/// Used to reset only dirty chrome strips before partial repaints (including transparent glass).
+pub(super) fn clear_rect_raw(pm: &mut tiny_skia::PixmapMut<'_>, rect: Rect, raw_rgba: [u8; 4]) {
+    if rect.is_empty() {
+        return;
+    }
+    let pm_rect = Rect::new(0, 0, pm.width() as i32, pm.height() as i32);
+    let clipped = intersect_rect(rect, pm_rect);
+    if clipped.is_empty() {
+        return;
+    }
+    let pm_w = pm.width() as usize;
+    let data = pm.data_mut();
+    for y in clipped.y..clipped.bottom() {
+        let row_start = (y as usize * pm_w + clipped.x as usize) * 4;
+        let row_end = row_start + clipped.w as usize * 4;
+        if raw_rgba == [0, 0, 0, 0] {
+            data[row_start..row_end].fill(0);
+        } else {
+            for dst in data[row_start..row_end].as_chunks_mut::<4>().0 {
+                *dst = raw_rgba;
+            }
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn copy_rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
     for (s, d) in src
@@ -942,6 +996,27 @@ pub(crate) fn copy_rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
         d[1] = s[1];
         d[2] = s[0];
         d[3] = s[3];
+    }
+}
+
+/// Swizzles RGBA -> BGRA strictly for rows/columns intersecting `dirty` in a `width`-wide surface.
+pub(crate) fn copy_rgba_to_bgra_rect(src: &[u8], dst: &mut [u8], width: usize, dirty: Rect) {
+    if width == 0 || dirty.is_empty() {
+        return;
+    }
+    let x_start = dirty.x.max(0) as usize;
+    let row_px = dirty.w.max(0) as usize;
+    if row_px == 0 || x_start + row_px > width {
+        return;
+    }
+    let row_bytes = row_px * 4;
+    for y in dirty.y.max(0)..dirty.bottom() {
+        let off = (y as usize * width + x_start) * 4;
+        let end = off + row_bytes;
+        if end > src.len() || end > dst.len() {
+            break;
+        }
+        copy_rgba_to_bgra(&src[off..end], &mut dst[off..end]);
     }
 }
 

@@ -47,8 +47,21 @@ fn shortcut_to_action_maps_all_spec_and_navigation_shortcuts() {
         Some(BrowserAction::FocusUrlBar)
     );
     assert_eq!(
-        shortcut_to_action(VK_B, true, false, false),
+        shortcut_to_action(VK_S, false, false, true),
         Some(BrowserAction::ToggleSidebar)
+    );
+    assert_eq!(shortcut_to_action(VK_B, true, false, false), None);
+    assert_eq!(
+        shortcut_to_action(VK_B, true, true, false),
+        Some(BrowserAction::ToggleBookmarksBar)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_P, false, false, true),
+        Some(BrowserAction::TogglePinTab)
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(VK_P, true, false, true, true, None),
+        None
     );
     assert_eq!(
         shortcut_to_action(VK_S, true, true, false),
@@ -146,8 +159,9 @@ fn shortcut_to_action_ignores_unmodified_edit_and_mismatched_modifiers() {
     assert_eq!(shortcut_to_action(VK_ESCAPE, true, false, false), None);
     assert_eq!(shortcut_to_action(VK_ESCAPE, false, true, false), None);
 
-    // Wave 4A shortcuts
-    assert_eq!(shortcut_to_action(VK_K, true, false, false), Some(BrowserAction::OpenCommandPalette));
+    // Wave 4A & Wave 2A [B18] web-app-safe shortcuts
+    assert_eq!(shortcut_to_action(VK_P, true, true, false), Some(BrowserAction::OpenCommandPalette));
+    assert_eq!(shortcut_to_action(VK_K, true, false, false), None);
     assert_eq!(shortcut_to_action(VK_N, true, false, false), Some(BrowserAction::NewNormalWindow));
     assert_eq!(shortcut_to_action(VK_H, true, false, false), Some(BrowserAction::OpenHistory));
     assert_eq!(shortcut_to_action(VK_J, true, false, false), Some(BrowserAction::OpenDownloads));
@@ -155,7 +169,8 @@ fn shortcut_to_action_ignores_unmodified_edit_and_mismatched_modifiers() {
     assert_eq!(shortcut_to_action(VK_P, true, false, false), Some(BrowserAction::PrintPage));
     assert_eq!(shortcut_to_action(VK_S, true, false, false), Some(BrowserAction::SavePage));
     assert_eq!(shortcut_to_action(VK_U, true, false, false), Some(BrowserAction::ViewSource));
-    assert_eq!(shortcut_to_action(VK_M, true, false, false), Some(BrowserAction::ToggleMuteTab));
+    assert_eq!(shortcut_to_action(VK_M, false, false, true), Some(BrowserAction::ToggleMuteTab));
+    assert_eq!(shortcut_to_action(VK_M, true, false, false), None);
     assert_eq!(shortcut_to_action(VK_R, true, true, false), Some(BrowserAction::HardReload));
     assert_eq!(shortcut_to_action(VK_F5, true, false, false), Some(BrowserAction::HardReload));
     assert_eq!(shortcut_to_action(VK_G, true, false, true), Some(BrowserAction::ToggleGameFlowMode));
@@ -288,6 +303,7 @@ fn escape_consumption_and_webview_accelerator_rules() {
         BrowserAction::GoBack
     ));
     assert!(!should_intercept_webview_accelerator(BrowserAction::Escape));
+    assert!(!should_intercept_webview_accelerator(BrowserAction::SavePage));
 
     // Main loop consumes Escape only when URL edit, user F11 fullscreen, or a popup is active.
     assert!(!should_consume_escape(false, false, false));

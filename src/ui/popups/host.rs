@@ -450,6 +450,10 @@ pub struct PopupHost {
     pub(super) popover_hwnd: HWND,
     pub(super) find_hwnd: HWND,
     pub(super) status_hwnd: HWND,
+    pub(super) hover_dwm_theme: Cell<Option<ThemeId>>,
+    pub(super) popover_dwm_theme: Cell<Option<ThemeId>>,
+    pub(super) find_dwm_theme: Cell<Option<ThemeId>>,
+    pub(super) status_dwm_theme: Cell<Option<ThemeId>>,
     pub(super) popover_open_flag: Rc<Cell<bool>>,
     pub(super) hover_visible_flag: Rc<Cell<bool>>,
     pub(super) find_visible_flag: Rc<Cell<bool>>,
@@ -765,6 +769,10 @@ impl PopupHost {
             popover_hwnd,
             find_hwnd,
             status_hwnd,
+            hover_dwm_theme: Cell::new(Some(initial_theme)),
+            popover_dwm_theme: Cell::new(Some(initial_theme)),
+            find_dwm_theme: Cell::new(Some(initial_theme)),
+            status_dwm_theme: Cell::new(Some(initial_theme)),
             popover_open_flag,
             hover_visible_flag,
             find_visible_flag,
@@ -845,7 +853,7 @@ impl PopupHost {
             st.anim.active
         })
         .unwrap_or(false);
-        apply_popup_dwm(self.hover_hwnd, theme);
+        ensure_popup_dwm(self.hover_hwnd, &self.hover_dwm_theme, theme);
         if !was_visible && animate {
             apply_reveal_start(
                 self.hover_hwnd,
@@ -917,7 +925,7 @@ impl PopupHost {
             st.anim.active
         })
         .unwrap_or(false);
-        apply_popup_dwm(self.hover_hwnd, theme);
+        ensure_popup_dwm(self.hover_hwnd, &self.hover_dwm_theme, theme);
         if !was_visible && animate {
             apply_reveal_start(
                 self.hover_hwnd,
@@ -1012,7 +1020,7 @@ impl PopupHost {
         .unwrap_or((false, false));
 
         if needs_dwm {
-            apply_popup_dwm(self.status_hwnd, theme);
+            ensure_popup_dwm(self.status_hwnd, &self.status_dwm_theme, theme);
         }
         unsafe {
             let _ = SetLayeredWindowAttributes(
@@ -1164,7 +1172,7 @@ impl PopupHost {
         *self.last_deactivated.borrow_mut() = None;
         self.popover_open_flag.set(true);
 
-        apply_popup_dwm(self.popover_hwnd, theme);
+        ensure_popup_dwm(self.popover_hwnd, &self.popover_dwm_theme, theme);
         let flags = if is_auto {
             SWP_NOACTIVATE | SWP_SHOWWINDOW
         } else {
@@ -1347,7 +1355,7 @@ impl PopupHost {
             if let Some(k) = updated_kind {
                 *self.popover_kind.borrow_mut() = Some(k);
             }
-            apply_popup_dwm(self.popover_hwnd, theme);
+            ensure_popup_dwm(self.popover_hwnd, &self.popover_dwm_theme, theme);
             unsafe {
                 if !anim_active {
                     let _ = SetLayeredWindowAttributes(
@@ -1756,7 +1764,7 @@ impl PopupHost {
             st.edit_hwnd
         });
 
-        apply_popup_dwm(self.find_hwnd, theme);
+        ensure_popup_dwm(self.find_hwnd, &self.find_dwm_theme, theme);
         if !was_visible && animate {
             apply_reveal_start(
                 self.find_hwnd,
@@ -1823,7 +1831,7 @@ impl PopupHost {
             );
             st.edit_style.apply(st.edit_hwnd, theme, dpi_scale);
         });
-        apply_popup_dwm(self.find_hwnd, theme);
+        ensure_popup_dwm(self.find_hwnd, &self.find_dwm_theme, theme);
         unsafe {
             let _ = InvalidateRect(Some(self.find_hwnd), None, false);
         }
@@ -1944,6 +1952,18 @@ pub(super) fn register_popup_class(
         ..Default::default()
     };
     let _ = unsafe { RegisterClassExW(&wc) };
+}
+
+pub(super) fn ensure_popup_dwm(
+    hwnd: HWND,
+    last_theme: &Cell<Option<ThemeId>>,
+    theme: &ThemeTokens,
+) {
+    if last_theme.get() == Some(theme.id) {
+        return;
+    }
+    apply_popup_dwm(hwnd, theme);
+    last_theme.set(Some(theme.id));
 }
 
 pub(super) fn apply_popup_dwm(hwnd: HWND, theme: &ThemeTokens) {

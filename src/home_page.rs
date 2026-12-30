@@ -362,6 +362,13 @@ pub fn render_home_html_with_options(
     )
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct HomeSuggestion {
+    title: String,
+    url: String,
+    domain: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_home_html_ex(
     theme: &ThemeTokens,
@@ -388,6 +395,8 @@ pub fn render_home_html_ex(
     let muted_fg_css = color_to_css(theme.muted_fg);
     let border_css = color_to_css(theme.border);
     let input_bg_css = color_to_css(theme.input_bg);
+    let pop_bg_css = color_to_css(theme.pop_bg);
+    let pop_border_css = color_to_css(theme.pop_border);
     let accent_css = color_to_css(theme.accent);
     let accent_fg_css = color_to_css(theme.accent_fg());
     let accent_soft_css = color_to_css(theme.accent_soft);
@@ -472,6 +481,38 @@ pub fn render_home_html_ex(
         .collect();
     let effective_groups = collect_groups(groups, bookmarks);
     let groups_json = json_for_script_tag(&effective_groups);
+    let mut seen_suggestions = HashSet::new();
+    let mut suggestions: Vec<HomeSuggestion> = Vec::new();
+    for card in &safe_cards {
+        let u = card.url.trim();
+        if seen_suggestions.insert(u.to_string()) {
+            suggestions.push(HomeSuggestion {
+                title: display_title(card).to_string(),
+                url: u.to_string(),
+                domain: display_domain(card).to_string(),
+            });
+        }
+    }
+    for site in &safe_top_sites {
+        let u = site.url.trim();
+        if seen_suggestions.insert(u.to_string()) {
+            let domain = url::Url::parse(u)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(str::to_string))
+                .unwrap_or_else(|| u.to_string());
+            let title = if site.title.trim().is_empty() {
+                domain.clone()
+            } else {
+                site.title.trim().to_string()
+            };
+            suggestions.push(HomeSuggestion {
+                title,
+                url: u.to_string(),
+                domain,
+            });
+        }
+    }
+    let suggestions_json = json_for_script_tag(&suggestions);
     let esc_engine = escape_html(search_engine_name);
 
     let drag_shadow = if is_swiss {
@@ -491,7 +532,7 @@ pub fn render_home_html_ex(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none';">
 <title>AnvilBrowser — Anasayfa</title>
 <style>
-:root{{color-scheme:{color_scheme};--anim-scale:{anim_scale:.2};--bg:{bg_css};--bg-base:{bg_base};--surface:{surface_css};--fg:{fg_css};--muted:{muted_fg_css};--border:{border_css};--input-bg:{input_bg_css};--hover:{hover_css};--hover-border:{hover_border};--accent:{accent_css};--accent-fg:{accent_fg_css};--accent-soft:{accent_soft_css};--accent-border:{accent_border_css};--danger-fg:{danger_fg};--danger-border:{danger_border};--spec-top:{spec_top_css};--glow-a:{glow_a_css};--glow-b:{glow_b_css};--sheen:{sheen_top};--glass:{glass_filter};--glass-sm:{glass_filter_sm};--spec-shadow:{spec_shadow};--shadow:{card_shadow};--shadow-hover:{card_shadow_hover};--drag-shadow:{drag_shadow};--backdrop-op:{backdrop_opacity};--url-r:{url_radius}px;--ctrl-r:{ctrl_radius}px;--card-r:{card_radius}px;--empty-r:{empty_radius}px;}}
+:root{{color-scheme:{color_scheme};--anim-scale:{anim_scale:.2};--bg:{bg_css};--bg-base:{bg_base};--surface:{surface_css};--fg:{fg_css};--muted:{muted_fg_css};--border:{border_css};--input-bg:{input_bg_css};--pop-bg:{pop_bg_css};--pop-border:{pop_border_css};--hover:{hover_css};--hover-border:{hover_border};--accent:{accent_css};--accent-fg:{accent_fg_css};--accent-soft:{accent_soft_css};--accent-border:{accent_border_css};--danger-fg:{danger_fg};--danger-border:{danger_border};--spec-top:{spec_top_css};--glow-a:{glow_a_css};--glow-b:{glow_b_css};--sheen:{sheen_top};--glass:{glass_filter};--glass-sm:{glass_filter_sm};--spec-shadow:{spec_shadow};--shadow:{card_shadow};--shadow-hover:{card_shadow_hover};--drag-shadow:{drag_shadow};--backdrop-op:{backdrop_opacity};--url-r:{url_radius}px;--ctrl-r:{ctrl_radius}px;--card-r:{card_radius}px;--empty-r:{empty_radius}px;}}
 *{{box-sizing:border-box;margin:0;padding:0;}}
 ::-webkit-scrollbar{{width:8px;height:8px;}}
 ::-webkit-scrollbar-track{{background:transparent;}}
@@ -532,14 +573,21 @@ select option,select optgroup{{background-color:var(--bg-base);color:var(--fg);}
 .home-err[hidden]{{display:none;}}
 .undo-banner{{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 14px;border-radius:var(--ctrl-r);border:1px solid var(--accent-border);background:var(--accent-soft);font-size:12.5px;}}
 .undo-banner[hidden]{{display:none;}}
-.hero{{display:flex;flex-direction:column;align-items:center;gap:10px;padding:40px 0 18px;animation:anvilFadeUp calc(320ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) calc(45ms * var(--anim-scale)) backwards;}}
-.search-form{{width:100%;max-width:640px;position:relative;display:flex;align-items:center;}}
+.hero{{position:relative;z-index:20;display:flex;flex-direction:column;align-items:center;gap:10px;padding:40px 0 18px;animation:anvilFadeUp calc(320ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) calc(45ms * var(--anim-scale)) backwards;}}
+.search-wrap{{width:100%;max-width:640px;position:relative;z-index:20;}}
+.search-form{{width:100%;position:relative;display:flex;align-items:center;}}
 .search-ico{{position:absolute;left:20px;color:var(--muted);pointer-events:none;display:grid;place-items:center;z-index:2;transition:color calc(180ms * var(--anim-scale)) ease;}}
 .search-form:focus-within .search-ico{{color:var(--accent);}}
 .search-input{{width:100%;padding:15px 124px 15px 50px;border-radius:var(--url-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--input-bg);backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);box-shadow:var(--spec-shadow),var(--shadow);color:var(--fg);font-size:15px;outline:none;transition:border-color calc(180ms * var(--anim-scale)) ease,box-shadow calc(200ms * var(--anim-scale)) ease,transform calc(200ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}}
 .search-input::placeholder{{color:var(--muted);}}
 .search-input:focus{{border-color:var(--accent);box-shadow:var(--spec-shadow),0 0 0 2px var(--accent-soft),var(--shadow-hover);transform:scale(1.012);}}
 .engine-chip{{position:absolute;right:12px;padding:4px 10px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--surface);color:var(--muted);font-size:11.5px;font-weight:500;pointer-events:none;max-width:104px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;z-index:2;}}
+.home-suggest{{position:absolute;top:calc(100% + 6px);left:0;right:0;z-index:30;border-radius:var(--card-r);border:1px solid var(--pop-border);background:var(--pop-bg);backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);box-shadow:var(--spec-shadow),var(--shadow-hover);padding:5px;display:flex;flex-direction:column;gap:2px;max-height:320px;overflow-y:auto;}}
+.home-suggest[hidden]{{display:none;}}
+.home-suggest-item{{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:8px 11px;border-radius:var(--ctrl-r);border:1px solid transparent;background:transparent;color:var(--fg);text-align:left;cursor:pointer;transition:background calc(120ms * var(--anim-scale)) ease,border-color calc(120ms * var(--anim-scale)) ease;}}
+.home-suggest-item:hover,.home-suggest-item.active{{background:var(--accent-soft);border-color:var(--accent-border);}}
+.home-suggest-title{{font-size:13px;font-weight:600;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1;}}
+.home-suggest-url{{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:48%;flex:none;}}
 .search-hints{{font-size:11px;color:var(--muted);letter-spacing:0.01em;}}
 .search-hints code{{font-family:"JetBrains Mono","Consolas",monospace;font-size:10.5px;padding:1px 4px;border-radius:3px;border:1px solid var(--border);background:var(--surface);color:var(--fg);}}
 .private-hint{{font-size:12px;color:var(--muted);}}
@@ -674,50 +722,18 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
   </header>
 
   <section class="hero">
-    <form class="search-form" id="searchForm" autocomplete="off">
-      <span class="search-ico" aria-hidden="true">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
-        </svg>
-      </span>
-      <input class="search-input" id="searchInput" type="text" list="homeSuggestions" placeholder="{esc_engine} ile ara veya URL yaz...">
-      <span class="engine-chip" aria-hidden="true">{esc_engine}</span>
-      <datalist id="homeSuggestions">"#,
-        private_badge = if is_private {
-            r#"<span class="badge">Gizli Sekme</span>"#
-        } else {
-            ""
-        },
-    );
-
-    let mut seen_suggestions = HashSet::new();
-    for card in &safe_cards {
-        let u = card.url.trim();
-        if seen_suggestions.insert(u.to_string()) {
-            let _ = write!(
-                html,
-                r#"<option value="{}" label="{}"></option>"#,
-                escape_html(u),
-                escape_html(display_title(card))
-            );
-        }
-    }
-    for site in &safe_top_sites {
-        let u = site.url.trim();
-        if seen_suggestions.insert(u.to_string()) {
-            let _ = write!(
-                html,
-                r#"<option value="{}" label="{}"></option>"#,
-                escape_html(u),
-                escape_html(if site.title.trim().is_empty() { u } else { site.title.trim() })
-            );
-        }
-    }
-
-    let _ = write!(
-        html,
-        r#"</datalist>
-    </form>
+    <div class="search-wrap" id="searchWrap">
+      <form class="search-form" id="searchForm" autocomplete="off">
+        <span class="search-ico" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
+          </svg>
+        </span>
+        <input class="search-input" id="searchInput" type="text" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="homeSuggestList" placeholder="{esc_engine} ile ara veya URL yaz...">
+        <span class="engine-chip" aria-hidden="true">{esc_engine}</span>
+      </form>
+      <div class="home-suggest" id="homeSuggestList" role="listbox" hidden></div>
+    </div>
     <div class="search-hints" aria-label="Arama kısayolları">Kısayollar: <code>!g</code> Google · <code>!d</code> DuckDuckGo · <code>!y</code> Yandex · <code>!yt</code> YouTube · <code>!w</code> Vikipedi</div>
     {private_hint}
   </section>
@@ -728,6 +744,11 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
       <div class="pills" id="groupPills">
         <button type="button" class="pill active" data-group="*">Tümü</button>
 "#,
+        private_badge = if is_private {
+            r#"<span class="badge">Gizli Sekme</span>"#
+        } else {
+            ""
+        },
         private_hint = if is_private {
             r#"<div class="private-hint">Geçmiş ve çerezler bu gizli sekmede kaydedilmez.</div>"#
         } else {
@@ -976,6 +997,7 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
 <script>
 (function(){{
   const GROUPS={groups_json};
+  const HOME_SUGGESTIONS={suggestions_json};
   const ANIM_SCALE={anim_scale:.2};
   const SCROLL_KEY="anvil_home_scroll";
   const GROUP_KEY="anvil_home_active_group";
@@ -1049,8 +1071,115 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
     if(c)c.textContent=d.toLocaleTimeString("tr-TR",{{hour:"2-digit",minute:"2-digit"}});
   }};
   updClock();setInterval(updClock,15000);
-  const sf=document.getElementById("searchForm"),si=document.getElementById("searchInput");
-  if(sf&&si)sf.addEventListener("submit",(e)=>{{e.preventDefault();const q=si.value.trim();if(q)post({{type:"search",query:q}});}});
+  const sf=document.getElementById("searchForm"),si=document.getElementById("searchInput"),sw=document.getElementById("searchWrap"),sl=document.getElementById("homeSuggestList");
+  let suggestItems=[];
+  let suggestIdx=-1;
+  let blurTimer=null;
+  const closeSuggest=()=>{{
+    if(blurTimer){{clearTimeout(blurTimer);blurTimer=null;}}
+    suggestItems=[];
+    suggestIdx=-1;
+    if(sl){{sl.hidden=true;sl.textContent="";}}
+    if(si){{si.setAttribute("aria-expanded","false");si.removeAttribute("aria-activedescendant");}}
+  }};
+  const highlightSuggest=(idx)=>{{
+    if(!sl||suggestItems.length===0){{suggestIdx=-1;return;}}
+    const next=((idx%suggestItems.length)+suggestItems.length)%suggestItems.length;
+    suggestIdx=next;
+    const rows=sl.querySelectorAll(".home-suggest-item");
+    rows.forEach((el,i)=>{{
+      const on=i===suggestIdx;
+      el.classList.toggle("active",on);
+      el.setAttribute("aria-selected",on?"true":"false");
+      if(on){{
+        if(si)si.setAttribute("aria-activedescendant",el.id);
+        if(typeof el.scrollIntoView==="function")el.scrollIntoView({{block:"nearest"}});
+      }}
+    }});
+  }};
+  const renderSuggest=(rawQuery,showAllWhenEmpty)=>{{
+    if(!sl||!si||!Array.isArray(HOME_SUGGESTIONS)||HOME_SUGGESTIONS.length===0){{closeSuggest();return;}}
+    const qRaw=(rawQuery||"").trim();
+    const qTr=qRaw.toLocaleLowerCase("tr-TR");
+    const qEn=qRaw.toLowerCase();
+    if(!qRaw&&!showAllWhenEmpty){{closeSuggest();return;}}
+    const matchText=(s)=>{{
+      if(!s)return false;
+      return s.toLocaleLowerCase("tr-TR").includes(qTr)||s.toLowerCase().includes(qEn);
+    }};
+    const matched=HOME_SUGGESTIONS.filter((item)=>{{
+      if(!qRaw)return true;
+      return matchText(item.title)||matchText(item.url)||matchText(item.domain);
+    }}).slice(0,8);
+    if(matched.length===0){{closeSuggest();return;}}
+    suggestItems=matched;
+    suggestIdx=-1;
+    sl.textContent="";
+    matched.forEach((item,i)=>{{
+      const btn=document.createElement("button");
+      btn.type="button";
+      btn.className="home-suggest-item";
+      btn.id="homeSuggestOpt-"+i;
+      btn.setAttribute("role","option");
+      btn.setAttribute("aria-selected","false");
+      const titleEl=document.createElement("span");
+      titleEl.className="home-suggest-title";
+      titleEl.textContent=item.title||item.domain||item.url;
+      const urlEl=document.createElement("span");
+      urlEl.className="home-suggest-url";
+      urlEl.textContent=item.domain||item.url;
+      btn.appendChild(titleEl);
+      btn.appendChild(urlEl);
+      btn.addEventListener("mouseenter",()=>highlightSuggest(i));
+      btn.addEventListener("mousedown",(ev)=>{{
+        ev.preventDefault();
+        closeSuggest();
+        post({{type:"navigate",url:item.url}});
+      }});
+      sl.appendChild(btn);
+    }});
+    sl.hidden=false;
+    si.setAttribute("aria-expanded","true");
+    si.removeAttribute("aria-activedescendant");
+  }};
+  if(si){{
+    si.addEventListener("input",()=>renderSuggest(si.value,false));
+    si.addEventListener("focus",()=>{{if(blurTimer){{clearTimeout(blurTimer);blurTimer=null;}}if(si.value.trim())renderSuggest(si.value,false);}});
+    si.addEventListener("blur",()=>{{if(blurTimer)clearTimeout(blurTimer);blurTimer=setTimeout(closeSuggest,120);}});
+    si.addEventListener("keydown",(e)=>{{
+      if(e.key==="ArrowDown"){{
+        e.preventDefault();
+        if(!sl||sl.hidden){{
+          renderSuggest(si.value,true);
+          if(suggestItems.length>0)highlightSuggest(0);
+        }}else if(suggestItems.length>0){{
+          highlightSuggest(suggestIdx+1);
+        }}
+      }}else if(e.key==="ArrowUp"){{
+        if(sl&&!sl.hidden&&suggestItems.length>0){{
+          e.preventDefault();
+          highlightSuggest(suggestIdx<=0?suggestItems.length-1:suggestIdx-1);
+        }}
+      }}else if(e.key==="Escape"){{
+        if(sl&&!sl.hidden){{
+          e.preventDefault();
+          e.stopPropagation();
+          closeSuggest();
+        }}
+      }}else if(e.key==="Enter"){{
+        if(sl&&!sl.hidden&&suggestIdx>=0&&suggestItems[suggestIdx]){{
+          e.preventDefault();
+          const targetUrl=suggestItems[suggestIdx].url;
+          closeSuggest();
+          post({{type:"navigate",url:targetUrl}});
+        }}
+      }}
+    }});
+  }}
+  document.addEventListener("mousedown",(e)=>{{
+    if(sw&&!sw.contains(e.target))closeSuggest();
+  }});
+  if(sf&&si)sf.addEventListener("submit",(e)=>{{e.preventDefault();closeSuggest();const q=si.value.trim();if(q)post({{type:"search",query:q}});}});
   const sb=document.getElementById("settingsBtn");
   if(sb)sb.addEventListener("click",()=>post({{type:"open_settings"}}));
   const af=document.getElementById("addForm"),gs=document.getElementById("bmGroup"),ng=document.getElementById("bmNewGroup"),afe=document.getElementById("addFormErr");
@@ -1780,6 +1909,8 @@ fn render_theme_signature_css(theme_id: crate::theme::ThemeId) -> &'static str {
 .theme-swiss-ink .section-title{border-left:3px solid var(--accent);padding-left:9px;letter-spacing:0.02em;text-transform:uppercase;font-size:13px;font-weight:700;}
 .theme-swiss-ink .is-dragging-float{border:2px solid #141413!important;box-shadow:0 12px 24px rgba(20,20,19,0.16)!important;}
 .theme-swiss-ink .is-dragging-float::before{transform:scaleX(1)!important;}
+.theme-swiss-ink .home-suggest{background:#FAF9F6;border:1px solid #141413;border-radius:var(--ctrl-r);box-shadow:0 8px 20px rgba(20,20,19,0.12);}
+.theme-swiss-ink .home-suggest-item:hover,.theme-swiss-ink .home-suggest-item.active{background:#EAE7DF;border-color:#141413;}
 body.theme-swiss-ink.anvil-dragging .card:not(.is-dragging-float):hover,body.theme-swiss-ink.anvil-dragging .card:not(.is-dragging-float):focus-within,body.theme-swiss-ink.anvil-dragging .top-tile:not(.is-dragging-float):hover,body.theme-swiss-ink.anvil-dragging .top-tile:not(.is-dragging-float):focus-within{transform:none!important;}
 "#,
         ThemeId::SwissNocturne => r#"
@@ -1795,6 +1926,8 @@ body.theme-swiss-ink.anvil-dragging .card:not(.is-dragging-float):hover,body.the
 .theme-swiss-nocturne .section-title::before{content:"";width:6px;height:6px;background:#FF4500;flex:none;pointer-events:none;}
 .theme-swiss-nocturne .is-dragging-float::before{transform:translate(-1px,-1px) scale(1.35)!important;border-color:#FF4500!important;}
 .theme-swiss-nocturne .is-dragging-float::after{transform:translate(1px,1px) scale(1.35)!important;border-color:#FF4500!important;}
+.theme-swiss-nocturne .home-suggest{background:#171715;border:1px solid #3A3934;border-radius:var(--ctrl-r);box-shadow:0 10px 26px rgba(0,0,0,0.48);}
+.theme-swiss-nocturne .home-suggest-item:hover,.theme-swiss-nocturne .home-suggest-item.active{background:#1F1F1C;border-color:#FF4500;}
 body.theme-swiss-nocturne.anvil-dragging .card:not(.is-dragging-float):hover,body.theme-swiss-nocturne.anvil-dragging .card:not(.is-dragging-float):focus-within,body.theme-swiss-nocturne.anvil-dragging .top-tile:not(.is-dragging-float):hover,body.theme-swiss-nocturne.anvil-dragging .top-tile:not(.is-dragging-float):focus-within{transform:none!important;}
 "#,
         ThemeId::SwissBlueprint => r#"
@@ -1808,6 +1941,8 @@ body.theme-swiss-nocturne.anvil-dragging .card:not(.is-dragging-float):hover,bod
 .theme-swiss-blueprint .drag-placeholder{border:1.5px dashed #0047AB;background:linear-gradient(rgba(0,71,171,0.10) 1px,transparent 1px),linear-gradient(90deg,rgba(0,71,171,0.10) 1px,transparent 1px),#EBF2FC;background-size:12px 12px;}
 .theme-swiss-blueprint .is-dragging-float{border:1.5px solid #0047AB!important;box-shadow:5px 5px 0 rgba(0,71,171,0.20)!important;}
 .theme-swiss-blueprint .is-dragging-float::before{opacity:1!important;inset:2px!important;}
+.theme-swiss-blueprint .home-suggest{background:#FFFFFF;border:1.5px solid #0047AB;border-radius:var(--ctrl-r);box-shadow:3px 3px 0 rgba(0,71,171,0.16);}
+.theme-swiss-blueprint .home-suggest-item:hover,.theme-swiss-blueprint .home-suggest-item.active{background:#EBF2FC;border-color:#0047AB;}
 body.theme-swiss-blueprint.anvil-dragging .card:not(.is-dragging-float):hover,body.theme-swiss-blueprint.anvil-dragging .card:not(.is-dragging-float):focus-within,body.theme-swiss-blueprint.anvil-dragging .top-tile:not(.is-dragging-float):hover,body.theme-swiss-blueprint.anvil-dragging .top-tile:not(.is-dragging-float):focus-within{transform:none!important;}
 "#,
         ThemeId::SwissNewsprint => r#"
@@ -1835,6 +1970,10 @@ body.theme-swiss-blueprint.anvil-dragging .card:not(.is-dragging-float):hover,bo
 .comic-paper .empty,.comic-paper .add-form{border:2px solid #1F1A17;border-radius:4px;box-shadow:4px 4px 0 #1F1A17;background:#F6F2EA;}
 .comic-paper .empty-ico{border:2px solid #1F1A17;border-radius:4px;box-shadow:2px 2px 0 #1F1A17;background:#FFFDF7;}
 .comic-paper .field input,.comic-paper .field select,.comic-paper .edit-box input,.comic-paper .edit-box select,.comic-paper .move-box select,.comic-paper .move-box input{border:2px solid #1F1A17;border-radius:3px;background:#FFFDF7;}
+.comic-paper .home-suggest{background:#FFFDF7;border:2px solid #1F1A17;border-radius:4px;box-shadow:4px 4px 0 #1F1A17;}
+.comic-paper .home-suggest-item{border-radius:3px;}
+.comic-paper .home-suggest-item:hover,.comic-paper .home-suggest-item.active{background:#26533B;border-color:#1F1A17;color:#FFFFFF;}
+.comic-paper .home-suggest-item:hover .home-suggest-title,.comic-paper .home-suggest-item.active .home-suggest-title,.comic-paper .home-suggest-item:hover .home-suggest-url,.comic-paper .home-suggest-item.active .home-suggest-url{color:#FFFFFF;}
 body.comic-paper.anvil-dragging .card:not(.is-dragging-float):hover,body.comic-paper.anvil-dragging .card:not(.is-dragging-float):focus-within,body.comic-paper.anvil-dragging .top-tile:not(.is-dragging-float):hover,body.comic-paper.anvil-dragging .top-tile:not(.is-dragging-float):focus-within{transform:none!important;box-shadow:4px 4px 0 #1F1A17;background:#F6F2EA;}
 "#,
         ThemeId::SunsetGlass => r#"
@@ -1850,6 +1989,7 @@ body.theme-sunset-glass.anvil-dragging .card:not(.is-dragging-float):hover,body.
 .theme-dawn-apricot .card-top,.theme-dawn-apricot .top-tile-link,.theme-dawn-apricot .edit-box,.theme-dawn-apricot .move-box{position:relative;z-index:1;}
 .theme-dawn-apricot .top-tile,.theme-dawn-apricot .card{box-shadow:inset 0 1px 0 rgba(255,255,255,0.95),0 6px 20px rgba(45,24,30,0.06);}
 .theme-dawn-apricot .domain{color:#65454E;}
+.theme-dawn-apricot .home-suggest-url{color:#5E3F47;}
 .theme-dawn-apricot .top-tile::before,.theme-dawn-apricot .card::before{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;z-index:0;background:linear-gradient(115deg,transparent 20%,rgba(255,255,255,0.58) 46%,rgba(234,88,12,0.055) 55%,transparent 74%);background-size:240% 100%;background-position:140% 0;opacity:.58;transition:background-position calc(580ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1),opacity calc(240ms * var(--anim-scale)) ease;}
 .theme-dawn-apricot .top-tile:hover::before,.theme-dawn-apricot .top-tile:focus-within::before,.theme-dawn-apricot .card:hover::before,.theme-dawn-apricot .card:focus-within::before{background-position:-60% 0;opacity:1;}
 .theme-dawn-apricot .top-tile:hover,.theme-dawn-apricot .top-tile:focus-within,.theme-dawn-apricot .card:hover,.theme-dawn-apricot .card:focus-within{background:linear-gradient(180deg,rgba(255,255,255,0.62),transparent 60%),rgba(255,250,246,0.92);transform:translateY(-4px);box-shadow:inset 0 1px 0 rgba(255,255,255,0.98),0 12px 28px rgba(234,88,12,0.14),0 4px 12px rgba(45,24,30,0.08);}
@@ -1861,6 +2001,7 @@ body.theme-dawn-apricot.anvil-dragging .card:not(.is-dragging-float):hover,body.
         ThemeId::VelvetEspressoGlass => r#"
 .theme-velvet-espresso .card-top,.theme-velvet-espresso .top-tile-link,.theme-velvet-espresso .edit-box,.theme-velvet-espresso .move-box{position:relative;z-index:1;}
 .theme-velvet-espresso .domain{color:#CEB7A2;}
+.theme-velvet-espresso .home-suggest-url{color:#CEB7A2;}
 .theme-velvet-espresso .top-tile::before,.theme-velvet-espresso .card::before{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;z-index:0;background:linear-gradient(115deg,transparent 22%,rgba(245,158,11,0.10) 45%,rgba(250,243,235,0.07) 52%,transparent 72%);background-size:240% 100%;background-position:140% 0;opacity:.55;transition:background-position calc(580ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1),opacity calc(240ms * var(--anim-scale)) ease;}
 .theme-velvet-espresso .top-tile:hover::before,.theme-velvet-espresso .top-tile:focus-within::before,.theme-velvet-espresso .card:hover::before,.theme-velvet-espresso .card:focus-within::before{background-position:-60% 0;opacity:1;}
 .theme-velvet-espresso .top-tile:hover,.theme-velvet-espresso .top-tile:focus-within,.theme-velvet-espresso .card:hover,.theme-velvet-espresso .card:focus-within{background:linear-gradient(180deg,rgba(245,158,11,0.07),transparent 60%),rgba(34,21,16,0.92);border-color:rgba(245,158,11,0.65);box-shadow:inset 0 1px 0 rgba(245,158,11,0.38),0 14px 32px rgba(0,0,0,0.46),0 0 18px rgba(245,158,11,0.18);transform:translateY(-4px);}
@@ -2687,8 +2828,10 @@ mod tests {
         assert!(html.contains("Gizlenenleri Geri Yükle (3)"));
         assert!(html.contains(r#"data-grp-act="rename""#));
         assert!(html.contains(r#"data-grp-act="delete""#));
-        assert!(html.contains(r#"list="homeSuggestions""#));
-        assert!(html.contains(r#"id="homeSuggestions""#));
+        assert!(!html.contains("<datalist"));
+        assert!(!html.contains("homeSuggestions"));
+        assert!(html.contains(r#"id="homeSuggestList""#));
+        assert!(html.contains("const HOME_SUGGESTIONS="));
         assert!(html.contains("!yt"));
         assert!(html.contains("@media(hover:none),(pointer:coarse)"));
         assert!(html.contains(".card:not(:has(.edit-box,.move-box)):active"));
@@ -2727,5 +2870,43 @@ mod tests {
                 url: "https://example.com/".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn wave2b_custom_themed_home_suggest_replaces_native_datalist_across_all_eight_themes() {
+        let cards = sample_cards();
+        let top_sites = vec![HomeTopSite {
+            title: "Rust Lang".to_string(),
+            url: "https://www.rust-lang.org/".to_string(),
+            favicon_data_uri: None,
+        }];
+        let groups = vec!["Genel".to_string(), "Geliştirme".to_string()];
+
+        for theme in all_themes() {
+            let html =
+                render_home_html_with_top_sites(theme, "Google", &cards, &groups, &top_sites, false);
+            assert!(!html.contains("<datalist"), "native <datalist must be removed for {:?}", theme.id);
+            assert!(!html.contains(r#"list="homeSuggestions""#));
+            assert!(html.contains(r#"id="searchInput" type="text" autocomplete="off""#));
+            assert!(html.contains(r#"<div class="home-suggest" id="homeSuggestList" role="listbox" hidden></div>"#));
+            assert!(html.contains("const HOME_SUGGESTIONS="));
+            assert!(html.contains("https://github.com/"));
+            assert!(html.contains("https://www.rust-lang.org/"));
+            assert!(html.contains("--pop-bg:"));
+            assert!(html.contains(".home-suggest{"));
+            assert!(html.contains(".home-suggest-item:hover,.home-suggest-item.active{"));
+            assert!(!html.contains("innerHTML"));
+        }
+
+        let comic = render_home_html_with_top_sites(
+            theme_by_id(ThemeId::SwissNewsprint),
+            "Google",
+            &cards,
+            &groups,
+            &top_sites,
+            false,
+        );
+        assert!(comic.contains(".comic-paper .home-suggest{background:#FFFDF7;border:2px solid #1F1A17;border-radius:4px;box-shadow:4px 4px 0 #1F1A17;}"));
+        assert!(comic.contains(".comic-paper .home-suggest-item:hover,.comic-paper .home-suggest-item.active{background:#26533B;border-color:#1F1A17;color:#FFFFFF;}"));
     }
 }

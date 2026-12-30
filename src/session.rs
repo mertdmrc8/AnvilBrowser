@@ -835,9 +835,9 @@ impl BrowserSession {
     }
 
     /// Loads workspace definitions (IDs, names, badges, active workspace) from `path` when
-    /// available, replacing every workspace's tabs with a clean startup tab (`start_url` on the
-    /// active workspace, `DEFAULT_NEW_TAB_URL` sleeping on inactive workspaces). Falls back to
-    /// `new_default` when `path` is missing or invalid.
+    /// available, preserving any pinned tabs in each workspace alongside a clean startup tab
+    /// (`start_url` on the active workspace, `DEFAULT_NEW_TAB_URL` sleeping on inactive workspaces).
+    /// Falls back to `new_default` when `path` is missing or invalid.
     pub fn load_workspaces_fresh_start(
         path: &Path,
         start_url: &str,
@@ -849,9 +849,31 @@ impl BrowserSession {
             .unwrap_or_else(|_| Self::new_default(now_ms));
         session.closed_tabs.clear();
         let active_ws_id = session.active_workspace;
-        let mut next_tab_id: TabId = 1;
+        let max_pinned_id = session
+            .workspaces
+            .iter()
+            .flat_map(|w| w.tabs.iter().filter(|t| t.pinned).map(|t| t.id))
+            .max()
+            .unwrap_or(0);
+        let mut next_tab_id: TabId = max_pinned_id.saturating_add(1).max(1);
         for ws in &mut session.workspaces {
             let is_active = ws.id == active_ws_id;
+            let mut preserved_tabs: Vec<TabState> = ws
+                .tabs
+                .drain(..)
+                .filter(|t| t.pinned)
+                .map(|mut pinned_tab| {
+                    pinned_tab.lifecycle = TabLifecycleState::Sleeping;
+                    pinned_tab.playing_audio = false;
+                    pinned_tab.active_download = false;
+                    pinned_tab.is_loading = false;
+                    pinned_tab.crashed = false;
+                    pinned_tab.form_dirty = false;
+                    pinned_tab.last_active_epoch_ms = now_ms;
+                    pinned_tab
+                })
+                .collect();
+
             let tab_id = next_tab_id;
             next_tab_id = next_tab_id.saturating_add(1);
             let url = if is_active {
@@ -871,7 +893,8 @@ impl BrowserSession {
             };
             let mut tab = build_tab(tab_id, url, title_override, false, lifecycle, now_ms);
             tab.zoom_factor = safe_zoom;
-            ws.tabs = vec![tab];
+            preserved_tabs.push(tab);
+            ws.tabs = preserved_tabs;
             ws.active_tab = tab_id;
             ws.split = None;
         }
@@ -2315,6 +2338,69 @@ mod tests {
             fallback.tab(fallback.focused_tab_id()).unwrap().url,
             "https://fallback.test/"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_workspaces_fresh_start_preserves_pinned_tabs_across_workspaces() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "anvil_ws_fresh_pinned_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+
+        let mut s = BrowserSession::new_default(100);
+        let ws0 = s.workspaces()[0].id;
+        let ws1 = s.workspaces()[1].id;
+        let pin0 = s.open_tab("https://mail.example.com/", 110);
+        let _unpinned0 = s.open_tab("https://ephemeral.example.com/", 115);
+        assert!(s.toggle_pin(pin0));
+
+        s.switch_workspace(ws1, 120);
+        let pin1 = s.open_tab("https://calendar.example.com/", 125);
+        let _unpinned1 = s.open_tab("https://news.example.com/", 130);
+        assert!(s.toggle_pin(pin1));
+        s.save(&path).unwrap();
+
+        let fresh = BrowserSession::load_workspaces_fresh_start(
+            &path,
+            "https://home.example.org/",
+            1.1,
+            5_000,
+        );
+        assert_eq!(fresh.active_workspace_id(), ws1);
+
+        // Active workspace preserves pinned tab first (sleeping) + fresh startup tab (active).
+        let active_ws = fresh.active_workspace();
+        assert_eq!(active_ws.tabs.len(), 2);
+        assert!(active_ws.tabs[0].pinned);
+        assert_eq!(active_ws.tabs[0].url, "https://calendar.example.com/");
+        assert_eq!(active_ws.tabs[0].lifecycle, TabLifecycleState::Sleeping);
+        assert!(!active_ws.tabs[1].pinned);
+        assert_eq!(active_ws.tabs[1].url, "https://home.example.org/");
+        assert_eq!(active_ws.tabs[1].lifecycle, TabLifecycleState::Active);
+        assert_eq!(active_ws.active_tab, active_ws.tabs[1].id);
+
+        // Inactive workspace 0 also preserves its pinned tab alongside its fresh sleeping tab.
+        let w0 = fresh.workspaces().iter().find(|w| w.id == ws0).unwrap();
+        assert_eq!(w0.tabs.len(), 2);
+        assert!(w0.tabs[0].pinned);
+        assert_eq!(w0.tabs[0].url, "https://mail.example.com/");
+        assert_eq!(w0.tabs[0].lifecycle, TabLifecycleState::Sleeping);
+        assert!(!w0.tabs[1].pinned);
+        assert_eq!(w0.tabs[1].url, DEFAULT_NEW_TAB_URL);
+        assert_eq!(w0.tabs[1].lifecycle, TabLifecycleState::Sleeping);
+
+        // Workspace 2 had no pinned tabs, so it has only its fresh sleeping tab.
+        let w2 = &fresh.workspaces()[2];
+        assert_eq!(w2.tabs.len(), 1);
+        assert!(!w2.tabs[0].pinned);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -761,11 +761,15 @@ fn wave3_text_cache_glass_alpha_and_new_chrome_indicators() {
     let theme = theme_by_id(ThemeId::SunsetGlass);
     let mut s = ChromeRenderState::sample(theme, &layout);
     let _ = renderer.render_to_bgra(1440, 800, &s);
-    let misses_after_first = renderer.text.cache_misses;
+    let misses_after_first = renderer.text.borrow().cache_misses;
+    let hits_before_second = renderer.text.borrow().cache_hits;
     let _ = renderer.render_to_bgra(1440, 800, &s);
-    assert!(renderer.text.cache_hits > 0, "expected text cache hits on second frame");
-    assert_eq!(renderer.text.cache_misses, misses_after_first);
-    assert!(renderer.text.cache.len() <= MAX_TEXT_CACHE_ENTRIES);
+    assert!(
+        renderer.text.borrow().cache_hits > hits_before_second,
+        "expected text cache hits on second frame"
+    );
+    assert_eq!(renderer.text.borrow().cache_misses, misses_after_first);
+    assert!(renderer.text.borrow().cache.len() <= MAX_TEXT_CACHE_ENTRIES);
 
     let mut scratch = tiny_skia::Pixmap::new(80, 24).unwrap();
     let tr = Rect::new(0, 0, 80, 24);
@@ -782,7 +786,7 @@ fn wave3_text_cache_glass_alpha_and_new_chrome_indicators() {
             tr,
         );
     }
-    assert!(renderer.text.cache.len() <= MAX_TEXT_CACHE_ENTRIES);
+    assert!(renderer.text.borrow().cache.len() <= MAX_TEXT_CACHE_ENTRIES);
 
     // Real Windows 11 translucent glass alpha on chrome while webview stays opaque (255).
     s.transparent_glass_backdrop = true;
@@ -1012,4 +1016,158 @@ fn wave3b_renderer_caption_restore_split_focus_tls_warn_private_and_pinned() {
         [theme.accent.b, theme.accent.g, theme.accent.r, 255],
         "offscreen gliding indicator must be skipped instead of clamped onto bottom tab"
     );
+}
+
+#[test]
+fn dirty_rect_render_matches_full_frame_pixels_across_chrome_strips() {
+    let tab_ids = [1u64, 2, 3];
+    let ws_ids = [1u64, 2, 3];
+    let layout = compute_layout(1024, 640, 1.0, true, false, None, &tab_ids, 0, &ws_ids);
+
+    for (theme_id, transparent_glass) in [
+        (ThemeId::SunsetGlass, true),
+        (ThemeId::SwissNocturne, false),
+    ] {
+        let theme = theme_by_id(theme_id);
+        let mut full_r = ChromeRenderer::new();
+        let mut dirty_r = ChromeRenderer::new();
+
+        let mut base = ChromeRenderState::sample(theme, &layout);
+        base.transparent_glass_backdrop = transparent_glass;
+        base.shield_count = 5;
+        let _ = dirty_r.render_to_bgra(1024, 640, &base);
+
+        // Update shield count & loading progress and repaint ONLY top_bar via render_dirty_to_bgra.
+        let mut updated = ChromeRenderState::sample(theme, &layout);
+        updated.transparent_glass_backdrop = transparent_glass;
+        updated.shield_count = 99;
+        updated.is_loading = true;
+        updated.loading_progress = 0.65;
+        updated.loading_bar_alpha = 1.0;
+
+        let expected = full_r.render_to_bgra(1024, 640, &updated).to_vec();
+        let partial = dirty_r.render_dirty_to_bgra(1024, 640, &updated, layout.top_bar);
+
+        let tb = layout.top_bar;
+        for y in tb.y..tb.bottom() {
+            let row_start = (y as usize * 1024 + tb.x as usize) * 4;
+            let row_end = row_start + tb.w as usize * 4;
+            assert_eq!(
+                &partial[row_start..row_end],
+                &expected[row_start..row_end],
+                "dirty top_bar row {y} diverged for {:?} (glass={transparent_glass})",
+                theme_id
+            );
+        }
+    }
+}
+
+#[test]
+fn bookmarks_bar_renders_cleanly_across_all_eight_themes_empty_and_overflow() {
+    use crate::config::TabBarPosition;
+    use crate::storage::Bookmark;
+    use crate::ui::layout::{
+        bookmark_chip_logical_width, compute_layout_with_options, LayoutOptions,
+    };
+
+    let mut renderer = ChromeRenderer::new();
+    let tab_ids = [1u64, 2, 3];
+    let ws_ids = [1u64, 2, 3];
+    let sample_bookmarks: Vec<Bookmark> = (0..18)
+        .map(|i| Bookmark {
+            id: i as i64 + 1,
+            url: format!("https://site{i}.example.com/"),
+            title: format!("Yer İmi #{i} — İstanbul"),
+            group_name: "Genel".to_string(),
+            created_ms: 1000 + i as i64,
+        })
+        .collect();
+    let widths: Vec<i32> = sample_bookmarks
+        .iter()
+        .map(|b| bookmark_chip_logical_width(&b.title))
+        .collect();
+
+    for pos in [TabBarPosition::Left, TabBarPosition::Top] {
+        // 1. Empty bookmarks bar across all 8 themes.
+        let layout_empty = compute_layout_with_options(
+            1024,
+            640,
+            1.0,
+            true,
+            false,
+            None,
+            &tab_ids,
+            0,
+            &ws_ids,
+            LayoutOptions {
+                tab_bar_position: pos,
+                show_bookmarks_bar: true,
+                bookmark_bar_widths_logical: Vec::new(),
+                ..LayoutOptions::default()
+            },
+        );
+        assert!(!layout_empty.bookmarks_bar.is_empty());
+
+        // 2. Overflowing bookmarks bar across all 8 themes.
+        let layout_ov = compute_layout_with_options(
+            1024,
+            640,
+            1.0,
+            false,
+            false,
+            None,
+            &tab_ids,
+            0,
+            &ws_ids,
+            LayoutOptions {
+                tab_bar_position: pos,
+                show_bookmarks_bar: true,
+                bookmark_bar_widths_logical: widths.clone(),
+                ..LayoutOptions::default()
+            },
+        );
+        assert!(!layout_ov.bookmark_bar_items.is_empty());
+        assert!(!layout_ov.bookmarks_bar_overflow.is_empty());
+
+        for theme in all_themes() {
+            let empty_state = ChromeRenderState::sample(theme, &layout_empty);
+            let buf_empty = renderer.render_to_bgra(1024, 640, &empty_state).to_vec();
+            assert_eq!(buf_empty.len(), 1024 * 640 * 4);
+
+            let mut full_state = ChromeRenderState::sample(theme, &layout_ov);
+            full_state.bookmark_bar_entries = &sample_bookmarks;
+            let buf_full = renderer.render_to_bgra(1024, 640, &full_state).to_vec();
+
+            let mut hov_state = ChromeRenderState::sample(theme, &layout_ov);
+            hov_state.bookmark_bar_entries = &sample_bookmarks;
+            hov_state.hovered_target = HitTarget::BookmarkBarItem(0);
+            let buf_hov = renderer
+                .render_dirty_to_bgra(1024, 640, &hov_state, layout_ov.bookmarks_bar)
+                .to_vec();
+
+            let bar = layout_ov.bookmarks_bar;
+            let bar_differs = |a: &[u8], b: &[u8]| -> bool {
+                for y in bar.y..bar.bottom() {
+                    let s = (y as usize * 1024 + bar.x as usize) * 4;
+                    let e = s + bar.w as usize * 4;
+                    if a[s..e] != b[s..e] {
+                        return true;
+                    }
+                }
+                false
+            };
+            assert!(
+                bar_differs(&buf_empty, &buf_full),
+                "bookmarks bar must differ between empty hint and populated chips for {:?} ({:?})",
+                theme.id,
+                pos
+            );
+            assert!(
+                bar_differs(&buf_full, &buf_hov),
+                "dirty-rect hover must update bookmarks bar chip for {:?} ({:?})",
+                theme.id,
+                pos
+            );
+        }
+    }
 }

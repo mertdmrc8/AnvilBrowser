@@ -69,7 +69,9 @@ pub enum WebViewEvent {
         tab_id: TabId,
         kind: String,
     },
+    TabUnresponsive(TabId),
     BrowserProcessExited,
+    CloseTabRequested(TabId),
     StatusTextChanged(TabId, String),
     PermissionSeen {
         tab_id: TabId,

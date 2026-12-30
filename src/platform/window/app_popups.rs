@@ -281,6 +281,8 @@ impl BrowserApp {
             live_bg_tab_count,
             sleeping_tab_count,
             settings: self.settings.clone(),
+            focused_tab_id: focused_id,
+            focused_tab_pinned: focused_tab.is_some_and(|t| t.pinned),
             target_tab_id: target_tab,
             target_tab_pinned: target_pinned,
             target_tab_bookmarked: target_bookmarked,
@@ -398,7 +400,7 @@ impl BrowserApp {
                 || fold_tr_unicode(subtitle).contains(&q)
         };
 
-        // Open tabs first so Ctrl+K also works as an instant tab switcher, capped so built-in
+        // Open tabs first so Ctrl+Shift+P also works as an instant tab switcher, capped so built-in
         // commands and bookmarks are never pushed off the 24-item cap.
         let tab_cap = if q.is_empty() { 8 } else { 10 };
         let mut added_tabs = 0usize;
@@ -434,6 +436,12 @@ impl BrowserApp {
         }
 
         let focused = self.session.focused_tab_id();
+        let focused_pinned = self.session.tab(focused).is_some_and(|t| t.pinned);
+        let pin_title = if focused_pinned {
+            "Sekme Sabitlemesini Kaldır"
+        } else {
+            "Sekmeyi Sabitle"
+        };
         let builtins: Vec<(IconId, &str, &str, Option<&str>, PopupAction)> = vec![
             (IconId::Plus, "Yeni Sekme Aç", "anvil://home", Some("Ctrl+T"), PopupAction::Navigate(self.settings.resolved_new_tab_url())),
             (IconId::Settings, "Ayarlar (Tam Sayfa)", "anvil://settings", Some("Ctrl+,"), PopupAction::Navigate(SETTINGS_PAGE_URL.to_string())),
@@ -442,9 +450,11 @@ impl BrowserApp {
             (IconId::Reload, "Geçmiş", "anvil://history", Some("Ctrl+H"), PopupAction::Navigate(HISTORY_PAGE_URL.to_string())),
             (IconId::Download, "İndirmeler", "anvil://downloads", Some("Ctrl+J"), PopupAction::Navigate(DOWNLOADS_PAGE_URL.to_string())),
             (IconId::Home, "Anasayfa", "anvil://home", Some("Alt+Home"), PopupAction::Navigate(self.settings.resolved_homepage_url())),
+            (IconId::Star, "Yer İmleri Çubuğunu Göster / Gizle", "Üst çubuk altında yer imleri şeridi", Some("Ctrl+Shift+B"), PopupAction::ToggleShowBookmarksBar),
+            (IconId::Pin, pin_title, "Sabitlenen sekme uyutulmaz ve başlangıçta korunur", Some("Alt+P"), PopupAction::TogglePinTab(focused)),
             (IconId::Lock, "Yeni Gizli Pencere", "İz bırakmayan oturum", Some("Ctrl+Shift+N"), PopupAction::OpenPrivateWindow),
             (IconId::Reload, "Sayfayı Yenile", "Mevcut sekmeyi yenile", Some("Ctrl+R"), PopupAction::ReloadTab(focused)),
-            (IconId::Mute, "Sekme Sesini Aç / Kapat", "Susturmayı değiştir", Some("Ctrl+M"), PopupAction::ToggleMuteTab(focused)),
+            (IconId::Mute, "Sekme Sesini Aç / Kapat", "Susturmayı değiştir", Some("Alt+M"), PopupAction::ToggleMuteTab(focused)),
             (IconId::Sleep, "Pasif Sekmeleri Uyut", "Arka plan belleğini boşalt", None, PopupAction::SleepAllInactive),
             (IconId::Shield, "Kalkanı Aç / Kapat", "Adblock v2 genel anahtar", None, PopupAction::ToggleAdblockGlobal),
             (IconId::Split, "Geliştirici Araçları", "DevTools panelini aç", Some("F12"), PopupAction::OpenDevTools),
@@ -454,7 +464,10 @@ impl BrowserApp {
         for (icon, title, sub, badge, action) in builtins {
             if self.is_private
                 && (title == "Şifre Kasası"
-                    || matches!(action, PopupAction::ImportChromeAll))
+                    || matches!(
+                        action,
+                        PopupAction::ImportChromeAll | PopupAction::ToggleShowBookmarksBar
+                    ))
             {
                 continue;
             }
@@ -593,8 +606,9 @@ impl BrowserApp {
             let result = fresh.refresh_online_lists(&filters_dir);
             if result.is_ok() {
                 fresh.apply_custom_rules(&custom_rules);
+                let next_arc = Arc::new(fresh);
                 if let Ok(mut guard) = adblock_arc.write() {
-                    *guard = fresh;
+                    *guard = next_arc;
                 }
             }
             let _ = tx.send((result, custom_rules));
@@ -619,11 +633,21 @@ impl BrowserApp {
                 Ok(outcome) => {
                     self.adblock_fail_count = 0;
                     self.adblock_backoff_until = None;
-                    // Only re-compile custom rules on UI thread if the user modified them while
-                    // the background refresh was in flight.
+                    // Only re-compile custom rules if the user modified them while the background
+                    // refresh was in flight; compile off-lock and swap the Arc pointer in ~10ns.
                     if self.settings.custom_adblock_rules != applied_custom_rules {
-                        if let Ok(mut guard) = self.adblock_shared.write() {
-                            guard.apply_custom_rules(&self.settings.custom_adblock_rules);
+                        let current = self
+                            .adblock_shared
+                            .read()
+                            .ok()
+                            .map(|g| Arc::clone(&g));
+                        if let Some(cur) = current {
+                            let updated = Arc::new(
+                                cur.with_custom_rules(&self.settings.custom_adblock_rules),
+                            );
+                            if let Ok(mut guard) = self.adblock_shared.write() {
+                                *guard = updated;
+                            }
                         }
                     }
                     self.settings.last_adblock_update_secs = now_epoch_secs();
@@ -695,7 +719,8 @@ impl BrowserApp {
 
     pub(super) fn restart_browser_after_update(&mut self) {
         self.updating_shutdown = true;
-        self.save_state_if_normal();
+        self.settings.restore_once_after_update = true;
+        self.save_state_sync_on_exit();
         super::request_relaunch_on_exit();
         unsafe {
             let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -881,7 +906,8 @@ impl BrowserApp {
                 }
                 UpdateEvent::InstallerLaunched { .. } => {
                     self.updating_shutdown = true;
-                    self.save_state_if_normal();
+                    self.settings.restore_once_after_update = true;
+                    self.save_state_sync_on_exit();
                     unsafe {
                         let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
@@ -958,8 +984,9 @@ impl BrowserApp {
                     &page_url,
                     &domain,
                 );
+                let next_paused = Arc::new(self.settings.adblock_paused_domains.clone());
                 if let Ok(mut guard) = self.paused_domains_shared.write() {
-                    *guard = self.settings.adblock_paused_domains.clone();
+                    *guard = next_paused;
                 }
                 self.webview.sync_adblock_scripts();
                 self.save_settings_if_normal();
@@ -1020,14 +1047,9 @@ impl BrowserApp {
                 });
             }
             PopupAction::TogglePinTab(tab_id) => {
-                self.session.toggle_pin(tab_id);
-                self.session_dirty = true;
-                self.sync_layout_and_views();
-                self.ensure_active_tab_scrolled_into_view();
-                self.sync_active_tab_indicator_target(true);
+                self.toggle_pin_tab(tab_id);
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
-                self.invalidate();
             }
             PopupAction::ToggleMuteTab(tab_id) => {
                 self.toggle_mute_tab(tab_id);
@@ -1153,7 +1175,7 @@ impl BrowserApp {
                     self.ensure_visible_tabs_mounted();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
-                    self.refresh_bookmark_state_cache();
+                    self.refresh_bookmark_star_state();
                 }
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
@@ -1165,11 +1187,15 @@ impl BrowserApp {
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::Navigate(url) => {
-                if self.url_edit_active {
+                let was_url_edit = self.url_edit_active;
+                if was_url_edit {
                     self.url_edit_active = false;
-                    self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
-                        focus_webview: Some(self.session.focused_tab_id()),
-                    });
+                    self.pending_autocomplete_query = None;
+                    self.deferred_ops.push(DeferredWinOp::CancelAutocompleteTimer);
+                    self.motion
+                        .url_focus_alpha
+                        .set_target(0.0, ChromeMotionState::URL_FOCUS_DURATION_SECS);
+                    self.ensure_anim_timer();
                 }
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
@@ -1184,13 +1210,24 @@ impl BrowserApp {
                     let tab_id = self.session.focused_tab_id();
                     self.navigate_tab(tab_id, &target_url);
                 }
+                if was_url_edit {
+                    self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
+                        focus_webview: Some(self.session.focused_tab_id()),
+                    });
+                    self.invalidate_rect(self.layout.top_bar);
+                }
+                self.show_next_permission_popover();
             }
             PopupAction::SwitchToTab(tab_id) => {
-                if self.url_edit_active {
+                let was_url_edit = self.url_edit_active;
+                if was_url_edit {
                     self.url_edit_active = false;
-                    self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
-                        focus_webview: Some(tab_id),
-                    });
+                    self.pending_autocomplete_query = None;
+                    self.deferred_ops.push(DeferredWinOp::CancelAutocompleteTimer);
+                    self.motion
+                        .url_focus_alpha
+                        .set_target(0.0, ChromeMotionState::URL_FOCUS_DURATION_SECS);
+                    self.ensure_anim_timer();
                 }
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
@@ -1206,6 +1243,13 @@ impl BrowserApp {
                     }
                 }
                 self.activate_tab_by_id(tab_id);
+                if was_url_edit {
+                    self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
+                        focus_webview: Some(self.session.focused_tab_id()),
+                    });
+                    self.invalidate_rect(self.layout.top_bar);
+                }
+                self.show_next_permission_popover();
             }
             PopupAction::OpenLibrary(lib_tab) => {
                 let kind = PopupKind::LibraryDrawer(lib_tab);
@@ -1410,6 +1454,9 @@ impl BrowserApp {
                     "toggles": { "show_home_button": self.settings.show_home_button },
                 }));
             }
+            PopupAction::ToggleShowBookmarksBar => {
+                self.toggle_bookmarks_bar();
+            }
             PopupAction::ToggleShowRamPill => {
                 self.settings.show_ram_pill = !self.settings.show_ram_pill;
                 self.save_settings_if_normal();
@@ -1505,7 +1552,7 @@ impl BrowserApp {
                     }
                     self.refresh_password_match_cache();
                     self.invalidate();
-                    self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
+                    self.remove_password_row_in_open_tabs(id, None);
                 }
                 self.refresh_settings_popover();
             }
@@ -1586,8 +1633,9 @@ impl BrowserApp {
             }
             PopupAction::RemoveAdblockPausedDomain(domain) => {
                 self.settings.adblock_paused_domains.remove(&domain);
+                let next_paused = Arc::new(self.settings.adblock_paused_domains.clone());
                 if let Ok(mut guard) = self.paused_domains_shared.write() {
-                    *guard = self.settings.adblock_paused_domains.clone();
+                    *guard = next_paused;
                 }
                 self.webview.sync_adblock_scripts();
                 self.save_settings_if_normal();
@@ -1721,7 +1769,7 @@ impl BrowserApp {
                         .map(|db| db.update_bookmark_group(&url, &group_name));
                     match res {
                         Some(Ok(true)) => {
-                            self.refresh_bookmark_state_cache();
+                            self.reload_bookmark_bar_entries();
                             self.refresh_open_home_tabs();
                             self.invalidate();
                             self.show_toast(format!("Yer imi '{group_name}' klasörüne taşındı."));
@@ -1745,7 +1793,7 @@ impl BrowserApp {
                     if let Some(ref db) = self.db {
                         let _ = db.remove_bookmark(&url);
                     }
-                    self.refresh_bookmark_state_cache();
+                    self.reload_bookmark_bar_entries();
                     self.refresh_open_home_tabs();
                     self.invalidate();
                 }
@@ -1762,7 +1810,7 @@ impl BrowserApp {
                     if let Some(ref db) = self.db {
                         let _ = db.remove_bookmark(&url);
                     }
-                    self.refresh_bookmark_state_cache();
+                    self.reload_bookmark_bar_entries();
                     self.refresh_open_home_tabs();
                     self.invalidate();
                 }
@@ -1963,11 +2011,13 @@ impl BrowserApp {
             }
             PopupAction::SetSearchEngine(engine) => {
                 self.settings.search_engine = engine;
+                self.settings.custom_search_url = None;
                 self.save_settings_if_normal();
                 self.refresh_open_home_tabs();
                 self.refresh_settings_popover();
                 self.patch_open_settings_tabs(serde_json::json!({
                     "search_engine": engine,
+                    "custom_search_url": "",
                 }));
             }
             PopupAction::AddNeverSleepDomain(domain) => {
@@ -2065,9 +2115,9 @@ impl BrowserApp {
         let tip: Option<(Rect, String)> = match target {
             HitTarget::SidebarToggle if !self.layout.sidebar_toggle_btn.is_empty() => {
                 let lbl = if self.settings.sidebar_expanded {
-                    "Kenar Çubuğunu Daralt (Ctrl+B)"
+                    "Kenar Çubuğunu Daralt (Alt+S)"
                 } else {
-                    "Kenar Çubuğunu Genişlet (Ctrl+B)"
+                    "Kenar Çubuğunu Genişlet (Alt+S)"
                 };
                 Some((self.layout.sidebar_toggle_btn, lbl.to_string()))
             }
@@ -2181,9 +2231,9 @@ impl BrowserApp {
                 .map(|&(_, r)| {
                     let muted = self.session.tab(tid).is_some_and(|t| t.muted);
                     let lbl = if muted {
-                        "Sesi Aç (Ctrl+M)"
+                        "Sesi Aç (Alt+M)"
                     } else {
-                        "Sustur (Ctrl+M)"
+                        "Sustur (Alt+M)"
                     };
                     (r, lbl.to_string())
                 }),
@@ -2206,6 +2256,26 @@ impl BrowserApp {
             }
             HitTarget::Settings if !self.layout.settings_btn.is_empty() => {
                 Some((self.layout.settings_btn, "Ayarlar (Ctrl+,)".to_string()))
+            }
+            HitTarget::BookmarkBarItem(idx) => self
+                .layout
+                .bookmark_bar_items
+                .iter()
+                .find(|&&(i, _)| i == idx)
+                .zip(self.bookmark_bar_entries.get(idx))
+                .map(|(&(_, r), bm)| {
+                    let title = if !bm.title.trim().is_empty() {
+                        bm.title.trim()
+                    } else {
+                        bm.url.trim()
+                    };
+                    (r, format!("{title}\n{}", bm.url))
+                }),
+            HitTarget::BookmarkBarOverflow if !self.layout.bookmarks_bar_overflow.is_empty() => {
+                Some((
+                    self.layout.bookmarks_bar_overflow,
+                    "Tüm Yer İmleri (Anasayfa)".to_string(),
+                ))
             }
             _ => None,
         };
@@ -2270,7 +2340,7 @@ impl BrowserApp {
             (added, grp, grps)
         };
         if just_added {
-            self.refresh_bookmark_state_cache();
+            self.reload_bookmark_bar_entries();
             self.refresh_open_home_tabs();
             self.invalidate();
         }
@@ -2315,8 +2385,9 @@ impl BrowserApp {
             let progress_percent = track.total_bytes.filter(|&tot| tot > 0).map(|tot| {
                 ((track.bytes_received.saturating_mul(100)) / tot).min(100) as u8
             });
-            let file_exists =
-                !track.dest_path.is_empty() && std::path::Path::new(&track.dest_path).exists();
+            let file_exists = !track.dest_path.is_empty()
+                && !is_unc_or_network_path(&track.dest_path)
+                && std::path::Path::new(&track.dest_path).exists();
             items.push(DownloadFlyoutItem {
                 db_id: track.db_row_id,
                 download_id: Some(dl_id),
@@ -2332,8 +2403,9 @@ impl BrowserApp {
 
         if self.is_private {
             for d in &self.private_completed_downloads {
-                let file_exists =
-                    !d.dest_path.is_empty() && std::path::Path::new(&d.dest_path).exists();
+                let file_exists = !d.dest_path.is_empty()
+                    && !is_unc_or_network_path(&d.dest_path)
+                    && std::path::Path::new(&d.dest_path).exists();
                 items.push(DownloadFlyoutItem {
                     db_id: None,
                     download_id: None,
@@ -2351,13 +2423,19 @@ impl BrowserApp {
                 if seen_db_ids.contains(&d.id) {
                     continue;
                 }
-                let file_exists =
-                    !d.dest_path.is_empty() && std::path::Path::new(&d.dest_path).exists();
+                let cached_len = if !d.dest_path.is_empty()
+                    && !is_unc_or_network_path(&d.dest_path)
+                {
+                    self.cached_download_file_size(&d.dest_path)
+                } else {
+                    None
+                };
+                let file_exists = cached_len.is_some();
                 let mut bytes_received = d.bytes_received.max(0) as u64;
                 let mut total_bytes = d.total_bytes.filter(|&t| t > 0).map(|t| t as u64);
-                if bytes_received == 0 && d.status == "completed" && file_exists {
-                    if let Ok(meta) = std::fs::metadata(&d.dest_path) {
-                        bytes_received = meta.len();
+                if bytes_received == 0 && d.status == "completed" {
+                    if let Some(len) = cached_len {
+                        bytes_received = len;
                         if total_bytes.is_none() && bytes_received > 0 {
                             total_bytes = Some(bytes_received);
                         }
@@ -2653,6 +2731,27 @@ impl BrowserApp {
         if !self.url_edit_active {
             return;
         }
+        if text.trim().is_empty() {
+            self.pending_autocomplete_query = None;
+            self.deferred_ops.push(DeferredWinOp::CancelAutocompleteTimer);
+            if matches!(self.last_popover_kind, Some(PopupKind::Autocomplete)) {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            return;
+        }
+        // F8: Debounce SQLite + tab autocomplete queries by 90ms so fast typing stays silky smooth.
+        self.pending_autocomplete_query = Some(text.to_string());
+        self.deferred_ops.push(DeferredWinOp::ArmAutocompleteTimer);
+    }
+
+    pub(crate) fn run_debounced_url_autocomplete(&mut self) {
+        let Some(text) = self.pending_autocomplete_query.take() else {
+            return;
+        };
+        if !self.url_edit_active {
+            return;
+        }
         let trimmed = text.trim();
         if trimmed.is_empty() {
             if matches!(self.last_popover_kind, Some(PopupKind::Autocomplete)) {
@@ -2743,7 +2842,9 @@ impl BrowserApp {
         self.hovered_preview_tab = None;
         self.hovered_tooltip_target = HitTarget::None;
         self.confirm_clear_passwords_until = None;
+        self.pending_autocomplete_query = None;
         self.last_popover_kind = None;
+        self.deferred_ops.push(DeferredWinOp::CancelAutocompleteTimer);
         self.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
         self.deferred_ops.push(DeferredWinOp::HideAllPopups);
     }

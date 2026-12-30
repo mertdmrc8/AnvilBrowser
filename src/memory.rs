@@ -75,7 +75,7 @@ pub fn measure_browser_tree_ram_mb(root_pids: &[u32]) -> u64 {
 pub struct AsyncRamMonitor {
     request_tx: Option<mpsc::Sender<Vec<u32>>>,
     result_rx: mpsc::Receiver<RamBreakdown>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    _worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AsyncRamMonitor {
@@ -101,7 +101,7 @@ impl AsyncRamMonitor {
         Self {
             request_tx: Some(request_tx),
             result_rx,
-            worker,
+            _worker: worker,
         }
     }
 
@@ -122,10 +122,9 @@ impl AsyncRamMonitor {
 
 impl Drop for AsyncRamMonitor {
     fn drop(&mut self) {
+        // Signal worker exit by closing the channel without blocking UI shutdown on join().
         self.request_tx.take();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        self._worker.take();
     }
 }
 

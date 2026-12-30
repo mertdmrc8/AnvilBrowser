@@ -17,8 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::adblock_engine::AdblockService;
 use crate::config::{
-    atomic_write_bytes, canonical_internal_url, is_internal_url, AnimationSpeed, CRASH_PAGE_URL,
-    DOWNLOADS_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
+    atomic_write_bytes_no_sync, canonical_internal_url, is_internal_url, AnimationSpeed,
+    CRASH_PAGE_URL, DOWNLOADS_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
 };
 use crate::home_page::{self, HomeBridgeMessage};
 use crate::internal_pages::{
@@ -56,12 +56,15 @@ use super::win32_helpers::*;
 
 impl BrowserApp {
     pub(super) fn drain_webview_events(&mut self) {
+        // Clear coalesced wake flag BEFORE draining so any event arriving concurrently re-arms it.
+        self.webview_wake_pending.store(false, Ordering::SeqCst);
         self.webview.poll_internal();
         self.drain_bg_jobs();
         let mut needs_paint = false;
         let mut pending_fs: Option<(TabId, bool)> = None;
         let mut pending_actions: Vec<BrowserAction> = Vec::new();
         let mut new_tabs: Vec<String> = Vec::new();
+        let mut close_tabs: Vec<TabId> = Vec::new();
         let mut home_messages: Vec<(TabId, HomeBridgeMessage)> = Vec::new();
         let mut internal_messages: Vec<(TabId, &'static str, InternalPageMessage)> = Vec::new();
         let mut dl_dom_pushes: std::collections::HashMap<i64, (Option<u8>, u64, Option<u64>)> =
@@ -92,6 +95,15 @@ impl BrowserApp {
                     needs_paint = true;
                 }
                 WebViewEvent::TabReady(tab_id) => {
+                    if !self.is_private && !self.profile_permissions_synced {
+                        self.profile_permissions_synced = true;
+                        for (origin, perms) in &self.settings.site_permissions {
+                            for (perm, &allowed) in perms {
+                                self.webview
+                                    .set_profile_permission_state(origin, perm, allowed);
+                            }
+                        }
+                    }
                     let is_visible = self.session.visible_tab_ids().contains(&tab_id);
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         tab.lifecycle = if is_visible {
@@ -121,7 +133,7 @@ impl BrowserApp {
                             self.session.focus_split_pane(pane);
                             self.sync_url_display();
                             self.refresh_password_match_cache();
-                            self.refresh_bookmark_state_cache();
+                            self.refresh_bookmark_star_state();
                             self.sync_layout_and_views();
                             self.sync_status_pill();
                             needs_paint = true;
@@ -201,6 +213,7 @@ impl BrowserApp {
                         tab.is_loading = loading;
                         if loading {
                             tab.tls_valid = None;
+                            tab.form_dirty = false;
                         }
                     }
                     let anim_on = self.popup_animations_enabled();
@@ -284,6 +297,16 @@ impl BrowserApp {
                     needs_paint = true;
                 }
                 WebViewEvent::ProcessCrashed { tab_id, kind } => {
+                    if kind == "unresponsive" {
+                        if tab_id == self.session.focused_tab_id()
+                            || self.session.visible_tab_ids().contains(&tab_id)
+                        {
+                            self.show_toast(
+                                "Sayfa geçici olarak yanıt vermiyor — bekleyebilir veya F5 ile yenileyebilirsiniz.",
+                            );
+                        }
+                        continue;
+                    }
                     let cur_url = self
                         .session
                         .tab(tab_id)
@@ -315,8 +338,20 @@ impl BrowserApp {
                     }
                     needs_paint = true;
                 }
+                WebViewEvent::TabUnresponsive(tab_id) => {
+                    if tab_id == self.session.focused_tab_id()
+                        || self.session.visible_tab_ids().contains(&tab_id)
+                    {
+                        self.show_toast(
+                            "Sayfa geçici olarak yanıt vermiyor — bekleyebilir veya F5 ile yenileyebilirsiniz.",
+                        );
+                    }
+                }
                 WebViewEvent::BrowserProcessExited => {
                     browser_exited = true;
+                }
+                WebViewEvent::CloseTabRequested(tab_id) => {
+                    close_tabs.push(tab_id);
                 }
                 WebViewEvent::StatusTextChanged(tab_id, text) => {
                     if text.trim().is_empty() {
@@ -412,7 +447,17 @@ impl BrowserApp {
                         tab.blocked_count = tab.blocked_count.saturating_add(1);
                     }
                     if tab_id == self.session.focused_tab_id() {
-                        needs_paint = true;
+                        let can_paint_now = self.last_shield_paint.is_none_or(|t| {
+                            t.elapsed() >= Duration::from_millis(u64::from(SHIELD_THROTTLE_MS))
+                        });
+                        if can_paint_now {
+                            self.last_shield_paint = Some(Instant::now());
+                            self.shield_paint_pending = false;
+                            self.invalidate_rect(self.layout.shield_btn);
+                        } else if !self.shield_paint_pending {
+                            self.shield_paint_pending = true;
+                            self.deferred_ops.push(DeferredWinOp::ArmShieldThrottleTimer);
+                        }
                     }
                 }
                 WebViewEvent::OpenNewTab(url) => {
@@ -431,9 +476,12 @@ impl BrowserApp {
                     let mut db_row_id = prev_track.and_then(|t| t.db_row_id);
                     let mut tracked_received = prev_track.map(|p| p.bytes_received).unwrap_or(0);
                     let mut tracked_total = prev_track.and_then(|p| p.total_bytes);
-                    if state == "completed" {
+                    if state == "completed" && !is_unc_or_network_path(&dest_path) {
                         if let Ok(meta) = std::fs::metadata(&dest_path) {
                             let file_len = meta.len();
+                            self.download_size_cache
+                                .borrow_mut()
+                                .insert(dest_path.clone(), Some(file_len));
                             if file_len > 0 && (tracked_received == 0 || tracked_received < file_len) {
                                 tracked_received = file_len;
                             }
@@ -587,23 +635,35 @@ impl BrowserApp {
                                 && favicon_source_matches_tab(&source_url, &url)
                             {
                                 let icon_px = tab_favicon_slot_px(self.dpi_scale);
-                                if let Some(pm) = decode_favicon_pixmap(&png_bytes, icon_px) {
-                                    self.tab_favicons.insert(tab_id, pm);
-                                    needs_paint = true;
-                                }
-                                if !self.is_private {
-                                    if let Some(host) = extract_domain(&url) {
+                                let save_target = if !self.is_private {
+                                    extract_domain(&url).map(|host| {
                                         let path = favicon_cache_path(
                                             &self.paths.favicons_dir(),
                                             &host,
                                         );
-                                        if atomic_write_bytes(&path, &png_bytes).is_ok() {
-                                            self.home_favicon_cache
-                                                .borrow_mut()
-                                                .remove(&host.to_ascii_lowercase());
-                                        }
-                                    }
-                                }
+                                        (host.to_ascii_lowercase(), path)
+                                    })
+                                } else {
+                                    None
+                                };
+                                let tx = self.bg_job_tx.clone();
+                                let wake = Arc::clone(&self.wake_webview_ui);
+                                self.disk_io.run_task(move || {
+                                    let pixmap = decode_favicon_pixmap(&png_bytes, icon_px);
+                                    let invalidated_host =
+                                        save_target.and_then(|(host_lower, path)| {
+                                            atomic_write_bytes_no_sync(&path, &png_bytes)
+                                                .ok()
+                                                .map(|()| host_lower)
+                                        });
+                                    let _ = tx.send(AsyncBgJobResult::FaviconDecoded {
+                                        tab_id: Some(tab_id),
+                                        expected_url: url,
+                                        pixmap,
+                                        invalidated_host,
+                                    });
+                                    wake();
+                                });
                             }
                         }
                     }
@@ -721,7 +781,7 @@ impl BrowserApp {
         }
         if refresh_pw_badge {
             self.refresh_password_match_cache();
-            self.refresh_bookmark_state_cache();
+            self.refresh_bookmark_star_state();
             if self.focused_shows_bookmark_star() != !self.layout.url_bookmark_btn.is_empty() {
                 self.sync_layout_and_views();
             }
@@ -757,6 +817,9 @@ impl BrowserApp {
         for url in new_tabs {
             self.open_new_tab(url);
         }
+        for close_id in close_tabs {
+            self.close_tab_by_id(close_id);
+        }
         for (tab_id, msg) in home_messages {
             match msg {
                 HomeBridgeMessage::Search { query } => {
@@ -787,7 +850,7 @@ impl BrowserApp {
                         });
                         match res {
                             Some(Ok(())) => {
-                                self.refresh_bookmark_state_cache();
+                                self.reload_bookmark_bar_entries();
                                 self.refresh_open_home_tabs();
                                 needs_paint = true;
                             }
@@ -808,7 +871,7 @@ impl BrowserApp {
                         let res = self.db.as_ref().map(|db| db.remove_bookmark(&url));
                         match res {
                             Some(Ok(_)) => {
-                                self.refresh_bookmark_state_cache();
+                                self.reload_bookmark_bar_entries();
                                 self.refresh_other_home_tabs(tab_id);
                                 needs_paint = true;
                             }
@@ -836,7 +899,7 @@ impl BrowserApp {
                             .map(|db| db.update_bookmark_group(&url, &group_name));
                         match res {
                             Some(Ok(_)) => {
-                                self.refresh_bookmark_state_cache();
+                                self.reload_bookmark_bar_entries();
                                 if no_reload {
                                     self.refresh_other_home_tabs(tab_id);
                                 } else {
@@ -872,7 +935,7 @@ impl BrowserApp {
                             .map(|db| db.update_bookmark(&old_url, &url, &title, &group_name));
                         match res {
                             Some(Ok(true)) => {
-                                self.refresh_bookmark_state_cache();
+                                self.reload_bookmark_bar_entries();
                                 self.refresh_open_home_tabs();
                                 needs_paint = true;
                             }
@@ -902,7 +965,7 @@ impl BrowserApp {
                             .map(|db| db.reorder_bookmarks_in_group(&ordered_urls));
                         match res {
                             Some(Ok(())) => {
-                                self.refresh_bookmark_state_cache();
+                                self.reload_bookmark_bar_entries();
                                 self.refresh_other_home_tabs(tab_id);
                                 needs_paint = true;
                             }
@@ -926,7 +989,7 @@ impl BrowserApp {
                             .map(|db| db.rename_bookmark_group(&old_name, &new_name));
                         match res {
                             Some(Ok(_)) => {
-                                self.refresh_bookmark_state_cache();
+                                self.reload_bookmark_bar_entries();
                                 self.refresh_open_home_tabs();
                                 needs_paint = true;
                             }
@@ -947,7 +1010,7 @@ impl BrowserApp {
                         let res = self.db.as_ref().map(|db| db.delete_bookmark_group(&name));
                         match res {
                             Some(Ok(_)) => {
-                                self.refresh_bookmark_state_cache();
+                                self.reload_bookmark_bar_entries();
                                 self.refresh_open_home_tabs();
                                 needs_paint = true;
                             }
@@ -1110,6 +1173,7 @@ impl BrowserApp {
         self.loaded_home_tabs.clear();
         self.tab_loading_progress.clear();
         self.pending_nav_dir.clear();
+        self.profile_permissions_synced = false;
         self.sync_layout_and_views();
         self.ensure_visible_tabs_mounted();
         self.refresh_open_internal_tabs(Some(DOWNLOADS_PAGE_URL));
@@ -1274,7 +1338,7 @@ impl BrowserApp {
                                 }
                             }
                         }
-                        self.refresh_bookmark_state_cache();
+                        self.reload_bookmark_bar_entries();
                         refresh_home = true;
                         needs_paint = true;
                     }
@@ -1314,7 +1378,7 @@ impl BrowserApp {
                                             });
                                         }
                                     }
-                                    self.refresh_bookmark_state_cache();
+                                    self.reload_bookmark_bar_entries();
                                     refresh_home = true;
                                     needs_paint = true;
                                 }
@@ -1406,6 +1470,47 @@ impl BrowserApp {
                         Err(err) => format!("Pano hatası: {err}"),
                     };
                     self.show_toast(msg);
+                }
+                AsyncBgJobResult::FaviconDecoded {
+                    tab_id,
+                    expected_url,
+                    pixmap,
+                    invalidated_host,
+                } => {
+                    if let Some(ref host_lower) = invalidated_host {
+                        if tab_id.is_some() {
+                            self.home_favicon_cache.borrow_mut().remove(host_lower);
+                        }
+                        if self.settings.show_bookmarks_bar && !self.is_private {
+                            if self.domain_favicons.len() >= 128
+                                && !self.domain_favicons.contains_key(host_lower)
+                            {
+                                self.domain_favicons.clear();
+                            }
+                            self.domain_favicons
+                                .insert(host_lower.clone(), pixmap.clone());
+                            if pixmap.is_some() && !self.layout.bookmarks_bar.is_empty() {
+                                self.invalidate_rect(self.layout.bookmarks_bar);
+                            }
+                        } else {
+                            self.domain_favicons.remove(host_lower);
+                        }
+                    }
+                    if let (Some(tab_id), Some(pm)) = (tab_id, pixmap) {
+                        let still_matches = self
+                            .session
+                            .tab(tab_id)
+                            .is_some_and(|t| t.url == expected_url);
+                        if still_matches {
+                            self.tab_favicons.insert(tab_id, pm);
+                            let strip = if self.layout.is_top_tabs {
+                                self.layout.top_tab_strip
+                            } else {
+                                self.layout.left_rail
+                            };
+                            self.invalidate_rect(strip);
+                        }
+                    }
                 }
             }
         }
@@ -1590,6 +1695,8 @@ impl BrowserApp {
                             );
                             for (origin, perm, allow) in &imported_settings.site_permissions {
                                 self.webview.set_site_permission(origin, perm, Some(*allow));
+                                self.webview
+                                    .set_profile_permission_state(origin, perm, *allow);
                             }
                             if let Some(ref db) = self.db {
                                 let default_zoom = self.settings.default_zoom_factor();
@@ -1639,7 +1746,7 @@ impl BrowserApp {
                     let browser_name = bundle.browser_name;
                     let profile_name = bundle.profile_name;
 
-                    self.refresh_bookmark_state_cache();
+                    self.reload_bookmark_bar_entries();
                     self.refresh_password_match_cache();
 
                     let mut lines = vec![
@@ -1897,6 +2004,7 @@ impl BrowserApp {
 
         let target = hit_test(&self.layout, x, y);
         if target != self.hovered_target {
+            let prev_target = self.hovered_target;
             self.hovered_target = target;
             if target != HitTarget::None && target != HitTarget::DragArea {
                 if !self.settings.game_flow_mode
@@ -1911,7 +2019,8 @@ impl BrowserApp {
             } else {
                 self.motion.hover_alpha.snap(1.0);
             }
-            self.invalidate();
+            self.invalidate_for_hit_target(prev_target);
+            self.invalidate_for_hit_target(target);
         }
 
         let next_hover_tab = match target {
@@ -1947,7 +2056,9 @@ impl BrowserApp {
             | HitTarget::SplitCloseLeft
             | HitTarget::SplitCloseRight
             | HitTarget::Workspace(_)
-            | HitTarget::Settings => target,
+            | HitTarget::Settings
+            | HitTarget::BookmarkBarItem(_)
+            | HitTarget::BookmarkBarOverflow => target,
             _ => HitTarget::None,
         };
         if next_tip_target != self.hovered_tooltip_target {
@@ -1964,11 +2075,10 @@ impl BrowserApp {
 
     pub(super) fn on_mouse_leave(&mut self) {
         self.tracking_mouse_leave = false;
-        let mut dirty = false;
-        if self.hovered_target != HitTarget::None {
+        let prev_target = self.hovered_target;
+        if prev_target != HitTarget::None {
             self.hovered_target = HitTarget::None;
             self.motion.hover_alpha.snap(1.0);
-            dirty = true;
         }
         if self.hovered_preview_tab.take().is_some() {
             self.on_tab_hover_changed(None, None);
@@ -1977,8 +2087,8 @@ impl BrowserApp {
             self.hovered_tooltip_target = HitTarget::None;
             self.on_tooltip_hover_changed(HitTarget::None);
         }
-        if dirty {
-            self.invalidate();
+        if prev_target != HitTarget::None {
+            self.invalidate_for_hit_target(prev_target);
         }
     }
 
@@ -2103,7 +2213,7 @@ impl BrowserApp {
                     self.session.focus_split_pane(pane);
                     self.sync_url_display();
                     self.refresh_password_match_cache();
-                    self.refresh_bookmark_state_cache();
+                    self.refresh_bookmark_star_state();
                     self.sync_layout_and_views();
                     self.sync_active_tab_indicator_target(true);
                     self.sync_status_pill();
@@ -2131,7 +2241,7 @@ impl BrowserApp {
                     self.sync_layout_and_views();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
-                    self.refresh_bookmark_state_cache();
+                    self.refresh_bookmark_star_state();
                     self.sync_status_pill();
                     self.invalidate();
                 }
@@ -2142,10 +2252,28 @@ impl BrowserApp {
                     self.sync_layout_and_views();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
-                    self.refresh_bookmark_state_cache();
+                    self.refresh_bookmark_star_state();
                     self.sync_status_pill();
                     self.invalidate();
                 }
+            }
+            HitTarget::BookmarkBarItem(idx) => {
+                if let Some(url) = self
+                    .bookmark_bar_entries
+                    .get(idx)
+                    .and_then(|b| home_page::validate_http_url(&b.url))
+                {
+                    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                    if ctrl {
+                        self.open_new_tab(url);
+                    } else {
+                        let focused = self.session.focused_tab_id();
+                        self.navigate_tab(focused, &url);
+                    }
+                }
+            }
+            HitTarget::BookmarkBarOverflow => {
+                self.open_or_focus_internal_page(HOME_PAGE_URL);
             }
             HitTarget::DragArea | HitTarget::None => {
                 if self.url_edit_active {
@@ -2199,6 +2327,15 @@ impl BrowserApp {
             HitTarget::Back => self.open_history_target_in_new_tab(-1),
             HitTarget::Forward => self.open_history_target_in_new_tab(1),
             HitTarget::Home => self.open_new_tab(self.settings.resolved_homepage_url()),
+            HitTarget::BookmarkBarItem(idx) => {
+                if let Some(url) = self
+                    .bookmark_bar_entries
+                    .get(idx)
+                    .and_then(|b| home_page::validate_http_url(&b.url))
+                {
+                    self.open_new_tab(url);
+                }
+            }
             _ => {}
         }
     }
@@ -2292,6 +2429,8 @@ impl BrowserApp {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_ANIM);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_CLIPBOARD_CLEAR);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_TOAST_HIDE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_URL_AUTOCOMPLETE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_SHIELD_THROTTLE);
         }
         if let Some(ref db) = self.db {
             db.checkpoint_and_optimize();

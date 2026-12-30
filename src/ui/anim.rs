@@ -142,6 +142,11 @@ pub struct MotionStepResult {
     pub changed: bool,
     pub layout_changed: bool,
     pub scroll_changed: bool,
+    pub sidebar_changed: bool,
+    pub tab_changed: bool,
+    pub url_changed: bool,
+    pub hover_changed: bool,
+    pub pulse_changed: bool,
 }
 
 /// Tracks all chrome motion channels for 60fps transitions with zero idle CPU.
@@ -230,12 +235,21 @@ impl ChromeMotionState {
         if self.speed_scale <= 0.01 {
             let was_sidebar = self.sidebar_progress.is_active();
             let was_scroll = self.tab_scroll.is_active();
+            let was_tab = self.active_tab_pos.is_active();
+            let was_url = self.url_focus_alpha.is_active();
+            let was_hover = self.hover_alpha.is_active();
+            let was_pulse = self.tab_switch_pulse.is_active();
             let was_any = self.is_animating();
             self.snap_all();
             return MotionStepResult {
                 changed: was_any,
                 layout_changed: was_sidebar || was_scroll,
                 scroll_changed: was_scroll,
+                sidebar_changed: was_sidebar,
+                tab_changed: was_tab,
+                url_changed: was_url,
+                hover_changed: was_hover,
+                pulse_changed: was_pulse,
             };
         }
         let scaled_dt = if dt_secs.is_finite() {
@@ -254,6 +268,11 @@ impl ChromeMotionState {
             changed: layout_changed || tab_changed || url_changed || hover_changed || pulse_changed,
             layout_changed,
             scroll_changed,
+            sidebar_changed,
+            tab_changed,
+            url_changed,
+            hover_changed,
+            pulse_changed,
         }
     }
 
@@ -433,14 +452,7 @@ mod tests {
 
         // Idle step reports zero work.
         let idle = m.step(0.016);
-        assert_eq!(
-            idle,
-            MotionStepResult {
-                changed: false,
-                layout_changed: false,
-                scroll_changed: false,
-            }
-        );
+        assert_eq!(idle, MotionStepResult::default());
     }
 
     #[test]

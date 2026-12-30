@@ -23,6 +23,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY,
     COREWEBVIEW2_BROWSING_DATA_KINDS_INDEXED_DB, COREWEBVIEW2_BROWSING_DATA_KINDS_LOCAL_STORAGE,
     COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS,
+    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
     COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
@@ -64,24 +65,25 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::{SHCreateMemStream, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetClassNameW, GetWindow, GetWindowRect, IsWindow, IsWindowVisible, GW_CHILD,
-    GW_HWNDNEXT, SW_SHOWNORMAL,
+    DestroyWindow, GetClassNameW, GetParent, GetWindow, GetWindowRect, IsWindow, IsWindowVisible,
+    GW_CHILD, GW_HWNDNEXT, SW_SHOWNORMAL,
 };
 use windows_core::{w, BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 
 use crate::adblock_engine::AdblockService;
-use crate::config::{atomic_write_bytes, is_internal_url, AppPaths, HOME_PAGE_URL};
+use crate::config::{atomic_write_bytes_no_sync, is_internal_url, AppPaths, HOME_PAGE_URL};
 use crate::session::TabId;
 use crate::ui::layout::Rect;
 
 use super::helpers::{
-    build_cosmetic_inject_js, build_early_adblock_doc_created_js, build_find_count_js,
-    build_find_js, build_remove_all_cosmetic_js, build_remove_early_cosmetic_js,
-    build_screenshot_preview_rgba, build_sleep_probe_js, classify_document_request,
-    generate_home_bridge_nonce, inject_home_bridge_nonce_script, map_resource_context,
-    normalize_permission_origin, parse_find_match_count_json, parse_sleep_probe_json,
-    percent_decode_utf8, resize_preview_jpeg, sanitize_download_filename,
-    should_abort_sleep_for_dirty_form, should_navigate_on_wake, write_screenshot_unique,
+    build_cosmetic_inject_js, build_dirty_edit_tracker_doc_created_js,
+    build_early_adblock_doc_created_js, build_find_count_js, build_find_js,
+    build_remove_all_cosmetic_js, build_remove_early_cosmetic_js, build_screenshot_preview_rgba,
+    build_sleep_probe_js, classify_document_request, generate_home_bridge_nonce,
+    inject_home_bridge_nonce_script, map_resource_context, normalize_permission_origin,
+    parse_find_match_count_json, parse_sleep_probe_json, percent_decode_utf8, resize_preview_jpeg,
+    sanitize_download_filename, should_abort_sleep_for_dirty_form, should_navigate_on_wake,
+    write_screenshot_unique,
 };
 
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -107,6 +109,7 @@ pub(super) static POPUP_CLASS_ONCE: Once = Once::new();
 pub(super) struct ActiveDownloadEntry {
     pub(super) tab_id: TabId,
     pub(super) op: ICoreWebView2DownloadOperation,
+    pub(super) dest_path: PathBuf,
     pub(super) bytes_token: i64,
     pub(super) state_token: i64,
 }
@@ -170,7 +173,7 @@ pub(super) struct PreviewEncoderPool {
 pub(super) struct PreviewEncoderPoolInner {
     pub(super) tx: Option<Sender<PreviewJob>>,
     pub(super) queued: Arc<AtomicUsize>,
-    pub(super) worker: Option<JoinHandle<()>>,
+    pub(super) _worker: Option<JoinHandle<()>>,
 }
 
 impl PreviewEncoderPool {
@@ -179,7 +182,7 @@ impl PreviewEncoderPool {
             inner: Rc::new(RefCell::new(PreviewEncoderPoolInner {
                 tx: None,
                 queued: Arc::new(AtomicUsize::new(0)),
-                worker: None,
+                _worker: None,
             })),
         }
     }
@@ -206,7 +209,7 @@ impl PreviewEncoderPool {
                     }
                     let saved = encoded
                         .and_then(|jpeg| {
-                            atomic_write_bytes(&job.preview_out_path, &jpeg)
+                            atomic_write_bytes_no_sync(&job.preview_out_path, &jpeg)
                                 .map_err(|err| format!("failed to write preview JPEG: {err}"))
                         })
                         .ok()
@@ -232,7 +235,7 @@ impl PreviewEncoderPool {
             })
             .ok()?;
         inner.tx = Some(tx.clone());
-        inner.worker = Some(worker);
+        inner._worker = Some(worker);
         Some((tx, queued))
     }
 
@@ -281,10 +284,9 @@ impl PreviewEncoderPool {
 
 impl Drop for PreviewEncoderPoolInner {
     fn drop(&mut self) {
+        // Drop sender to signal worker exit without blocking UI shutdown on join().
         self.tx.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self._worker.take();
     }
 }
 
@@ -309,8 +311,8 @@ pub(super) struct PreviewWorkerResult {
 
 #[derive(Clone)]
 pub(super) struct SharedAdblockContext {
-    pub(super) adblock: Arc<RwLock<AdblockService>>,
-    pub(super) paused_domains: Arc<RwLock<BTreeSet<String>>>,
+    pub(super) adblock: Arc<RwLock<Arc<AdblockService>>>,
+    pub(super) paused_domains: Arc<RwLock<Arc<BTreeSet<String>>>>,
     pub(super) adblock_enabled: Arc<AtomicBool>,
 }
 
@@ -348,6 +350,7 @@ pub(super) struct TabTokens {
     pub(super) nav_completed: i64,
     pub(super) fullscreen: i64,
     pub(super) new_window: i64,
+    pub(super) window_close: i64,
     pub(super) web_resource: i64,
     pub(super) web_message: i64,
     pub(super) process_failed: i64,
@@ -406,6 +409,9 @@ pub(super) enum InternalMsg {
         nav_starting_token: i64,
         cert_error_token: Option<i64>,
         process_failed_token: i64,
+        permission_token: i64,
+        download_token: Option<i64>,
+        new_window_token: i64,
     },
     ResizePopup(u64),
     ClosePopup(u64),
@@ -446,14 +452,15 @@ pub struct WebViewManager {
     pub(super) pending_clear_data: Option<i32>,
     pub(super) download_dir: Arc<RwLock<Option<PathBuf>>>,
     pub(super) viewport_corner_radius: i32,
+    pub(super) defer_corner_rgn: bool,
 }
 
 impl WebViewManager {
     pub fn new(
         paths: AppPaths,
         is_private: bool,
-        adblock: Arc<RwLock<AdblockService>>,
-        paused_domains: Arc<RwLock<BTreeSet<String>>>,
+        adblock: Arc<RwLock<Arc<AdblockService>>>,
+        paused_domains: Arc<RwLock<Arc<BTreeSet<String>>>>,
         adblock_enabled: Arc<AtomicBool>,
         event_tx: Sender<WebViewEvent>,
         wake_ui: Arc<dyn Fn() + Send + Sync>,
@@ -497,7 +504,14 @@ impl WebViewManager {
             pending_clear_data: None,
             download_dir: Arc::new(RwLock::new(None)),
             viewport_corner_radius: 0,
+            defer_corner_rgn: false,
         }
+    }
+
+    /// Defers `SetWindowRgn` updates while a sidebar slide animation is active; once cleared,
+    /// the next `set_tab_bounds` applies the final rounded region cleanly.
+    pub fn set_defer_corner_rgn(&mut self, defer: bool) {
+        self.defer_corner_rgn = defer;
     }
 
     pub fn set_viewport_corner_radius(&mut self, radius_px: i32) {
@@ -685,10 +699,18 @@ impl WebViewManager {
 
     pub fn set_tab_bounds(&mut self, tab_id: TabId, bounds: Rect) {
         let r = self.viewport_corner_radius;
+        let defer_rgn = self.defer_corner_rgn;
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
-            tab.bounds = bounds;
-            apply_bounds(&tab.controller, bounds);
-            if tab.visible {
+            let desired_rgn = (r > 0).then_some((bounds.w, bounds.h, r));
+            let rgn_up_to_date = defer_rgn || !tab.visible || tab.last_rgn == desired_rgn;
+            if tab.bounds == bounds && rgn_up_to_date {
+                return;
+            }
+            if tab.bounds != bounds {
+                tab.bounds = bounds;
+                apply_bounds(&tab.controller, bounds);
+            }
+            if tab.visible && !defer_rgn {
                 apply_tab_corner_rgn(tab, r);
             }
         } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
@@ -1148,7 +1170,7 @@ impl WebViewManager {
         }
     }
 
-    pub fn set_profile_permission_state(
+    fn apply_profile_permission_state(
         &mut self,
         origin: &str,
         permission: &str,
@@ -1178,8 +1200,26 @@ impl WebViewManager {
         }
     }
 
+    pub fn set_profile_permission_state(
+        &mut self,
+        origin: &str,
+        permission: &str,
+        allowed: bool,
+    ) {
+        let state = if allowed {
+            COREWEBVIEW2_PERMISSION_STATE_ALLOW
+        } else {
+            COREWEBVIEW2_PERMISSION_STATE_DENY
+        };
+        self.apply_profile_permission_state(origin, permission, state);
+    }
+
     pub fn reset_profile_permission(&mut self, origin: &str, permission: &str) {
-        self.set_profile_permission_state(origin, permission, COREWEBVIEW2_PERMISSION_STATE_DEFAULT);
+        self.apply_profile_permission_state(
+            origin,
+            permission,
+            COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+        );
     }
 
     pub fn resolve_permission(&mut self, request_id: u64, decision: PermissionDecision) -> bool {
@@ -1189,12 +1229,7 @@ impl WebViewManager {
         let allow = decision.is_allow();
         if decision.should_remember() {
             self.set_site_permission(&entry.origin, &entry.permission, Some(allow));
-            let state = if allow {
-                COREWEBVIEW2_PERMISSION_STATE_ALLOW
-            } else {
-                COREWEBVIEW2_PERMISSION_STATE_DENY
-            };
-            self.set_profile_permission_state(&entry.origin, &entry.permission, state);
+            self.set_profile_permission_state(&entry.origin, &entry.permission, allow);
         }
         complete_pending_permission(entry, allow);
         true
@@ -1656,6 +1691,9 @@ impl WebViewManager {
                     nav_starting_token,
                     cert_error_token,
                     process_failed_token,
+                    permission_token,
+                    download_token,
+                    new_window_token,
                 } => {
                     self.pending_popups.borrow_mut().remove(&popup_id);
                     let entry = PopupEntry {
@@ -1669,6 +1707,9 @@ impl WebViewManager {
                         nav_starting_token,
                         cert_error_token,
                         process_failed_token,
+                        permission_token,
+                        download_token,
+                        new_window_token,
                     };
                     if self.cancelled_popups.borrow_mut().remove(&popup_id) {
                         teardown_popup(entry);
@@ -1947,6 +1988,12 @@ impl WebViewManager {
             &doc_created_script_id,
             &doc_created_script_gen,
         );
+        {
+            let tracker_js = HSTRING::from(build_dirty_edit_tracker_doc_created_js());
+            unsafe {
+                let _ = webview.AddScriptToExecuteOnDocumentCreated(&tracker_js, None);
+            }
+        }
 
         let tokens = wire_tab_handlers(
             tab_id,
@@ -2122,6 +2169,9 @@ pub(super) fn cleanup_dropped_msg(msg: InternalMsg) {
             nav_starting_token,
             cert_error_token,
             process_failed_token,
+            permission_token,
+            download_token,
+            new_window_token,
             ..
         } => teardown_popup(PopupEntry {
             hwnd,
@@ -2134,6 +2184,9 @@ pub(super) fn cleanup_dropped_msg(msg: InternalMsg) {
             nav_starting_token,
             cert_error_token,
             process_failed_token,
+            permission_token,
+            download_token,
+            new_window_token,
         }),
         _ => {}
     }
@@ -2210,18 +2263,29 @@ pub(super) fn apply_bounds(controller: &ICoreWebView2Controller, bounds: Rect) {
 }
 
 fn find_tab_child_hwnd(parent_hwnd: HWND, bounds: Rect, cached: Option<isize>) -> Option<HWND> {
-    let matches_bounds = |child: HWND| -> bool {
+    let is_valid_tab_child = |child: HWND| -> bool {
         if child.0.is_null() || !unsafe { IsWindow(Some(child)).as_bool() } {
             return false;
         }
-        if !unsafe { IsWindowVisible(child).as_bool() } {
+        if unsafe { GetParent(child) }.ok() != Some(parent_hwnd) {
             return false;
         }
         let mut cls = [0u16; 64];
         let len = unsafe { GetClassNameW(child, &mut cls) } as usize;
-        if len == 0
-            || !String::from_utf16_lossy(&cls[..len]).eq_ignore_ascii_case("Chrome_WidgetWin_0")
-        {
+        len > 0 && String::from_utf16_lossy(&cls[..len]).eq_ignore_ascii_case("Chrome_WidgetWin_0")
+    };
+
+    // Trust a still-valid cached child HWND without waiting for WebView2's async SetBounds
+    // to catch up in GetWindowRect, preventing stale clipping during maximize/split resizes.
+    if let Some(raw) = cached {
+        let h = HWND(raw as *mut _);
+        if is_valid_tab_child(h) {
+            return Some(h);
+        }
+    }
+
+    let matches_bounds = |child: HWND| -> bool {
+        if !is_valid_tab_child(child) || !unsafe { IsWindowVisible(child).as_bool() } {
             return false;
         }
         let mut wrc = RECT::default();
@@ -2249,12 +2313,6 @@ fn find_tab_child_hwnd(parent_hwnd: HWND, bounds: Rect, cached: Option<isize>) -
             && (ch - bounds.h).abs() <= 2
     };
 
-    if let Some(raw) = cached {
-        let h = HWND(raw as *mut _);
-        if matches_bounds(h) {
-            return Some(h);
-        }
-    }
     let mut child = unsafe { GetWindow(parent_hwnd, GW_CHILD) }.ok()?;
     while !child.0.is_null() {
         if matches_bounds(child) {
@@ -2349,15 +2407,17 @@ pub(super) fn make_private_user_data_dir() -> PathBuf {
 }
 
 fn remove_private_dir_with_retry(dir: &Path) {
-    for attempt in 0..10 {
+    // Cap shutdown retries to 2 fast attempts (max ~40-80ms); any remaining locked dir is swept
+    // on next startup by `sweep_orphaned_private_temp_dirs`.
+    for attempt in 0..2 {
         if !dir.exists() {
             return;
         }
         if std::fs::remove_dir_all(dir).is_ok() {
             return;
         }
-        if attempt < 9 {
-            std::thread::sleep(Duration::from_millis(60));
+        if attempt == 0 {
+            std::thread::sleep(Duration::from_millis(40));
         }
     }
 }
@@ -2567,7 +2627,7 @@ pub(super) fn map_process_failed_kind(
     } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
         ("renderer", false, true)
     } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE {
-        ("unresponsive", false, true)
+        ("unresponsive", false, false)
     } else {
         ("other", false, false)
     }
@@ -2653,13 +2713,18 @@ pub(super) fn refresh_doc_created_adblock_script(
         return;
     }
     let js = {
-        let paused = adblock_ctx
-            .paused_domains
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let engine = adblock_ctx.adblock.read().unwrap_or_else(|e| e.into_inner());
+        let (paused, engine) = {
+            let p = Arc::clone(
+                &adblock_ctx
+                    .paused_domains
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            let e = Arc::clone(&adblock_ctx.adblock.read().unwrap_or_else(|e| e.into_inner()));
+            (p, e)
+        };
         let generic_css = engine.generic_cosmetic_css();
-        let mut combined_skip = paused.clone();
+        let mut combined_skip = (*paused).clone();
         for dom in engine.custom_allowlisted_domains() {
             combined_skip.insert(dom.clone());
         }
@@ -2769,12 +2834,14 @@ pub(super) fn read_webview_title(webview: &ICoreWebView2) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn attach_adblock_handler(
     webview: &ICoreWebView2,
     env: &ICoreWebView2Environment,
     adblock_ctx: &SharedAdblockContext,
     tab_id: Option<TabId>,
     pending_main_nav: Option<PendingMainNav>,
+    cached_source_url: Option<Rc<RefCell<String>>>,
     event_tx: &Sender<WebViewEvent>,
     wake_ui: &Arc<dyn Fn() + Send + Sync>,
 ) -> i64 {
@@ -2810,10 +2877,14 @@ pub(super) fn attach_adblock_handler(
         unsafe {
             let _ = args.ResourceContext(&mut resource_ctx);
         }
-        let source_url = sender
+        let cached_src = cached_source_url
             .as_ref()
-            .map(read_webview_source)
-            .unwrap_or_default();
+            .map(|c| c.borrow().clone())
+            .filter(|s| !s.is_empty());
+        let source_url = match cached_src {
+            Some(s) => s,
+            None => sender.as_ref().map(read_webview_source).unwrap_or_default(),
+        };
         let (resource_type, page_url) = if resource_ctx.0 == 1 {
             let pending_ref = pending_main_nav.as_ref().map(|cell| cell.borrow());
             let pending_str = pending_ref.as_deref().and_then(|opt| opt.as_deref());
@@ -2833,14 +2904,17 @@ pub(super) fn attach_adblock_handler(
             (ty, page)
         };
 
-        let decision = {
-            let paused = ctx
-                .paused_domains
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            let engine = ctx.adblock.read().unwrap_or_else(|e| e.into_inner());
-            engine.check_request(&req_url, page_url, resource_type, &paused, true)
+        // Hold read locks strictly for ~5ns Arc::clone, then run filter matching completely off-lock.
+        let (paused, engine) = {
+            let p = Arc::clone(
+                &ctx.paused_domains
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            let e = Arc::clone(&ctx.adblock.read().unwrap_or_else(|e| e.into_inner()));
+            (p, e)
         };
+        let decision = engine.check_request(&req_url, page_url, resource_type, &paused, true);
         if decision.blocked {
             let resp = if let Some(ref redir) = decision.redirect {
                 let stream = if redir.body.is_empty() {
@@ -2890,25 +2964,27 @@ pub(super) fn attach_adblock_handler(
     token
 }
 
-pub(super) fn inject_page_scripts(webview: &ICoreWebView2, adblock_ctx: &SharedAdblockContext) {
+pub(super) fn inject_page_scripts(
+    webview: &ICoreWebView2,
+    page_url: &str,
+    adblock_ctx: &SharedAdblockContext,
+) {
     let enabled = adblock_ctx.adblock_enabled.load(Ordering::Relaxed);
-    if !enabled {
+    if !enabled || page_url.is_empty() {
         return;
     }
-    let page_url = read_webview_source(webview);
-    if page_url.is_empty() {
-        return;
-    }
-    let (cosmetic_plan, yt_script) = {
-        let paused = adblock_ctx
-            .paused_domains
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let engine = adblock_ctx.adblock.read().unwrap_or_else(|e| e.into_inner());
-        let plan = engine.cosmetic_plan_for_page(&page_url, &paused, true);
-        let yt = engine.youtube_mitigation_script(&page_url, &paused, true);
-        (plan, yt)
+    let (paused, engine) = {
+        let p = Arc::clone(
+            &adblock_ctx
+                .paused_domains
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let e = Arc::clone(&adblock_ctx.adblock.read().unwrap_or_else(|e| e.into_inner()));
+        (p, e)
     };
+    let cosmetic_plan = engine.cosmetic_plan_for_page(page_url, &paused, true);
+    let yt_script = engine.youtube_mitigation_script(page_url, &paused, true);
     if let Some(css) = cosmetic_plan.css {
         if cosmetic_plan.remove_early_css {
             let rm = HSTRING::from(build_remove_early_cosmetic_js());
@@ -2955,6 +3031,9 @@ pub(super) fn teardown_live_tab(tab: LiveTab) {
         let _ = tab
             .webview
             .remove_NewWindowRequested(tab.tokens.new_window);
+        let _ = tab
+            .webview
+            .remove_WindowCloseRequested(tab.tokens.window_close);
         let _ = tab
             .webview
             .remove_WebResourceRequested(tab.tokens.web_resource);
@@ -3058,7 +3137,7 @@ pub(super) fn start_preview_capture(
 
     unsafe {
         webview.CapturePreview(
-            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
             &stream,
             &handler,
         )
