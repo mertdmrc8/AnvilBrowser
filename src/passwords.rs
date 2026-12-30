@@ -546,11 +546,41 @@ mod dpapi {
     }
 }
 
+/// Splits a credential username/domain pair returned by `CredUnPackAuthenticationBufferW`.
+///
+/// When `raw_domain` is empty and `raw_user` is in `DOMAIN\User` form (e.g.
+/// `DESKTOP-FQ9IQ18\Bilgi_Islem_2`), splits on `\` into `("Bilgi_Islem_2", Some("DESKTOP-FQ9IQ18"))`.
+/// Leaves UPN usernames (`user@domain.com`) with `domain = None` as required by `LogonUserW`.
+pub(crate) fn split_domain_and_username(raw_user: &str, raw_domain: &str) -> (String, Option<String>) {
+    let user_trim = raw_user.trim();
+    let domain_trim = raw_domain.trim();
+    if !domain_trim.is_empty() {
+        return (user_trim.to_string(), Some(domain_trim.to_string()));
+    }
+    if let Some((dom, usr)) = user_trim.split_once('\\') {
+        if !usr.is_empty() {
+            if !dom.is_empty() {
+                return (usr.to_string(), Some(dom.to_string()));
+            }
+            return (usr.to_string(), None);
+        }
+    }
+    (user_trim.to_string(), None)
+}
+
 #[cfg(windows)]
 mod os_auth {
     use std::ffi::c_void;
 
-    use super::zeroize_bytes;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage,
+        TranslateMessage, MSG, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
+    };
+    use windows_core::{s, w};
+
+    use super::{split_domain_and_username, zeroize_bytes};
 
     const ERROR_SUCCESS: u32 = 0;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -567,6 +597,370 @@ mod os_auth {
     const MAX_UNPACK_CHARS: u32 = 4096;
     const MAX_TOKEN_INFO_BYTES: u32 = 64 * 1024;
     const MAX_AUTH_ATTEMPTS: u32 = 3;
+
+    const S_OK: i32 = 0;
+    const S_FALSE: i32 = 1;
+    const RO_INIT_SINGLETHREADED: u32 = 0;
+    const E_FAIL: i32 = -2147467259_i32; // 0x80004005
+    const E_POINTER: i32 = -2147467261_i32; // 0x80004003
+    const HRESULT_CANCELLED: i32 = -2147023673_i32; // HRESULT_FROM_WIN32(ERROR_CANCELLED)
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // IUserConsentVerifierStatics: {AF4F3F91-564C-4DDC-B8B5-973447627C65}
+    const IID_IUSER_CONSENT_VERIFIER_STATICS: Guid = Guid {
+        data1: 0xAF4F_3F91,
+        data2: 0x564C,
+        data3: 0x4DDC,
+        data4: [0xB8, 0xB5, 0x97, 0x34, 0x47, 0x62, 0x7C, 0x65],
+    };
+
+    // IUserConsentVerifierInterop: {39E050C3-4E74-441A-8DC0-B81104DF949C}
+    const IID_IUSER_CONSENT_VERIFIER_INTEROP: Guid = Guid {
+        data1: 0x39E0_50C3,
+        data2: 0x4E74,
+        data3: 0x441A,
+        data4: [0x8D, 0xC0, 0xB8, 0x11, 0x04, 0xDF, 0x94, 0x9C],
+    };
+
+    // IAsyncInfo: {00000036-0000-0000-C000-000000000046}
+    const IID_IASYNC_INFO: Guid = Guid {
+        data1: 0x0000_0036,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+
+    // IAsyncOperation<Windows.Security.Credentials.UI.UserConsentVerificationResult>:
+    // {FD596FFD-2318-558F-9DBE-D21DF43764A5}
+    const IID_IASYNC_OP_VERIFICATION_RESULT: Guid = Guid {
+        data1: 0xFD59_6FFD,
+        data2: 0x2318,
+        data3: 0x558F,
+        data4: [0x9D, 0xBE, 0xD2, 0x1D, 0xF4, 0x37, 0x64, 0xA5],
+    };
+
+    #[cfg(target_pointer_width = "64")]
+    #[repr(C)]
+    struct HStringHeader {
+        _align: [*mut c_void; 0],
+        _reserved: [u8; 24],
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[repr(C)]
+    struct HStringHeader {
+        _align: [*mut c_void; 0],
+        _reserved: [u8; 20],
+    }
+
+    impl HStringHeader {
+        fn zeroed() -> Self {
+            Self {
+                _align: [],
+                _reserved: [0; std::mem::size_of::<Self>()],
+            }
+        }
+    }
+
+    type FarProc = unsafe extern "system" fn() -> isize;
+    type RawHString = *mut c_void;
+    type FnRoInitialize = unsafe extern "system" fn(u32) -> i32;
+    type FnRoUninitialize = unsafe extern "system" fn();
+    type FnRoGetActivationFactory =
+        unsafe extern "system" fn(RawHString, *const Guid, *mut *mut c_void) -> i32;
+    type FnWindowsCreateStringReference =
+        unsafe extern "system" fn(*const u16, u32, *mut HStringHeader, *mut RawHString) -> i32;
+
+    struct ComBaseApi {
+        ro_initialize: Option<FnRoInitialize>,
+        ro_uninitialize: Option<FnRoUninitialize>,
+        ro_get_activation_factory: FnRoGetActivationFactory,
+        windows_create_string_reference: FnWindowsCreateStringReference,
+    }
+
+    impl ComBaseApi {
+        unsafe fn load() -> Option<Self> {
+            let module: HMODULE = GetModuleHandleW(w!("combase.dll"))
+                .or_else(|_| LoadLibraryW(w!("combase.dll")))
+                .ok()?;
+            let ro_get = GetProcAddress(module, s!("RoGetActivationFactory"))?;
+            let create_ref = GetProcAddress(module, s!("WindowsCreateStringReference"))?;
+            let ro_init = GetProcAddress(module, s!("RoInitialize"))
+                .map(|f| std::mem::transmute::<FarProc, FnRoInitialize>(f));
+            let ro_uninit = GetProcAddress(module, s!("RoUninitialize"))
+                .map(|f| std::mem::transmute::<FarProc, FnRoUninitialize>(f));
+            Some(Self {
+                ro_initialize: ro_init,
+                ro_uninitialize: ro_uninit,
+                ro_get_activation_factory: std::mem::transmute::<FarProc, FnRoGetActivationFactory>(
+                    ro_get,
+                ),
+                windows_create_string_reference: std::mem::transmute::<
+                    FarProc,
+                    FnWindowsCreateStringReference,
+                >(create_ref),
+            })
+        }
+    }
+
+    struct RoInitGuard {
+        uninit: Option<FnRoUninitialize>,
+    }
+
+    impl Drop for RoInitGuard {
+        fn drop(&mut self) {
+            if let Some(f) = self.uninit.take() {
+                unsafe {
+                    f();
+                }
+            }
+        }
+    }
+
+    struct ComPtr(*mut c_void);
+
+    impl ComPtr {
+        fn as_ptr(&self) -> *mut c_void {
+            self.0
+        }
+
+        unsafe fn query_interface(&self, iid: &Guid) -> Result<ComPtr, i32> {
+            if self.0.is_null() {
+                return Err(E_POINTER);
+            }
+            let vtbl = *(self.0 as *const *const *const c_void);
+            let qi: unsafe extern "system" fn(
+                *mut c_void,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(*vtbl);
+            let mut out: *mut c_void = std::ptr::null_mut();
+            let hr = qi(self.0, iid as *const Guid, &mut out);
+            if hr >= 0 && !out.is_null() {
+                Ok(ComPtr(out))
+            } else {
+                Err(if hr < 0 { hr } else { E_FAIL })
+            }
+        }
+    }
+
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtbl = *(self.0 as *const *const *const c_void);
+                    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                        std::mem::transmute(*vtbl.add(2));
+                    let _ = release(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    enum WinRtConsentOutcome {
+        Verified,
+        Denied,
+        Unavailable,
+    }
+
+    unsafe fn await_async_op_i32(async_op: &ComPtr) -> Result<i32, i32> {
+        let async_info = async_op.query_interface(&IID_IASYNC_INFO)?;
+        let info_vtbl = *(async_info.as_ptr() as *const *const *const c_void);
+        let get_status: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
+            std::mem::transmute(*info_vtbl.add(7));
+        let get_error: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+            std::mem::transmute(*info_vtbl.add(8));
+        let cancel: unsafe extern "system" fn(*mut c_void) -> i32 =
+            std::mem::transmute(*info_vtbl.add(9));
+        let close: unsafe extern "system" fn(*mut c_void) -> i32 =
+            std::mem::transmute(*info_vtbl.add(10));
+
+        let mut status: u32 = 0; // AsyncStatus::Started
+        let mut quit_code: Option<i32> = None;
+        loop {
+            let hr = get_status(async_info.as_ptr(), &mut status);
+            if hr < 0 {
+                let _ = close(async_info.as_ptr());
+                return Err(hr);
+            }
+            if status != 0 {
+                break;
+            }
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    quit_code = Some(msg.wParam.0 as i32);
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if let Some(code) = quit_code {
+                let _ = cancel(async_info.as_ptr());
+                let _ = close(async_info.as_ptr());
+                PostQuitMessage(code);
+                return Err(HRESULT_CANCELLED);
+            }
+            let _ = MsgWaitForMultipleObjects(None, false, 15, QS_ALLINPUT);
+        }
+
+        if status != 1 {
+            // 2 = Canceled, 3 = Error
+            let mut err_hr = HRESULT_CANCELLED;
+            if status == 3 {
+                err_hr = E_FAIL;
+                let _ = get_error(async_info.as_ptr(), &mut err_hr);
+            }
+            let _ = close(async_info.as_ptr());
+            return Err(err_hr);
+        }
+
+        let op_vtbl = *(async_op.as_ptr() as *const *const *const c_void);
+        let get_results: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+            std::mem::transmute(*op_vtbl.add(8));
+        let mut result: i32 = -1;
+        let hr = get_results(async_op.as_ptr(), &mut result);
+        let _ = close(async_info.as_ptr());
+        if hr >= 0 {
+            Ok(result)
+        } else {
+            Err(hr)
+        }
+    }
+
+    fn try_winrt_user_consent(owner_hwnd: isize, message: &str) -> WinRtConsentOutcome {
+        unsafe {
+            let Some(api) = ComBaseApi::load() else {
+                return WinRtConsentOutcome::Unavailable;
+            };
+            let _ro_guard = if let Some(init_fn) = api.ro_initialize {
+                let hr = init_fn(RO_INIT_SINGLETHREADED);
+                if hr == S_OK || hr == S_FALSE {
+                    RoInitGuard {
+                        uninit: api.ro_uninitialize,
+                    }
+                } else {
+                    RoInitGuard { uninit: None }
+                }
+            } else {
+                RoInitGuard { uninit: None }
+            };
+
+            let class_w: Vec<u16> = "Windows.Security.Credentials.UI.UserConsentVerifier"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut class_hdr = HStringHeader::zeroed();
+            let mut class_hstr: RawHString = std::ptr::null_mut();
+            let hr_cls = (api.windows_create_string_reference)(
+                class_w.as_ptr(),
+                (class_w.len() - 1) as u32,
+                &mut class_hdr,
+                &mut class_hstr,
+            );
+            if hr_cls < 0 {
+                return WinRtConsentOutcome::Unavailable;
+            }
+
+            let mut factory_raw: *mut c_void = std::ptr::null_mut();
+            let hr_fac = (api.ro_get_activation_factory)(
+                class_hstr,
+                &IID_IUSER_CONSENT_VERIFIER_STATICS,
+                &mut factory_raw,
+            );
+            if hr_fac < 0 || factory_raw.is_null() {
+                return WinRtConsentOutcome::Unavailable;
+            }
+            let statics = ComPtr(factory_raw);
+
+            // IUserConsentVerifierStatics::CheckAvailabilityAsync (vtable slot 6)
+            let statics_vtbl = *(statics.as_ptr() as *const *const *const c_void);
+            let check_avail: unsafe extern "system" fn(
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(*statics_vtbl.add(6));
+            let mut avail_op_raw: *mut c_void = std::ptr::null_mut();
+            let hr_avail = check_avail(statics.as_ptr(), &mut avail_op_raw);
+            if hr_avail < 0 || avail_op_raw.is_null() {
+                return WinRtConsentOutcome::Unavailable;
+            }
+            let avail_op = ComPtr(avail_op_raw);
+            // UserConsentVerifierAvailability::Available == 0
+            match await_async_op_i32(&avail_op) {
+                Ok(0) => {}
+                _ => return WinRtConsentOutcome::Unavailable,
+            }
+
+            let msg_w: Vec<u16> = message
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut msg_hdr = HStringHeader::zeroed();
+            let mut msg_hstr: RawHString = std::ptr::null_mut();
+            let hr_msg = (api.windows_create_string_reference)(
+                msg_w.as_ptr(),
+                (msg_w.len() - 1) as u32,
+                &mut msg_hdr,
+                &mut msg_hstr,
+            );
+            if hr_msg < 0 {
+                return WinRtConsentOutcome::Unavailable;
+            }
+
+            let mut req_op_raw: *mut c_void = std::ptr::null_mut();
+            let mut started = false;
+            if owner_hwnd != 0 {
+                if let Ok(interop) = statics.query_interface(&IID_IUSER_CONSENT_VERIFIER_INTEROP) {
+                    let interop_vtbl = *(interop.as_ptr() as *const *const *const c_void);
+                    let req_for_wnd: unsafe extern "system" fn(
+                        *mut c_void,
+                        isize,
+                        RawHString,
+                        *const Guid,
+                        *mut *mut c_void,
+                    ) -> i32 = std::mem::transmute(*interop_vtbl.add(6));
+                    let hr = req_for_wnd(
+                        interop.as_ptr(),
+                        owner_hwnd,
+                        msg_hstr,
+                        &IID_IASYNC_OP_VERIFICATION_RESULT,
+                        &mut req_op_raw,
+                    );
+                    started = hr >= 0 && !req_op_raw.is_null();
+                }
+            }
+            if !started {
+                let req_async: unsafe extern "system" fn(
+                    *mut c_void,
+                    RawHString,
+                    *mut *mut c_void,
+                ) -> i32 = std::mem::transmute(*statics_vtbl.add(7));
+                let hr = req_async(statics.as_ptr(), msg_hstr, &mut req_op_raw);
+                if hr < 0 || req_op_raw.is_null() {
+                    return WinRtConsentOutcome::Unavailable;
+                }
+            }
+
+            let req_op = ComPtr(req_op_raw);
+            // UserConsentVerificationResult:
+            // 0 = Verified, 1 = DeviceNotPresent, 2 = NotConfiguredForUser,
+            // 3 = DisabledByPolicy, 4 = DeviceBusy, 5 = RetriesExhausted, 6 = Canceled
+            match await_async_op_i32(&req_op) {
+                Ok(0) => WinRtConsentOutcome::Verified,
+                Ok(1..=3) => WinRtConsentOutcome::Unavailable,
+                Ok(_) | Err(_) => WinRtConsentOutcome::Denied,
+            }
+        }
+    }
 
     #[repr(C)]
     #[allow(clippy::upper_case_acronyms)]
@@ -790,7 +1184,32 @@ mod os_auth {
         Err(err)
     }
 
+    fn zeroize_string_local(s: &mut String) {
+        // SAFETY: zeroing all bytes of a String leaves valid UTF-8 (NUL bytes).
+        let bytes = unsafe { s.as_bytes_mut() };
+        zeroize_bytes(bytes);
+        s.clear();
+    }
+
+    fn utf16_nul_to_string(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
     pub fn verify_windows_user_consent(
+        owner_hwnd: isize,
+        caption: &str,
+        message: &str,
+    ) -> Result<bool, String> {
+        match try_winrt_user_consent(owner_hwnd, message) {
+            WinRtConsentOutcome::Verified => return Ok(true),
+            WinRtConsentOutcome::Denied => return Ok(false),
+            WinRtConsentOutcome::Unavailable => {}
+        }
+        verify_via_credui_fallback(owner_hwnd, caption, message)
+    }
+
+    fn verify_via_credui_fallback(
         owner_hwnd: isize,
         caption: &str,
         message: &str,
@@ -898,8 +1317,32 @@ mod os_auth {
                         return Ok(false);
                     }
 
-                    let verify_res = try_logon_verify(&user_buf, &domain_buf, &pass_buf);
+                    let mut raw_user_str = utf16_nul_to_string(&user_buf);
+                    let mut raw_domain_str = utf16_nul_to_string(&domain_buf);
+                    let (mut eff_user_str, mut eff_domain_opt) =
+                        split_domain_and_username(&raw_user_str, &raw_domain_str);
+                    zeroize_string_local(&mut raw_user_str);
+                    zeroize_string_local(&mut raw_domain_str);
 
+                    let mut eff_user_w: Vec<u16> = eff_user_str
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let mut eff_domain_w: Vec<u16> = eff_domain_opt
+                        .as_deref()
+                        .unwrap_or("")
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    zeroize_string_local(&mut eff_user_str);
+                    if let Some(ref mut d) = eff_domain_opt {
+                        zeroize_string_local(d);
+                    }
+
+                    let verify_res = try_logon_verify(&eff_user_w, &eff_domain_w, &pass_buf);
+
+                    zeroize_u16_buf(&mut eff_user_w);
+                    zeroize_u16_buf(&mut eff_domain_w);
                     zeroize_u16_buf(&mut user_buf);
                     zeroize_u16_buf(&mut domain_buf);
                     zeroize_u16_buf(&mut pass_buf);
@@ -1549,5 +1992,36 @@ mod tests {
         assert_eq!(nul_count, 5);
         let pre = encode_win32_filter("CSV (*.csv)\0*.csv\0\0");
         assert!(pre.ends_with(&[0, 0]));
+    }
+
+    #[test]
+    fn split_domain_and_username_handles_backslash_and_upn() {
+        assert_eq!(
+            split_domain_and_username("DESKTOP-FQ9IQ18\\Bilgi_Islem_2", ""),
+            (
+                "Bilgi_Islem_2".to_string(),
+                Some("DESKTOP-FQ9IQ18".to_string())
+            )
+        );
+        assert_eq!(
+            split_domain_and_username("Bilgi_Islem_2", "DESKTOP-FQ9IQ18"),
+            (
+                "Bilgi_Islem_2".to_string(),
+                Some("DESKTOP-FQ9IQ18".to_string())
+            )
+        );
+        // UPN must keep domain = None so LogonUserW handles it properly.
+        assert_eq!(
+            split_domain_and_username("user@example.com", ""),
+            ("user@example.com".to_string(), None)
+        );
+        assert_eq!(
+            split_domain_and_username("LocalUser", ""),
+            ("LocalUser".to_string(), None)
+        );
+        assert_eq!(
+            split_domain_and_username("\\OnlyUser", ""),
+            ("OnlyUser".to_string(), None)
+        );
     }
 }

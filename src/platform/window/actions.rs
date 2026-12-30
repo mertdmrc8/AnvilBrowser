@@ -55,12 +55,14 @@ pub(super) const VK_RIGHT: u16 = 0x27;
 pub(super) const VK_0: u16 = 0x30;
 pub(super) const VK_1: u16 = 0x31;
 pub(super) const VK_9: u16 = 0x39;
+#[cfg(test)]
 pub(super) const VK_B: u16 = 0x42;
 pub(super) const VK_D: u16 = 0x44;
 pub(super) const VK_F: u16 = 0x46;
 pub(super) const VK_G: u16 = 0x47;
 pub(super) const VK_H: u16 = 0x48;
 pub(super) const VK_J: u16 = 0x4A;
+#[cfg(test)]
 pub(super) const VK_K: u16 = 0x4B;
 pub(super) const VK_L: u16 = 0x4C;
 pub(super) const VK_M: u16 = 0x4D;
@@ -171,15 +173,12 @@ pub fn shortcut_to_action_with_char(
             VK_PRIOR => Some(BrowserAction::PrevTab),
             VK_1..=VK_9 => Some(BrowserAction::JumpToTab((vk - VK_1) as usize)),
             VK_L => Some(BrowserAction::FocusUrlBar),
-            VK_K => Some(BrowserAction::OpenCommandPalette),
             VK_H => Some(BrowserAction::OpenHistory),
             VK_J => Some(BrowserAction::OpenDownloads),
             VK_OEM_COMMA => Some(BrowserAction::OpenSettingsPage),
             VK_P => Some(BrowserAction::PrintPage),
             VK_S => Some(BrowserAction::SavePage),
             VK_U => Some(BrowserAction::ViewSource),
-            VK_M => Some(BrowserAction::ToggleMuteTab),
-            VK_B => Some(BrowserAction::ToggleSidebar),
             VK_F => Some(BrowserAction::OpenFindBar),
             VK_G => Some(BrowserAction::FindNext),
             VK_R | VK_F5 => Some(if vk == VK_F5 {
@@ -199,6 +198,7 @@ pub fn shortcut_to_action_with_char(
         return match vk {
             VK_T => Some(BrowserAction::ReopenClosedTab),
             VK_TAB => Some(BrowserAction::PrevTab),
+            VK_P => Some(BrowserAction::OpenCommandPalette),
             VK_S => Some(BrowserAction::ToggleSplitView),
             VK_X => Some(BrowserAction::TakeScreenshot),
             VK_N => Some(BrowserAction::OpenPrivateWindow),
@@ -223,6 +223,8 @@ pub fn shortcut_to_action_with_char(
             VK_RIGHT => Some(BrowserAction::GoForward),
             VK_HOME => Some(BrowserAction::GoHome),
             VK_D => Some(BrowserAction::FocusUrlBar),
+            VK_S => Some(BrowserAction::ToggleSidebar),
+            VK_M => Some(BrowserAction::ToggleMuteTab),
             _ => None,
         };
     }
@@ -290,10 +292,11 @@ pub fn compute_url_edit_rect(
 
 /// Returns `true` when `AcceleratorKeyPressed` inside WebView2 should intercept `action`.
 ///
-/// `Escape` is intentionally left unhandled inside WebView2 so HTML5 fullscreen exit,
-/// Unity Pointer Lock, and web dialogs receive it natively.
+/// `Escape` and `SavePage` (`Ctrl+S`) are intentionally left unhandled inside WebView2 so HTML5
+/// fullscreen exit, Unity Pointer Lock, web dialogs, and web app editors (Google Docs, Notion,
+/// VS Code Web, Figma) receive them natively.
 pub(crate) fn should_intercept_webview_accelerator(action: BrowserAction) -> bool {
-    !matches!(action, BrowserAction::Escape)
+    !matches!(action, BrowserAction::Escape | BrowserAction::SavePage)
 }
 
 /// Returns `true` when the main Win32 message loop should consume `Escape` instead of

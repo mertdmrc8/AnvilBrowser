@@ -65,8 +65,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::{SHCreateMemStream, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetClassNameW, GetWindow, GetWindowRect, IsWindow, IsWindowVisible, GW_CHILD,
-    GW_HWNDNEXT, SW_SHOWNORMAL,
+    DestroyWindow, GetClassNameW, GetParent, GetWindow, GetWindowRect, IsWindow, IsWindowVisible,
+    GW_CHILD, GW_HWNDNEXT, SW_SHOWNORMAL,
 };
 use windows_core::{w, BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 
@@ -76,13 +76,14 @@ use crate::session::TabId;
 use crate::ui::layout::Rect;
 
 use super::helpers::{
-    build_cosmetic_inject_js, build_early_adblock_doc_created_js, build_find_count_js,
-    build_find_js, build_remove_all_cosmetic_js, build_remove_early_cosmetic_js,
-    build_screenshot_preview_rgba, build_sleep_probe_js, classify_document_request,
-    generate_home_bridge_nonce, inject_home_bridge_nonce_script, map_resource_context,
-    normalize_permission_origin, parse_find_match_count_json, parse_sleep_probe_json,
-    percent_decode_utf8, resize_preview_jpeg, sanitize_download_filename,
-    should_abort_sleep_for_dirty_form, should_navigate_on_wake, write_screenshot_unique,
+    build_cosmetic_inject_js, build_dirty_edit_tracker_doc_created_js,
+    build_early_adblock_doc_created_js, build_find_count_js, build_find_js,
+    build_remove_all_cosmetic_js, build_remove_early_cosmetic_js, build_screenshot_preview_rgba,
+    build_sleep_probe_js, classify_document_request, generate_home_bridge_nonce,
+    inject_home_bridge_nonce_script, map_resource_context, normalize_permission_origin,
+    parse_find_match_count_json, parse_sleep_probe_json, percent_decode_utf8, resize_preview_jpeg,
+    sanitize_download_filename, should_abort_sleep_for_dirty_form, should_navigate_on_wake,
+    write_screenshot_unique,
 };
 
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -108,6 +109,7 @@ pub(super) static POPUP_CLASS_ONCE: Once = Once::new();
 pub(super) struct ActiveDownloadEntry {
     pub(super) tab_id: TabId,
     pub(super) op: ICoreWebView2DownloadOperation,
+    pub(super) dest_path: PathBuf,
     pub(super) bytes_token: i64,
     pub(super) state_token: i64,
 }
@@ -348,6 +350,7 @@ pub(super) struct TabTokens {
     pub(super) nav_completed: i64,
     pub(super) fullscreen: i64,
     pub(super) new_window: i64,
+    pub(super) window_close: i64,
     pub(super) web_resource: i64,
     pub(super) web_message: i64,
     pub(super) process_failed: i64,
@@ -406,6 +409,9 @@ pub(super) enum InternalMsg {
         nav_starting_token: i64,
         cert_error_token: Option<i64>,
         process_failed_token: i64,
+        permission_token: i64,
+        download_token: Option<i64>,
+        new_window_token: i64,
     },
     ResizePopup(u64),
     ClosePopup(u64),
@@ -1164,7 +1170,7 @@ impl WebViewManager {
         }
     }
 
-    pub fn set_profile_permission_state(
+    fn apply_profile_permission_state(
         &mut self,
         origin: &str,
         permission: &str,
@@ -1194,8 +1200,26 @@ impl WebViewManager {
         }
     }
 
+    pub fn set_profile_permission_state(
+        &mut self,
+        origin: &str,
+        permission: &str,
+        allowed: bool,
+    ) {
+        let state = if allowed {
+            COREWEBVIEW2_PERMISSION_STATE_ALLOW
+        } else {
+            COREWEBVIEW2_PERMISSION_STATE_DENY
+        };
+        self.apply_profile_permission_state(origin, permission, state);
+    }
+
     pub fn reset_profile_permission(&mut self, origin: &str, permission: &str) {
-        self.set_profile_permission_state(origin, permission, COREWEBVIEW2_PERMISSION_STATE_DEFAULT);
+        self.apply_profile_permission_state(
+            origin,
+            permission,
+            COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+        );
     }
 
     pub fn resolve_permission(&mut self, request_id: u64, decision: PermissionDecision) -> bool {
@@ -1205,12 +1229,7 @@ impl WebViewManager {
         let allow = decision.is_allow();
         if decision.should_remember() {
             self.set_site_permission(&entry.origin, &entry.permission, Some(allow));
-            let state = if allow {
-                COREWEBVIEW2_PERMISSION_STATE_ALLOW
-            } else {
-                COREWEBVIEW2_PERMISSION_STATE_DENY
-            };
-            self.set_profile_permission_state(&entry.origin, &entry.permission, state);
+            self.set_profile_permission_state(&entry.origin, &entry.permission, allow);
         }
         complete_pending_permission(entry, allow);
         true
@@ -1672,6 +1691,9 @@ impl WebViewManager {
                     nav_starting_token,
                     cert_error_token,
                     process_failed_token,
+                    permission_token,
+                    download_token,
+                    new_window_token,
                 } => {
                     self.pending_popups.borrow_mut().remove(&popup_id);
                     let entry = PopupEntry {
@@ -1685,6 +1707,9 @@ impl WebViewManager {
                         nav_starting_token,
                         cert_error_token,
                         process_failed_token,
+                        permission_token,
+                        download_token,
+                        new_window_token,
                     };
                     if self.cancelled_popups.borrow_mut().remove(&popup_id) {
                         teardown_popup(entry);
@@ -1963,6 +1988,12 @@ impl WebViewManager {
             &doc_created_script_id,
             &doc_created_script_gen,
         );
+        {
+            let tracker_js = HSTRING::from(build_dirty_edit_tracker_doc_created_js());
+            unsafe {
+                let _ = webview.AddScriptToExecuteOnDocumentCreated(&tracker_js, None);
+            }
+        }
 
         let tokens = wire_tab_handlers(
             tab_id,
@@ -2138,6 +2169,9 @@ pub(super) fn cleanup_dropped_msg(msg: InternalMsg) {
             nav_starting_token,
             cert_error_token,
             process_failed_token,
+            permission_token,
+            download_token,
+            new_window_token,
             ..
         } => teardown_popup(PopupEntry {
             hwnd,
@@ -2150,6 +2184,9 @@ pub(super) fn cleanup_dropped_msg(msg: InternalMsg) {
             nav_starting_token,
             cert_error_token,
             process_failed_token,
+            permission_token,
+            download_token,
+            new_window_token,
         }),
         _ => {}
     }
@@ -2226,18 +2263,29 @@ pub(super) fn apply_bounds(controller: &ICoreWebView2Controller, bounds: Rect) {
 }
 
 fn find_tab_child_hwnd(parent_hwnd: HWND, bounds: Rect, cached: Option<isize>) -> Option<HWND> {
-    let matches_bounds = |child: HWND| -> bool {
+    let is_valid_tab_child = |child: HWND| -> bool {
         if child.0.is_null() || !unsafe { IsWindow(Some(child)).as_bool() } {
             return false;
         }
-        if !unsafe { IsWindowVisible(child).as_bool() } {
+        if unsafe { GetParent(child) }.ok() != Some(parent_hwnd) {
             return false;
         }
         let mut cls = [0u16; 64];
         let len = unsafe { GetClassNameW(child, &mut cls) } as usize;
-        if len == 0
-            || !String::from_utf16_lossy(&cls[..len]).eq_ignore_ascii_case("Chrome_WidgetWin_0")
-        {
+        len > 0 && String::from_utf16_lossy(&cls[..len]).eq_ignore_ascii_case("Chrome_WidgetWin_0")
+    };
+
+    // Trust a still-valid cached child HWND without waiting for WebView2's async SetBounds
+    // to catch up in GetWindowRect, preventing stale clipping during maximize/split resizes.
+    if let Some(raw) = cached {
+        let h = HWND(raw as *mut _);
+        if is_valid_tab_child(h) {
+            return Some(h);
+        }
+    }
+
+    let matches_bounds = |child: HWND| -> bool {
+        if !is_valid_tab_child(child) || !unsafe { IsWindowVisible(child).as_bool() } {
             return false;
         }
         let mut wrc = RECT::default();
@@ -2265,12 +2313,6 @@ fn find_tab_child_hwnd(parent_hwnd: HWND, bounds: Rect, cached: Option<isize>) -
             && (ch - bounds.h).abs() <= 2
     };
 
-    if let Some(raw) = cached {
-        let h = HWND(raw as *mut _);
-        if matches_bounds(h) {
-            return Some(h);
-        }
-    }
     let mut child = unsafe { GetWindow(parent_hwnd, GW_CHILD) }.ok()?;
     while !child.0.is_null() {
         if matches_bounds(child) {
@@ -2585,7 +2627,7 @@ pub(super) fn map_process_failed_kind(
     } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
         ("renderer", false, true)
     } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE {
-        ("unresponsive", false, true)
+        ("unresponsive", false, false)
     } else {
         ("other", false, false)
     }
@@ -2989,6 +3031,9 @@ pub(super) fn teardown_live_tab(tab: LiveTab) {
         let _ = tab
             .webview
             .remove_NewWindowRequested(tab.tokens.new_window);
+        let _ = tab
+            .webview
+            .remove_WindowCloseRequested(tab.tokens.window_close);
         let _ = tab
             .webview
             .remove_WebResourceRequested(tab.tokens.web_resource);

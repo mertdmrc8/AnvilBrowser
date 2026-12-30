@@ -359,12 +359,46 @@ pub(super) fn split_filename_ext(name: &str) -> (&str, &str) {
     (name, "")
 }
 
+fn crdownload_sibling(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".crdownload");
+    PathBuf::from(os)
+}
+
+fn download_paths_collide(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn is_download_path_taken(candidate: &Path, reserved: &[PathBuf]) -> bool {
+    candidate.exists()
+        || crdownload_sibling(candidate).exists()
+        || reserved.iter().any(|r| download_paths_collide(candidate, r))
+}
+
 /// Returns a non-colliding download target inside `dir`, auto-numbering duplicates as
 /// `file (1).pdf`, `file (2).pdf`, etc.
 pub fn deduplicate_download_path(dir: &Path, filename: &str) -> PathBuf {
+    deduplicate_download_path_with_reserved(dir, filename, &[])
+}
+
+/// Returns a non-colliding download target inside `dir` while also avoiding active
+/// `<candidate>.crdownload` partial files and currently reserved in-flight download paths.
+pub fn deduplicate_download_path_with_reserved(
+    dir: &Path,
+    filename: &str,
+    reserved: &[PathBuf],
+) -> PathBuf {
     let safe = sanitize_download_filename(filename);
     let candidate = dir.join(&safe);
-    if !candidate.exists() {
+    if !is_download_path_taken(&candidate, reserved) {
         return candidate;
     }
 
@@ -376,7 +410,7 @@ pub fn deduplicate_download_path(dir: &Path, filename: &str) -> PathBuf {
         let clipped_stem: String = stem.chars().take(stem_budget).collect();
         let numbered = format!("{}{suffix}{ext_with_dot}", clipped_stem.trim_end_matches(' '));
         let path = dir.join(numbered);
-        if !path.exists() {
+        if !is_download_path_taken(&path, reserved) {
             return path;
         }
     }
@@ -453,9 +487,17 @@ pub(super) fn build_find_count_js(
     )
 }
 
+/// Lightweight document-start script that tracks genuine user input inside `contenteditable`
+/// editors so read-only / hydrated `contenteditable` pages (Notion, Slack, Discord, Confluence)
+/// are not falsely flagged as dirty when idle.
+#[cfg(any(windows, test))]
+pub(super) fn build_dirty_edit_tracker_doc_created_js() -> &'static str {
+    r#"(function(){if(window.__anvilEditTrackerInstalled)return;window.__anvilEditTrackerInstalled=true;window.__anvilUserEdited=false;var mark=function(ev){var t=ev&&ev.target;if(!t)return;if(t.isContentEditable||(t.closest&&t.closest('[contenteditable="true"],[contenteditable=""]'))){window.__anvilUserEdited=true;}};document.addEventListener("input",mark,true);document.addEventListener("beforeinput",mark,true);})();"#
+}
+
 #[cfg(any(windows, test))]
 pub(super) fn build_sleep_probe_js() -> &'static str {
-    r#"(function(){try{var sy=Number(window.scrollY||0);if(!isFinite(sy)||sy<0)sy=0;var dirty=false;var checked=0;var limit=200;var textTypes={"":1,"text":1,"email":1,"search":1,"url":1,"tel":1,"number":1};var els=document.querySelectorAll('textarea,input,[contenteditable="true"],[contenteditable=""]');for(var i=0;i<els.length&&checked<limit;i++){var el=els[i];checked++;var tag=el.tagName;if(tag==="TEXTAREA"){if(el.value!==el.defaultValue&&(el.value||"").trim().length>0){dirty=true;break;}}else if(tag==="INPUT"){var tp=(el.getAttribute("type")||"").toLowerCase();if(!textTypes[tp])continue;if(el.value!==el.defaultValue&&(el.value||"").trim().length>0){dirty=true;break;}}else{if((el.getAttribute("role")||"").toLowerCase()==="searchbox")continue;var txt=(el.innerText||"").trim();if(txt.length>0){dirty=true;break;}}}return JSON.stringify({scrollY:sy,formDirty:dirty});}catch(_){return JSON.stringify({scrollY:0,formDirty:false});}})();"#
+    r#"(function(){try{var sy=Number(window.scrollY||0);if(!isFinite(sy)||sy<0)sy=0;var dirty=false;var checked=0;var limit=200;var textTypes={"":1,"text":1,"email":1,"search":1,"url":1,"tel":1,"number":1};var userEdited=Boolean(window.__anvilUserEdited);var els=document.querySelectorAll('textarea,input,[contenteditable="true"],[contenteditable=""]');for(var i=0;i<els.length&&checked<limit;i++){var el=els[i];checked++;var tag=el.tagName;if(tag==="TEXTAREA"){if(el.value!==el.defaultValue&&(el.value||"").trim().length>0){dirty=true;break;}}else if(tag==="INPUT"){var tp=(el.getAttribute("type")||"").toLowerCase();if(!textTypes[tp])continue;if(el.value!==el.defaultValue&&(el.value||"").trim().length>0){dirty=true;break;}}else{if(!userEdited)continue;if((el.getAttribute("role")||"").toLowerCase()==="searchbox")continue;var txt=(el.innerText||"").trim();if(txt.length>0){dirty=true;break;}}}return JSON.stringify({scrollY:sy,formDirty:dirty});}catch(_){return JSON.stringify({scrollY:0,formDirty:false});}})();"#
 }
 
 #[cfg(any(windows, test))]
@@ -609,10 +651,20 @@ pub(crate) fn is_safe_popup_or_tab_uri(uri: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns `true` for major OAuth provider popup navigations or requests with explicit popup
-/// window features (`HasPosition` or `HasSize`), ensuring `window.opener` is preserved while
-/// rejecting unsafe schemes (`javascript:`, `file:`, `data:`, etc.).
+/// Returns `true` for major OAuth / SSO / payment provider popup navigations or requests with
+/// explicit popup window features (`HasPosition` or `HasSize`), ensuring `window.opener` is
+/// preserved while rejecting unsafe schemes (`javascript:`, `file:`, `data:`, etc.).
 pub fn is_oauth_or_popup_request(uri: &str, has_window_features: bool) -> bool {
+    is_oauth_or_popup_request_ex(uri, has_window_features, false)
+}
+
+/// Extended version of [`is_oauth_or_popup_request`] that also treats user-initiated
+/// `/oauth`, `/authorize`, `/checkout`, and 3D Secure navigations as managed popups.
+pub fn is_oauth_or_popup_request_ex(
+    uri: &str,
+    has_window_features: bool,
+    user_initiated: bool,
+) -> bool {
     if !is_safe_popup_or_tab_uri(uri) {
         return false;
     }
@@ -629,22 +681,77 @@ pub fn is_oauth_or_popup_request(uri: &str, has_window_features: bool) -> bool {
         return false;
     };
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+
     if is_exact_or_subdomain(&lower, "accounts.google.com")
         || is_exact_or_subdomain(&lower, "oauth2.googleapis.com")
         || is_exact_or_subdomain(&lower, "login.microsoftonline.com")
+        || is_exact_or_subdomain(&lower, "login.microsoft.com")
         || is_exact_or_subdomain(&lower, "login.live.com")
+        || is_exact_or_subdomain(&lower, "account.live.com")
+        || is_exact_or_subdomain(&lower, "login.windows.net")
         || is_exact_or_subdomain(&lower, "appleid.apple.com")
+        || is_exact_or_subdomain(&lower, "idmsa.apple.com")
         || is_exact_or_subdomain(&lower, "auth0.com")
         || is_exact_or_subdomain(&lower, "okta.com")
+        || is_exact_or_subdomain(&lower, "checkout.stripe.com")
+        || is_exact_or_subdomain(&lower, "connect.stripe.com")
+        || is_exact_or_subdomain(&lower, "hooks.stripe.com")
+        || is_exact_or_subdomain(&lower, "cardinalcommerce.com")
     {
         return true;
     }
-    if lower == "github.com" {
-        let path = parsed.path().to_ascii_lowercase();
-        if path == "/login/oauth" || path.starts_with("/login/oauth/") {
+    if lower == "github.com" && (path == "/login/oauth" || path.starts_with("/login/oauth/")) {
+        return true;
+    }
+    if is_exact_or_subdomain(&lower, "paypal.com")
+        && (path.starts_with("/checkout")
+            || path.starts_with("/signin")
+            || path.starts_with("/connect")
+            || path.starts_with("/cgi-bin/webscr")
+            || path.starts_with("/webapps/"))
+    {
+        return true;
+    }
+    if is_exact_or_subdomain(&lower, "discord.com")
+        && (path == "/oauth2"
+            || path.starts_with("/oauth2/")
+            || path == "/login"
+            || path.starts_with("/login/"))
+    {
+        return true;
+    }
+    if is_exact_or_subdomain(&lower, "slack.com")
+        && (path.starts_with("/oauth")
+            || path.starts_with("/openid")
+            || path.starts_with("/signin"))
+    {
+        return true;
+    }
+    if is_exact_or_subdomain(&lower, "steamcommunity.com")
+        && (path.starts_with("/openid") || path.starts_with("/login"))
+    {
+        return true;
+    }
+    if is_exact_or_subdomain(&lower, "steampowered.com") && path.starts_with("/login") {
+        return true;
+    }
+    if lower.starts_with("acs.") || lower.contains(".3ds.") || lower.contains("3dsecure") {
+        return true;
+    }
+
+    if user_initiated {
+        let has_popup_segment = path.split('/').any(|seg| {
+            matches!(
+                seg,
+                "oauth" | "oauth2" | "authorize" | "checkout" | "3ds" | "3dsecure"
+            )
+        });
+        if has_popup_segment {
             return true;
         }
     }
+
     false
 }
 
@@ -673,7 +780,11 @@ pub(super) fn urls_equivalent(a: &str, b: &str) -> bool {
         return true;
     }
     match (Url::parse(at), Url::parse(bt)) {
-        (Ok(ua), Ok(ub)) => ua == ub,
+        (Ok(mut ua), Ok(mut ub)) => {
+            ua.set_fragment(None);
+            ub.set_fragment(None);
+            ua == ub
+        }
         _ => false,
     }
 }

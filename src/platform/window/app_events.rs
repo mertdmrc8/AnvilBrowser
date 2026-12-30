@@ -64,6 +64,7 @@ impl BrowserApp {
         let mut pending_fs: Option<(TabId, bool)> = None;
         let mut pending_actions: Vec<BrowserAction> = Vec::new();
         let mut new_tabs: Vec<String> = Vec::new();
+        let mut close_tabs: Vec<TabId> = Vec::new();
         let mut home_messages: Vec<(TabId, HomeBridgeMessage)> = Vec::new();
         let mut internal_messages: Vec<(TabId, &'static str, InternalPageMessage)> = Vec::new();
         let mut dl_dom_pushes: std::collections::HashMap<i64, (Option<u8>, u64, Option<u64>)> =
@@ -94,6 +95,15 @@ impl BrowserApp {
                     needs_paint = true;
                 }
                 WebViewEvent::TabReady(tab_id) => {
+                    if !self.is_private && !self.profile_permissions_synced {
+                        self.profile_permissions_synced = true;
+                        for (origin, perms) in &self.settings.site_permissions {
+                            for (perm, &allowed) in perms {
+                                self.webview
+                                    .set_profile_permission_state(origin, perm, allowed);
+                            }
+                        }
+                    }
                     let is_visible = self.session.visible_tab_ids().contains(&tab_id);
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         tab.lifecycle = if is_visible {
@@ -203,6 +213,7 @@ impl BrowserApp {
                         tab.is_loading = loading;
                         if loading {
                             tab.tls_valid = None;
+                            tab.form_dirty = false;
                         }
                     }
                     let anim_on = self.popup_animations_enabled();
@@ -286,6 +297,16 @@ impl BrowserApp {
                     needs_paint = true;
                 }
                 WebViewEvent::ProcessCrashed { tab_id, kind } => {
+                    if kind == "unresponsive" {
+                        if tab_id == self.session.focused_tab_id()
+                            || self.session.visible_tab_ids().contains(&tab_id)
+                        {
+                            self.show_toast(
+                                "Sayfa geçici olarak yanıt vermiyor — bekleyebilir veya F5 ile yenileyebilirsiniz.",
+                            );
+                        }
+                        continue;
+                    }
                     let cur_url = self
                         .session
                         .tab(tab_id)
@@ -317,8 +338,20 @@ impl BrowserApp {
                     }
                     needs_paint = true;
                 }
+                WebViewEvent::TabUnresponsive(tab_id) => {
+                    if tab_id == self.session.focused_tab_id()
+                        || self.session.visible_tab_ids().contains(&tab_id)
+                    {
+                        self.show_toast(
+                            "Sayfa geçici olarak yanıt vermiyor — bekleyebilir veya F5 ile yenileyebilirsiniz.",
+                        );
+                    }
+                }
                 WebViewEvent::BrowserProcessExited => {
                     browser_exited = true;
+                }
+                WebViewEvent::CloseTabRequested(tab_id) => {
+                    close_tabs.push(tab_id);
                 }
                 WebViewEvent::StatusTextChanged(tab_id, text) => {
                     if text.trim().is_empty() {
@@ -784,6 +817,9 @@ impl BrowserApp {
         for url in new_tabs {
             self.open_new_tab(url);
         }
+        for close_id in close_tabs {
+            self.close_tab_by_id(close_id);
+        }
         for (tab_id, msg) in home_messages {
             match msg {
                 HomeBridgeMessage::Search { query } => {
@@ -1137,6 +1173,7 @@ impl BrowserApp {
         self.loaded_home_tabs.clear();
         self.tab_loading_progress.clear();
         self.pending_nav_dir.clear();
+        self.profile_permissions_synced = false;
         self.sync_layout_and_views();
         self.ensure_visible_tabs_mounted();
         self.refresh_open_internal_tabs(Some(DOWNLOADS_PAGE_URL));
@@ -1642,6 +1679,8 @@ impl BrowserApp {
                             );
                             for (origin, perm, allow) in &imported_settings.site_permissions {
                                 self.webview.set_site_permission(origin, perm, Some(*allow));
+                                self.webview
+                                    .set_profile_permission_state(origin, perm, *allow);
                             }
                             if let Some(ref db) = self.db {
                                 let default_zoom = self.settings.default_zoom_factor();

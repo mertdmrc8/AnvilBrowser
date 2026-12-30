@@ -398,7 +398,7 @@ impl BrowserApp {
                 || fold_tr_unicode(subtitle).contains(&q)
         };
 
-        // Open tabs first so Ctrl+K also works as an instant tab switcher, capped so built-in
+        // Open tabs first so Ctrl+Shift+P also works as an instant tab switcher, capped so built-in
         // commands and bookmarks are never pushed off the 24-item cap.
         let tab_cap = if q.is_empty() { 8 } else { 10 };
         let mut added_tabs = 0usize;
@@ -444,7 +444,7 @@ impl BrowserApp {
             (IconId::Home, "Anasayfa", "anvil://home", Some("Alt+Home"), PopupAction::Navigate(self.settings.resolved_homepage_url())),
             (IconId::Lock, "Yeni Gizli Pencere", "İz bırakmayan oturum", Some("Ctrl+Shift+N"), PopupAction::OpenPrivateWindow),
             (IconId::Reload, "Sayfayı Yenile", "Mevcut sekmeyi yenile", Some("Ctrl+R"), PopupAction::ReloadTab(focused)),
-            (IconId::Mute, "Sekme Sesini Aç / Kapat", "Susturmayı değiştir", Some("Ctrl+M"), PopupAction::ToggleMuteTab(focused)),
+            (IconId::Mute, "Sekme Sesini Aç / Kapat", "Susturmayı değiştir", Some("Alt+M"), PopupAction::ToggleMuteTab(focused)),
             (IconId::Sleep, "Pasif Sekmeleri Uyut", "Arka plan belleğini boşalt", None, PopupAction::SleepAllInactive),
             (IconId::Shield, "Kalkanı Aç / Kapat", "Adblock v2 genel anahtar", None, PopupAction::ToggleAdblockGlobal),
             (IconId::Split, "Geliştirici Araçları", "DevTools panelini aç", Some("F12"), PopupAction::OpenDevTools),
@@ -1177,11 +1177,15 @@ impl BrowserApp {
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::Navigate(url) => {
-                if self.url_edit_active {
+                let was_url_edit = self.url_edit_active;
+                if was_url_edit {
                     self.url_edit_active = false;
-                    self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
-                        focus_webview: Some(self.session.focused_tab_id()),
-                    });
+                    self.pending_autocomplete_query = None;
+                    self.deferred_ops.push(DeferredWinOp::CancelAutocompleteTimer);
+                    self.motion
+                        .url_focus_alpha
+                        .set_target(0.0, ChromeMotionState::URL_FOCUS_DURATION_SECS);
+                    self.ensure_anim_timer();
                 }
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
@@ -1196,13 +1200,24 @@ impl BrowserApp {
                     let tab_id = self.session.focused_tab_id();
                     self.navigate_tab(tab_id, &target_url);
                 }
+                if was_url_edit {
+                    self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
+                        focus_webview: Some(self.session.focused_tab_id()),
+                    });
+                    self.invalidate_rect(self.layout.top_bar);
+                }
+                self.show_next_permission_popover();
             }
             PopupAction::SwitchToTab(tab_id) => {
-                if self.url_edit_active {
+                let was_url_edit = self.url_edit_active;
+                if was_url_edit {
                     self.url_edit_active = false;
-                    self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
-                        focus_webview: Some(tab_id),
-                    });
+                    self.pending_autocomplete_query = None;
+                    self.deferred_ops.push(DeferredWinOp::CancelAutocompleteTimer);
+                    self.motion
+                        .url_focus_alpha
+                        .set_target(0.0, ChromeMotionState::URL_FOCUS_DURATION_SECS);
+                    self.ensure_anim_timer();
                 }
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
@@ -1218,6 +1233,13 @@ impl BrowserApp {
                     }
                 }
                 self.activate_tab_by_id(tab_id);
+                if was_url_edit {
+                    self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
+                        focus_webview: Some(self.session.focused_tab_id()),
+                    });
+                    self.invalidate_rect(self.layout.top_bar);
+                }
+                self.show_next_permission_popover();
             }
             PopupAction::OpenLibrary(lib_tab) => {
                 let kind = PopupKind::LibraryDrawer(lib_tab);
@@ -1517,7 +1539,7 @@ impl BrowserApp {
                     }
                     self.refresh_password_match_cache();
                     self.invalidate();
-                    self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
+                    self.remove_password_row_in_open_tabs(id, None);
                 }
                 self.refresh_settings_popover();
             }
@@ -1976,11 +1998,13 @@ impl BrowserApp {
             }
             PopupAction::SetSearchEngine(engine) => {
                 self.settings.search_engine = engine;
+                self.settings.custom_search_url = None;
                 self.save_settings_if_normal();
                 self.refresh_open_home_tabs();
                 self.refresh_settings_popover();
                 self.patch_open_settings_tabs(serde_json::json!({
                     "search_engine": engine,
+                    "custom_search_url": "",
                 }));
             }
             PopupAction::AddNeverSleepDomain(domain) => {
@@ -2078,9 +2102,9 @@ impl BrowserApp {
         let tip: Option<(Rect, String)> = match target {
             HitTarget::SidebarToggle if !self.layout.sidebar_toggle_btn.is_empty() => {
                 let lbl = if self.settings.sidebar_expanded {
-                    "Kenar Çubuğunu Daralt (Ctrl+B)"
+                    "Kenar Çubuğunu Daralt (Alt+S)"
                 } else {
-                    "Kenar Çubuğunu Genişlet (Ctrl+B)"
+                    "Kenar Çubuğunu Genişlet (Alt+S)"
                 };
                 Some((self.layout.sidebar_toggle_btn, lbl.to_string()))
             }
@@ -2194,9 +2218,9 @@ impl BrowserApp {
                 .map(|&(_, r)| {
                     let muted = self.session.tab(tid).is_some_and(|t| t.muted);
                     let lbl = if muted {
-                        "Sesi Aç (Ctrl+M)"
+                        "Sesi Aç (Alt+M)"
                     } else {
-                        "Sustur (Ctrl+M)"
+                        "Sustur (Alt+M)"
                     };
                     (r, lbl.to_string())
                 }),

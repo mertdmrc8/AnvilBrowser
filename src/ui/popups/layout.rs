@@ -674,7 +674,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 &mut y,
                 IconId::Bolt,
                 "Komut Paleti",
-                "Ctrl+K",
+                "Ctrl+Shift+P",
                 PopupAction::OpenCommandPalette,
             );
 
@@ -1974,7 +1974,7 @@ pub(super) fn build_popover_regions_with_scroll(
                     IconId::Mute
                 },
                 mute_label,
-                if data.target_is_focused { "Ctrl+M" } else { "" },
+                if data.target_is_focused { "Alt+M" } else { "" },
                 Some(PopupAction::ToggleMuteTab(tid)),
                 false,
             );

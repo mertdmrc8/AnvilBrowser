@@ -407,6 +407,7 @@ pub(crate) struct BrowserApp {
     pub(super) webview_wake_pending: Arc<AtomicBool>,
     pub(super) wake_webview_ui: Arc<dyn Fn() + Send + Sync>,
     pub(super) seen_permissions: HashSet<(String, String)>,
+    pub(super) profile_permissions_synced: bool,
     pub(super) webview: WebViewManager,
     pub(super) event_rx: Receiver<WebViewEvent>,
     pub(super) popup_action_rx: Receiver<PopupAction>,
@@ -483,6 +484,7 @@ pub(super) struct WindowContext {
     pub(super) fullscreen_flag: Cell<bool>,
     pub(super) close_confirm_open: Cell<bool>,
     pub(super) modal_depth: Cell<u32>,
+    pub(super) pending_update_close: Cell<bool>,
     pub(super) shutting_down: Cell<bool>,
     pub(super) suppress_en_change: Cell<bool>,
     pub(super) pending_url_submit: RefCell<Option<String>>,
@@ -723,6 +725,7 @@ impl BrowserApp {
             webview_wake_pending,
             wake_webview_ui: wake_ui,
             seen_permissions: HashSet::new(),
+            profile_permissions_synced: false,
             webview,
             event_rx,
             popup_action_rx,
@@ -2758,6 +2761,32 @@ impl BrowserApp {
         self.activate_tab_by_id(target_id);
     }
 
+    pub(super) fn sync_after_workspace_change(&mut self) {
+        if self.html_fullscreen {
+            let fs_still_visible = self
+                .html_fullscreen_tab
+                .is_some_and(|tid| self.session.visible_tab_ids().contains(&tid));
+            if !fs_still_visible {
+                self.html_fullscreen_tab = None;
+                let user_fs = self.user_fullscreen;
+                self.set_fullscreen_state(user_fs, false);
+            }
+        }
+        self.tab_scroll_offset = 0;
+        self.motion.tab_scroll.snap(0.0);
+        self.sync_layout_and_views();
+        self.sync_active_tab_indicator_target(false);
+        self.load_cached_favicons_for_active_workspace();
+        self.ensure_visible_tabs_mounted();
+        self.reset_find_match_count_if_visible();
+        self.sync_url_display();
+        self.refresh_password_match_cache();
+        self.refresh_bookmark_state_cache();
+        self.sync_status_pill();
+        self.focus_active_webview_if_unobscured();
+        self.invalidate();
+    }
+
     pub(super) fn switch_workspace_by_id(&mut self, ws_id: u64) {
         if ws_id == self.session.active_workspace_id() {
             return;
@@ -2793,20 +2822,8 @@ impl BrowserApp {
                 self.webview.set_tab_visible(cand_id, false, true);
             }
         }
-        self.tab_scroll_offset = 0;
-        self.motion.tab_scroll.snap(0.0);
         self.dismiss_popups();
-        self.sync_layout_and_views();
-        self.sync_active_tab_indicator_target(false);
-        self.load_cached_favicons_for_active_workspace();
-        self.ensure_visible_tabs_mounted();
-        self.reset_find_match_count_if_visible();
-        self.sync_url_display();
-        self.refresh_password_match_cache();
-        self.refresh_bookmark_state_cache();
-        self.sync_status_pill();
-        self.focus_active_webview_if_unobscured();
-        self.invalidate();
+        self.sync_after_workspace_change();
     }
 
     pub(super) fn toggle_sidebar(&mut self) {
@@ -2832,8 +2849,19 @@ impl BrowserApp {
     pub(super) fn toggle_split_view(&mut self) {
         let now_ms = now_epoch_ms();
         let old_visible = self.session.visible_tab_ids();
+        let prev_tab_count = self.session.active_workspace().tabs.len();
         self.capture_visible_previews(&old_visible);
-        let _ = self.session.toggle_split_view(now_ms);
+        let enabled = self.session.toggle_split_view(now_ms);
+        if enabled && self.session.active_workspace().tabs.len() > prev_tab_count {
+            if let Some(right_id) = self.session.active_workspace().split.map(|s| s.right) {
+                if let Some(url) = self.session.tab(right_id).map(|t| t.url.clone()) {
+                    let initial_zoom = self.resolve_zoom_for_url(&url);
+                    if let Some(tab) = self.session.tab_mut(right_id) {
+                        tab.zoom_factor = initial_zoom;
+                    }
+                }
+            }
+        }
         self.session_dirty = true;
         let new_visible = self.session.visible_tab_ids();
         for prev_id in old_visible {
@@ -2842,8 +2870,13 @@ impl BrowserApp {
             }
         }
         self.sync_layout_and_views();
+        self.sync_active_tab_indicator_target(false);
         self.ensure_visible_tabs_mounted();
+        self.reset_find_match_count_if_visible();
         self.sync_url_display();
+        self.refresh_bookmark_state_cache();
+        self.refresh_password_match_cache();
+        self.sync_status_pill();
         self.invalidate();
     }
 
@@ -2881,6 +2914,7 @@ impl BrowserApp {
                 tab.url = route.to_string();
                 tab.title = Self::internal_page_title(route).to_string();
                 tab.crashed = false;
+                tab.form_dirty = false;
             }
         }
         let _ = self.apply_site_zoom_if_host_changed(tab_id, &old_url, route);
@@ -3007,6 +3041,9 @@ impl BrowserApp {
     }
 
     pub(super) fn reload_tab_by_id(&mut self, tab_id: TabId, bypass_cache: bool) {
+        if let Some(tab) = self.session.tab_mut(tab_id) {
+            tab.form_dirty = false;
+        }
         if self.wake_tab_if_sleeping(tab_id) {
             return;
         }
@@ -3380,6 +3417,9 @@ impl BrowserApp {
                     }
                     self.last_popover_kind = None;
                     self.deferred_ops.push(DeferredWinOp::HidePopover);
+                    if !self.url_edit_active {
+                        self.show_next_permission_popover();
+                    }
                 } else if self.find_visible_flag.get() {
                     self.close_find_bar();
                 } else if self.user_fullscreen {

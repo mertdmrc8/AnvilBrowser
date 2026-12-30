@@ -1865,7 +1865,7 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
   const restoreScroll=()=>{{
     try{{
       const y=Number(sessionStorage.getItem(SCROLL_KEY)||0);
-      if(y>0)window.scrollTo(0,y);
+      if(y>0){{window.scrollTo(0,y);requestAnimationFrame(()=>window.scrollTo(0,y));}}
     }}catch(_){{}}
   }};
   window.addEventListener("scroll",saveScroll,{{passive:true}});
@@ -1946,7 +1946,35 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
     if(prev)clearTimeout(prev);
     revealTimers.set(id,setTimeout(()=>maskPassword(id),15000));
   }};
+  window.__anvilRemovePasswordRow=(id,remainingCount)=>{{
+    const numId=Number(id);
+    const rt=revealTimers.get(numId);if(rt){{clearTimeout(rt);revealTimers.delete(numId);}}
+    const ct=copyTimers.get(numId);if(ct){{clearTimeout(ct);copyTimers.delete(numId);}}
+    const list=document.getElementById("pwList");
+    if(!list)return;
+    const row=list.querySelector('.entry[data-id="'+String(id)+'"]');
+    if(row)row.remove();
+    const loadedCount=list.querySelectorAll(".entry").length;
+    const badge=document.getElementById("pwCountBadge");
+    if(badge){{
+      if(typeof remainingCount==="number"&&remainingCount>loadedCount){{
+        badge.textContent=loadedCount+" / "+remainingCount;
+        badge.hidden=false;
+      }}else{{
+        badge.hidden=true;
+      }}
+    }}
+    if(loadedCount===0){{
+      list.textContent="";
+      const srEl=document.getElementById("pwSearch");
+      const hasQuery=Boolean(srEl&&srEl.value.trim());
+      const empty=document.createElement("div");empty.className="empty-msg";
+      empty.textContent=(hasQuery&&typeof remainingCount==="number"&&remainingCount>0)?"Eşleşen kayıtlı şifre yok.":"Henüz kayıtlı şifre yok.";
+      list.appendChild(empty);
+    }}
+  }};
   window.__anvilPatchPasswords=(entries,totalCount)=>{{
+    const prevY=window.scrollY||0;
     revealTimers.forEach((t)=>clearTimeout(t));revealTimers.clear();
     copyTimers.forEach((t)=>clearTimeout(t));copyTimers.clear();
     const list=document.getElementById("pwList");
@@ -1963,19 +1991,26 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
       }}
     }}
     if(items.length===0){{
-      const empty=document.createElement("div");empty.className="empty-msg";empty.textContent="Eşleşen kayıtlı şifre yok.";
+      const srEl=document.getElementById("pwSearch");
+      const hasQuery=Boolean(srEl&&srEl.value.trim());
+      const empty=document.createElement("div");empty.className="empty-msg";
+      empty.textContent=hasQuery?"Eşleşen kayıtlı şifre yok.":"Henüz kayıtlı şifre yok.";
       list.appendChild(empty);
       return;
     }}
+    const srEl=document.getElementById("pwSearch");
+    const needle=srEl?srEl.value.trim().toLocaleLowerCase("tr-TR"):"";
     items.forEach((e)=>{{
       const id=String(e.id);
+      const searchStr=(e.site_name||"")+" "+(e.host||"")+" "+(e.username||"");
       const row=document.createElement("div");row.className="entry";
       row.setAttribute("data-id",id);
-      row.setAttribute("data-search",(e.site_name||"")+" "+(e.host||"")+" "+(e.username||""));
+      row.setAttribute("data-search",searchStr);
       row.setAttribute("data-site",e.site_name||"");
       row.setAttribute("data-url",e.url||"");
       row.setAttribute("data-user",e.username||"");
       row.setAttribute("data-note",e.note||"");
+      if(needle&&!searchStr.toLocaleLowerCase("tr-TR").includes(needle))row.hidden=true;
       const grow=document.createElement("div");grow.className="grow";
       const title=document.createElement("div");title.className="entry-title";
       title.appendChild(document.createTextNode((e.site_name||"")+" "));
@@ -1998,6 +2033,7 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
       row.appendChild(grow);row.appendChild(acts);
       list.appendChild(row);
     }});
+    if(prevY>0){{window.scrollTo(0,prevY);requestAnimationFrame(()=>window.scrollTo(0,prevY));}}
   }};
   const af=document.getElementById("addPwForm"),tb=document.getElementById("toggleAddPwBtn"),cb=document.getElementById("cancelAddPwBtn"),ape=document.getElementById("addPwErr");
   if(tb&&af)tb.addEventListener("click",()=>{{af.hidden=!af.hidden;if(ape)ape.hidden=true;}});
@@ -2200,7 +2236,7 @@ pub fn render_history_html(data: &HistoryPageData<'_>) -> String {
   const IS_PRIVATE={is_priv_js};
   const SCROLL_KEY="anvil_scroll_history";
   const saveScroll=()=>{{try{{sessionStorage.setItem(SCROLL_KEY,String(window.scrollY||0));}}catch(_){{}}}};
-  const restoreScroll=()=>{{try{{const y=Number(sessionStorage.getItem(SCROLL_KEY)||0);if(y>0)window.scrollTo(0,y);}}catch(_){{}}}};
+  const restoreScroll=()=>{{try{{const y=Number(sessionStorage.getItem(SCROLL_KEY)||0);if(y>0){{window.scrollTo(0,y);requestAnimationFrame(()=>window.scrollTo(0,y));}}}}catch(_){{}}}};
   window.addEventListener("scroll",saveScroll,{{passive:true}});
   if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",restoreScroll);else restoreScroll();
   const post=(m)=>{{saveScroll();try{{window.chrome.webview.postMessage(JSON.stringify(m));}}catch(_){{}}}};
@@ -2478,7 +2514,7 @@ pub fn render_downloads_html(data: &DownloadsPageData<'_>) -> String {
 (function(){
   const SCROLL_KEY="anvil_scroll_downloads";
   const saveScroll=()=>{try{sessionStorage.setItem(SCROLL_KEY,String(window.scrollY||0));}catch(_){}};
-  const restoreScroll=()=>{try{const y=Number(sessionStorage.getItem(SCROLL_KEY)||0);if(y>0)window.scrollTo(0,y);}catch(_){}};
+  const restoreScroll=()=>{try{const y=Number(sessionStorage.getItem(SCROLL_KEY)||0);if(y>0){window.scrollTo(0,y);requestAnimationFrame(()=>window.scrollTo(0,y));}}catch(_){}};
   window.addEventListener("scroll",saveScroll,{passive:true});
   if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",restoreScroll);else restoreScroll();
   const post=(m)=>{saveScroll();try{window.chrome.webview.postMessage(JSON.stringify(m));}catch(_){}};
@@ -3617,6 +3653,8 @@ mod tests {
         });
         assert!(pw_html.contains(r#"<body class="theme-sunset-glass anim-off game-mode">"#));
         assert!(pw_html.contains("window.__anvilPatchPasswords"));
+        assert!(pw_html.contains("window.__anvilRemovePasswordRow"));
+        assert!(pw_html.contains("anvil_scroll_passwords"));
         assert!(pw_html.contains("window.__anvilPasswordFeedback"));
         assert!(pw_html.contains("Kopyalandı (30 sn)"));
         assert!(pw_html.contains("crypto.getRandomValues"));

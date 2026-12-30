@@ -165,6 +165,76 @@ fn is_oauth_or_popup_request_distinguishes_oauth_and_popups() {
     ));
     assert!(!is_oauth_or_popup_request("about:blank", false));
     assert!(!is_oauth_or_popup_request("not a url", false));
+
+    // Wave 2A [B8]: Payment / SSO hosts & user-initiated popup paths.
+    assert!(is_oauth_or_popup_request(
+        "https://checkout.stripe.com/c/pay/cs_test_123",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://www.paypal.com/checkoutnow?token=abc",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://discord.com/oauth2/authorize?client_id=1",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://slack.com/oauth/v2/authorize",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://steamcommunity.com/openid/login",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://idmsa.apple.com/appleauth/auth/signin",
+        false
+    ));
+    assert!(is_oauth_or_popup_request(
+        "https://acs.bank.example/3ds/challenge",
+        false
+    ));
+    assert!(is_oauth_or_popup_request_ex(
+        "https://shop.example.com/checkout/pay",
+        false,
+        true
+    ));
+    assert!(!is_oauth_or_popup_request_ex(
+        "https://shop.example.com/checkout/pay",
+        false,
+        false
+    ));
+    assert!(is_oauth_or_popup_request_ex(
+        "https://sso.corp.example/oauth/authorize",
+        false,
+        true
+    ));
+}
+
+#[test]
+fn urls_equivalent_strips_fragments_for_document_classification() {
+    assert!(urls_equivalent(
+        "https://app.example.com/dashboard#section-2",
+        "https://app.example.com/dashboard"
+    ));
+    assert!(urls_equivalent(
+        "https://app.example.com/callback#access_token=xyz",
+        "https://app.example.com/callback#other"
+    ));
+    assert!(!urls_equivalent(
+        "https://app.example.com/a#same",
+        "https://app.example.com/b#same"
+    ));
+    assert_eq!(
+        classify_document_request(
+            "https://app.example.com/dashboard",
+            "https://prev.example.com/",
+            Some("https://app.example.com/dashboard#section-2"),
+            true
+        ),
+        ("document", "https://app.example.com/dashboard")
+    );
 }
 
 #[test]
@@ -663,7 +733,39 @@ fn deduplicate_download_path_auto_numbers_collisions() {
     let reserved = deduplicate_download_path(&dir, "CON.txt");
     assert_eq!(reserved, dir.join("_CON.txt"));
 
+    // Wave 2A [B7]: Avoid colliding with `.crdownload` siblings and reserved in-flight paths.
+    let cr_target = dir.join("video.mp4.crdownload");
+    std::fs::write(&cr_target, b"partial").expect("write crdownload");
+    let p_cr = deduplicate_download_path_with_reserved(&dir, "video.mp4", &[]);
+    assert_eq!(p_cr, dir.join("video (1).mp4"));
+
+    let in_flight = vec![dir.join("video (1).mp4")];
+    let p_res = deduplicate_download_path_with_reserved(&dir, "video.mp4", &in_flight);
+    assert_eq!(p_res, dir.join("video (2).mp4"));
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn map_process_failed_kind_treats_unresponsive_non_destructively() {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+    };
+    assert_eq!(
+        host::map_process_failed_kind(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE),
+        ("unresponsive", false, false)
+    );
+    assert_eq!(
+        host::map_process_failed_kind(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED),
+        ("renderer", false, true)
+    );
+    assert_eq!(
+        host::map_process_failed_kind(COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED),
+        ("browser", true, true)
+    );
 }
 
 #[test]
@@ -859,8 +961,12 @@ fn sleep_probe_parser_and_dirty_form_abort_rules_work() {
     assert!(js.contains("scrollY"));
     assert!(js.contains("formDirty"));
     assert!(js.contains("contenteditable"));
+    assert!(js.contains("__anvilUserEdited"));
     assert!(js.contains("defaultValue"));
     assert!(js.contains("200"));
+    let tracker = build_dirty_edit_tracker_doc_created_js();
+    assert!(tracker.contains("__anvilUserEdited"));
+    assert!(tracker.contains("isContentEditable"));
 
     assert_eq!(
         parse_sleep_probe_json(r#"{"scrollY":123.5,"formDirty":true}"#),

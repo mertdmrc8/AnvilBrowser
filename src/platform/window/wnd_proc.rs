@@ -119,9 +119,17 @@ impl ModalDepthGuard {
 
 impl Drop for ModalDepthGuard {
     fn drop(&mut self) {
-        let _ = with_ctx(self.hwnd, |ctx| {
-            ctx.modal_depth.set(ctx.modal_depth.get().saturating_sub(1));
-        });
+        let repost_close = with_ctx(self.hwnd, |ctx| {
+            let next = ctx.modal_depth.get().saturating_sub(1);
+            ctx.modal_depth.set(next);
+            next == 0 && ctx.pending_update_close.replace(false)
+        })
+        .unwrap_or(false);
+        if repost_close && unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 }
 
@@ -455,6 +463,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         fullscreen_flag: Cell::new(false),
         close_confirm_open: Cell::new(false),
         modal_depth: Cell::new(0),
+        pending_update_close: Cell::new(false),
         shutting_down: Cell::new(false),
         suppress_en_change: Cell::new(false),
         pending_url_submit: RefCell::new(None),
@@ -867,7 +876,14 @@ pub(super) fn exec_deferred_ops(
                 popup_host.hide_all();
             }
             DeferredWinOp::PickCsvAndImport => {
-                if let Some(csv_path) = passwords::pick_csv_file_dialog(hwnd.0 as isize) {
+                let picked = {
+                    let _modal = ModalDepthGuard::enter(hwnd);
+                    passwords::pick_csv_file_dialog(hwnd.0 as isize)
+                };
+                if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    return;
+                }
+                if let Some(csv_path) = picked {
                     let worker_args = with_ctx(hwnd, |ctx| {
                         let mut app = ctx.app.try_borrow_mut().ok()?;
                         app.password_import_status =
@@ -937,7 +953,14 @@ pub(super) fn exec_deferred_ops(
                 }
             }
             DeferredWinOp::PickBookmarksAndImport => {
-                if let Some(bm_path) = passwords::pick_bookmarks_file_dialog(hwnd.0 as isize) {
+                let picked = {
+                    let _modal = ModalDepthGuard::enter(hwnd);
+                    passwords::pick_bookmarks_file_dialog(hwnd.0 as isize)
+                };
+                if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    return;
+                }
+                if let Some(bm_path) = picked {
                     let worker_args = with_ctx(hwnd, |ctx| {
                         let app = ctx.app.try_borrow().ok()?;
                         Some((
@@ -972,12 +995,19 @@ pub(super) fn exec_deferred_ops(
             }
             DeferredWinOp::ExportBookmarksHtml => {
                 let filter = "HTML Dosyaları (*.html)|*.html|Tüm Dosyalar (*.*)|*.*";
-                if let Some(dest) = passwords::save_file_dialog(
-                    hwnd.0 as isize,
-                    filter,
-                    "html",
-                    "AnvilBrowser-YerImleri.html",
-                ) {
+                let dest_opt = {
+                    let _modal = ModalDepthGuard::enter(hwnd);
+                    passwords::save_file_dialog(
+                        hwnd.0 as isize,
+                        filter,
+                        "html",
+                        "AnvilBrowser-YerImleri.html",
+                    )
+                };
+                if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    return;
+                }
+                if let Some(dest) = dest_opt {
                     let html_opt = with_ctx(hwnd, |ctx| {
                         let app = ctx.app.try_borrow().ok()?;
                         let list = app.db.as_ref()?.list_bookmarks().ok()?;
@@ -1017,7 +1047,14 @@ pub(super) fn exec_deferred_ops(
                         "Şifreleri CSV olarak dışa aktarmak için Windows kimliğinizi doğrulayın.",
                     ),
                 };
-                match passwords::verify_windows_user_consent(hwnd.0 as isize, caption, message) {
+                let consent_res = {
+                    let _modal = ModalDepthGuard::enter(hwnd);
+                    passwords::verify_windows_user_consent(hwnd.0 as isize, caption, message)
+                };
+                if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    return;
+                }
+                match consent_res {
                     Ok(true) => {
                         let next_ops = with_ctx(hwnd, |ctx| {
                             if let Ok(mut app) = ctx.app.try_borrow_mut() {
@@ -1065,12 +1102,19 @@ pub(super) fn exec_deferred_ops(
             }
             DeferredWinOp::ExportPasswordsCsv => {
                 let filter = "CSV Dosyaları (*.csv)|*.csv|Tüm Dosyalar (*.*)|*.*";
-                if let Some(dest) = passwords::save_file_dialog(
-                    hwnd.0 as isize,
-                    filter,
-                    "csv",
-                    "AnvilBrowser-Sifreler.csv",
-                ) {
+                let dest_opt = {
+                    let _modal = ModalDepthGuard::enter(hwnd);
+                    passwords::save_file_dialog(
+                        hwnd.0 as isize,
+                        filter,
+                        "csv",
+                        "AnvilBrowser-Sifreler.csv",
+                    )
+                };
+                if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    return;
+                }
+                if let Some(dest) = dest_opt {
                     let snapshot = with_ctx(hwnd, |ctx| {
                         let app = ctx.app.try_borrow().ok()?;
                         let rows_res = app
@@ -1298,9 +1342,14 @@ pub(super) fn exec_deferred_ops(
                 show_tracked_message_box(hwnd, &title, &text, is_error);
             }
             DeferredWinOp::PickDownloadDir { reopen_drawer } => {
-                if let Some(dir) =
+                let picked_dir = {
+                    let _modal = ModalDepthGuard::enter(hwnd);
                     passwords::pick_folder_dialog(hwnd.0 as isize, "İndirme Klasörü Seç")
-                {
+                };
+                if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    return;
+                }
+                if let Some(dir) = picked_dir {
                     let reopen = with_ctx(hwnd, |ctx| {
                         let Ok(mut app) = ctx.app.try_borrow_mut() else {
                             return None;
@@ -2322,9 +2371,21 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_CLOSE => {
             let skip_close = with_ctx(hwnd, |ctx| {
-                ctx.modal_depth.get() > 0
-                    || ctx.close_confirm_open.get()
-                    || ctx.shutting_down.get()
+                if ctx.close_confirm_open.get() || ctx.shutting_down.get() {
+                    return true;
+                }
+                if ctx.modal_depth.get() > 0 {
+                    let is_update = ctx
+                        .app
+                        .try_borrow()
+                        .map(|app| app.updating_shutdown)
+                        .unwrap_or(false);
+                    if is_update {
+                        ctx.pending_update_close.set(true);
+                    }
+                    return true;
+                }
+                false
             })
             .unwrap_or(false);
             if skip_close {

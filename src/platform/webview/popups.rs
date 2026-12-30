@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2_14,
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2_14, ICoreWebView2_4,
 };
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -32,6 +32,9 @@ pub(super) struct PopupEntry {
     pub(super) nav_starting_token: i64,
     pub(super) cert_error_token: Option<i64>,
     pub(super) process_failed_token: i64,
+    pub(super) permission_token: i64,
+    pub(super) download_token: Option<i64>,
+    pub(super) new_window_token: i64,
 }
 
 pub(super) struct PopupWndState {
@@ -57,6 +60,17 @@ pub(super) fn teardown_popup(popup: PopupEntry) {
         let _ = popup
             .webview
             .remove_ProcessFailed(popup.process_failed_token);
+        let _ = popup
+            .webview
+            .remove_PermissionRequested(popup.permission_token);
+        let _ = popup
+            .webview
+            .remove_NewWindowRequested(popup.new_window_token);
+        if let Some(tok) = popup.download_token {
+            if let Ok(wv4) = popup.webview.cast::<ICoreWebView2_4>() {
+                let _ = wv4.remove_DownloadStarting(tok);
+            }
+        }
         if let Some(tok) = popup.cert_error_token {
             if let Ok(wv14) = popup.webview.cast::<ICoreWebView2_14>() {
                 let _ = wv14.remove_ServerCertificateErrorDetected(tok);

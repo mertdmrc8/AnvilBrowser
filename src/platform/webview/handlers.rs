@@ -39,11 +39,10 @@ use windows_core::{BOOL, HSTRING, Interface, PWSTR};
 use crate::session::TabId;
 
 use super::helpers::{
-    deduplicate_download_path, format_popup_title,
-    is_allowed_external_protocol, is_allowed_home_message_source, is_certificate_error_status,
-    is_navigate_to_string_data_url, is_oauth_or_popup_request, is_safe_popup_or_tab_uri,
-    normalize_permission_origin, sanitize_download_filename, unwrap_verified_home_message,
-    update_home_flag_on_nav_starting,
+    deduplicate_download_path_with_reserved, format_popup_title, is_allowed_external_protocol,
+    is_allowed_home_message_source, is_certificate_error_status, is_navigate_to_string_data_url,
+    is_oauth_or_popup_request_ex, is_safe_popup_or_tab_uri, normalize_permission_origin,
+    sanitize_download_filename, unwrap_verified_home_message, update_home_flag_on_nav_starting,
 };
 
 const MAX_FAVICON_BYTES: usize = 1024 * 1024;
@@ -388,6 +387,9 @@ pub(super) fn wire_tab_handlers(
                     kind: reason.to_string(),
                 });
                 wake();
+            } else if reason == "unresponsive" {
+                let _ = tx.send(WebViewEvent::TabUnresponsive(tab_id));
+                wake();
             }
             Ok(())
         }));
@@ -396,90 +398,15 @@ pub(super) fn wire_tab_handlers(
         }
     }
 
-    let mut permission_token = 0i64;
-    {
-        let tx = event_tx.clone();
-        let wake = Arc::clone(wake_ui);
-        let perms = Arc::clone(site_permissions);
-        let pending_perms = Rc::clone(pending_permissions);
-        let perm_counter = Rc::clone(next_permission_id);
-        let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
-            let Some(args) = args else {
-                return Ok(());
-            };
-            let mut uri_raw = PWSTR::null();
-            let uri = if unsafe { args.Uri(&mut uri_raw) }.is_ok() {
-                take_pwstr(uri_raw)
-            } else {
-                String::new()
-            };
-            let mut kind = COREWEBVIEW2_PERMISSION_KIND(0);
-            if unsafe { args.PermissionKind(&mut kind) }.is_err() {
-                return Ok(());
-            }
-            let Some(origin) = normalize_permission_origin(&uri) else {
-                return Ok(());
-            };
-            let permission = map_permission_kind(kind);
-            let decision = {
-                let guard = perms.read().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .get(&(origin.clone(), permission.to_string()))
-                    .copied()
-                    .or_else(|| {
-                        if permission == "clipboard_read" {
-                            guard.get(&(origin.clone(), "clipboard".to_string())).copied()
-                        } else {
-                            None
-                        }
-                    })
-            };
-            match decision {
-                Some(true) => unsafe {
-                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
-                },
-                Some(false) => unsafe {
-                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
-                },
-                None => match unsafe { args.GetDeferral() } {
-                    Ok(deferral) => {
-                        let request_id = perm_counter.get();
-                        perm_counter.set(request_id.wrapping_add(1).max(1));
-                        pending_perms.borrow_mut().insert(
-                            request_id,
-                            PendingPermissionEntry {
-                                args,
-                                deferral,
-                                tab_id,
-                                origin: origin.clone(),
-                                permission: permission.to_string(),
-                                created_at: std::time::Instant::now(),
-                            },
-                        );
-                        let _ = tx.send(WebViewEvent::PermissionRequested {
-                            request_id,
-                            tab_id,
-                            origin,
-                            permission: permission.to_string(),
-                        });
-                        wake();
-                    }
-                    Err(_) => {
-                        let _ = tx.send(WebViewEvent::PermissionSeen {
-                            tab_id,
-                            origin,
-                            permission: permission.to_string(),
-                        });
-                        wake();
-                    }
-                },
-            }
-            Ok(())
-        }));
-        unsafe {
-            let _ = webview.add_PermissionRequested(&handler, &mut permission_token);
-        }
-    }
+    let permission_token = attach_permission_handler(
+        webview,
+        tab_id,
+        site_permissions,
+        pending_permissions,
+        next_permission_id,
+        event_tx,
+        wake_ui,
+    );
 
     let status_bar_token = webview.cast::<ICoreWebView2_12>().ok().map(|wv12| {
         let tx = event_tx.clone();
@@ -575,190 +502,15 @@ pub(super) fn wire_tab_handlers(
         token
     });
 
-    let download_token = webview.cast::<ICoreWebView2_4>().ok().map(|wv4| {
-        let tx = event_tx.clone();
-        let wake = Arc::clone(wake_ui);
-        let dl_counter = Rc::clone(next_download_id);
-        let dl_dir = Arc::clone(download_dir);
-        let downloads_map = Rc::clone(active_downloads);
-        let mut token = 0i64;
-        let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
-            let Some(args) = args else {
-                return Ok(());
-            };
-            let Ok(op) = (unsafe { args.DownloadOperation() }) else {
-                return Ok(());
-            };
-            // Suppress Edge's duplicate download flyout.
-            unsafe {
-                let _ = args.SetHandled(true);
-            }
-            let download_id = dl_counter.get();
-            dl_counter.set(download_id.wrapping_add(1).max(1));
-            let mut uri_raw = PWSTR::null();
-            let url = if unsafe { op.Uri(&mut uri_raw) }.is_ok() {
-                take_pwstr(uri_raw)
-            } else {
-                String::new()
-            };
-            let mut path_raw = PWSTR::null();
-            let mut dest_path = if unsafe { args.ResultFilePath(&mut path_raw) }.is_ok() {
-                take_pwstr(path_raw)
-            } else {
-                String::new()
-            };
-            let filename =
-                sanitize_download_filename(&extract_download_filename(&dest_path, &url));
-            let custom_dir = dl_dir
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let target_dir = custom_dir
-                .filter(|d| d.is_dir())
-                .or_else(|| Path::new(&dest_path).parent().map(Path::to_path_buf));
-            if let Some(dir) = target_dir {
-                let target = deduplicate_download_path(&dir, &filename);
-                let target_w = HSTRING::from(target.as_os_str());
-                if unsafe { args.SetResultFilePath(&target_w) }.is_ok() {
-                    dest_path = target.to_string_lossy().to_string();
-                }
-            }
-            let final_filename =
-                sanitize_download_filename(&extract_download_filename(&dest_path, &url));
-            let url_for_start = url.clone();
-            let dest_path_for_start = dest_path.clone();
-
-            let bytes_token = Rc::new(Cell::new(0i64));
-            let bytes_token_cleanup = Rc::clone(&bytes_token);
-            let tx_bytes = tx.clone();
-            let wake_bytes = Arc::clone(&wake);
-            let bytes_handler =
-                BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
-                    let Some(dl_op) = sender else {
-                        return Ok(());
-                    };
-                    let mut received = 0i64;
-                    let mut total = -1i64;
-                    let _ = unsafe { dl_op.BytesReceived(&mut received) };
-                    let _ = unsafe { dl_op.TotalBytesToReceive(&mut total) };
-                    let _ = tx_bytes.send(WebViewEvent::DownloadProgress {
-                        download_id,
-                        bytes_received: received.max(0),
-                        total_bytes: (total > 0).then_some(total),
-                    });
-                    wake_bytes();
-                    Ok(())
-                }));
-            let mut btok = 0i64;
-            if unsafe { op.add_BytesReceivedChanged(&bytes_handler, &mut btok) }.is_ok() {
-                bytes_token.set(btok);
-            }
-
-            let state_token = Rc::new(Cell::new(0i64));
-            let state_token_cb = Rc::clone(&state_token);
-            let downloads_cleanup = Rc::clone(&downloads_map);
-            let tx_state = tx.clone();
-            let wake_state = Arc::clone(&wake);
-            let state_handler = StateChangedEventHandler::create(Box::new(move |sender, _| {
-                let Some(dl_op) = sender else {
-                    return Ok(());
-                };
-                let mut st = COREWEBVIEW2_DOWNLOAD_STATE(0);
-                if unsafe { dl_op.State(&mut st) }.is_err() {
-                    return Ok(());
-                }
-                let (state_str, is_paused) = if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                    let mut can_resume = BOOL::default();
-                    let resumable = unsafe { dl_op.CanResume(&mut can_resume) }.is_ok()
-                        && can_resume.as_bool();
-                    if resumable {
-                        ("paused", true)
-                    } else {
-                        ("interrupted", false)
-                    }
-                } else {
-                    (download_state_label(st), false)
-                };
-                let mut final_path_raw = PWSTR::null();
-                let cur_dest = if unsafe { dl_op.ResultFilePath(&mut final_path_raw) }.is_ok() {
-                    let p = take_pwstr(final_path_raw);
-                    if p.is_empty() {
-                        dest_path.clone()
-                    } else {
-                        p
-                    }
-                } else {
-                    dest_path.clone()
-                };
-                let cur_filename =
-                    sanitize_download_filename(&extract_download_filename(&cur_dest, &url));
-                let _ = tx_state.send(WebViewEvent::DownloadState {
-                    download_id,
-                    tab_id,
-                    url: url.clone(),
-                    filename: cur_filename,
-                    dest_path: cur_dest,
-                    state: state_str.to_string(),
-                });
-                wake_state();
-                if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
-                    || (st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED && !is_paused)
-                {
-                    downloads_cleanup.borrow_mut().remove(&download_id);
-                    let b_tok = bytes_token_cleanup.get();
-                    if b_tok != 0 {
-                        unsafe {
-                            let _ = dl_op.remove_BytesReceivedChanged(b_tok);
-                        }
-                        bytes_token_cleanup.set(0);
-                    }
-                    let tok = state_token_cb.get();
-                    if tok != 0 {
-                        unsafe {
-                            let _ = dl_op.remove_StateChanged(tok);
-                        }
-                        state_token_cb.set(0);
-                    }
-                }
-                Ok(())
-            }));
-            let mut tok = 0i64;
-            if unsafe { op.add_StateChanged(&state_handler, &mut tok) }.is_ok() {
-                state_token.set(tok);
-                downloads_map.borrow_mut().insert(
-                    download_id,
-                    ActiveDownloadEntry {
-                        tab_id,
-                        op,
-                        bytes_token: btok,
-                        state_token: tok,
-                    },
-                );
-            } else {
-                if btok != 0 {
-                    unsafe {
-                        let _ = op.remove_BytesReceivedChanged(btok);
-                    }
-                }
-                return Ok(());
-            }
-
-            let _ = tx.send(WebViewEvent::DownloadState {
-                download_id,
-                tab_id,
-                url: url_for_start,
-                filename: final_filename,
-                dest_path: dest_path_for_start,
-                state: "in_progress".to_string(),
-            });
-            wake();
-            Ok(())
-        }));
-        unsafe {
-            let _ = wv4.add_DownloadStarting(&handler, &mut token);
-        }
-        token
-    });
+    let download_token = attach_download_handler(
+        webview,
+        tab_id,
+        download_dir,
+        active_downloads,
+        next_download_id,
+        event_tx,
+        wake_ui,
+    );
 
     let web_resource_token = attach_adblock_handler(
         webview,
@@ -869,10 +621,30 @@ pub(super) fn wire_tab_handlers(
         token
     });
 
+    let mut window_close_token = 0i64;
+    {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let handler = WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+            let _ = tx.send(WebViewEvent::CloseTabRequested(tab_id));
+            wake();
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_WindowCloseRequested(&handler, &mut window_close_token);
+        }
+    }
+
     let mut new_window_token = 0i64;
     {
         let env_popup = env.clone();
         let ctx_popup = adblock_ctx.clone();
+        let dl_dir_popup = Arc::clone(download_dir);
+        let active_dl_popup = Rc::clone(active_downloads);
+        let dl_counter_popup = Rc::clone(next_download_id);
+        let perms_popup = Arc::clone(site_permissions);
+        let pending_perms_popup = Rc::clone(pending_permissions);
+        let perm_counter_popup = Rc::clone(next_permission_id);
         let default_bg_popup = Rc::clone(default_bg);
         let autofill_popup = Rc::clone(autofill_state);
         let tx = event_tx.clone();
@@ -892,10 +664,11 @@ pub(super) fn wire_tab_handlers(
                 String::new()
             };
 
+            let mut initiated = BOOL::default();
+            let user_initiated =
+                unsafe { args.IsUserInitiated(&mut initiated) }.is_ok() && initiated.as_bool();
+
             if is_allowed_external_protocol(&uri) {
-                let mut initiated = BOOL::default();
-                let user_initiated =
-                    unsafe { args.IsUserInitiated(&mut initiated) }.is_ok() && initiated.as_bool();
                 unsafe {
                     let _ = args.SetHandled(true);
                 }
@@ -906,7 +679,7 @@ pub(super) fn wire_tab_handlers(
             }
 
             let features = read_window_features(&args);
-            if !is_oauth_or_popup_request(&uri, features.has_features) {
+            if !is_oauth_or_popup_request_ex(&uri, features.has_features, user_initiated) {
                 unsafe {
                     let _ = args.SetHandled(true);
                 }
@@ -934,8 +707,9 @@ pub(super) fn wire_tab_handlers(
             let Ok(popup_hwnd) =
                 create_oauth_popup_window(parent_hwnd, popup_id, features, &weak_q, &wake)
             else {
+                // Fail-closed: never allow WebView2 to spawn an unprotected Edge popup.
                 unsafe {
-                    let _ = args.SetHandled(false);
+                    let _ = args.SetHandled(true);
                     let _ = deferral.Complete();
                 }
                 return Ok(());
@@ -947,6 +721,12 @@ pub(super) fn wire_tab_handlers(
 
             let env_for_adblock = env_popup.clone();
             let ctx_for_adblock = ctx_popup.clone();
+            let dl_dir_cb = Arc::clone(&dl_dir_popup);
+            let active_dl_cb = Rc::clone(&active_dl_popup);
+            let dl_counter_cb = Rc::clone(&dl_counter_popup);
+            let perms_cb = Arc::clone(&perms_popup);
+            let pending_perms_cb = Rc::clone(&pending_perms_popup);
+            let perm_counter_cb = Rc::clone(&perm_counter_popup);
             let bg_for_popup = default_bg_popup.get();
             let (pw_auto_popup, gen_auto_popup) = autofill_popup.get();
             let initial_uri = uri;
@@ -976,8 +756,9 @@ pub(super) fn wire_tab_handlers(
                             }
                         }
                         destroy_window_if_valid(popup_hwnd);
+                        // Fail-closed: never fall back to unmanaged Edge popup.
                         unsafe {
-                            let _ = args_cb.SetHandled(false);
+                            let _ = args_cb.SetHandled(true);
                             let _ = deferral_cb.Complete();
                         }
                         return Ok(());
@@ -1055,6 +836,67 @@ pub(super) fn wire_tab_handlers(
                                     &tx_popup,
                                     &wake_popup,
                                 );
+                                let perm_tok = attach_permission_handler(
+                                    &popup_wv,
+                                    tab_id,
+                                    &perms_cb,
+                                    &pending_perms_cb,
+                                    &perm_counter_cb,
+                                    &tx_popup,
+                                    &wake_popup,
+                                );
+                                let dl_tok = attach_download_handler(
+                                    &popup_wv,
+                                    tab_id,
+                                    &dl_dir_cb,
+                                    &active_dl_cb,
+                                    &dl_counter_cb,
+                                    &tx_popup,
+                                    &wake_popup,
+                                );
+                                let mut popup_nw_tok = 0i64;
+                                {
+                                    let tx_nw = tx_popup.clone();
+                                    let wake_nw = Arc::clone(&wake_popup);
+                                    let nw_handler = NewWindowRequestedEventHandler::create(
+                                        Box::new(move |_, nw_args| {
+                                            let Some(nw_args) = nw_args else {
+                                                return Ok(());
+                                            };
+                                            let mut u_raw = PWSTR::null();
+                                            let u = if unsafe { nw_args.Uri(&mut u_raw) }.is_ok() {
+                                                take_pwstr(u_raw)
+                                            } else {
+                                                String::new()
+                                            };
+                                            let mut init_b = BOOL::default();
+                                            let is_user = unsafe {
+                                                nw_args.IsUserInitiated(&mut init_b)
+                                            }
+                                            .is_ok()
+                                                && init_b.as_bool();
+                                            // Always handled: route nested popups safely to main window tabs.
+                                            unsafe {
+                                                let _ = nw_args.SetHandled(true);
+                                            }
+                                            if is_allowed_external_protocol(&u) {
+                                                if is_user {
+                                                    launch_external_protocol(&u);
+                                                }
+                                            } else if is_safe_popup_or_tab_uri(&u) {
+                                                let _ = tx_nw.send(WebViewEvent::OpenNewTab(u));
+                                                wake_nw();
+                                            }
+                                            Ok(())
+                                        }),
+                                    );
+                                    unsafe {
+                                        let _ = popup_wv.add_NewWindowRequested(
+                                            &nw_handler,
+                                            &mut popup_nw_tok,
+                                        );
+                                    }
+                                }
                                 let mut nav_tok = 0i64;
                                 let popup_src_for_nav = Rc::clone(&popup_cached_src);
                                 let popup_nav_handler =
@@ -1176,6 +1018,9 @@ pub(super) fn wire_tab_handlers(
                                         nav_starting_token: nav_tok,
                                         cert_error_token: cert_tok,
                                         process_failed_token: pf_tok,
+                                        permission_token: perm_tok,
+                                        download_token: dl_tok,
+                                        new_window_token: popup_nw_tok,
                                     },
                                 ) {
                                     cleanup_dropped_msg(dropped);
@@ -1198,8 +1043,9 @@ pub(super) fn wire_tab_handlers(
                         if let Some(pending) = weak_pending_cb.upgrade() {
                             pending.borrow_mut().remove(&popup_id);
                         }
+                        // Fail-closed: never fall back to unmanaged Edge popup.
                         unsafe {
-                            let _ = args_cb.SetHandled(false);
+                            let _ = args_cb.SetHandled(true);
                         }
                         destroy_window_if_valid(popup_hwnd);
                     }
@@ -1216,8 +1062,9 @@ pub(super) fn wire_tab_handlers(
                 if let Some(pending) = weak_pending.upgrade() {
                     pending.borrow_mut().remove(&popup_id);
                 }
+                // Fail-closed: never fall back to unmanaged Edge popup.
                 unsafe {
-                    let _ = args.SetHandled(false);
+                    let _ = args.SetHandled(true);
                 }
                 destroy_window_if_valid(popup_hwnd);
                 unsafe {
@@ -1241,6 +1088,7 @@ pub(super) fn wire_tab_handlers(
         nav_completed: nav_completed_token,
         fullscreen: fullscreen_token,
         new_window: new_window_token,
+        window_close: window_close_token,
         web_resource: web_resource_token,
         web_message: web_message_token,
         process_failed: process_failed_token,
@@ -1252,5 +1100,301 @@ pub(super) fn wire_tab_handlers(
         audio: audio_token,
         favicon_changed: favicon_changed_token,
     }
+}
+
+fn attach_permission_handler(
+    webview: &ICoreWebView2,
+    tab_id: TabId,
+    site_permissions: &SharedPermissions,
+    pending_permissions: &SharedPendingPermissions,
+    next_permission_id: &Rc<Cell<u64>>,
+    event_tx: &Sender<WebViewEvent>,
+    wake_ui: &Arc<dyn Fn() + Send + Sync>,
+) -> i64 {
+    let mut permission_token = 0i64;
+    let tx = event_tx.clone();
+    let wake = Arc::clone(wake_ui);
+    let perms = Arc::clone(site_permissions);
+    let pending_perms = Rc::clone(pending_permissions);
+    let perm_counter = Rc::clone(next_permission_id);
+    let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut uri_raw = PWSTR::null();
+        let uri = if unsafe { args.Uri(&mut uri_raw) }.is_ok() {
+            take_pwstr(uri_raw)
+        } else {
+            String::new()
+        };
+        let mut kind = COREWEBVIEW2_PERMISSION_KIND(0);
+        if unsafe { args.PermissionKind(&mut kind) }.is_err() {
+            return Ok(());
+        }
+        let Some(origin) = normalize_permission_origin(&uri) else {
+            return Ok(());
+        };
+        let permission = map_permission_kind(kind);
+        let decision = {
+            let guard = perms.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(&(origin.clone(), permission.to_string()))
+                .copied()
+                .or_else(|| {
+                    if permission == "clipboard_read" {
+                        guard.get(&(origin.clone(), "clipboard".to_string())).copied()
+                    } else {
+                        None
+                    }
+                })
+        };
+        match decision {
+            Some(true) => unsafe {
+                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+            },
+            Some(false) => unsafe {
+                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+            },
+            None => match unsafe { args.GetDeferral() } {
+                Ok(deferral) => {
+                    let request_id = perm_counter.get();
+                    perm_counter.set(request_id.wrapping_add(1).max(1));
+                    pending_perms.borrow_mut().insert(
+                        request_id,
+                        PendingPermissionEntry {
+                            args,
+                            deferral,
+                            tab_id,
+                            origin: origin.clone(),
+                            permission: permission.to_string(),
+                            created_at: std::time::Instant::now(),
+                        },
+                    );
+                    let _ = tx.send(WebViewEvent::PermissionRequested {
+                        request_id,
+                        tab_id,
+                        origin,
+                        permission: permission.to_string(),
+                    });
+                    wake();
+                }
+                Err(_) => {
+                    let _ = tx.send(WebViewEvent::PermissionSeen {
+                        tab_id,
+                        origin,
+                        permission: permission.to_string(),
+                    });
+                    wake();
+                }
+            },
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = webview.add_PermissionRequested(&handler, &mut permission_token);
+    }
+    permission_token
+}
+
+fn attach_download_handler(
+    webview: &ICoreWebView2,
+    tab_id: TabId,
+    download_dir: &Arc<RwLock<Option<PathBuf>>>,
+    active_downloads: &SharedDownloads,
+    next_download_id: &Rc<Cell<u64>>,
+    event_tx: &Sender<WebViewEvent>,
+    wake_ui: &Arc<dyn Fn() + Send + Sync>,
+) -> Option<i64> {
+    webview.cast::<ICoreWebView2_4>().ok().map(|wv4| {
+        let tx = event_tx.clone();
+        let wake = Arc::clone(wake_ui);
+        let dl_counter = Rc::clone(next_download_id);
+        let dl_dir = Arc::clone(download_dir);
+        let downloads_map = Rc::clone(active_downloads);
+        let mut token = 0i64;
+        let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let Ok(op) = (unsafe { args.DownloadOperation() }) else {
+                return Ok(());
+            };
+            // Suppress Edge's duplicate download flyout.
+            unsafe {
+                let _ = args.SetHandled(true);
+            }
+            let download_id = dl_counter.get();
+            dl_counter.set(download_id.wrapping_add(1).max(1));
+            let mut uri_raw = PWSTR::null();
+            let url = if unsafe { op.Uri(&mut uri_raw) }.is_ok() {
+                take_pwstr(uri_raw)
+            } else {
+                String::new()
+            };
+            let mut path_raw = PWSTR::null();
+            let mut dest_path = if unsafe { args.ResultFilePath(&mut path_raw) }.is_ok() {
+                take_pwstr(path_raw)
+            } else {
+                String::new()
+            };
+            let filename =
+                sanitize_download_filename(&extract_download_filename(&dest_path, &url));
+            let custom_dir = dl_dir
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let target_dir = custom_dir
+                .filter(|d| d.is_dir())
+                .or_else(|| Path::new(&dest_path).parent().map(Path::to_path_buf));
+            if let Some(dir) = target_dir {
+                let reserved: Vec<PathBuf> = downloads_map
+                    .borrow()
+                    .values()
+                    .map(|e| e.dest_path.clone())
+                    .collect();
+                let target = deduplicate_download_path_with_reserved(&dir, &filename, &reserved);
+                let target_w = HSTRING::from(target.as_os_str());
+                if unsafe { args.SetResultFilePath(&target_w) }.is_ok() {
+                    dest_path = target.to_string_lossy().to_string();
+                }
+            }
+            let final_filename =
+                sanitize_download_filename(&extract_download_filename(&dest_path, &url));
+            let url_for_start = url.clone();
+            let dest_path_for_start = dest_path.clone();
+            let reserved_dest = PathBuf::from(&dest_path_for_start);
+
+            let bytes_token = Rc::new(Cell::new(0i64));
+            let bytes_token_cleanup = Rc::clone(&bytes_token);
+            let tx_bytes = tx.clone();
+            let wake_bytes = Arc::clone(&wake);
+            let bytes_handler =
+                BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
+                    let Some(dl_op) = sender else {
+                        return Ok(());
+                    };
+                    let mut received = 0i64;
+                    let mut total = -1i64;
+                    let _ = unsafe { dl_op.BytesReceived(&mut received) };
+                    let _ = unsafe { dl_op.TotalBytesToReceive(&mut total) };
+                    let _ = tx_bytes.send(WebViewEvent::DownloadProgress {
+                        download_id,
+                        bytes_received: received.max(0),
+                        total_bytes: (total > 0).then_some(total),
+                    });
+                    wake_bytes();
+                    Ok(())
+                }));
+            let mut btok = 0i64;
+            if unsafe { op.add_BytesReceivedChanged(&bytes_handler, &mut btok) }.is_ok() {
+                bytes_token.set(btok);
+            }
+
+            let state_token = Rc::new(Cell::new(0i64));
+            let state_token_cb = Rc::clone(&state_token);
+            let downloads_cleanup = Rc::clone(&downloads_map);
+            let tx_state = tx.clone();
+            let wake_state = Arc::clone(&wake);
+            let state_handler = StateChangedEventHandler::create(Box::new(move |sender, _| {
+                let Some(dl_op) = sender else {
+                    return Ok(());
+                };
+                let mut st = COREWEBVIEW2_DOWNLOAD_STATE(0);
+                if unsafe { dl_op.State(&mut st) }.is_err() {
+                    return Ok(());
+                }
+                let (state_str, is_paused) = if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                    let mut can_resume = BOOL::default();
+                    let resumable = unsafe { dl_op.CanResume(&mut can_resume) }.is_ok()
+                        && can_resume.as_bool();
+                    if resumable {
+                        ("paused", true)
+                    } else {
+                        ("interrupted", false)
+                    }
+                } else {
+                    (download_state_label(st), false)
+                };
+                let mut final_path_raw = PWSTR::null();
+                let cur_dest = if unsafe { dl_op.ResultFilePath(&mut final_path_raw) }.is_ok() {
+                    let p = take_pwstr(final_path_raw);
+                    if p.is_empty() {
+                        dest_path.clone()
+                    } else {
+                        p
+                    }
+                } else {
+                    dest_path.clone()
+                };
+                let cur_filename =
+                    sanitize_download_filename(&extract_download_filename(&cur_dest, &url));
+                let _ = tx_state.send(WebViewEvent::DownloadState {
+                    download_id,
+                    tab_id,
+                    url: url.clone(),
+                    filename: cur_filename,
+                    dest_path: cur_dest,
+                    state: state_str.to_string(),
+                });
+                wake_state();
+                if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
+                    || (st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED && !is_paused)
+                {
+                    downloads_cleanup.borrow_mut().remove(&download_id);
+                    let b_tok = bytes_token_cleanup.get();
+                    if b_tok != 0 {
+                        unsafe {
+                            let _ = dl_op.remove_BytesReceivedChanged(b_tok);
+                        }
+                        bytes_token_cleanup.set(0);
+                    }
+                    let tok = state_token_cb.get();
+                    if tok != 0 {
+                        unsafe {
+                            let _ = dl_op.remove_StateChanged(tok);
+                        }
+                        state_token_cb.set(0);
+                    }
+                }
+                Ok(())
+            }));
+            let mut tok = 0i64;
+            if unsafe { op.add_StateChanged(&state_handler, &mut tok) }.is_ok() {
+                state_token.set(tok);
+                downloads_map.borrow_mut().insert(
+                    download_id,
+                    ActiveDownloadEntry {
+                        tab_id,
+                        op,
+                        dest_path: reserved_dest,
+                        bytes_token: btok,
+                        state_token: tok,
+                    },
+                );
+            } else {
+                if btok != 0 {
+                    unsafe {
+                        let _ = op.remove_BytesReceivedChanged(btok);
+                    }
+                }
+                return Ok(());
+            }
+
+            let _ = tx.send(WebViewEvent::DownloadState {
+                download_id,
+                tab_id,
+                url: url_for_start,
+                filename: final_filename,
+                dest_path: dest_path_for_start,
+                state: "in_progress".to_string(),
+            });
+            wake();
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv4.add_DownloadStarting(&handler, &mut token);
+        }
+        token
+    })
 }
 
