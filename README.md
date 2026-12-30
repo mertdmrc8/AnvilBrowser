@@ -2,7 +2,7 @@
   <img src="assets/brand/anvilbrowser_banner.png" alt="AnvilBrowser Banner" width="100%" />
 </p>
 
-# AnvilBrowser v0.7.1
+# AnvilBrowser v0.7.2
 
 **Anvil Forge** ekosisteminin **Windows** için **Rust + Win32 + WebView2** ile geliştirilen, düşük bellek tüketimli, **Windows 11 Mica** cam efektli, dikey veya klasik üst sekmeli ve yerleşik reklam engelleyicili masaüstü web tarayıcısı.
 

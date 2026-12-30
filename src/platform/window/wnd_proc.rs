@@ -11,7 +11,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
-    GdiFlush, GetMonitorInfoW, InvalidateRect, MonitorFromRect, ScreenToClient, SelectObject,
+    GdiFlush, GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, ScreenToClient,
+    SelectObject,
     SetBkColor, SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
@@ -1371,6 +1372,22 @@ unsafe extern "system" fn main_wnd_proc(
             let dpi = with_ctx(hwnd, |ctx| ctx.dpi_scale.get()).unwrap_or(1.0);
             info.ptMinTrackSize.x = scale_px(MIN_WIN_WIDTH_LOGICAL, dpi);
             info.ptMinTrackSize.y = scale_px(MIN_WIN_HEIGHT_LOGICAL, dpi);
+            let is_fs = with_ctx(hwnd, |ctx| ctx.fullscreen_flag.get()).unwrap_or(false);
+            if !is_fs {
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    let mut work = mi.rcWork;
+                    adjust_maximized_rect_for_autohide_taskbar(&mut work);
+                    info.ptMaxPosition.x = work.left - mi.rcMonitor.left;
+                    info.ptMaxPosition.y = work.top - mi.rcMonitor.top;
+                    info.ptMaxSize.x = (work.right - work.left).max(1);
+                    info.ptMaxSize.y = (work.bottom - work.top).max(1);
+                }
+            }
             LRESULT(0)
         }
         WM_NCHITTEST => {
