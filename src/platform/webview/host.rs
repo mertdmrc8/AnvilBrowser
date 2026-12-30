@@ -72,7 +72,8 @@ use super::helpers::{
     build_find_js, build_sleep_probe_js, classify_document_request, generate_home_bridge_nonce,
     inject_home_bridge_nonce_script, map_resource_context, normalize_permission_origin,
     parse_find_match_count_json, parse_sleep_probe_json, percent_decode_utf8, resize_preview_jpeg,
-    should_abort_sleep_for_dirty_form, should_navigate_on_wake,
+    sanitize_download_filename, should_abort_sleep_for_dirty_form, should_navigate_on_wake,
+    write_screenshot_unique,
 };
 
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -680,12 +681,15 @@ impl WebViewManager {
         );
     }
 
-    pub fn capture_screenshot_png(&mut self, tab_id: TabId, out_path: PathBuf) {
-        let path_str = out_path.to_string_lossy().to_string();
+    pub fn capture_screenshot_png(&mut self, tab_id: TabId, dir: PathBuf, base_filename: String) {
+        let fallback_path = dir
+            .join(sanitize_download_filename(&base_filename))
+            .to_string_lossy()
+            .to_string();
         let Some(tab) = self.tabs.get(&tab_id) else {
             self.emit_event(WebViewEvent::ScreenshotCaptured {
                 tab_id,
-                path: path_str,
+                path: fallback_path,
                 ok: false,
                 error: Some("Aktif sekme içeriği henüz hazır değil.".to_string()),
             });
@@ -694,7 +698,7 @@ impl WebViewManager {
         let Some(stream) = (unsafe { SHCreateMemStream(None) }) else {
             self.emit_event(WebViewEvent::ScreenshotCaptured {
                 tab_id,
-                path: path_str,
+                path: fallback_path,
                 ok: false,
                 error: Some("Ekran görüntüsü belleği oluşturulamadı.".to_string()),
             });
@@ -703,7 +707,7 @@ impl WebViewManager {
         let stream_for_cb = stream.clone();
         let tx = self.event_tx.clone();
         let wake = Arc::clone(&self.wake_ui);
-        let cb_path = path_str.clone();
+        let cb_path = fallback_path.clone();
         let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
             let png_res = if hr.is_ok() {
                 read_istream_bytes(&stream_for_cb)
@@ -712,18 +716,19 @@ impl WebViewManager {
             };
             match png_res {
                 Ok(png_bytes) if !png_bytes.is_empty() => {
-                    let out_path_w = out_path.clone();
+                    let dir_w = dir.clone();
+                    let filename_w = base_filename.clone();
                     let tx_w = tx.clone();
                     let wake_w = Arc::clone(&wake);
-                    let path_w = cb_path.clone();
+                    let fallback_w = cb_path.clone();
                     let spawn_res = std::thread::Builder::new()
                         .name("anvil-screenshot-save".to_string())
                         .spawn(move || {
-                            match atomic_write_bytes(&out_path_w, &png_bytes) {
-                                Ok(()) => {
+                            match write_screenshot_unique(&dir_w, &filename_w, &png_bytes) {
+                                Ok(saved_path) => {
                                     let _ = tx_w.send(WebViewEvent::ScreenshotCaptured {
                                         tab_id,
-                                        path: path_w,
+                                        path: saved_path.to_string_lossy().to_string(),
                                         ok: true,
                                         error: None,
                                     });
@@ -731,9 +736,9 @@ impl WebViewManager {
                                 Err(err) => {
                                     let _ = tx_w.send(WebViewEvent::ScreenshotCaptured {
                                         tab_id,
-                                        path: path_w,
+                                        path: fallback_w,
                                         ok: false,
-                                        error: Some(format!("Dosya kaydedilemedi: {err}")),
+                                        error: Some(err),
                                     });
                                 }
                             }
@@ -780,7 +785,7 @@ impl WebViewManager {
         } {
             self.emit_event(WebViewEvent::ScreenshotCaptured {
                 tab_id,
-                path: path_str,
+                path: fallback_path,
                 ok: false,
                 error: Some(format!("Ekran görüntüsü başlatılamadı: {err}")),
             });

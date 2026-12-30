@@ -326,6 +326,7 @@ pub enum PopupAction {
         remember: bool,
     },
     PermissionDismissed(u64),
+    PopupHidden,
     FindQuery { query: String, forward: bool },
     FindToggleCase,
     CloseFindBar,

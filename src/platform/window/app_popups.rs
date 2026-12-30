@@ -43,6 +43,64 @@ use super::app_core::*;
 use super::win32_helpers::*;
 use super::wnd_proc::with_ctx;
 
+pub(super) fn prune_permissions_for_tabs(
+    active: &mut Option<PendingPermissionUi>,
+    queue: &mut std::collections::VecDeque<PendingPermissionUi>,
+    tab_ids: &[TabId],
+) -> Option<PendingPermissionUi> {
+    if tab_ids.is_empty() {
+        return None;
+    }
+    queue.retain(|p| !tab_ids.contains(&p.tab_id));
+    if active
+        .as_ref()
+        .is_some_and(|p| tab_ids.contains(&p.tab_id))
+    {
+        active.take()
+    } else {
+        None
+    }
+}
+
+pub(super) fn pop_next_live_permission(
+    queue: &mut std::collections::VecDeque<PendingPermissionUi>,
+    mut is_live: impl FnMut(TabId) -> bool,
+) -> (Option<PendingPermissionUi>, Vec<u64>) {
+    let mut skipped = Vec::new();
+    while let Some(next) = queue.pop_front() {
+        if is_live(next.tab_id) {
+            return (Some(next), skipped);
+        }
+        skipped.push(next.request_id);
+    }
+    (None, skipped)
+}
+
+pub(super) fn push_private_completed_download(
+    records: &mut std::collections::VecDeque<PrivateDownloadRecord>,
+    record: PrivateDownloadRecord,
+) {
+    records.retain(|r| r.download_id != record.download_id);
+    records.push_front(record);
+    records.truncate(MAX_PRIVATE_DOWNLOAD_RECORDS);
+}
+
+pub(super) fn finalize_downloads_popover_model(
+    mut items: Vec<DownloadFlyoutItem>,
+    is_private: bool,
+) -> DownloadsPopoverModel {
+    let active_count = items
+        .iter()
+        .filter(|i| i.status == "in_progress" || i.status == "paused")
+        .count();
+    items.truncate(6);
+    DownloadsPopoverModel {
+        items,
+        active_count,
+        is_private,
+    }
+}
+
 impl BrowserApp {
     pub(super) fn build_popover_data(
         &self,
@@ -1508,13 +1566,27 @@ impl BrowserApp {
             }
             PopupAction::SetBookmarkGroup { url, group_name } => {
                 if !self.is_private {
-                    if let Some(ref db) = self.db {
-                        let _ = db.update_bookmark_group(&url, &group_name);
+                    let res = self
+                        .db
+                        .as_ref()
+                        .map(|db| db.update_bookmark_group(&url, &group_name));
+                    match res {
+                        Some(Ok(true)) => {
+                            self.refresh_bookmark_state_cache();
+                            self.refresh_open_home_tabs();
+                            self.invalidate();
+                            self.show_toast(format!("Yer imi '{group_name}' klasörüne taşındı."));
+                        }
+                        Some(Ok(false)) => {
+                            self.show_toast("Taşınacak yer imi bulunamadı.".to_string());
+                        }
+                        Some(Err(err)) => {
+                            self.show_toast(format!("Yer imi taşınamadı: {err}"));
+                        }
+                        None => {
+                            self.show_toast("Veritabanı kullanılamıyor.".to_string());
+                        }
                     }
-                    self.refresh_bookmark_state_cache();
-                    self.refresh_open_home_tabs();
-                    self.invalidate();
-                    self.show_toast(format!("Yer imi '{group_name}' klasörüne taşındı."));
                 }
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
@@ -1696,8 +1768,19 @@ impl BrowserApp {
                 ) {
                     self.last_popover_kind = None;
                 }
-                if was_active && self.last_popover_kind.is_none() && !self.popup_open_flag.get() {
+                if self.last_popover_kind.is_none()
+                    && !self.popup_open_flag.get()
+                    && !self.url_edit_active
+                {
                     self.show_next_permission_popover();
+                }
+            }
+            PopupAction::PopupHidden => {
+                if !self.popup_open_flag.get() {
+                    self.last_popover_kind = None;
+                    if !self.url_edit_active && self.active_permission_request.is_none() {
+                        self.show_next_permission_popover();
+                    }
                 }
             }
             PopupAction::FindQuery { query, forward } => {
@@ -1753,6 +1836,9 @@ impl BrowserApp {
                 }
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
+                if !self.url_edit_active {
+                    self.show_next_permission_popover();
+                }
             }
         }
     }
@@ -1983,39 +2069,44 @@ impl BrowserApp {
             });
         }
 
-        if !self.is_private {
-            if let Some(ref db) = self.db {
-                for d in db.list_downloads(6).unwrap_or_default() {
-                    if seen_db_ids.contains(&d.id) {
-                        continue;
-                    }
-                    let file_exists =
-                        !d.dest_path.is_empty() && std::path::Path::new(&d.dest_path).exists();
-                    items.push(DownloadFlyoutItem {
-                        db_id: Some(d.id),
-                        download_id: None,
-                        filename: d.filename,
-                        status: d.status,
-                        progress_percent: None,
-                        bytes_received: 0,
-                        total_bytes: None,
-                        dest_path: d.dest_path,
-                        file_exists,
-                    });
+        if self.is_private {
+            for d in &self.private_completed_downloads {
+                let file_exists =
+                    !d.dest_path.is_empty() && std::path::Path::new(&d.dest_path).exists();
+                items.push(DownloadFlyoutItem {
+                    db_id: None,
+                    download_id: None,
+                    filename: d.filename.clone(),
+                    status: d.status.clone(),
+                    progress_percent: None,
+                    bytes_received: 0,
+                    total_bytes: None,
+                    dest_path: d.dest_path.clone(),
+                    file_exists,
+                });
+            }
+        } else if let Some(ref db) = self.db {
+            for d in db.list_downloads(6).unwrap_or_default() {
+                if seen_db_ids.contains(&d.id) {
+                    continue;
                 }
+                let file_exists =
+                    !d.dest_path.is_empty() && std::path::Path::new(&d.dest_path).exists();
+                items.push(DownloadFlyoutItem {
+                    db_id: Some(d.id),
+                    download_id: None,
+                    filename: d.filename,
+                    status: d.status,
+                    progress_percent: None,
+                    bytes_received: 0,
+                    total_bytes: None,
+                    dest_path: d.dest_path,
+                    file_exists,
+                });
             }
         }
 
-        items.truncate(6);
-        let active_count = items
-            .iter()
-            .filter(|i| i.status == "in_progress" || i.status == "paused")
-            .count();
-        DownloadsPopoverModel {
-            items,
-            active_count,
-            is_private: self.is_private,
-        }
+        finalize_downloads_popover_model(items, self.is_private)
     }
 
     pub(crate) fn on_downloads_clicked(&mut self, anchor: Rect) {
@@ -2104,11 +2195,62 @@ impl BrowserApp {
     }
 
     pub(super) fn show_next_permission_popover(&mut self) {
-        if self.active_permission_request.is_some() {
+        if self.active_permission_request.is_some() || self.last_popover_kind.is_some() {
             return;
         }
-        if let Some(next) = self.pending_permission_queue.pop_front() {
+        let (next_live, skipped_ids) = pop_next_live_permission(
+            &mut self.pending_permission_queue,
+            |tab_id| {
+                self.session
+                    .tab(tab_id)
+                    .is_some_and(|t| t.lifecycle != TabLifecycleState::Sleeping)
+            },
+        );
+        for req_id in skipped_ids {
+            let _ = self
+                .webview
+                .resolve_permission(req_id, PermissionDecision::Dismiss);
+        }
+        if let Some(next) = next_live {
             self.show_permission_popover(next);
+        }
+    }
+
+    pub(super) fn clear_pending_permissions_for_tabs(&mut self, tab_ids: &[TabId]) {
+        if tab_ids.is_empty() {
+            return;
+        }
+        let Some(cleared_active) = prune_permissions_for_tabs(
+            &mut self.active_permission_request,
+            &mut self.pending_permission_queue,
+            tab_ids,
+        ) else {
+            return;
+        };
+        let showing_active = matches!(
+            self.last_popover_kind,
+            Some(PopupKind::PermissionPopover(ref p)) if p.request_id == cleared_active.request_id
+        );
+        if showing_active {
+            self.last_popover_kind = None;
+            self.deferred_ops.push(DeferredWinOp::HidePopover);
+        }
+        if !self.pending_permission_queue.is_empty()
+            && (showing_active || self.last_popover_kind.is_none())
+        {
+            self.show_next_permission_popover();
+        }
+    }
+
+    pub(super) fn clear_all_pending_permissions(&mut self) {
+        self.pending_permission_queue.clear();
+        self.active_permission_request = None;
+        if matches!(
+            self.last_popover_kind,
+            Some(PopupKind::PermissionPopover(_))
+        ) {
+            self.last_popover_kind = None;
+            self.deferred_ops.push(DeferredWinOp::HidePopover);
         }
     }
 

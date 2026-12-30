@@ -846,6 +846,51 @@ fn screenshot_filename_and_collision_dedup_work() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn write_screenshot_unique_avoids_overwrites_under_concurrent_rapid_saves() {
+    let name = format_screenshot_filename(2026, 4, 9, 8, 5, 3);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "anvil_shot_unique_{}_{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for idx in 0..2u8 {
+        let dir_c = dir.clone();
+        let name_c = name.clone();
+        let bar = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let payload = format!("png-payload-{idx}").into_bytes();
+            bar.wait();
+            let saved = write_screenshot_unique(&dir_c, &name_c, &payload)
+                .expect("atomic screenshot write succeeds");
+            (saved, payload)
+        }));
+    }
+
+    let (p1, b1) = handles.remove(0).join().expect("thread 1 ok");
+    let (p2, b2) = handles.remove(0).join().expect("thread 2 ok");
+    assert_ne!(p1, p2, "concurrent rapid saves must produce distinct paths");
+    assert_eq!(std::fs::read(&p1).expect("read p1"), b1);
+    assert_eq!(std::fs::read(&p2).expect("read p2"), b2);
+
+    let p3 = write_screenshot_unique(&dir, &name, b"png-payload-2").expect("third save ok");
+    assert_ne!(p3, p1);
+    assert_ne!(p3, p2);
+    assert_eq!(
+        p3.file_name().and_then(|n| n.to_str()),
+        Some("AnvilBrowser-Screenshot-20260409-080503-3.png")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(windows)]
 #[test]
 fn browser_process_exited_clears_pending_creating_and_emits_event_and_missing_screenshot_fails_cleanly() {
@@ -917,7 +962,11 @@ fn browser_process_exited_clears_pending_creating_and_emits_event_and_missing_sc
     assert!(saw_exit, "expected WebViewEvent::BrowserProcessExited");
 
     // Capturing screenshot on an unmounted tab emits a clean failure event.
-    mgr.capture_screenshot_png(999, PathBuf::from("C:\\Temp\\nope.png"));
+    mgr.capture_screenshot_png(
+        999,
+        PathBuf::from("C:\\Temp"),
+        "nope.png".to_string(),
+    );
     let ev = rx.try_recv().expect("expected ScreenshotCaptured event");
     assert!(matches!(
         ev,

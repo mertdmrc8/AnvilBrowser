@@ -64,6 +64,7 @@ impl BrowserApp {
             std::collections::HashMap::new();
         let mut incoming_permissions: Vec<(u64, TabId, String, String)> = Vec::new();
         let mut expired_permissions: Vec<u64> = Vec::new();
+        let mut slept_tabs: Vec<TabId> = Vec::new();
         let mut refresh_dl_popover = false;
         let mut dl_popover_dirty = false;
         let mut refresh_pw_badge = false;
@@ -414,6 +415,17 @@ impl BrowserApp {
                         );
                     } else {
                         self.download_rows.remove(&download_id);
+                        if self.is_private {
+                            super::app_popups::push_private_completed_download(
+                                &mut self.private_completed_downloads,
+                                PrivateDownloadRecord {
+                                    download_id,
+                                    filename,
+                                    dest_path,
+                                    status: state,
+                                },
+                            );
+                        }
                         self.has_any_downloads = true;
                     }
                     let any_active = self
@@ -537,6 +549,7 @@ impl BrowserApp {
                                 tab.preview_path = Some(path.to_string_lossy().to_string());
                             }
                         }
+                        slept_tabs.push(tab_id);
                     }
                     needs_paint = true;
                 }
@@ -546,6 +559,9 @@ impl BrowserApp {
         if browser_exited {
             self.handle_browser_process_exited();
             needs_paint = true;
+        }
+        if !slept_tabs.is_empty() {
+            self.clear_pending_permissions_for_tabs(&slept_tabs);
         }
         if !dl_dom_pushes.is_empty() {
             let any_complete = dl_dom_pushes.values().any(|(pct, _, _)| *pct == Some(100));
@@ -811,6 +827,7 @@ impl BrowserApp {
             }
         }
         self.download_rows.clear();
+        self.clear_all_pending_permissions();
         let visible = self.session.visible_tab_ids();
         for ws in self.session.workspaces().iter().map(|w| w.id).collect::<Vec<_>>() {
             let tab_ids: Vec<TabId> = self
@@ -950,6 +967,14 @@ impl BrowserApp {
             )
         {
             self.start_adblock_refresh_background();
+        }
+        if self.active_permission_request.is_none()
+            && !self.pending_permission_queue.is_empty()
+            && self.last_popover_kind.is_none()
+            && !self.popup_open_flag.get()
+            && !self.url_edit_active
+        {
+            self.show_next_permission_popover();
         }
         if dirty {
             self.invalidate();
@@ -1378,6 +1403,7 @@ impl BrowserApp {
         self.anim_timer_running = false;
         self.active_permission_request = None;
         self.pending_permission_queue.clear();
+        self.private_completed_downloads.clear();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_MAINTENANCE);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_HOVER_PREVIEW);

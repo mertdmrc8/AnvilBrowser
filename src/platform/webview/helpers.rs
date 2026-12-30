@@ -448,6 +448,60 @@ pub fn deduplicate_screenshot_path(dir: &Path, filename: &str) -> PathBuf {
     dir.join(format!("{stem}-{ts}{ext}"))
 }
 
+/// Atomically reserves a non-colliding screenshot file in `dir` (`base.png`, `base-2.png`, ...)
+/// with `create_new(true)` so concurrent saves in the same second never overwrite each other.
+/// Removes the reserved file if writing or flushing fails.
+pub fn write_screenshot_unique(dir: &Path, filename: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).map_err(|err| format!("Klasör oluşturulamadı: {err}"))?;
+    let safe = sanitize_download_filename(filename);
+    let (stem, ext) = split_filename_ext(&safe);
+    let ext = if ext.is_empty() { ".png" } else { ext };
+
+    let mut attempt_path = dir.join(&safe);
+    let mut file = None;
+    for n in 1..=9999u32 {
+        attempt_path = if n == 1 {
+            dir.join(&safe)
+        } else {
+            dir.join(format!("{stem}-{n}{ext}"))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&attempt_path)
+        {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("Dosya oluşturulamadı: {err}")),
+        }
+    }
+    let mut f = match file {
+        Some(f) => f,
+        None => {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            attempt_path = dir.join(format!("{stem}-{ts}{ext}"));
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&attempt_path)
+                .map_err(|err| format!("Dosya oluşturulamadı: {err}"))?
+        }
+    };
+    if let Err(err) = f.write_all(bytes).and_then(|()| f.flush()) {
+        drop(f);
+        let _ = std::fs::remove_file(&attempt_path);
+        return Err(format!("Dosya yazılamadı: {err}"));
+    }
+    Ok(attempt_path)
+}
+
 #[cfg(any(windows, test))]
 pub(super) fn parse_find_match_count_json(raw: &str) -> Option<(usize, usize)> {
     let parsed: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;

@@ -235,12 +235,14 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                             return (false, true);
                         }
                         if let Some(prev_kind) = st.kind.take() {
-                            if let PopupKind::PermissionPopover(ref perm) = prev_kind {
-                                let _ = st
-                                    .action_tx
-                                    .send(PopupAction::PermissionDismissed(perm.request_id));
-                                (st.wake_ui)();
-                            }
+                            let action = match prev_kind {
+                                PopupKind::PermissionPopover(ref perm) => {
+                                    PopupAction::PermissionDismissed(perm.request_id)
+                                }
+                                _ => PopupAction::PopupHidden,
+                            };
+                            let _ = st.action_tx.send(action);
+                            (st.wake_ui)();
                             *st.last_deactivated.borrow_mut() =
                                 Some((prev_kind, Instant::now()));
                         }
@@ -268,12 +270,14 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                     if !ok {
                         let _ = with_state::<PopoverState, _>(hwnd, |st| {
                             if let Some(prev_kind) = st.kind.take() {
-                                if let PopupKind::PermissionPopover(ref perm) = prev_kind {
-                                    let _ = st
-                                        .action_tx
-                                        .send(PopupAction::PermissionDismissed(perm.request_id));
-                                    (st.wake_ui)();
-                                }
+                                let action = match prev_kind {
+                                    PopupKind::PermissionPopover(ref perm) => {
+                                        PopupAction::PermissionDismissed(perm.request_id)
+                                    }
+                                    _ => PopupAction::PopupHidden,
+                                };
+                                let _ = st.action_tx.send(action);
+                                (st.wake_ui)();
                                 *st.last_deactivated.borrow_mut() =
                                     Some((prev_kind, Instant::now()));
                             }

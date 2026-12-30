@@ -606,6 +606,7 @@ fn expanded_dangerous_download_extensions_are_flagged_case_insensitively() {
     for ext in [
         "exe", "msi", "bat", "cmd", "ps1", "vbs", "scr", "com", "pif", "lnk", "hta", "js", "jse",
         "wsf", "wsh", "reg", "jar", "msc", "cpl", "dll", "iso", "vhd", "vhdx", "appx", "msix",
+        "url", "scf", "vbe", "chm", "msp", "ps1xml", "psm1", "psd1", "inf", "diagcab",
     ] {
         assert!(
             is_dangerous_download_ext(&format!("C:\\Downloads\\file.{ext}")),
@@ -705,4 +706,113 @@ fn take_screenshot_shortcut_and_zoom_domain_switch_logic_work() {
         ),
         None
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn permission_queue_pruning_and_live_skipping_work() {
+    use std::collections::VecDeque;
+    use super::app_core::PendingPermissionUi;
+    use super::app_popups::{pop_next_live_permission, prune_permissions_for_tabs};
+
+    let req = |request_id, tab_id| PendingPermissionUi {
+        request_id,
+        tab_id,
+        origin: format!("https://site{tab_id}.example"),
+        permission: "notifications".to_string(),
+    };
+
+    let mut active = Some(req(1, 10));
+    let mut queue = VecDeque::from([req(2, 10), req(3, 20), req(4, 30)]);
+
+    // Pruning an unrelated tab leaves active and queue intact.
+    assert!(prune_permissions_for_tabs(&mut active, &mut queue, &[99]).is_none());
+    assert_eq!(active.as_ref().map(|p| p.request_id), Some(1));
+    assert_eq!(queue.len(), 3);
+
+    // Pruning tab 10 clears active and removes queued prompt for tab 10.
+    let cleared = prune_permissions_for_tabs(&mut active, &mut queue, &[10]);
+    assert_eq!(cleared.map(|p| p.request_id), Some(1));
+    assert!(active.is_none());
+    assert_eq!(
+        queue.iter().map(|p| p.request_id).collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+
+    // pop_next_live_permission dismisses sleeping/closed tabs and returns the next live tab.
+    let (next, skipped) = pop_next_live_permission(&mut queue, |tid| tid == 30);
+    assert_eq!(skipped, vec![3]);
+    assert_eq!(next.map(|p| p.request_id), Some(4));
+    assert!(queue.is_empty());
+
+    // Multi-tab workspace deletion prunes all matching tabs at once.
+    let mut active2 = Some(req(10, 50));
+    let mut queue2 = VecDeque::from([req(11, 51), req(12, 52), req(13, 53)]);
+    let cleared2 = prune_permissions_for_tabs(&mut active2, &mut queue2, &[50, 52]);
+    assert_eq!(cleared2.map(|p| p.request_id), Some(10));
+    assert_eq!(
+        queue2.iter().map(|p| p.request_id).collect::<Vec<_>>(),
+        vec![11, 13]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn private_completed_downloads_cap_at_six_and_active_count_precedes_truncation() {
+    use std::collections::VecDeque;
+    use super::app_core::{PrivateDownloadRecord, MAX_PRIVATE_DOWNLOAD_RECORDS};
+    use super::app_popups::{finalize_downloads_popover_model, push_private_completed_download};
+    use crate::ui::popups::DownloadFlyoutItem;
+
+    let mut records = VecDeque::new();
+    for i in 1..=8u64 {
+        push_private_completed_download(
+            &mut records,
+            PrivateDownloadRecord {
+                download_id: i,
+                filename: format!("file-{i}.zip"),
+                dest_path: format!("C:\\Downloads\\file-{i}.zip"),
+                status: "completed".to_string(),
+            },
+        );
+    }
+    assert_eq!(records.len(), MAX_PRIVATE_DOWNLOAD_RECORDS);
+    assert_eq!(records.front().map(|r| r.download_id), Some(8));
+    assert_eq!(records.back().map(|r| r.download_id), Some(3));
+
+    // Re-emitting an existing download_id moves it to the front without duplicating.
+    push_private_completed_download(
+        &mut records,
+        PrivateDownloadRecord {
+            download_id: 5,
+            filename: "file-5.zip".to_string(),
+            dest_path: "C:\\Downloads\\file-5.zip".to_string(),
+            status: "completed".to_string(),
+        },
+    );
+    assert_eq!(records.len(), MAX_PRIVATE_DOWNLOAD_RECORDS);
+    assert_eq!(records.front().map(|r| r.download_id), Some(5));
+
+    // active_count counts active/paused items across all rows BEFORE truncating to 6.
+    let items: Vec<DownloadFlyoutItem> = (0..9u64)
+        .map(|i| DownloadFlyoutItem {
+            db_id: None,
+            download_id: Some(i),
+            filename: format!("dl-{i}.bin"),
+            status: if i == 7 {
+                "paused".to_string()
+            } else {
+                "in_progress".to_string()
+            },
+            progress_percent: Some(50),
+            bytes_received: 50,
+            total_bytes: Some(100),
+            dest_path: String::new(),
+            file_exists: false,
+        })
+        .collect();
+    let model = finalize_downloads_popover_model(items, true);
+    assert_eq!(model.items.len(), 6);
+    assert_eq!(model.active_count, 9);
+    assert!(model.is_private);
 }

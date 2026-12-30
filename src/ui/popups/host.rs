@@ -1299,10 +1299,14 @@ impl PopupHost {
         }
         stop_reveal_timer(self.popover_hwnd);
         with_state::<PopoverState, _>(self.popover_hwnd, |st| {
-            if let Some(PopupKind::PermissionPopover(prev_perm)) = st.kind.take() {
-                let _ = st
-                    .action_tx
-                    .send(PopupAction::PermissionDismissed(prev_perm.request_id));
+            if let Some(prev_kind) = st.kind.take() {
+                let action = match prev_kind {
+                    PopupKind::PermissionPopover(prev_perm) => {
+                        PopupAction::PermissionDismissed(prev_perm.request_id)
+                    }
+                    _ => PopupAction::PopupHidden,
+                };
+                let _ = st.action_tx.send(action);
                 (st.wake_ui)();
             }
             st.data = None;

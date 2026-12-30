@@ -108,6 +108,7 @@ pub(crate) fn is_dangerous_download_ext(path: &str) -> bool {
     const DANGEROUS: &[&str] = &[
         "exe", "msi", "bat", "cmd", "ps1", "vbs", "scr", "com", "pif", "lnk", "hta", "js", "jse",
         "wsf", "wsh", "reg", "jar", "msc", "cpl", "dll", "iso", "vhd", "vhdx", "appx", "msix",
+        "url", "scf", "vbe", "chm", "msp", "ps1xml", "psm1", "psd1", "inf", "diagcab",
     ];
     std::path::Path::new(path)
         .extension()
@@ -605,7 +606,7 @@ impl BrowserApp {
                     .map(|w| w.tabs.iter().map(|t| t.id).collect())
                     .unwrap_or_default();
                 if self.session.delete_workspace(id, now_ms) {
-                    for tid in deleted_tab_ids {
+                    for &tid in &deleted_tab_ids {
                         self.sleep.cancel_grace(tid);
                         self.webview.close_tab(tid);
                         self.loaded_home_tabs.remove(&tid);
@@ -622,6 +623,7 @@ impl BrowserApp {
                     self.load_cached_favicons_for_active_workspace();
                     self.sync_url_display();
                     self.invalidate();
+                    self.clear_pending_permissions_for_tabs(&deleted_tab_ids);
                 }
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }

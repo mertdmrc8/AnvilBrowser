@@ -766,16 +766,18 @@ pub(super) fn wire_tab_handlers(
             } else {
                 return Ok(());
             }
-            let max_envelope_bytes = MAX_WEB_MESSAGE_BYTES * 2 + 256;
+            let max_envelope_bytes = MAX_WEB_MESSAGE_BYTES * 6 + 256;
             let mut msg_raw = PWSTR::null();
             if unsafe { args.TryGetWebMessageAsString(&mut msg_raw) }.is_ok() {
                 let raw_json = take_pwstr(msg_raw);
                 if raw_json.is_empty() || raw_json.len() > max_envelope_bytes {
                     return Ok(());
                 }
-                let expected = nonce_for_msg.borrow();
-                let Some(payload) = unwrap_verified_home_message(&raw_json, expected.as_deref())
-                else {
+                let payload = {
+                    let expected = nonce_for_msg.borrow();
+                    unwrap_verified_home_message(&raw_json, expected.as_deref())
+                };
+                let Some(payload) = payload else {
                     return Ok(());
                 };
                 if !payload.is_empty() && payload.len() <= MAX_WEB_MESSAGE_BYTES {

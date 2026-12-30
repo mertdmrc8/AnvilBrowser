@@ -8,7 +8,7 @@ use crate::passwords::{self, ImportedCredential, SavedPasswordRecord};
 
 pub const DEFAULT_BOOKMARK_GROUP: &str = "Genel";
 pub const MIN_SITE_ZOOM: f64 = 0.25;
-pub const MAX_SITE_ZOOM: f64 = 3.0;
+pub const MAX_SITE_ZOOM: f64 = 5.0;
 
 /// Extracts a normalized lowercase host for per-domain zoom persistence,
 /// ignoring internal, blank, `data:`, and `file:` URLs. Preserves loopback ports.
@@ -544,6 +544,10 @@ impl BrowserDb {
     }
 
     pub fn set_site_zoom(&self, host: &str, zoom: f64) {
+        self.set_site_zoom_with_default(host, zoom, 1.0);
+    }
+
+    pub fn set_site_zoom_with_default(&self, host: &str, zoom: f64, default_zoom: f64) {
         if !zoom.is_finite() {
             return;
         }
@@ -551,7 +555,12 @@ impl BrowserDb {
             return;
         };
         let clamped = zoom.clamp(MIN_SITE_ZOOM, MAX_SITE_ZOOM);
-        if (clamped - 1.0).abs() < 0.005 {
+        let default_clamped = if default_zoom.is_finite() {
+            default_zoom.clamp(MIN_SITE_ZOOM, MAX_SITE_ZOOM)
+        } else {
+            1.0
+        };
+        if (clamped - default_clamped).abs() < 0.005 {
             self.clear_site_zoom(&norm);
             return;
         }
@@ -2035,7 +2044,7 @@ mod tests {
 
         // Clamps out-of-range zoom factors cleanly and ignores NaN/Inf.
         db.set_site_zoom("example.com", 9.0);
-        assert_eq!(db.get_site_zoom("example.com"), Some(3.0));
+        assert_eq!(db.get_site_zoom("example.com"), Some(5.0));
         db.set_site_zoom("example.com", 0.05);
         assert_eq!(db.get_site_zoom("example.com"), Some(0.25));
         db.set_site_zoom("example.com", f64::NAN);
@@ -2049,6 +2058,13 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM site_zoom", [], |r| r.get(0))
             .unwrap();
         assert_eq!(row_count, 0);
+
+        // Custom default_zoom: setting a site to 100% persists 1.0 instead of deleting,
+        // while setting it to ~default_zoom deletes the row.
+        db.set_site_zoom_with_default("custom.example", 1.0, 1.2);
+        assert_eq!(db.get_site_zoom("custom.example"), Some(1.0));
+        db.set_site_zoom_with_default("custom.example", 1.202, 1.2);
+        assert_eq!(db.get_site_zoom("custom.example"), None);
 
         // Internal/non-HTTP hosts are never persisted.
         db.set_site_zoom("anvil://home", 1.5);
