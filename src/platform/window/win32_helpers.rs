@@ -17,8 +17,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadImageW,
-    MessageBoxW, SendMessageW, HICON, IMAGE_ICON,
-    LR_DEFAULTCOLOR, MB_ICONERROR, MB_ICONWARNING, MB_OK, WM_SETFONT,
+    SendMessageW, HICON, IMAGE_ICON,
+    LR_DEFAULTCOLOR, WM_SETFONT,
 };
 use windows_core::{w, HSTRING, PCWSTR};
 
@@ -277,13 +277,34 @@ pub(super) fn format_epoch_label(epoch_ms: i64) -> String {
     }
 }
 
-pub(super) fn show_message_box(hwnd: HWND, title: &str, text: &str, is_error: bool) {
-    let t = HSTRING::from(title);
-    let m = HSTRING::from(text);
-    let flags = MB_OK | if is_error { MB_ICONERROR } else { MB_ICONWARNING };
-    unsafe {
-        let _ = MessageBoxW(Some(hwnd), &m, &t, flags);
-    }
+pub(super) fn show_message_box(
+    hwnd: HWND,
+    title: &str,
+    text: &str,
+    is_error: bool,
+    theme: &ThemeTokens,
+    dpi_scale: f32,
+    animations_enabled: bool,
+) {
+    let _ = crate::ui::dialog::show_modal_dialog(
+        hwnd.0 as isize,
+        &crate::ui::dialog::DialogSpec {
+            title,
+            message: text,
+            tone: if is_error {
+                crate::ui::dialog::DialogTone::Danger
+            } else {
+                crate::ui::dialog::DialogTone::Info
+            },
+            primary_label: "Tamam",
+            secondary_label: None,
+            default_secondary: false,
+            checkbox_label: None,
+            animations_enabled,
+        },
+        theme,
+        dpi_scale,
+    );
 }
 
 pub(super) fn delete_prev_word_in_edit(hwnd: HWND) {

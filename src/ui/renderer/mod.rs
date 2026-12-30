@@ -4,7 +4,8 @@ mod text;
 
 pub use self::glass::decode_favicon_pixmap;
 pub(crate) use self::glass::{
-    copy_rgba_to_bgra, draw_rounded_rect, fill_rect, intersect_rect, to_skia_color,
+    build_rounded_rect_path, copy_rgba_to_bgra, draw_rounded_rect, fill_rect, intersect_rect,
+    to_skia_color,
 };
 use self::glass::*;
 use self::tabs::*;
@@ -387,6 +388,44 @@ impl ChromeRenderer {
     ) {
         self.text
             .draw_line(pixmap, text, rect, font_size_px, color, monospace, bold, align, clip);
+    }
+
+    pub(crate) fn measure_wrapped_text_height(
+        &mut self,
+        text: &str,
+        max_width: i32,
+        font_size_px: f32,
+        bold: bool,
+        line_height_mult: f32,
+    ) -> i32 {
+        self.text
+            .measure_wrapped_height(text, max_width, font_size_px, bold, line_height_mult)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_wrapped_text(
+        &mut self,
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        text: &str,
+        rect: Rect,
+        scroll_y: i32,
+        font_size_px: f32,
+        color: Color,
+        bold: bool,
+        line_height_mult: f32,
+        clip: Rect,
+    ) {
+        self.text.draw_wrapped(
+            pixmap,
+            text,
+            rect,
+            scroll_y,
+            font_size_px,
+            color,
+            bold,
+            line_height_mult,
+            clip,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
