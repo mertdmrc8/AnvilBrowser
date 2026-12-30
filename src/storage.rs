@@ -213,7 +213,11 @@ impl BrowserDb {
     }
 
     pub fn clear_history(&self) -> Result<(), rusqlite::Error> {
-        self.conn.execute("DELETE FROM history", [])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM history", [])?;
+        tx.execute("DELETE FROM speed_dial_hidden", [])?;
+        tx.execute("DELETE FROM speed_dial_order", [])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -264,14 +268,30 @@ impl BrowserDb {
             .conn
             .unchecked_transaction()
             .map_err(|err| format!("Veritabanı işlemi başlatılamadı: {err}"))?;
+        let hidden: HashSet<String> = {
+            let mut stmt = tx
+                .prepare("SELECT domain FROM speed_dial_hidden")
+                .map_err(|err| format!("Gizli alan adları okunamadı: {err}"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|err| format!("Gizli alan adları sorgulanamadı: {err}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| format!("Gizli alan adları okunamadı: {err}"))?;
+            rows.into_iter().collect()
+        };
         tx.execute("DELETE FROM speed_dial_order", [])
             .map_err(|err| format!("Hızlı erişim sırası temizlenemedi: {err}"))?;
-        for (idx, domain) in normalized.iter().enumerate() {
+        let mut sort_idx = 0i64;
+        for domain in &normalized {
+            if hidden.contains(domain) {
+                continue;
+            }
             tx.execute(
                 "INSERT INTO speed_dial_order (domain, sort_order) VALUES (?1, ?2)",
-                params![domain, idx as i64],
+                params![domain, sort_idx],
             )
             .map_err(|err| format!("Hızlı erişim sırası kaydedilemedi: {err}"))?;
+            sort_idx += 1;
         }
         tx.commit()
             .map_err(|err| format!("Veritabanı işlemi onaylanamadı: {err}"))?;
@@ -2338,5 +2358,34 @@ mod tests {
         );
         // History entry is untouched.
         assert_eq!(db.search_history("gamma.example", 10).unwrap().len(), 1);
+
+        // Stale reorder including a hidden domain must NOT re-insert it into speed_dial_order.
+        db.reorder_speed_dial_domains(&[
+            "https://gamma.example/".to_string(),
+            "https://delta.example/".to_string(),
+        ])
+        .unwrap();
+        let hidden_order_count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM speed_dial_order WHERE domain = 'gamma.example'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hidden_order_count, 0);
+
+        // clear_history wipes speed_dial_hidden and speed_dial_order too (no privacy leak).
+        db.clear_history().unwrap();
+        let remaining_hidden: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM speed_dial_hidden", [], |r| r.get(0))
+            .unwrap();
+        let remaining_order: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM speed_dial_order", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_hidden, 0);
+        assert_eq!(remaining_order, 0);
     }
 }

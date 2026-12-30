@@ -262,6 +262,26 @@ pub fn render_home_html_with_top_sites(
     top_sites: &[HomeTopSite],
     is_private: bool,
 ) -> String {
+    render_home_html_full(
+        theme,
+        search_engine_name,
+        bookmarks,
+        groups,
+        top_sites,
+        is_private,
+        None,
+    )
+}
+
+pub fn render_home_html_full(
+    theme: &ThemeTokens,
+    search_engine_name: &str,
+    bookmarks: &[HomeBookmarkCard],
+    groups: &[String],
+    top_sites: &[HomeTopSite],
+    is_private: bool,
+    initial_error: Option<&str>,
+) -> String {
     let base_backdrop = if theme.is_dark {
         Color::hex(0x000000)
     } else {
@@ -554,12 +574,20 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
         );
     }
 
-    html.push_str(
+    let home_err_html = match initial_error.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(err) => format!(
+            r#"    <div class="home-err" id="homeErr">{}</div>"#,
+            escape_html(err)
+        ),
+        None => r#"    <div class="home-err" id="homeErr" hidden></div>"#.to_string(),
+    };
+    let _ = writeln!(
+        html,
         r#"      </div>
       <button type="button" class="btn btn-accent" id="toggleAddBtn">+ Yer İmi Ekle</button>
     </div>
 
-    <div class="home-err" id="homeErr" hidden></div>
+{home_err_html}
     <form class="add-form" id="addForm" hidden>
       <div class="field">
         <label for="bmUrl">URL</label>
@@ -571,8 +599,7 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
       </div>
       <div class="field">
         <label for="bmGroup">Grup</label>
-        <select id="bmGroup">
-"#,
+        <select id="bmGroup">"#
     );
 
     for group in &effective_groups {
@@ -824,7 +851,7 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
   const updateGroupCounts=()=>{{
     document.querySelectorAll(".group-section").forEach((sec)=>{{
       const cnt=sec.querySelector(".group-count");
-      if(cnt)cnt.textContent=String(sec.querySelectorAll(".card").length);
+      if(cnt)cnt.textContent=String(sec.querySelectorAll(".card:not(.is-removing)").length);
     }});
   }};
   const removeGroupPill=(group)=>{{
@@ -892,6 +919,7 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
     if(!drag)return;
     const d=drag;drag=null;
     if(!d.active)return;
+    try{{if(d.item.releasePointerCapture)d.item.releasePointerCapture(d.pointerId);}}catch(_){{}}
     if(d.origNext&&d.origNext.parentElement===d.origParent)d.origParent.insertBefore(d.item,d.origNext);
     else if(d.origParent)d.origParent.appendChild(d.item);
     cleanupDragDom(d);
@@ -1117,7 +1145,7 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
     if(!drag.active){{
       if(Math.hypot(dx,dy)<6)return;
       drag.active=true;
-      suppressClickUntil=Date.now()+300;
+      suppressClickUntil=Date.now()+120;
       closeOverlays();
       const item=drag.item;
       const rect=item.getBoundingClientRect();
@@ -1146,7 +1174,7 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
     if(drag.kind==="top"){{
       const grid=drag.placeholder.parentElement;
       if(!grid)return;
-      const tiles=Array.from(grid.querySelectorAll(".top-tile"));
+      const tiles=Array.from(grid.querySelectorAll(".top-tile:not(.is-removing)"));
       const target=tiles.find((el)=>hitBox(el.getBoundingClientRect(),e.clientX,e.clientY));
       if(!target||(target===drag.lastSwapEl&&now-drag.lastSwapAt<180))return;
       const phIdx=Array.from(grid.children).indexOf(drag.placeholder);
@@ -1173,8 +1201,8 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
     }}
     const targetGrid=targetSec.querySelector(".grid");
     if(!targetGrid)return;
-    const allCards=Array.from(groupsEl.querySelectorAll(".card"));
-    const gridCards=Array.from(targetGrid.querySelectorAll(".card"));
+    const allCards=Array.from(groupsEl.querySelectorAll(".card:not(.is-removing)"));
+    const gridCards=Array.from(targetGrid.querySelectorAll(".card:not(.is-removing)"));
     const targetCard=gridCards.find((el)=>hitBox(el.getBoundingClientRect(),e.clientX,e.clientY));
     if(targetCard){{
       if(targetCard===drag.lastSwapEl&&now-drag.lastSwapAt<180)return;
@@ -1203,7 +1231,7 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
   const onPointerUp=(e)=>{{
     if(!drag||e.pointerId!==drag.pointerId)return;
     if(!drag.active){{drag=null;return;}}
-    suppressClickUntil=Date.now()+300;
+    suppressClickUntil=Date.now()+120;
     const cur=drag;drag=null;settling=true;
     const destRect=cur.placeholder.getBoundingClientRect();
     const targetDx=destRect.left-cur.rect.left;
@@ -1221,7 +1249,7 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
         const newIdx=Array.from(cur.origParent.children).indexOf(cur.item);
         if(newIdx!==cur.origIndex){{
           const wrap=document.getElementById("topSitesWrap");
-          const urls=wrap?Array.from(wrap.querySelectorAll(".top-tile")).map((el)=>el.getAttribute("data-nav")).filter(Boolean):[];
+          const urls=wrap?Array.from(wrap.querySelectorAll(".top-tile:not(.is-removing)")).map((el)=>el.getAttribute("data-nav")).filter(Boolean):[];
           if(urls.length>0)post({{type:"reorder_top_sites",ordered_urls:urls}});
         }}
         return;
@@ -1242,7 +1270,7 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
       }}
       if(movedOrder){{
         const groupsEl=document.getElementById("groupsWrap");
-        const urls=groupsEl?Array.from(groupsEl.querySelectorAll(".card")).map((el)=>el.getAttribute("data-url")).filter(Boolean):[];
+        const urls=groupsEl?Array.from(groupsEl.querySelectorAll(".card:not(.is-removing)")).map((el)=>el.getAttribute("data-url")).filter(Boolean):[];
         if(urls.length>0)post({{type:"reorder_bookmarks",ordered_urls:urls}});
       }}
     }};
@@ -1263,6 +1291,11 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
   window.addEventListener("pointermove",onPointerMove);
   window.addEventListener("pointerup",onPointerUp);
   window.addEventListener("pointercancel",onPointerCancel);
+  window.addEventListener("blur",cancelDrag);
+  document.addEventListener("visibilitychange",()=>{{if(document.hidden)cancelDrag();}});
+  document.addEventListener("lostpointercapture",(e)=>{{
+    if(drag&&drag.active&&!settling&&e.pointerId===drag.pointerId)cancelDrag();
+  }});
 }})();
 </script>
 </body>

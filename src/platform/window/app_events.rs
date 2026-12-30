@@ -691,15 +691,13 @@ impl BrowserApp {
                                 needs_paint = true;
                             }
                             Some(Err(err)) => {
-                                self.push_home_error(
+                                self.refresh_home_with_error(
                                     tab_id,
                                     &format!("Yer imi silinemedi: {err}"),
                                 );
-                                self.refresh_open_home_tabs();
                             }
                             None => {
-                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
-                                self.refresh_open_home_tabs();
+                                self.refresh_home_with_error(tab_id, "Veritabanı kullanılamıyor.");
                             }
                         }
                     }
@@ -725,15 +723,13 @@ impl BrowserApp {
                                 needs_paint = true;
                             }
                             Some(Err(err)) => {
-                                self.push_home_error(
+                                self.refresh_home_with_error(
                                     tab_id,
                                     &format!("Yer imi taşınamadı: {err}"),
                                 );
-                                self.refresh_open_home_tabs();
                             }
                             None => {
-                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
-                                self.refresh_open_home_tabs();
+                                self.refresh_home_with_error(tab_id, "Veritabanı kullanılamıyor.");
                             }
                         }
                     }
@@ -789,15 +785,13 @@ impl BrowserApp {
                                 needs_paint = true;
                             }
                             Some(Err(err)) => {
-                                self.push_home_error(
+                                self.refresh_home_with_error(
                                     tab_id,
                                     &format!("Sıralama kaydedilemedi: {err}"),
                                 );
-                                self.refresh_open_home_tabs();
                             }
                             None => {
-                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
-                                self.refresh_open_home_tabs();
+                                self.refresh_home_with_error(tab_id, "Veritabanı kullanılamıyor.");
                             }
                         }
                     }
@@ -813,15 +807,13 @@ impl BrowserApp {
                                 self.refresh_other_home_tabs(tab_id);
                             }
                             Some(Err(err)) => {
-                                self.push_home_error(
+                                self.refresh_home_with_error(
                                     tab_id,
                                     &format!("Hızlı erişim öğesi kaldırılamadı: {err}"),
                                 );
-                                self.refresh_open_home_tabs();
                             }
                             None => {
-                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
-                                self.refresh_open_home_tabs();
+                                self.refresh_home_with_error(tab_id, "Veritabanı kullanılamıyor.");
                             }
                         }
                     }
@@ -837,15 +829,13 @@ impl BrowserApp {
                                 self.refresh_other_home_tabs(tab_id);
                             }
                             Some(Err(err)) => {
-                                self.push_home_error(
+                                self.refresh_home_with_error(
                                     tab_id,
                                     &format!("Hızlı erişim sırası kaydedilemedi: {err}"),
                                 );
-                                self.refresh_open_home_tabs();
                             }
                             None => {
-                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
-                                self.refresh_open_home_tabs();
+                                self.refresh_home_with_error(tab_id, "Veritabanı kullanılamıyor.");
                             }
                         }
                     }
