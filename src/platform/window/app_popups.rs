@@ -248,7 +248,6 @@ impl BrowserApp {
             tab.preview_path
                 .as_ref()
                 .map(PathBuf::from)
-                .or_else(|| self.preview_path_for(tab_id))
                 .filter(|p| p.is_file())
         };
         Some(HoverPreviewData {
@@ -423,14 +422,8 @@ impl BrowserApp {
     }
 
     pub(super) fn run_find_in_tab(&mut self, tab_id: TabId, query: &str, forward: bool, case_sensitive: bool) {
-        if query.is_empty() {
-            self.webview.find_in_page(tab_id, "", true);
-            self.deferred_ops
-                .push(DeferredWinOp::UpdateFindMatchCount { current: 0, total: 0 });
-            return;
-        }
-        let js = build_find_count_js(query, forward, case_sensitive);
-        self.webview.execute_script(tab_id, &js);
+        self.webview
+            .find_in_page_counted(tab_id, query, !forward, case_sensitive);
     }
 
     pub(super) fn trigger_find_step(&mut self, forward: bool) {
@@ -506,12 +499,25 @@ impl BrowserApp {
             self.adblock_refreshing = false;
             self.adblock_refresh_status = Some(match res {
                 Ok(count) => {
+                    self.adblock_fail_count = 0;
+                    self.adblock_backoff_until = None;
+                    if let Ok(mut guard) = self.adblock_shared.write() {
+                        guard.apply_custom_rules(&self.settings.custom_adblock_rules);
+                    }
                     self.settings.last_adblock_update_secs = now_epoch_secs();
                     self.save_settings_if_normal();
                     format!("Güncellendi ({count} kural)")
                 }
                 Err(err) => {
-                    let short: String = err.chars().take(48).collect();
+                    self.adblock_fail_count = self.adblock_fail_count.saturating_add(1);
+                    let delay_secs = match self.adblock_fail_count {
+                        1 => 15 * 60,
+                        2 => 60 * 60,
+                        _ => 6 * 60 * 60,
+                    };
+                    self.adblock_backoff_until =
+                        Some(Instant::now() + Duration::from_secs(delay_secs));
+                    let short: String = err.chars().take(160).collect();
                     format!("Hata: {short}")
                 }
             });
@@ -625,8 +631,6 @@ impl BrowserApp {
         }
         self.update_check_silent = silent;
         self.update_state = UpdateUiState::Checking;
-        self.settings.last_update_check_secs = now_epoch_secs();
-        self.save_settings_if_normal();
         self.refresh_settings_popover();
         updater::check_for_updates_async(self.update_tx.clone(), self.make_update_waker());
     }
@@ -671,11 +675,15 @@ impl BrowserApp {
             match ev {
                 UpdateEvent::UpToDate => {
                     self.update_check_silent = false;
+                    self.settings.last_update_check_secs = now_epoch_secs();
+                    self.save_settings_if_normal();
                     self.update_state = UpdateUiState::UpToDate;
                     updated = true;
                 }
                 UpdateEvent::Available(info) => {
                     self.update_check_silent = false;
+                    self.settings.last_update_check_secs = now_epoch_secs();
+                    self.save_settings_if_normal();
                     self.update_state = UpdateUiState::Available(info);
                     updated = true;
                 }
@@ -683,8 +691,8 @@ impl BrowserApp {
                     if self.update_check_silent {
                         self.update_state = UpdateUiState::Idle;
                     } else {
-                        let short: String = err.chars().take(42).collect();
-                        self.update_state = UpdateUiState::Error(short);
+                        let clean: String = err.split_whitespace().collect::<Vec<_>>().join(" ");
+                        self.update_state = UpdateUiState::Error(clean);
                     }
                     self.update_check_silent = false;
                     updated = true;
@@ -705,11 +713,12 @@ impl BrowserApp {
                 }
                 UpdateEvent::DownloadError(err) => {
                     self.update_check_silent = false;
-                    let short: String = err.chars().take(42).collect();
-                    self.update_state = UpdateUiState::Error(short);
+                    let clean: String = err.split_whitespace().collect::<Vec<_>>().join(" ");
+                    self.update_state = UpdateUiState::Error(clean);
                     updated = true;
                 }
                 UpdateEvent::InstallerLaunched => {
+                    self.updating_shutdown = true;
                     self.save_state_if_normal();
                     unsafe {
                         let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -914,6 +923,11 @@ impl BrowserApp {
                 let now_ms = now_epoch_ms();
                 let was_visible = self.session.visible_tab_ids().contains(&tab_id);
                 if self.session.move_tab_to_workspace(tab_id, ws_id, now_ms) {
+                    self.sleep.schedule_workspace_grace(
+                        [tab_id],
+                        now_ms,
+                        self.settings.workspace_grace_seconds,
+                    );
                     if was_visible {
                         self.webview.set_tab_visible(tab_id, false, true);
                     }
@@ -926,11 +940,32 @@ impl BrowserApp {
                 self.invalidate();
             }
             PopupAction::DuplicateTab(tab_id) => {
-                if let Some(url) = self.session.tab(tab_id).map(|t| t.url.clone()) {
-                    self.open_new_tab(url);
+                let now_ms = now_epoch_ms();
+                let old_visible = self.session.visible_tab_ids();
+                self.capture_visible_previews(&old_visible);
+                if let Some(new_id) = self.session.duplicate_tab(tab_id, now_ms) {
+                    self.session_dirty = true;
+                    if let Some(url) = self.session.tab(new_id).map(|t| t.url.clone()) {
+                        if !crate::config::is_internal_url(&url) {
+                            self.load_tab_favicon_from_cache(new_id, &url);
+                        }
+                    }
+                    let new_visible = self.session.visible_tab_ids();
+                    for prev_id in old_visible {
+                        if !new_visible.contains(&prev_id) {
+                            self.webview.set_tab_visible(prev_id, false, true);
+                        }
+                    }
+                    self.sync_layout_and_views();
+                    self.ensure_active_tab_scrolled_into_view();
+                    self.sync_active_tab_indicator_target(true);
+                    self.ensure_visible_tabs_mounted();
+                    self.sync_url_display();
+                    self.refresh_password_match_cache();
                 }
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.invalidate();
             }
             PopupAction::CloseTab(tab_id) => {
                 self.close_tab_by_id_ex(tab_id, true, false);

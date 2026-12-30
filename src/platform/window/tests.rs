@@ -365,4 +365,89 @@ fn home_history_and_favicon_domain_helpers_work() {
         "https://example.com/",
         crate::config::HOME_PAGE_URL
     ));
+
+    // All internal routes are recognized by target_history_is_home & about:blank# fragments.
+    let mut int_hist = NavHistory::new(crate::config::SETTINGS_PAGE_URL);
+    int_hist.push_url("https://example.com/");
+    assert!(target_history_is_home(&int_hist, -1));
+    assert!(step_history_if_about_blank_home(
+        &mut int_hist,
+        "about:blank#gorunum",
+        Some(-1)
+    ));
+    assert_eq!(int_hist.current(), crate::config::SETTINGS_PAGE_URL);
+}
+
+#[cfg(windows)]
+#[test]
+fn internal_page_message_route_authorization_blocks_cross_route_access() {
+    use crate::config::{
+        CRASH_PAGE_URL, DOWNLOADS_PAGE_URL, HISTORY_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL,
+        SETTINGS_PAGE_URL,
+    };
+    use crate::internal_pages::InternalPageMessage;
+    use super::internal_bridge::is_message_allowed_for_route;
+
+    let reveal_pw = InternalPageMessage::RevealPassword { id: 1 };
+    let copy_pw = InternalPageMessage::CopyPassword { id: 1 };
+    let clear_pw = InternalPageMessage::ClearAllPasswords;
+    let open_dl = InternalPageMessage::OpenDownload { id: 1 };
+    let cancel_dl = InternalPageMessage::CancelDownload { id: 1 };
+    let clear_data = InternalPageMessage::ClearBrowsingData {
+        history: true,
+        cookies: false,
+        cache: false,
+    };
+    let toggle_adblock = InternalPageMessage::SetToggle {
+        key: "adblock_enabled".to_string(),
+        value: true,
+    };
+    let reload = InternalPageMessage::ReloadTab;
+    let go_home = InternalPageMessage::GoHome;
+    let nav = InternalPageMessage::Navigate {
+        url: "https://example.com/".to_string(),
+    };
+
+    // SETTINGS allows settings + navigate, rejects passwords/downloads/history.
+    assert!(is_message_allowed_for_route(SETTINGS_PAGE_URL, &toggle_adblock));
+    assert!(is_message_allowed_for_route(SETTINGS_PAGE_URL, &nav));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &reveal_pw));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &copy_pw));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &clear_pw));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &open_dl));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &cancel_dl));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &clear_data));
+
+    // PASSWORDS allows vault + navigate only.
+    assert!(is_message_allowed_for_route(PASSWORDS_PAGE_URL, &reveal_pw));
+    assert!(is_message_allowed_for_route(PASSWORDS_PAGE_URL, &copy_pw));
+    assert!(is_message_allowed_for_route(PASSWORDS_PAGE_URL, &clear_pw));
+    assert!(is_message_allowed_for_route(PASSWORDS_PAGE_URL, &nav));
+    assert!(!is_message_allowed_for_route(PASSWORDS_PAGE_URL, &open_dl));
+    assert!(!is_message_allowed_for_route(PASSWORDS_PAGE_URL, &toggle_adblock));
+
+    // HISTORY allows history + navigate only.
+    assert!(is_message_allowed_for_route(HISTORY_PAGE_URL, &clear_data));
+    assert!(is_message_allowed_for_route(HISTORY_PAGE_URL, &nav));
+    assert!(!is_message_allowed_for_route(HISTORY_PAGE_URL, &reveal_pw));
+    assert!(!is_message_allowed_for_route(HISTORY_PAGE_URL, &open_dl));
+
+    // DOWNLOADS allows downloads + navigate only.
+    assert!(is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &open_dl));
+    assert!(is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &cancel_dl));
+    assert!(is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &nav));
+    assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &reveal_pw));
+    assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &clear_data));
+
+    // CRASH allows ReloadTab, GoHome, Navigate only.
+    assert!(is_message_allowed_for_route(CRASH_PAGE_URL, &reload));
+    assert!(is_message_allowed_for_route(CRASH_PAGE_URL, &go_home));
+    assert!(is_message_allowed_for_route(CRASH_PAGE_URL, &nav));
+    assert!(!is_message_allowed_for_route(CRASH_PAGE_URL, &reveal_pw));
+    assert!(!is_message_allowed_for_route(CRASH_PAGE_URL, &open_dl));
+    assert!(!is_message_allowed_for_route(CRASH_PAGE_URL, &toggle_adblock));
+
+    // HOME rejects InternalPageMessage routes.
+    assert!(!is_message_allowed_for_route(HOME_PAGE_URL, &toggle_adblock));
+    assert!(!is_message_allowed_for_route("https://example.com/", &nav));
 }

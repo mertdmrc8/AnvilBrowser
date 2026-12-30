@@ -312,7 +312,7 @@ pub(crate) fn step_history_if_about_blank_home(
     url: &str,
     pending_dir: Option<i8>,
 ) -> bool {
-    if !url.trim().eq_ignore_ascii_case("about:blank") {
+    if !crate::platform::webview::is_about_blank_url(url) {
         return false;
     }
     let Some(dir) = pending_dir else {
@@ -335,13 +335,13 @@ pub(crate) fn target_history_is_home(history: &NavHistory, dir: i8) -> bool {
             && history
                 .entries
                 .get(history.index - 1)
-                .is_some_and(|u| u == crate::config::HOME_PAGE_URL)
+                .is_some_and(|u| crate::config::is_internal_url(u))
     } else if dir > 0 {
         history.can_go_forward()
             && history
                 .entries
                 .get(history.index + 1)
-                .is_some_and(|u| u == crate::config::HOME_PAGE_URL)
+                .is_some_and(|u| crate::config::is_internal_url(u))
     } else {
         false
     }

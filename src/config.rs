@@ -17,6 +17,8 @@ pub const CRASH_PAGE_URL: &str = "anvil://crash";
 
 pub fn canonical_internal_url(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let no_slash = no_frag.strip_suffix('/').unwrap_or(no_frag);
     [
         HOME_PAGE_URL,
         SETTINGS_PAGE_URL,
@@ -26,7 +28,7 @@ pub fn canonical_internal_url(raw: &str) -> Option<&'static str> {
         CRASH_PAGE_URL,
     ]
     .into_iter()
-    .find(|&route| trimmed.eq_ignore_ascii_case(route))
+    .find(|&route| no_slash.eq_ignore_ascii_case(route))
 }
 
 pub fn is_internal_url(url: &str) -> bool {
@@ -291,7 +293,7 @@ impl Settings {
         if let Ok(parsed) = url::Url::parse(trimmed) {
             match parsed.scheme() {
                 "http" | "https" if parsed.host_str().is_some() => {
-                    return trimmed.to_string();
+                    return parsed.to_string();
                 }
                 _ => {}
             }
@@ -680,8 +682,23 @@ mod tests {
 
         s.homepage_url = "https://example.com/start".to_string();
         assert_eq!(s.resolved_homepage_url(), "https://example.com/start");
+        s.homepage_url = "https://example.com/\r\nstart\tpath".to_string();
+        assert_eq!(s.resolved_homepage_url(), "https://example.com/startpath");
         s.new_tab_behavior = NewTabBehavior::SameAsHomepage;
-        assert_eq!(s.resolved_new_tab_url(), "https://example.com/start");
+        assert_eq!(s.resolved_new_tab_url(), "https://example.com/startpath");
+
+        assert_eq!(
+            canonical_internal_url("anvil://settings/#gorunum"),
+            Some(SETTINGS_PAGE_URL)
+        );
+        assert_eq!(
+            canonical_internal_url("ANVIL://HOME/"),
+            Some(HOME_PAGE_URL)
+        );
+        assert_eq!(
+            canonical_internal_url("anvil://passwords#top"),
+            Some(PASSWORDS_PAGE_URL)
+        );
 
         s.homepage_url = "http://localhost:3000/".to_string();
         assert_eq!(s.resolved_homepage_url(), "http://localhost:3000/");

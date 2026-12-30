@@ -446,13 +446,14 @@ fn open_exclusive_new_file(dst_path: &Path) -> std::io::Result<std::fs::File> {
 /// dosyasına yazar; DOS `MZ` + PE `PE\0\0` imzasını, `> 100 KB` alt sınırını, `<= 256 MiB`
 /// üst sınırını ve varsa `Content-Length` tam eşitliğini doğrular.
 /// `create_new` başarısız olursa mevcut dosyayı silmez; yalnızca kendi oluşturduğu dosyayı hata anında siler.
+#[cfg(test)]
 pub fn stream_and_verify_pe(
     reader: impl Read,
     dst_path: &Path,
     expected_len: Option<u64>,
 ) -> Result<u64, String> {
     let cancel = AtomicBool::new(false);
-    stream_and_verify_pe_with_options(reader, dst_path, expected_len, None, &cancel, |_, _| {})
+    stream_and_verify_pe_inner(reader, dst_path, expected_len, None, false, &cancel, |_, _| {})
 }
 
 pub fn stream_and_verify_pe_with_options(
@@ -460,6 +461,26 @@ pub fn stream_and_verify_pe_with_options(
     dst_path: &Path,
     expected_len: Option<u64>,
     expected_sha256: Option<&str>,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<u64, String> {
+    stream_and_verify_pe_inner(
+        reader,
+        dst_path,
+        expected_len,
+        expected_sha256,
+        true,
+        cancel,
+        on_progress,
+    )
+}
+
+fn stream_and_verify_pe_inner(
+    reader: impl Read,
+    dst_path: &Path,
+    expected_len: Option<u64>,
+    expected_sha256: Option<&str>,
+    require_sha256: bool,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<u64, String> {
@@ -582,6 +603,11 @@ pub fn stream_and_verify_pe_with_options(
                     "Güvenlik reddi: SHA-256 doğrulaması başarısız (beklenen {expected}, hesaplanan {actual})."
                 ));
             }
+        } else if require_sha256 {
+            return Err(
+                "Güvenlik reddi: SHA-256 doğrulama özeti eksik; otomatik kurulum iptal edildi. Lütfen sürümü tarayıcıdan indirip elle kurun."
+                    .to_string(),
+            );
         }
 
         Ok(total_written)
@@ -886,9 +912,55 @@ fn head_asset_available(agent: &ureq::Agent, url: &str, ua: &str) -> bool {
         false,
         is_trusted_download_url,
     ) {
-        Ok((resp, _final_url)) => resp.status().is_success(),
-        Err(_) => false,
+        Ok((resp, _final_url)) => {
+            let status = resp.status().as_u16();
+            if resp.status().is_success() {
+                return true;
+            }
+            if status == 403 || status == 405 {
+                return range_get_asset_available(agent, url, ua);
+            }
+            false
+        }
+        Err(_) => range_get_asset_available(agent, url, ua),
     }
+}
+
+fn range_get_asset_available(agent: &ureq::Agent, initial_url: &str, ua: &str) -> bool {
+    let mut current = initial_url.to_string();
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        if !is_trusted_download_url(&current) {
+            return false;
+        }
+        let Ok(resp) = agent
+            .get(&current)
+            .header("User-Agent", ua)
+            .header("Range", "bytes=0-0")
+            .header("Accept-Encoding", "identity")
+            .call()
+        else {
+            return false;
+        };
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop >= MAX_REDIRECT_HOPS {
+                return false;
+            }
+            let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+                return false;
+            };
+            let Some(next_url) = resolve_redirect_url(&current, loc) else {
+                return false;
+            };
+            if !is_trusted_download_url(&next_url) {
+                return false;
+            }
+            current = next_url;
+            continue;
+        }
+        return resp.status().is_success() || status == 206;
+    }
+    false
 }
 
 /// Arka plan iş parçacığında sürüm denetimi yapar ve arayüzü uyandırır.
@@ -1497,13 +1569,26 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  AnvilBrowser-S
         assert!(err.contains("SHA-256"));
         assert!(!bad_sha_path.exists());
 
+        let missing_sha_path = temp_test_path("sha_missing");
+        let missing_err = stream_and_verify_pe_with_options(
+            valid.as_slice(),
+            &missing_sha_path,
+            Some(valid_len as u64),
+            None,
+            &cancel,
+            |_, _| {},
+        )
+        .expect_err("missing SHA-256 must fail closed");
+        assert!(missing_err.contains("SHA-256"));
+        assert!(!missing_sha_path.exists());
+
         let pre_cancelled = AtomicBool::new(true);
         let cancel_path = temp_test_path("sha_cancel");
         let cancel_err = stream_and_verify_pe_with_options(
             valid.as_slice(),
             &cancel_path,
             None,
-            None,
+            Some(&expected),
             &pre_cancelled,
             |_, _| {},
         )

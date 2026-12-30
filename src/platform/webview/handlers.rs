@@ -5,16 +5,14 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, RwLock};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Environment, ICoreWebView2_12, ICoreWebView2_14,
-    ICoreWebView2_15, ICoreWebView2_2,
-    ICoreWebView2_4, ICoreWebView2_8,
-    COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
-    COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
-    COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
-    COREWEBVIEW2_PERMISSION_KIND,
-    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PROCESS_FAILED_KIND,
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2_12,
+    ICoreWebView2_14, ICoreWebView2_15, ICoreWebView2_2, ICoreWebView2_4, ICoreWebView2_8,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, COREWEBVIEW2_DOWNLOAD_STATE,
+    COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
+    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PROCESS_FAILED_KIND,
     COREWEBVIEW2_WEB_ERROR_STATUS,
 };
 use webview2_com::{
@@ -156,10 +154,16 @@ pub(super) fn wire_tab_handlers(
                 if unsafe { args.Uri(&mut uri_raw) }.is_ok() {
                     let uri = take_pwstr(uri_raw);
                     if is_allowed_external_protocol(&uri) {
+                        let mut initiated = BOOL::default();
+                        let user_initiated = unsafe { args.IsUserInitiated(&mut initiated) }
+                            .is_ok()
+                            && initiated.as_bool();
                         unsafe {
                             let _ = args.SetCancel(true);
                         }
-                        launch_external_protocol(&uri);
+                        if user_initiated {
+                            launch_external_protocol(&uri);
+                        }
                         return Ok(());
                     }
                     let (next_is_home, next_pending) = update_home_flag_on_nav_starting(
@@ -305,16 +309,18 @@ pub(super) fn wire_tab_handlers(
             if let Some(a) = args {
                 let _ = unsafe { a.ProcessFailedKind(&mut kind) };
             }
-            let (reason, clear_pid) = map_process_failed_kind(kind);
-            if clear_pid {
-                let _ = push_internal(&weak_q_pf, &wake, InternalMsg::ClearBrowserPid);
+            let (reason, is_browser_exit, show_crash_page) = map_process_failed_kind(kind);
+            if is_browser_exit {
+                let _ = push_internal(&weak_q_pf, &wake, InternalMsg::BrowserProcessExited);
             }
-            let _ = tx.send(WebViewEvent::LoadingChanged(tab_id, false));
-            let _ = tx.send(WebViewEvent::ProcessCrashed {
-                tab_id,
-                kind: reason.to_string(),
-            });
-            wake();
+            if show_crash_page {
+                let _ = tx.send(WebViewEvent::LoadingChanged(tab_id, false));
+                let _ = tx.send(WebViewEvent::ProcessCrashed {
+                    tab_id,
+                    kind: reason.to_string(),
+                });
+                wake();
+            }
             Ok(())
         }));
         unsafe {
@@ -517,18 +523,8 @@ pub(super) fn wire_tab_handlers(
             }
             let final_filename =
                 sanitize_download_filename(&extract_download_filename(&dest_path, &url));
-
-            downloads_map.borrow_mut().insert(download_id, op.clone());
-
-            let _ = tx.send(WebViewEvent::DownloadState {
-                download_id,
-                tab_id,
-                url: url.clone(),
-                filename: final_filename,
-                dest_path: dest_path.clone(),
-                state: "in_progress".to_string(),
-            });
-            wake();
+            let url_for_start = url.clone();
+            let dest_path_for_start = dest_path.clone();
 
             let bytes_token = Rc::new(Cell::new(0i64));
             let bytes_token_cleanup = Rc::clone(&bytes_token);
@@ -569,7 +565,20 @@ pub(super) fn wire_tab_handlers(
                 if unsafe { dl_op.State(&mut st) }.is_err() {
                     return Ok(());
                 }
-                let state_str = download_state_label(st);
+                let (state_str, is_paused) = if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON(0);
+                    let _ = unsafe { dl_op.InterruptReason(&mut reason) };
+                    let mut can_resume = BOOL::default();
+                    let resumable = unsafe { dl_op.CanResume(&mut can_resume) }.is_ok()
+                        && can_resume.as_bool();
+                    if resumable {
+                        ("paused", true)
+                    } else {
+                        ("interrupted", false)
+                    }
+                } else {
+                    (download_state_label(st), false)
+                };
                 let mut final_path_raw = PWSTR::null();
                 let cur_dest = if unsafe { dl_op.ResultFilePath(&mut final_path_raw) }.is_ok() {
                     let p = take_pwstr(final_path_raw);
@@ -593,7 +602,7 @@ pub(super) fn wire_tab_handlers(
                 });
                 wake_state();
                 if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
-                    || st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
+                    || (st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED && !is_paused)
                 {
                     downloads_cleanup.borrow_mut().remove(&download_id);
                     let b_tok = bytes_token_cleanup.get();
@@ -616,7 +625,33 @@ pub(super) fn wire_tab_handlers(
             let mut tok = 0i64;
             if unsafe { op.add_StateChanged(&state_handler, &mut tok) }.is_ok() {
                 state_token.set(tok);
+                downloads_map.borrow_mut().insert(
+                    download_id,
+                    ActiveDownloadEntry {
+                        tab_id,
+                        op: op.clone(),
+                        bytes_token: btok,
+                        state_token: tok,
+                    },
+                );
+            } else {
+                if btok != 0 {
+                    unsafe {
+                        let _ = op.remove_BytesReceivedChanged(btok);
+                    }
+                }
+                return Ok(());
             }
+
+            let _ = tx.send(WebViewEvent::DownloadState {
+                download_id,
+                tab_id,
+                url: url_for_start,
+                filename: final_filename,
+                dest_path: dest_path_for_start,
+                state: "in_progress".to_string(),
+            });
+            wake();
             Ok(())
         }));
         unsafe {
@@ -744,10 +779,15 @@ pub(super) fn wire_tab_handlers(
             };
 
             if is_allowed_external_protocol(&uri) {
+                let mut initiated = BOOL::default();
+                let user_initiated =
+                    unsafe { args.IsUserInitiated(&mut initiated) }.is_ok() && initiated.as_bool();
                 unsafe {
                     let _ = args.SetHandled(true);
                 }
-                launch_external_protocol(&uri);
+                if user_initiated {
+                    launch_external_protocol(&uri);
+                }
                 return Ok(());
             }
 
@@ -896,6 +936,86 @@ pub(super) fn wire_tab_handlers(
                                     &tx_popup,
                                     &wake_popup,
                                 );
+                                let mut nav_tok = 0i64;
+                                let popup_nav_handler =
+                                    NavigationStartingEventHandler::create(Box::new(
+                                        move |_, nav_args| {
+                                            if let Some(a) = nav_args {
+                                                let mut u_raw = PWSTR::null();
+                                                if unsafe { a.Uri(&mut u_raw) }.is_ok() {
+                                                    let u = take_pwstr(u_raw);
+                                                    if is_allowed_external_protocol(&u) {
+                                                        let mut initiated = BOOL::default();
+                                                        let ok = unsafe {
+                                                            a.IsUserInitiated(&mut initiated)
+                                                        }
+                                                        .is_ok()
+                                                            && initiated.as_bool();
+                                                        unsafe {
+                                                            let _ = a.SetCancel(true);
+                                                        }
+                                                        if ok {
+                                                            launch_external_protocol(&u);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Ok(())
+                                        },
+                                    ));
+                                unsafe {
+                                    let _ = popup_wv
+                                        .add_NavigationStarting(&popup_nav_handler, &mut nav_tok);
+                                }
+                                let cert_tok = popup_wv.cast::<ICoreWebView2_14>().ok().map(
+                                    |wv14| {
+                                        let mut tok = 0i64;
+                                        let cert_handler =
+                                            ServerCertificateErrorDetectedEventHandler::create(
+                                                Box::new(move |_, _| {
+                                                    // Fail closed: do NOT bypass TLS errors in OAuth popups.
+                                                    Ok(())
+                                                }),
+                                            );
+                                        unsafe {
+                                            let _ = wv14.add_ServerCertificateErrorDetected(
+                                                &cert_handler,
+                                                &mut tok,
+                                            );
+                                        }
+                                        tok
+                                    },
+                                );
+                                let weak_q_pf = weak_q_popup.clone();
+                                let wake_pf = Arc::clone(&wake_popup);
+                                let mut pf_tok = 0i64;
+                                let pf_handler = ProcessFailedEventHandler::create(Box::new(
+                                    move |_, pf_args| {
+                                        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+                                        if let Some(a) = pf_args {
+                                            let _ = unsafe { a.ProcessFailedKind(&mut kind) };
+                                        }
+                                        let (_, is_browser_exit, show_crash) =
+                                            map_process_failed_kind(kind);
+                                        if is_browser_exit {
+                                            let _ = push_internal(
+                                                &weak_q_pf,
+                                                &wake_pf,
+                                                InternalMsg::BrowserProcessExited,
+                                            );
+                                        } else if show_crash {
+                                            let _ = push_internal(
+                                                &weak_q_pf,
+                                                &wake_pf,
+                                                InternalMsg::ClosePopup(popup_id),
+                                            );
+                                        }
+                                        Ok(())
+                                    },
+                                ));
+                                unsafe {
+                                    let _ = popup_wv.add_ProcessFailed(&pf_handler, &mut pf_tok);
+                                }
                                 let weak_q_close = weak_q_popup.clone();
                                 let wake_close = Arc::clone(&wake_popup);
                                 let mut close_tok = 0i64;
@@ -930,6 +1050,9 @@ pub(super) fn wire_tab_handlers(
                                         web_resource_token: wr_tok,
                                         source_token: src_tok,
                                         title_token: title_tok,
+                                        nav_starting_token: nav_tok,
+                                        cert_error_token: cert_tok,
+                                        process_failed_token: pf_tok,
                                     },
                                 ) {
                                     cleanup_dropped_msg(dropped);

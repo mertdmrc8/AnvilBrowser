@@ -25,6 +25,87 @@ use crate::url_input::extract_domain;
 use super::app_core::*;
 use super::win32_helpers::*;
 
+pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessage) -> bool {
+    let Some(canon) = canonical_internal_url(route) else {
+        return false;
+    };
+    match canon {
+        SETTINGS_PAGE_URL => matches!(
+            msg,
+            InternalPageMessage::Navigate { .. }
+                | InternalPageMessage::SetTheme { .. }
+                | InternalPageMessage::SetHomepage { .. }
+                | InternalPageMessage::SetSearchEngine { .. }
+                | InternalPageMessage::SetCustomSearchUrl { .. }
+                | InternalPageMessage::SetTabBarPosition { .. }
+                | InternalPageMessage::SetSidebarExpanded { .. }
+                | InternalPageMessage::SetDefaultZoomPercent { .. }
+                | InternalPageMessage::SetToggle { .. }
+                | InternalPageMessage::AddWorkspace { .. }
+                | InternalPageMessage::RenameWorkspace { .. }
+                | InternalPageMessage::DeleteWorkspace { .. }
+                | InternalPageMessage::RefreshAdblockLists
+                | InternalPageMessage::SetCustomAdblockRules { .. }
+                | InternalPageMessage::RemoveAdblockPausedDomain { .. }
+                | InternalPageMessage::ResetSitePermission { .. }
+                | InternalPageMessage::ImportChromeBookmarksAuto
+                | InternalPageMessage::ImportChromeBookmarksHtml
+                | InternalPageMessage::ExportBookmarksHtml
+                | InternalPageMessage::PickDownloadDir
+                | InternalPageMessage::ResetDownloadDir
+                | InternalPageMessage::CheckForUpdates
+                | InternalPageMessage::InstallUpdate
+                | InternalPageMessage::CancelUpdateDownload
+        ),
+        PASSWORDS_PAGE_URL => matches!(
+            msg,
+            InternalPageMessage::Navigate { .. }
+                | InternalPageMessage::AddPassword { .. }
+                | InternalPageMessage::UpdatePassword { .. }
+                | InternalPageMessage::RevealPassword { .. }
+                | InternalPageMessage::CopyPassword { .. }
+                | InternalPageMessage::DeletePassword { .. }
+                | InternalPageMessage::ImportPasswordsCsv
+                | InternalPageMessage::ExportPasswordsCsv
+                | InternalPageMessage::ClearAllPasswords
+        ),
+        HISTORY_PAGE_URL => matches!(
+            msg,
+            InternalPageMessage::Navigate { .. }
+                | InternalPageMessage::DeleteHistoryItem { .. }
+                | InternalPageMessage::ClearBrowsingData { .. }
+        ),
+        DOWNLOADS_PAGE_URL => matches!(
+            msg,
+            InternalPageMessage::Navigate { .. }
+                | InternalPageMessage::PauseDownload { .. }
+                | InternalPageMessage::ResumeDownload { .. }
+                | InternalPageMessage::CancelDownload { .. }
+                | InternalPageMessage::OpenDownload { .. }
+                | InternalPageMessage::RevealDownload { .. }
+                | InternalPageMessage::DeleteDownload { .. }
+                | InternalPageMessage::ClearDownloads
+        ),
+        CRASH_PAGE_URL => matches!(
+            msg,
+            InternalPageMessage::Navigate { .. }
+                | InternalPageMessage::ReloadTab
+                | InternalPageMessage::GoHome
+        ),
+        _ => false,
+    }
+}
+
+fn is_dangerous_download_ext(path: &str) -> bool {
+    const DANGEROUS: &[&str] = &[
+        "exe", "msi", "bat", "cmd", "ps1", "vbs", "scr", "com", "pif", "lnk",
+    ];
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| DANGEROUS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
 impl BrowserApp {
     pub(super) fn render_current_home_html(&self) -> String {
         let (bookmarks, groups) = if self.is_private {
@@ -302,8 +383,22 @@ impl BrowserApp {
             }
             InternalPageMessage::SetTheme { theme_id } => self.set_theme(theme_id),
             InternalPageMessage::SetHomepage { url } => {
-                self.settings.homepage_url = url;
-                self.save_settings_if_normal();
+                let trimmed = url.trim();
+                let safe_url = if let Some(canon) = canonical_internal_url(trimmed) {
+                    Some(canon.to_string())
+                } else if trimmed.eq_ignore_ascii_case("about:blank") {
+                    Some("about:blank".to_string())
+                } else if let Ok(parsed) = url::Url::parse(trimmed) {
+                    matches!(parsed.scheme(), "http" | "https")
+                        .then(|| parsed.host_str().is_some().then(|| parsed.to_string()))
+                        .flatten()
+                } else {
+                    None
+                };
+                if let Some(clean_url) = safe_url {
+                    self.settings.homepage_url = clean_url;
+                    self.save_settings_if_normal();
+                }
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             InternalPageMessage::SetSearchEngine { engine } => {
@@ -378,10 +473,29 @@ impl BrowserApp {
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             InternalPageMessage::DeleteWorkspace { id } => {
+                let deleted_tab_ids: Vec<TabId> = self
+                    .session
+                    .workspaces()
+                    .iter()
+                    .find(|w| w.id == id)
+                    .map(|w| w.tabs.iter().map(|t| t.id).collect())
+                    .unwrap_or_default();
                 if self.session.delete_workspace(id, now_ms) {
+                    for tid in deleted_tab_ids {
+                        self.sleep.cancel_grace(tid);
+                        self.webview.close_tab(tid);
+                        self.loaded_home_tabs.remove(&tid);
+                        self.tab_favicons.remove(&tid);
+                        self.crashed_tab_info.remove(&tid);
+                        self.tab_status_text.remove(&tid);
+                        self.tab_loading_progress.remove(&tid);
+                        self.pending_nav_dir.remove(&tid);
+                        self.download_rows.retain(|_, track| track.tab_id != tid);
+                    }
                     self.session_dirty = true;
                     self.sync_layout_and_views();
                     self.ensure_visible_tabs_mounted();
+                    self.load_cached_favicons_for_active_workspace();
                     self.sync_url_display();
                     self.invalidate();
                 }
@@ -408,7 +522,9 @@ impl BrowserApp {
                         self.settings.site_permissions.remove(&origin);
                     }
                 }
+                self.seen_permissions.remove(&(origin.clone(), permission.clone()));
                 self.webview.set_site_permission(&origin, &permission, None);
+                self.webview.reset_profile_permission(&origin, &permission);
                 self.save_settings_if_normal();
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
@@ -547,7 +663,12 @@ impl BrowserApp {
                 }
             }
             InternalPageMessage::RevealPassword { id } => {
-                if !self.is_private {
+                let on_passwords_route = self
+                    .session
+                    .tab(tab_id)
+                    .and_then(|t| canonical_internal_url(&t.url))
+                    == Some(PASSWORDS_PAGE_URL);
+                if !self.is_private && on_passwords_route {
                     if let Some(rec) = self
                         .db
                         .as_ref()
@@ -555,14 +676,22 @@ impl BrowserApp {
                         .flatten()
                     {
                         if let Ok(mut plain) = passwords::decrypt_password(&rec.password_blob) {
-                            let json_pw = serde_json::to_string(&plain)
+                            let mut json_pw = serde_json::to_string(&plain)
                                 .unwrap_or_else(|_| "\"\"".to_string())
                                 .replace("</", "<\\/");
                             let mut js = format!(
                                 "window.__anvilRevealPassword&&window.__anvilRevealPassword({id},{json_pw});"
                             );
-                            self.webview.execute_script(tab_id, &js);
+                            if self
+                                .session
+                                .tab(tab_id)
+                                .and_then(|t| canonical_internal_url(&t.url))
+                                == Some(PASSWORDS_PAGE_URL)
+                            {
+                                self.webview.execute_script(tab_id, &js);
+                            }
                             zeroize_string(&mut js);
+                            zeroize_string(&mut json_pw);
                             zeroize_string(&mut plain);
                         }
                     }
@@ -672,7 +801,15 @@ impl BrowserApp {
                     .and_then(|db| db.list_downloads(500).ok())
                     .and_then(|list| list.into_iter().find(|d| d.id == id))
                 {
-                    let _ = shell_open_path(&entry.dest_path);
+                    if entry.status == "completed"
+                        && std::path::Path::new(&entry.dest_path).exists()
+                    {
+                        let warn_dangerous = is_dangerous_download_ext(&entry.dest_path);
+                        self.deferred_ops.push(DeferredWinOp::OpenDownloadConfirmed {
+                            path: entry.dest_path,
+                            warn_dangerous,
+                        });
+                    }
                 }
             }
             InternalPageMessage::RevealDownload { id } => {
@@ -687,6 +824,14 @@ impl BrowserApp {
             }
             InternalPageMessage::DeleteDownload { id } => {
                 if !self.is_private {
+                    let active_dl_id = self
+                        .download_rows
+                        .iter()
+                        .find(|(_, t)| t.db_row_id == Some(id))
+                        .map(|(&dl_id, _)| dl_id);
+                    if let Some(dl_id) = active_dl_id {
+                        let _ = self.webview.cancel_download(dl_id);
+                    }
                     if let Some(ref db) = self.db {
                         let _ = db.delete_download(id);
                     }
@@ -706,6 +851,7 @@ impl BrowserApp {
             }
             InternalPageMessage::ReloadTab => self.reload_tab_by_id(tab_id, false),
             InternalPageMessage::GoHome => {
+                self.crashed_tab_info.remove(&tab_id);
                 let home = self.settings.resolved_homepage_url();
                 self.navigate_tab(tab_id, &home);
             }

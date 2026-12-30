@@ -89,7 +89,7 @@ impl BrowserDb {
                 if needle.is_empty() {
                     return Ok(true);
                 }
-                Ok(fold_tr_unicode(&haystack).contains(&fold_tr_unicode(&needle)))
+                Ok(tr_search_contains(&haystack, &needle))
             },
         )?;
 
@@ -359,9 +359,21 @@ impl BrowserDb {
                 "INSERT INTO bookmarks (url, title, group_name, created_ms)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(url) DO UPDATE SET
-                    title = excluded.title,
-                    group_name = excluded.group_name,
-                    created_ms = excluded.created_ms",
+                    title = CASE
+                        WHEN bookmarks.title IS NOT NULL
+                            AND TRIM(bookmarks.title) != ''
+                            AND bookmarks.title != bookmarks.url
+                        THEN bookmarks.title
+                        ELSE excluded.title
+                    END,
+                    group_name = CASE
+                        WHEN bookmarks.group_name IS NOT NULL
+                            AND TRIM(bookmarks.group_name) != ''
+                            AND bookmarks.group_name != 'Genel'
+                        THEN bookmarks.group_name
+                        ELSE excluded.group_name
+                    END,
+                    created_ms = bookmarks.created_ms",
                 params![trimmed_url, title, group, now_ms],
             )?;
             if existed {
@@ -475,7 +487,10 @@ impl BrowserDb {
     }
 
     pub fn clear_downloads(&self) -> Result<usize, rusqlite::Error> {
-        self.conn.execute("DELETE FROM downloads", [])
+        self.conn.execute(
+            "DELETE FROM downloads WHERE status NOT IN ('in_progress', 'paused')",
+            [],
+        )
     }
 
     pub fn mark_stale_downloads_interrupted(&self) -> Result<usize, rusqlite::Error> {
@@ -1003,6 +1018,43 @@ pub(crate) fn fold_tr_unicode(s: &str) -> String {
     out
 }
 
+fn fold_tr_turkish(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut prev_was_i = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\u{0130}' {
+            out.push('i');
+            prev_was_i = true;
+        } else if ch == 'I' {
+            if chars.peek() == Some(&'\u{0307}') {
+                chars.next();
+                out.push('i');
+                prev_was_i = true;
+            } else {
+                out.push('ı');
+                prev_was_i = false;
+            }
+        } else if ch == '\u{0307}' && prev_was_i {
+            prev_was_i = false;
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+                prev_was_i = lc == 'i';
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn tr_search_contains(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    fold_tr_unicode(haystack).contains(&fold_tr_unicode(needle))
+        || fold_tr_turkish(haystack).contains(&fold_tr_turkish(needle))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1085,6 +1137,11 @@ mod tests {
         assert_eq!(fold_tr_unicode("Iğdır"), "iğdır");
         assert_eq!(fold_tr_unicode("ığdır"), "ığdır");
         assert_eq!(fold_tr_unicode("I\u{0307}stanbul"), "istanbul");
+
+        db.add_history("https://tr.example/isparta", "ISPARTA Gül Festivali", 700)
+            .unwrap();
+        assert_eq!(db.search_history("ısparta", 10).unwrap().len(), 1);
+        assert_eq!(db.search_history("isparta", 10).unwrap().len(), 1);
     }
 
     #[test]
@@ -1617,6 +1674,26 @@ mod tests {
             },
         ];
         assert_eq!(db.import_bookmarks(&imported, 500).unwrap(), (1, 1));
+
+        // Re-importing preserves existing custom title, non-default group, and created_ms.
+        let custom_url = "https://custom.example/";
+        db.add_bookmark_in_group(custom_url, "Benim Başlık", "Özel Grup", 1234)
+            .unwrap();
+        let reimport = vec![crate::chrome_import::ImportedBookmark {
+            url: custom_url.to_string(),
+            title: "Chrome Başlığı".to_string(),
+            group_name: "Chrome Klasörü".to_string(),
+        }];
+        assert_eq!(db.import_bookmarks(&reimport, 9999).unwrap(), (0, 1));
+        let bm_after = db
+            .list_bookmarks()
+            .unwrap()
+            .into_iter()
+            .find(|b| b.url == custom_url)
+            .unwrap();
+        assert_eq!(bm_after.title, "Benim Başlık");
+        assert_eq!(bm_after.group_name, "Özel Grup");
+        assert_eq!(bm_after.created_ms, 1234);
 
         // top_visited_sites orders by visit_count DESC, last_visited_ms DESC.
         db.add_history("https://low.example/", "Low", 900).unwrap();

@@ -36,6 +36,10 @@ const OPTIONAL_REGIONAL_LIST_URLS: &[&str] = &[
 
 const PROTECTED_GOOGLE_DOMAINS: &[&str] = &[
     "accounts.google.com",
+    "accounts.youtube.com",
+    "consent.youtube.com",
+    "consent.google.com",
+    "myaccount.google.com",
     "labs.google",
     "aisandbox-pa.googleapis.com",
     "apis.google.com",
@@ -379,6 +383,7 @@ impl AdblockService {
         if !enabled
             || Self::is_page_paused(page_url, paused_domains)
             || Self::is_protected_google_endpoint(request_url)
+            || Self::is_protected_google_endpoint(page_url)
         {
             return AdblockDecision::allow();
         }
@@ -431,6 +436,14 @@ impl AdblockService {
             return None;
         }
         extract_domain(page_url)?;
+
+        if let Some(ref custom_allow) = self.custom_allow_engine {
+            if let Ok(req) = Request::new(page_url, page_url, "document", "get") {
+                if custom_allow.check_network_request(&req).should_block() {
+                    return None;
+                }
+            }
+        }
 
         let mut site_specific = Vec::new();
         let mut generic = Vec::new();
@@ -1077,6 +1090,45 @@ mod tests {
         assert_eq!(
             spoof_decision.matched_rule.as_deref(),
             Some("||evil-labs.google^")
+        );
+
+        for auth_url in [
+            "https://accounts.youtube.com/accounts/CheckConnection",
+            "https://consent.youtube.com/save",
+            "https://consent.google.com/m",
+            "https://myaccount.google.com/security",
+        ] {
+            assert!(AdblockService::is_protected_google_endpoint(auth_url));
+            assert!(
+                !service
+                    .check_request(
+                        "https://evil-labs.google/script.js",
+                        auth_url,
+                        "script",
+                        &paused,
+                        true,
+                    )
+                    .blocked
+            );
+        }
+    }
+
+    #[test]
+    fn custom_allow_rule_suppresses_cosmetic_hiding() {
+        let mut service = AdblockService::from_rules_for_test(&[
+            "trusted.example##.promo-banner",
+            "other.example##.promo-banner",
+        ]);
+        service.apply_custom_rules(&["@@||trusted.example^".to_string()]);
+        let empty = BTreeSet::new();
+        assert_eq!(
+            service.cosmetic_css_for_page("https://trusted.example/page", &empty, true),
+            None
+        );
+        assert!(
+            service
+                .cosmetic_css_for_page("https://other.example/page", &empty, true)
+                .is_some()
         );
     }
 

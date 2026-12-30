@@ -241,6 +241,10 @@ pub(super) enum DeferredWinOp {
     PickDownloadDir,
     ArmClipboardClearTimer,
     ConfirmCloseTab(TabId),
+    OpenDownloadConfirmed {
+        path: String,
+        warn_dangerous: bool,
+    },
     ShowMessageBox {
         title: String,
         text: String,
@@ -267,6 +271,8 @@ pub(crate) struct BrowserApp {
     pub(super) sleep: SleepCoordinator,
     pub(super) adblock_shared: Arc<RwLock<AdblockService>>,
     pub(super) adblock_refreshing: bool,
+    pub(super) adblock_fail_count: u32,
+    pub(super) adblock_backoff_until: Option<Instant>,
     pub(super) adblock_refresh_status: Option<String>,
     pub(super) adblock_refresh_tx: mpsc::Sender<Result<usize, String>>,
     pub(super) adblock_refresh_rx: Receiver<Result<usize, String>>,
@@ -274,11 +280,13 @@ pub(crate) struct BrowserApp {
     pub(super) csv_import_rx: Receiver<Result<Vec<ImportedCredential>, String>>,
     pub(super) update_state: UpdateUiState,
     pub(super) update_check_silent: bool,
+    pub(super) updating_shutdown: bool,
     pub(super) update_tx: mpsc::Sender<UpdateEvent>,
     pub(super) update_rx: Receiver<UpdateEvent>,
     pub(super) update_cancel: Arc<AtomicBool>,
     pub(super) paused_domains_shared: Arc<RwLock<BTreeSet<String>>>,
     pub(super) adblock_enabled_shared: Arc<AtomicBool>,
+    pub(super) seen_permissions: HashSet<(String, String)>,
     pub(super) webview: WebViewManager,
     pub(super) event_rx: Receiver<WebViewEvent>,
     pub(super) popup_action_rx: Receiver<PopupAction>,
@@ -418,6 +426,35 @@ impl BrowserApp {
                 .and_then(|d| d.list_downloads(1).ok())
                 .is_some_and(|v| !v.is_empty());
 
+        if !is_private {
+            let live_ids: HashSet<TabId> = session
+                .workspaces()
+                .iter()
+                .flat_map(|w| w.tabs.iter().map(|t| t.id))
+                .collect();
+            if let Ok(entries) = std::fs::read_dir(paths.previews_dir()) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if let Some(id_str) = name
+                        .strip_prefix("tab-")
+                        .and_then(|r| r.strip_suffix(".jpg"))
+                    {
+                        if let Ok(tid) = id_str.parse::<TabId>() {
+                            if !live_ids.contains(&tid) {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let adblock = Arc::new(RwLock::new(AdblockService::from_cache_with_custom_rules(
             &paths.filters_dir(),
             &settings.custom_adblock_rules,
@@ -510,6 +547,8 @@ impl BrowserApp {
             sleep: SleepCoordinator::new(),
             adblock_shared: adblock,
             adblock_refreshing: false,
+            adblock_fail_count: 0,
+            adblock_backoff_until: None,
             adblock_refresh_status: None,
             adblock_refresh_tx,
             adblock_refresh_rx,
@@ -517,11 +556,13 @@ impl BrowserApp {
             csv_import_rx,
             update_state: UpdateUiState::Idle,
             update_check_silent: false,
+            updating_shutdown: false,
             update_tx,
             update_rx,
             update_cancel: Arc::new(AtomicBool::new(false)),
             paused_domains_shared,
             adblock_enabled_shared,
+            seen_permissions: HashSet::new(),
             webview,
             event_rx,
             popup_action_rx,
@@ -783,10 +824,7 @@ impl BrowserApp {
         let title = if let Some(route) = internal_route {
             Self::internal_page_title(route).to_string()
         } else {
-            self.session
-                .tab(tab_id)
-                .map(|t| t.title.clone())
-                .unwrap_or_default()
+            String::new()
         };
         let final_url = internal_route.unwrap_or(trimmed);
         if let Some(tab) = self.session.tab_mut(tab_id) {
@@ -854,6 +892,11 @@ impl BrowserApp {
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from),
         );
+        for (origin, perms) in &self.settings.site_permissions {
+            for (perm, &allow) in perms {
+                self.webview.set_site_permission(origin, perm, Some(allow));
+            }
+        }
         let _ = self.webview.init_environment();
         self.ensure_visible_tabs_mounted();
     }
@@ -971,12 +1014,20 @@ impl BrowserApp {
                 let url = tab.url.clone();
                 let scroll_y = tab.scroll_y;
                 let zoom = tab.zoom_factor;
+                let muted = tab.muted;
                 let was_sleeping = tab.lifecycle == TabLifecycleState::Sleeping;
                 if was_sleeping {
                     self.loaded_home_tabs.remove(&tab_id);
                 }
-                self.webview
-                    .create_or_wake_tab(parent, tab_id, url.clone(), bounds, scroll_y, zoom);
+                self.webview.create_or_wake_tab(
+                    parent,
+                    tab_id,
+                    url.clone(),
+                    bounds,
+                    scroll_y,
+                    zoom,
+                    muted,
+                );
                 if let Some(route) = canonical_internal_url(&url) {
                     if !self.loaded_home_tabs.contains(&tab_id) {
                         let html = self.render_internal_page(route, tab_id);
@@ -1612,23 +1663,41 @@ impl BrowserApp {
     pub(super) fn reopen_closed_tab(&mut self) {
         self.dismiss_tab_scoped_popovers();
         let now_ms = now_epoch_ms();
+        let prev_ws_id = self.session.active_workspace_id();
         let old_visible = self.session.visible_tab_ids();
         self.capture_visible_previews(&old_visible);
-        let Some(new_id) = self.session.reopen_closed_tab(now_ms) else {
+        let Some((new_id, switched_candidates)) =
+            self.session.reopen_closed_tab_with_candidates(now_ms)
+        else {
             return;
         };
         self.session_dirty = true;
+        self.sleep
+            .cancel_grace_for_workspace(self.session.active_workspace());
+        if !switched_candidates.is_empty() {
+            self.sleep.schedule_workspace_grace(
+                switched_candidates.iter().copied(),
+                now_ms,
+                self.settings.workspace_grace_seconds,
+            );
+        }
+        if self.session.active_workspace_id() != prev_ws_id {
+            self.load_cached_favicons_for_active_workspace();
+        }
         if let Some(url) = self.session.tab(new_id).map(|t| t.url.clone()) {
             if !is_internal_url(&url) {
                 self.load_tab_favicon_from_cache(new_id, &url);
             }
         }
-        self.sleep
-            .cancel_grace_for_workspace(self.session.active_workspace());
         let new_visible = self.session.visible_tab_ids();
         for prev_id in old_visible {
             if !new_visible.contains(&prev_id) {
                 self.webview.set_tab_visible(prev_id, false, true);
+            }
+        }
+        for cand_id in switched_candidates {
+            if !new_visible.contains(&cand_id) {
+                self.webview.set_tab_visible(cand_id, false, true);
             }
         }
         self.sync_layout_and_views();
@@ -1819,29 +1888,29 @@ impl BrowserApp {
         if self.navigate_history_home(tab_id, -1) {
             return;
         }
-        let currently_home = self
+        let currently_internal = self
             .session
             .tab(tab_id)
-            .is_some_and(|t| t.url == HOME_PAGE_URL);
-        if !currently_home && self.webview.go_back(tab_id) {
+            .is_some_and(|t| is_internal_url(&t.url));
+        if !currently_internal && self.webview.go_back(tab_id) {
             self.pending_nav_dir.insert(tab_id, -1);
             return;
         }
         let fallback = self.session.tab_mut(tab_id).and_then(|t| {
             let prev = t.history.go_back()?.to_string();
             t.url = prev.clone();
-            if prev == HOME_PAGE_URL {
-                t.title = "Yeni Sekme".to_string();
+            if let Some(route) = canonical_internal_url(&prev) {
+                t.title = Self::internal_page_title(route).to_string();
             }
             Some(prev)
         });
         if let Some(url) = fallback {
             self.pending_nav_dir.remove(&tab_id);
-            if url == HOME_PAGE_URL {
+            if let Some(route) = canonical_internal_url(&url) {
                 self.loaded_home_tabs.insert(tab_id);
                 self.tab_favicons.remove(&tab_id);
                 if !self.wake_tab_if_sleeping(tab_id) {
-                    let html = self.render_current_home_html();
+                    let html = self.render_internal_page(route, tab_id);
                     self.webview.navigate_to_html(tab_id, &html);
                 }
             } else {
@@ -1862,29 +1931,29 @@ impl BrowserApp {
         if self.navigate_history_home(tab_id, 1) {
             return;
         }
-        let currently_home = self
+        let currently_internal = self
             .session
             .tab(tab_id)
-            .is_some_and(|t| t.url == HOME_PAGE_URL);
-        if !currently_home && self.webview.go_forward(tab_id) {
+            .is_some_and(|t| is_internal_url(&t.url));
+        if !currently_internal && self.webview.go_forward(tab_id) {
             self.pending_nav_dir.insert(tab_id, 1);
             return;
         }
         let fallback = self.session.tab_mut(tab_id).and_then(|t| {
             let next = t.history.go_forward()?.to_string();
             t.url = next.clone();
-            if next == HOME_PAGE_URL {
-                t.title = "Yeni Sekme".to_string();
+            if let Some(route) = canonical_internal_url(&next) {
+                t.title = Self::internal_page_title(route).to_string();
             }
             Some(next)
         });
         if let Some(url) = fallback {
             self.pending_nav_dir.remove(&tab_id);
-            if url == HOME_PAGE_URL {
+            if let Some(route) = canonical_internal_url(&url) {
                 self.loaded_home_tabs.insert(tab_id);
                 self.tab_favicons.remove(&tab_id);
                 if !self.wake_tab_if_sleeping(tab_id) {
-                    let html = self.render_current_home_html();
+                    let html = self.render_internal_page(route, tab_id);
                     self.webview.navigate_to_html(tab_id, &html);
                 }
             } else {

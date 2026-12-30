@@ -6,19 +6,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Once, RwLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller2,
     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, ICoreWebView2DownloadOperation,
     ICoreWebView2Environment, ICoreWebView2Environment10, ICoreWebView2Profile2,
-    ICoreWebView2Settings4, ICoreWebView2_12, ICoreWebView2_13, ICoreWebView2_14,
-    ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_25,
-    ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_BROWSING_DATA_KINDS,
+    ICoreWebView2Profile4, ICoreWebView2Settings4, ICoreWebView2_12, ICoreWebView2_13,
+    ICoreWebView2_14, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_19, ICoreWebView2_2,
+    ICoreWebView2_25, ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_BROWSING_DATA_KINDS,
     COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY,
     COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE, COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES,
     COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
     COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_INDEXED_DB, COREWEBVIEW2_BROWSING_DATA_KINDS_LOCAL_STORAGE,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS,
     COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
@@ -26,12 +29,13 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
     COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
     COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
-    COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER, COREWEBVIEW2_PROCESS_FAILED_KIND,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PERMISSION_STATE_DEFAULT, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER,
+    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 use webview2_com::{
@@ -52,15 +56,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{w, BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 
 use crate::adblock_engine::AdblockService;
-use crate::config::{atomic_write_bytes, AppPaths, HOME_PAGE_URL};
+use crate::config::{atomic_write_bytes, is_internal_url, AppPaths, HOME_PAGE_URL};
 use crate::session::TabId;
 use crate::ui::layout::Rect;
 
 use super::helpers::{
-    build_cosmetic_inject_js, build_early_adblock_doc_created_js, build_find_js,
-    classify_document_request, map_resource_context,
-    normalize_permission_origin, resize_preview_jpeg,
-    should_navigate_on_wake,
+    build_cosmetic_inject_js, build_early_adblock_doc_created_js, build_find_count_js,
+    build_find_js, classify_document_request, map_resource_context,
+    normalize_permission_origin, parse_find_match_count_json, percent_decode_utf8,
+    resize_preview_jpeg, should_navigate_on_wake,
 };
 
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -69,7 +73,8 @@ use super::WebViewEvent;
 use super::handlers::wire_tab_handlers;
 use super::popups::*;
 
-pub(super) const MAX_WEB_MESSAGE_BYTES: usize = 64 * 1024;
+pub(super) const MAX_WEB_MESSAGE_BYTES: usize = 256 * 1024;
+pub(super) const SLEEP_OP_TIMEOUT: Duration = Duration::from_secs(8);
 pub(super) const MAX_PREVIEW_QUEUE_DEPTH: usize = 8;
 pub(super) const POPUP_CLASS_NAME: PCWSTR = w!("AnvilBrowserOAuthPopup");
 pub(super) const MIN_ZOOM: f64 = 0.25;
@@ -79,11 +84,18 @@ pub(super) const DEFAULT_POPUP_H: i32 = 680;
 
 pub(super) static POPUP_CLASS_ONCE: Once = Once::new();
 
+pub(super) struct ActiveDownloadEntry {
+    pub(super) tab_id: TabId,
+    pub(super) op: ICoreWebView2DownloadOperation,
+    pub(super) bytes_token: i64,
+    pub(super) state_token: i64,
+}
+
 pub(super) type SharedQueue = Rc<RefCell<VecDeque<InternalMsg>>>;
 pub(super) type WeakQueue = Weak<RefCell<VecDeque<InternalMsg>>>;
 pub(super) type SharedPendingPopups = Rc<RefCell<HashMap<u64, isize>>>;
 pub(super) type SharedCancelledPopups = Rc<RefCell<HashSet<u64>>>;
-pub(super) type SharedDownloads = Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>;
+pub(super) type SharedDownloads = Rc<RefCell<HashMap<u64, ActiveDownloadEntry>>>;
 pub(super) type SharedPermissions = Arc<RwLock<HashMap<(String, String), bool>>>;
 pub(super) type PendingMainNav = Rc<RefCell<Option<String>>>;
 
@@ -282,11 +294,13 @@ pub(super) struct PendingTabRequest {
     pub(super) zoom_factor: f64,
     pub(super) visible: bool,
     pub(super) low_memory: bool,
+    pub(super) muted: bool,
     pub(super) cancelled: bool,
 }
 
 pub(super) struct SleepOp {
     pub(super) op_id: u64,
+    pub(super) started_at: Instant,
     pub(super) scroll_done: bool,
     pub(super) preview_done: bool,
     pub(super) scroll_y: Option<f64>,
@@ -319,9 +333,11 @@ pub(super) struct LiveTab {
     pub(super) webview: ICoreWebView2,
     pub(super) tokens: TabTokens,
     pub(super) doc_created_script_id: Rc<RefCell<Option<String>>>,
+    pub(super) doc_created_script_gen: Rc<Cell<u64>>,
     pub(super) is_home_page: Rc<Cell<bool>>,
     pub(super) pending_home_load: Rc<Cell<bool>>,
     pub(super) pending_scroll_restore: Rc<Cell<Option<f64>>>,
+    pub(super) visible: bool,
     pub(super) active_sleep_op: Arc<AtomicU64>,
     pub(super) sleep_op: Option<SleepOp>,
 }
@@ -339,7 +355,7 @@ pub(super) enum InternalMsg {
         op_id: u64,
         scroll_y: Option<f64>,
     },
-    ClearBrowserPid,
+    BrowserProcessExited,
     PopupReady {
         popup_id: u64,
         hwnd: HWND,
@@ -349,6 +365,9 @@ pub(super) enum InternalMsg {
         web_resource_token: i64,
         source_token: i64,
         title_token: i64,
+        nav_starting_token: i64,
+        cert_error_token: Option<i64>,
+        process_failed_token: i64,
     },
     ResizePopup(u64),
     ClosePopup(u64),
@@ -493,6 +512,7 @@ impl WebViewManager {
         self.browser_pid
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_or_wake_tab(
         &mut self,
         parent_hwnd: isize,
@@ -501,6 +521,7 @@ impl WebViewManager {
         bounds: Rect,
         scroll_y: f64,
         zoom_factor: f64,
+        muted: bool,
     ) {
         let safe_zoom = sanitize_zoom(zoom_factor);
         let safe_scroll = (scroll_y.is_finite() && scroll_y > 0.0).then_some(scroll_y);
@@ -508,12 +529,14 @@ impl WebViewManager {
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
             tab.active_sleep_op.store(0, Ordering::Release);
             tab.sleep_op = None;
+            tab.visible = true;
             apply_bounds(&tab.controller, bounds);
             apply_zoom(&tab.controller, safe_zoom);
+            apply_muted(&tab.webview, muted);
             set_controller_visibility_and_memory(&tab.controller, &tab.webview, true, false);
             let current_url = read_webview_source(&tab.webview);
-            if url.eq_ignore_ascii_case(HOME_PAGE_URL) {
-                // Do not pass `anvil://home` to Chromium Navigate(); caller invokes navigate_to_html.
+            if is_internal_url(&url) {
+                // Do not pass internal `anvil://*` routes to Chromium Navigate(); caller invokes navigate_to_html.
                 return;
             }
             let will_navigate = should_navigate_on_wake(&current_url, &url);
@@ -528,7 +551,7 @@ impl WebViewManager {
 
         if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
             if !req.cancelled && req.parent_hwnd == parent_hwnd {
-                if !url.eq_ignore_ascii_case(HOME_PAGE_URL) && req.url != url {
+                if !is_internal_url(&url) && req.url != url {
                     req.pending_html = None;
                 }
                 req.url = url;
@@ -537,6 +560,23 @@ impl WebViewManager {
                 req.zoom_factor = safe_zoom;
                 req.visible = true;
                 req.low_memory = false;
+                req.muted = muted;
+                return;
+            }
+        }
+
+        if let Some(req) = self.pending_tabs.get_mut(&tab_id) {
+            if !req.cancelled && req.parent_hwnd == parent_hwnd {
+                if !is_internal_url(&url) && req.url != url {
+                    req.pending_html = None;
+                }
+                req.url = url;
+                req.bounds = bounds;
+                req.scroll_y = safe_scroll.unwrap_or(0.0);
+                req.zoom_factor = safe_zoom;
+                req.visible = true;
+                req.low_memory = false;
+                req.muted = muted;
                 return;
             }
         }
@@ -552,6 +592,7 @@ impl WebViewManager {
             zoom_factor: safe_zoom,
             visible: true,
             low_memory: false,
+            muted,
             cancelled: false,
         };
 
@@ -574,7 +615,12 @@ impl WebViewManager {
     }
 
     pub fn set_tab_visible(&mut self, tab_id: TabId, visible: bool, low_memory: bool) {
-        if let Some(tab) = self.tabs.get(&tab_id) {
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            tab.visible = visible;
+            if visible {
+                tab.active_sleep_op.store(0, Ordering::Release);
+                tab.sleep_op = None;
+            }
             set_controller_visibility_and_memory(
                 &tab.controller,
                 &tab.webview,
@@ -648,6 +694,7 @@ impl WebViewManager {
         };
         tab.sleep_op = Some(SleepOp {
             op_id,
+            started_at: Instant::now(),
             scroll_done: false,
             preview_done: false,
             scroll_y: None,
@@ -723,8 +770,24 @@ impl WebViewManager {
         if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
             req.cancelled = true;
         }
+        self.cancel_downloads_for_tab(tab_id);
         if let Some(tab) = self.tabs.remove(&tab_id) {
             teardown_live_tab(tab);
+        }
+    }
+
+    pub fn cancel_downloads_for_tab(&mut self, tab_id: TabId) {
+        let to_cancel: Vec<ActiveDownloadEntry> = {
+            let mut map = self.active_downloads.borrow_mut();
+            let ids: Vec<u64> = map
+                .iter()
+                .filter(|(_, e)| e.tab_id == tab_id)
+                .map(|(&id, _)| id)
+                .collect();
+            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+        };
+        for entry in to_cancel {
+            cancel_and_cleanup_download_entry(entry);
         }
     }
 
@@ -747,15 +810,23 @@ impl WebViewManager {
             self.cancelled_popups.borrow_mut().insert(popup_id);
             destroy_window_if_valid(HWND(raw_hwnd as *mut _));
         }
-        while let Some(msg) = self.internal_queue.borrow_mut().pop_front() {
+        loop {
+            let next = self.internal_queue.borrow_mut().pop_front();
+            let Some(msg) = next else {
+                break;
+            };
             cleanup_dropped_msg(msg);
         }
-        self.active_downloads.borrow_mut().clear();
+        let downloads: Vec<ActiveDownloadEntry> =
+            self.active_downloads.borrow_mut().drain().map(|(_, e)| e).collect();
+        for entry in downloads {
+            cancel_and_cleanup_download_entry(entry);
+        }
         while self.preview_rx.try_recv().is_ok() {}
     }
 
     pub fn navigate(&mut self, tab_id: TabId, url: &str) {
-        if url.eq_ignore_ascii_case(HOME_PAGE_URL) {
+        if is_internal_url(url) {
             return;
         }
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
@@ -788,12 +859,16 @@ impl WebViewManager {
             navigate_webview_html(&tab.webview, html);
         } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
             if !req.cancelled {
-                req.url = HOME_PAGE_URL.to_string();
+                if !is_internal_url(&req.url) {
+                    req.url = HOME_PAGE_URL.to_string();
+                }
                 req.pending_html = Some(html.to_string());
                 req.scroll_y = 0.0;
             }
         } else if let Some(req) = self.pending_tabs.get_mut(&tab_id) {
-            req.url = HOME_PAGE_URL.to_string();
+            if !is_internal_url(&req.url) {
+                req.url = HOME_PAGE_URL.to_string();
+            }
             req.pending_html = Some(html.to_string());
             req.scroll_y = 0.0;
         }
@@ -847,6 +922,36 @@ impl WebViewManager {
         }
     }
 
+    pub fn reset_profile_permission(&mut self, origin: &str, permission: &str) {
+        let Some(norm_origin) = normalize_permission_origin(origin) else {
+            return;
+        };
+        let Some(kind) = parse_permission_kind(permission) else {
+            return;
+        };
+        let Some(tab) = self.tabs.values().next() else {
+            return;
+        };
+        let Ok(wv13) = tab.webview.cast::<ICoreWebView2_13>() else {
+            return;
+        };
+        let Ok(profile) = (unsafe { wv13.Profile() }) else {
+            return;
+        };
+        let Ok(profile4) = profile.cast::<ICoreWebView2Profile4>() else {
+            return;
+        };
+        let origin_w = HSTRING::from(norm_origin);
+        unsafe {
+            let _ = profile4.SetPermissionState(
+                kind,
+                &origin_w,
+                COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+                None,
+            );
+        }
+    }
+
     pub fn clear_browsing_data(
         &mut self,
         include_cookies: bool,
@@ -860,6 +965,11 @@ impl WebViewManager {
         if include_cache {
             mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0
                 | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE.0;
+        }
+        if include_cookies || include_cache {
+            mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_LOCAL_STORAGE.0
+                | COREWEBVIEW2_BROWSING_DATA_KINDS_INDEXED_DB.0
+                | COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS.0;
         }
         if include_history {
             mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0
@@ -877,17 +987,29 @@ impl WebViewManager {
     }
 
     pub fn pause_download(&mut self, download_id: u64) -> bool {
-        let op = self.active_downloads.borrow().get(&download_id).cloned();
+        let op = self
+            .active_downloads
+            .borrow()
+            .get(&download_id)
+            .map(|e| e.op.clone());
         op.is_some_and(|d| unsafe { d.Pause() }.is_ok())
     }
 
     pub fn resume_download(&mut self, download_id: u64) -> bool {
-        let op = self.active_downloads.borrow().get(&download_id).cloned();
+        let op = self
+            .active_downloads
+            .borrow()
+            .get(&download_id)
+            .map(|e| e.op.clone());
         op.is_some_and(|d| unsafe { d.Resume() }.is_ok())
     }
 
     pub fn cancel_download(&mut self, download_id: u64) -> bool {
-        let op = self.active_downloads.borrow().get(&download_id).cloned();
+        let op = self
+            .active_downloads
+            .borrow()
+            .get(&download_id)
+            .map(|e| e.op.clone());
         op.is_some_and(|d| unsafe { d.Cancel() }.is_ok())
     }
 
@@ -897,6 +1019,7 @@ impl WebViewManager {
                 &tab.webview,
                 &self.adblock_ctx,
                 &tab.doc_created_script_id,
+                &tab.doc_created_script_gen,
             );
         }
     }
@@ -1018,11 +1141,11 @@ impl WebViewManager {
 
     pub fn set_tab_muted(&mut self, tab_id: TabId, muted: bool) {
         if let Some(tab) = self.tabs.get(&tab_id) {
-            if let Ok(wv8) = tab.webview.cast::<ICoreWebView2_8>() {
-                unsafe {
-                    let _ = wv8.SetIsMuted(muted);
-                }
-            }
+            apply_muted(&tab.webview, muted);
+        } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
+            req.muted = muted;
+        } else if let Some(req) = self.pending_tabs.get_mut(&tab_id) {
+            req.muted = muted;
         }
     }
 
@@ -1113,6 +1236,48 @@ impl WebViewManager {
         }
     }
 
+    pub fn find_in_page_counted(
+        &mut self,
+        tab_id: TabId,
+        query: &str,
+        backwards: bool,
+        case_sensitive: bool,
+    ) {
+        if query.is_empty() {
+            self.find_in_page(tab_id, "", true);
+            self.emit_event(WebViewEvent::FindMatchCount {
+                tab_id,
+                current: 0,
+                total: 0,
+            });
+            return;
+        }
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return;
+        };
+        let js = build_find_count_js(query, backwards, case_sensitive);
+        let script = HSTRING::from(js);
+        let tx = self.event_tx.clone();
+        let wake = Arc::clone(&self.wake_ui);
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |hr, result_json| {
+            let (current, total) = if hr.is_ok() {
+                parse_find_match_count_json(&result_json).unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            };
+            let _ = tx.send(WebViewEvent::FindMatchCount {
+                tab_id,
+                current,
+                total,
+            });
+            wake();
+            Ok(())
+        }));
+        unsafe {
+            let _ = tab.webview.ExecuteScript(&script, &handler);
+        }
+    }
+
     pub fn poll_internal(&mut self) {
         loop {
             let next = self.internal_queue.borrow_mut().pop_front();
@@ -1152,8 +1317,8 @@ impl WebViewManager {
                         self.maybe_finish_sleep(tab_id);
                     }
                 }
-                InternalMsg::ClearBrowserPid => {
-                    self.browser_pid = None;
+                InternalMsg::BrowserProcessExited => {
+                    self.handle_browser_process_exited();
                 }
                 InternalMsg::PopupReady {
                     popup_id,
@@ -1164,6 +1329,9 @@ impl WebViewManager {
                     web_resource_token,
                     source_token,
                     title_token,
+                    nav_starting_token,
+                    cert_error_token,
+                    process_failed_token,
                 } => {
                     self.pending_popups.borrow_mut().remove(&popup_id);
                     let entry = PopupEntry {
@@ -1174,6 +1342,9 @@ impl WebViewManager {
                         web_resource_token,
                         source_token,
                         title_token,
+                        nav_starting_token,
+                        cert_error_token,
+                        process_failed_token,
                     };
                     if self.cancelled_popups.borrow_mut().remove(&popup_id) {
                         teardown_popup(entry);
@@ -1189,11 +1360,12 @@ impl WebViewManager {
                 InternalMsg::ClosePopup(popup_id) => {
                     if let Some(popup) = self.popups.remove(&popup_id) {
                         teardown_popup(popup);
-                    } else if let Some(raw_hwnd) =
-                        self.pending_popups.borrow_mut().remove(&popup_id)
-                    {
-                        self.cancelled_popups.borrow_mut().insert(popup_id);
-                        destroy_window_if_valid(HWND(raw_hwnd as *mut _));
+                    } else {
+                        let pending_hwnd = self.pending_popups.borrow_mut().remove(&popup_id);
+                        if let Some(raw_hwnd) = pending_hwnd {
+                            self.cancelled_popups.borrow_mut().insert(popup_id);
+                            destroy_window_if_valid(HWND(raw_hwnd as *mut _));
+                        }
                     }
                 }
             }
@@ -1222,6 +1394,54 @@ impl WebViewManager {
                 self.maybe_finish_sleep(res.tab_id);
             }
         }
+
+        let timed_out: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter_map(|(&tid, tab)| {
+                tab.sleep_op
+                    .as_ref()
+                    .is_some_and(|op| op.started_at.elapsed() >= SLEEP_OP_TIMEOUT)
+                    .then_some(tid)
+            })
+            .collect();
+        for tid in timed_out {
+            if let Some(op) = self.tabs.get_mut(&tid).and_then(|t| t.sleep_op.as_mut()) {
+                op.scroll_done = true;
+                op.preview_done = true;
+            }
+            self.maybe_finish_sleep(tid);
+        }
+    }
+
+    pub(super) fn handle_browser_process_exited(&mut self) {
+        let tabs: Vec<LiveTab> = self.tabs.drain().map(|(_, t)| t).collect();
+        for tab in tabs {
+            teardown_live_tab(tab);
+        }
+        let popups: Vec<PopupEntry> = self.popups.drain().map(|(_, p)| p).collect();
+        for popup in popups {
+            teardown_popup(popup);
+        }
+        let pending_popups: Vec<(u64, isize)> =
+            self.pending_popups.borrow_mut().drain().collect();
+        for (popup_id, raw_hwnd) in pending_popups {
+            self.cancelled_popups.borrow_mut().insert(popup_id);
+            destroy_window_if_valid(HWND(raw_hwnd as *mut _));
+        }
+        let downloads: Vec<ActiveDownloadEntry> = self
+            .active_downloads
+            .borrow_mut()
+            .drain()
+            .map(|(_, e)| e)
+            .collect();
+        for entry in downloads {
+            cancel_and_cleanup_download_entry(entry);
+        }
+        self.environment = None;
+        self.env_initializing = false;
+        self.browser_pid = None;
+        let _ = self.init_environment();
     }
 
     pub(super) fn handle_env_created(&mut self, env: ICoreWebView2Environment) {
@@ -1361,10 +1581,12 @@ impl WebViewManager {
         let is_home_cell = Rc::new(Cell::new(false));
         let pending_home_cell = Rc::new(Cell::new(false));
         let doc_created_script_id = Rc::new(RefCell::new(None));
+        let doc_created_script_gen = Rc::new(Cell::new(0u64));
 
         apply_default_background_color(&controller, self.default_bg.get());
         let (pw_auto, gen_auto) = self.autofill_state.get();
         apply_autofill_to_webview(&webview, pw_auto, gen_auto);
+        apply_muted(&webview, req.muted);
         if let Some(mask) = self.pending_clear_data.take() {
             clear_profile_browsing_data(&webview, mask);
         }
@@ -1372,6 +1594,7 @@ impl WebViewManager {
             &webview,
             &self.adblock_ctx,
             &doc_created_script_id,
+            &doc_created_script_gen,
         );
 
         let tokens = wire_tab_handlers(
@@ -1410,9 +1633,11 @@ impl WebViewManager {
                 webview,
                 tokens,
                 doc_created_script_id,
+                doc_created_script_gen,
                 is_home_page: is_home_cell,
                 pending_home_load: pending_home_cell,
                 pending_scroll_restore: scroll_cell,
+                visible: req.visible,
                 active_sleep_op: Arc::new(AtomicU64::new(0)),
                 sleep_op: None,
             },
@@ -1427,7 +1652,7 @@ impl WebViewManager {
                 tab.pending_scroll_restore.set(None);
                 navigate_webview_html(&tab.webview, &html);
             }
-        } else if !req.url.is_empty() && !req.url.eq_ignore_ascii_case(HOME_PAGE_URL) {
+        } else if !req.url.is_empty() && !is_internal_url(&req.url) {
             if let Some(tab) = self.tabs.get(&tab_id) {
                 navigate_webview(&tab.webview, &req.url);
             }
@@ -1436,6 +1661,13 @@ impl WebViewManager {
     }
 
     pub(super) fn maybe_finish_sleep(&mut self, tab_id: TabId) {
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            if tab.visible {
+                tab.active_sleep_op.store(0, Ordering::Release);
+                tab.sleep_op = None;
+                return;
+            }
+        }
         let ready = self
             .tabs
             .get(&tab_id)
@@ -1504,6 +1736,9 @@ pub(super) fn cleanup_dropped_msg(msg: InternalMsg) {
             web_resource_token,
             source_token,
             title_token,
+            nav_starting_token,
+            cert_error_token,
+            process_failed_token,
             ..
         } => teardown_popup(PopupEntry {
             hwnd,
@@ -1513,8 +1748,31 @@ pub(super) fn cleanup_dropped_msg(msg: InternalMsg) {
             web_resource_token,
             source_token,
             title_token,
+            nav_starting_token,
+            cert_error_token,
+            process_failed_token,
         }),
         _ => {}
+    }
+}
+
+pub(super) fn cancel_and_cleanup_download_entry(entry: ActiveDownloadEntry) {
+    unsafe {
+        if entry.bytes_token != 0 {
+            let _ = entry.op.remove_BytesReceivedChanged(entry.bytes_token);
+        }
+        if entry.state_token != 0 {
+            let _ = entry.op.remove_StateChanged(entry.state_token);
+        }
+        let _ = entry.op.Cancel();
+    }
+}
+
+pub(super) fn apply_muted(webview: &ICoreWebView2, muted: bool) {
+    if let Ok(wv8) = webview.cast::<ICoreWebView2_8>() {
+        unsafe {
+            let _ = wv8.SetIsMuted(muted);
+        }
     }
 }
 
@@ -1613,18 +1871,34 @@ pub(super) fn launch_external_protocol(url: &str) {
     }
 }
 
-pub(super) fn map_process_failed_kind(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> (&'static str, bool) {
+pub(super) fn map_process_failed_kind(
+    kind: COREWEBVIEW2_PROCESS_FAILED_KIND,
+) -> (&'static str, bool, bool) {
     if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
-        ("browser", true)
+        ("browser", true, true)
     } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED {
-        ("gpu", true)
-    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
-        || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
-        || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
-    {
-        ("renderer", false)
+        ("gpu", false, false)
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED {
+        ("frame", false, false)
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED {
+        ("utility", false, false)
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+        ("renderer", false, true)
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE {
+        ("unresponsive", false, true)
     } else {
-        ("other", false)
+        ("other", false, false)
+    }
+}
+
+pub(super) fn parse_permission_kind(permission: &str) -> Option<COREWEBVIEW2_PERMISSION_KIND> {
+    match permission.trim().to_ascii_lowercase().as_str() {
+        "camera" => Some(COREWEBVIEW2_PERMISSION_KIND_CAMERA),
+        "microphone" => Some(COREWEBVIEW2_PERMISSION_KIND_MICROPHONE),
+        "geolocation" => Some(COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION),
+        "notifications" => Some(COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS),
+        "clipboard" => Some(COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ),
+        _ => None,
     }
 }
 
@@ -1648,7 +1922,10 @@ pub(super) fn refresh_doc_created_adblock_script(
     webview: &ICoreWebView2,
     adblock_ctx: &SharedAdblockContext,
     script_id_cell: &Rc<RefCell<Option<String>>>,
+    script_gen_cell: &Rc<Cell<u64>>,
 ) {
+    let my_gen = script_gen_cell.get().wrapping_add(1).max(1);
+    script_gen_cell.set(my_gen);
     if let Some(old_id) = script_id_cell.borrow_mut().take() {
         let wide_id = HSTRING::from(old_id.as_str());
         unsafe {
@@ -1674,10 +1951,19 @@ pub(super) fn refresh_doc_created_adblock_script(
         )
     };
     let slot = Rc::clone(script_id_cell);
+    let gen_ref = Rc::clone(script_gen_cell);
+    let wv_clone = webview.clone();
     let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
         move |hr, id| {
             if hr.is_ok() && !id.is_empty() {
-                *slot.borrow_mut() = Some(id);
+                if gen_ref.get() == my_gen {
+                    *slot.borrow_mut() = Some(id);
+                } else {
+                    let stale = HSTRING::from(id.as_str());
+                    unsafe {
+                        let _ = wv_clone.RemoveScriptToExecuteOnDocumentCreated(&stale);
+                    }
+                }
             }
             Ok(())
         },
@@ -2093,7 +2379,7 @@ pub(super) fn extract_download_filename(dest_path: &str, url: &str) -> String {
             .and_then(|mut s| s.next_back())
             .filter(|s| !s.is_empty())
         {
-            return seg.to_string();
+            return percent_decode_utf8(seg);
         }
     }
     "download".to_string()

@@ -92,14 +92,9 @@ pub fn build_early_adblock_doc_created_js(
 ) -> String {
     let mut skip: Vec<String> = protected_google
         .iter()
-        .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter_map(|d| normalize_skip_domain(d))
         .collect();
-    skip.extend(
-        paused_domains
-            .iter()
-            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
-            .filter(|d| !d.is_empty()),
-    );
+    skip.extend(paused_domains.iter().filter_map(|d| normalize_skip_domain(d)));
     skip.sort();
     skip.dedup();
     let skip_json = serde_json::to_string(&skip).unwrap_or_else(|_| "[]".to_string());
@@ -114,8 +109,23 @@ pub fn build_early_adblock_doc_created_js(
     };
 
     format!(
-        "(function(){{if(location.protocol!==\"http:\"&&location.protocol!==\"https:\")return;var h=(location.hostname||\"\").replace(/\\.+$/,\"\").toLowerCase();if(!h)return;var skip={skip_json};for(var i=0;i<skip.length;i++){{var d=skip[i];if(h===d||(h.length>d.length&&h.slice(-d.length-1)===\".\"+d))return;}}{css_inject}var yt={yt_hosts_json};if(yt.indexOf(h)!==-1){{{yt_js}}}}})();"
+        "(function(){{if(location.protocol!==\"http:\"&&location.protocol!==\"https:\")return;var rawH=(location.hostname||\"\").replace(/\\.+$/,\"\").toLowerCase();if(!rawH)return;var h=(rawH.indexOf(\"www.\")===0&&rawH.indexOf(\".\",4)!==-1)?rawH.slice(4):rawH;var skip={skip_json};for(var i=0;i<skip.length;i++){{var d=skip[i];if(rawH===d||h===d||(h.length>d.length&&h.slice(-d.length-1)===\".\"+d))return;}}{css_inject}var yt={yt_hosts_json};if(yt.indexOf(rawH)!==-1||yt.indexOf(h)!==-1){{{yt_js}}}}})();"
     )
+}
+
+fn normalize_skip_domain(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('.');
+    let without_wild = trimmed.strip_prefix("*.").unwrap_or(trimmed);
+    if without_wild.is_empty() || without_wild.contains('*') || without_wild.contains("..") {
+        return None;
+    }
+    let parsed = url::Host::parse(without_wild).ok()?;
+    let lower = parsed.to_string().trim_end_matches('.').to_ascii_lowercase();
+    let base = lower
+        .strip_prefix("www.")
+        .filter(|rest| rest.contains('.'))
+        .unwrap_or(&lower);
+    (!base.is_empty()).then(|| base.to_string())
 }
 
 /// Normalizes an HTTP/HTTPS URL into an ASCII origin string (`https://host[:port]`).
@@ -180,14 +190,20 @@ pub fn is_certificate_error_status(status: i32) -> bool {
 }
 
 /// Sanitizes a download filename by stripping directory components, invalid NTFS characters,
-/// control characters, guarding Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
-/// `COM1`..`COM9`, `LPT1`..`LPT9`), and capping length to 180 chars while preserving extension.
+/// Unicode BiDi override/isolate controls, control characters, guarding Windows reserved device
+/// names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`), and capping length to 180
+/// chars while preserving extension.
 pub fn sanitize_download_filename(raw: &str) -> String {
     let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
     let cleaned: String = leaf
         .chars()
         .filter(|&c| {
-            !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control()
+            !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                && !matches!(
+                    c,
+                    '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                )
+                && !c.is_control()
         })
         .collect();
     let trimmed = cleaned.trim_matches(|c: char| c == ' ' || c == '.');
@@ -296,7 +312,38 @@ pub fn deduplicate_download_path(dir: &Path, filename: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    dir.join(format!("{stem} ({ts}){ext_with_dot}"))
+    let suffix = format!(" ({ts})");
+    let stem_budget = MAX_DOWNLOAD_FILENAME_CHARS
+        .saturating_sub(suffix.chars().count() + ext_with_dot.chars().count());
+    let clipped_stem: String = stem.chars().take(stem_budget).collect();
+    dir.join(format!("{}{suffix}{ext_with_dot}", clipped_stem.trim_end_matches(' ')))
+}
+
+pub(super) fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -308,6 +355,32 @@ pub(super) fn build_find_js(query: &str, forward: bool) -> String {
         let backwards = if forward { "false" } else { "true" };
         format!("window.find({encoded},false,{backwards},true,false,false,false);")
     }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn build_find_count_js(query: &str, backwards: bool, case_sensitive: bool) -> String {
+    if query.is_empty() {
+        return "(function(){try{window.getSelection&&window.getSelection().removeAllRanges();}catch(_){}return JSON.stringify({current:0,total:0});})();".to_string();
+    }
+    let q_json = encode_js_string(query);
+    let bw = if backwards { "true" } else { "false" };
+    let cs = if case_sensitive { "true" } else { "false" };
+    format!(
+        r#"(function(){{try{{if(!document.body)return JSON.stringify({{current:0,total:0}});var q={q_json};var cs={cs};var found=!!(window.find&&window.find(q,cs,{bw},true,false,false,false));var nd=cs?q:q.toLowerCase();var full="";var nodes=[];var tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,{{acceptNode:function(n){{var p=n.parentElement;if(!p)return 2;var t=p.tagName;if(t==="SCRIPT"||t==="STYLE"||t==="NOSCRIPT"||t==="TEMPLATE")return 2;var st=window.getComputedStyle(p);if(st&&(st.display==="none"||st.visibility==="hidden"))return 2;return 1;}}}});var curNode;while((curNode=tw.nextNode())){{var v=curNode.nodeValue||"";if(!v)continue;nodes.push([curNode,full.length]);full+=v;}}var hay=cs?full:full.toLowerCase();var total=0;var pos=0;var selStart=-1;var sel=window.getSelection&&window.getSelection();if(found&&sel&&sel.rangeCount>0){{var sr=sel.getRangeAt(0);for(var i=0;i<nodes.length;i++){{if(nodes[i][0]===sr.startContainer){{selStart=nodes[i][1]+sr.startOffset;break;}}}}}}var cur=0;if(nd.length>0){{while((pos=hay.indexOf(nd,pos))!==-1&&total<10000){{total++;if(selStart>=0&&pos<=selStart)cur=total;pos+=Math.max(1,nd.length);}}if(total>0&&found&&cur===0)cur=1;}}return JSON.stringify({{current:Math.min(cur,total),total:total}});}}catch(_){{return JSON.stringify({{current:0,total:0}});}}}})();"#
+    )
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn parse_find_match_count_json(raw: &str) -> Option<(usize, usize)> {
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let obj = if let Some(inner_str) = parsed.as_str() {
+        serde_json::from_str::<serde_json::Value>(inner_str).ok()?
+    } else {
+        parsed
+    };
+    let tot = obj.get("total")?.as_u64()?.min(1_000_000) as usize;
+    let cur = obj.get("current")?.as_u64()?.min(1_000_000) as usize;
+    Some((cur.min(tot), tot))
 }
 
 /// Returns `true` only for `http:`, `https:`, or `about:blank` URIs safe to open in a tab/popup.
@@ -367,7 +440,7 @@ pub(crate) fn classify_document_request<'a>(
     pending_main_nav: Option<&str>,
     track_main_nav: bool,
 ) -> (&'static str, &'a str) {
-    if !track_main_nav || source_url.is_empty() || source_url.eq_ignore_ascii_case("about:blank") {
+    if !track_main_nav || is_about_blank_url(source_url) {
         return ("document", req_url);
     }
     if pending_main_nav.is_some_and(|pending| urls_equivalent(pending, req_url)) {
@@ -401,14 +474,24 @@ pub(super) fn is_http_or_https_url(url: &str) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
+/// Returns `true` for empty URLs, `"about:blank"`, or fragment navigations `"about:blank#..."`
+/// (case-insensitive) produced by `NavigateToString` internal pages.
+pub fn is_about_blank_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("about:blank")
+        || trimmed
+            .get(..12)
+            .is_some_and(|p| p.eq_ignore_ascii_case("about:blank#"))
+}
+
 #[cfg(any(windows, test))]
 pub(super) fn update_home_flag_on_nav_starting(
     uri: &str,
     current_is_home: bool,
     pending_home_load: bool,
 ) -> (bool, bool) {
-    let trimmed = uri.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+    if is_about_blank_url(uri) {
         (current_is_home || pending_home_load, false)
     } else {
         (false, false)
@@ -417,11 +500,7 @@ pub(super) fn update_home_flag_on_nav_starting(
 
 #[cfg(any(windows, test))]
 pub(super) fn is_allowed_home_message_source(is_home_page: bool, source_url: &str) -> bool {
-    if !is_home_page {
-        return false;
-    }
-    let trimmed = source_url.trim();
-    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank")
+    is_home_page && is_about_blank_url(source_url)
 }
 
 #[cfg(any(windows, test))]

@@ -224,26 +224,53 @@ fn walk_chrome_bookmark_node(
     }
 }
 
-/// Checks standard Chrome and Edge `Default/Bookmarks` locations under `%LOCALAPPDATA%`
-/// and returns the first existing file path.
+/// Scans standard Chrome and Edge profile directories under `%LOCALAPPDATA%`
+/// (`Default`, `Profile 1`, ..., any `Profile *`) and returns the most recently
+/// modified `Bookmarks` file path.
 pub fn detect_chrome_bookmarks_file() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
-    let base_path = PathBuf::from(base);
-    let candidates = [
-        base_path
-            .join("Google")
-            .join("Chrome")
-            .join("User Data")
-            .join("Default")
-            .join("Bookmarks"),
-        base_path
-            .join("Microsoft")
-            .join("Edge")
-            .join("User Data")
-            .join("Default")
-            .join("Bookmarks"),
+    detect_chrome_bookmarks_in_base(&PathBuf::from(base))
+}
+
+fn detect_chrome_bookmarks_in_base(local_app_data: &std::path::Path) -> Option<PathBuf> {
+    let user_data_dirs = [
+        local_app_data.join("Google").join("Chrome").join("User Data"),
+        local_app_data.join("Microsoft").join("Edge").join("User Data"),
     ];
-    candidates.into_iter().find(|path| path.is_file())
+    let mut best: Option<(Option<std::time::SystemTime>, PathBuf)> = None;
+    for ud in user_data_dirs {
+        let Ok(entries) = std::fs::read_dir(&ud) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            let is_profile = name.eq_ignore_ascii_case("Default")
+                || name
+                    .strip_prefix("Profile ")
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+            if !is_profile {
+                continue;
+            }
+            let path = entry.path().join("Bookmarks");
+            if !path.is_file() {
+                continue;
+            }
+            let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+            let replace = match &best {
+                None => true,
+                Some((best_mtime, _)) => match (mtime, *best_mtime) {
+                    (Some(cur), Some(prev)) => cur > prev,
+                    (Some(_), None) => true,
+                    _ => false,
+                },
+            };
+            if replace {
+                best = Some((mtime, path));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
 }
 
 /// Exports grouped bookmarks in standard Netscape Bookmark HTML format, properly
@@ -370,12 +397,29 @@ fn read_until_closing_tag<'a>(input: &'a str, start: usize, tag_name: &str) -> (
                 .find(|c: char| c.is_ascii_whitespace() || c == '>')
                 .map(|r| name_start + r)
                 .unwrap_or(input.len());
-            if input[name_start..name_end].eq_ignore_ascii_case(tag_name) {
+            let close_name = &input[name_start..name_end];
+            if close_name.eq_ignore_ascii_case(tag_name) {
                 let after = input[name_end..]
                     .find('>')
                     .map(|r| name_end + r + 1)
                     .unwrap_or(input.len());
                 return (&input[start..lt], after);
+            }
+            if close_name.eq_ignore_ascii_case("dl") {
+                return (&input[start..lt], lt);
+            }
+        } else {
+            let name_start = lt + 1;
+            let name_end = input[name_start..]
+                .find(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
+                .map(|r| name_start + r)
+                .unwrap_or(input.len());
+            let next_tag = &input[name_start..name_end];
+            if ["dt", "dl", "a", "h3", "p"]
+                .iter()
+                .any(|&b| next_tag.eq_ignore_ascii_case(b))
+            {
+                return (&input[start..lt], lt);
             }
         }
         pos = lt + 1;
@@ -399,6 +443,12 @@ fn extract_html_attr<'a>(attrs: &'a str, target_name: &str) -> Option<&'a str> {
             i += 1;
         }
         let name = &attrs[name_start..i];
+        if name.is_empty() {
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -664,5 +714,56 @@ mod tests {
             parse_netscape_bookmarks_html(&big_html).len(),
             MAX_IMPORTED_BOOKMARKS
         );
+    }
+
+    #[test]
+    fn malformed_stray_slash_and_unclosed_anchor_do_not_hang_or_swallow_items() {
+        let html = r#"<DL><p>
+            <DT><A / HREF="https://first.example/">First Unclosed
+            <DT><A = HREF="https://second.example/">Second</A>
+            <DT><H3>Klasör
+            <DL><p>
+                <DT><A HREF="https://third.example/">Third
+            </DL>
+        </DL>"#;
+        let parsed = parse_netscape_bookmarks_html(html);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].url, "https://first.example/");
+        assert_eq!(parsed[0].title, "First Unclosed");
+        assert_eq!(parsed[1].url, "https://second.example/");
+        assert_eq!(parsed[1].title, "Second");
+        assert_eq!(parsed[2].url, "https://third.example/");
+        assert_eq!(parsed[2].title, "Third");
+        assert_eq!(parsed[2].group_name, "Klasör");
+    }
+
+    #[test]
+    fn detect_chrome_bookmarks_in_base_picks_most_recently_modified_profile() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "anvil_chrome_detect_{}_{nanos}",
+            std::process::id()
+        ));
+        let default_dir = root.join("Google").join("Chrome").join("User Data").join("Default");
+        let profile2_dir = root.join("Google").join("Chrome").join("User Data").join("Profile 2");
+        let edge_dir = root.join("Microsoft").join("Edge").join("User Data").join("Profile 1");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        std::fs::create_dir_all(&profile2_dir).unwrap();
+        std::fs::create_dir_all(&edge_dir).unwrap();
+
+        let p_def = default_dir.join("Bookmarks");
+        let p_two = profile2_dir.join("Bookmarks");
+        let p_edge = edge_dir.join("Bookmarks");
+        std::fs::write(&p_def, "{}").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&p_two, "{}").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&p_edge, "{}").unwrap();
+
+        assert_eq!(detect_chrome_bookmarks_in_base(&root), Some(p_edge));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

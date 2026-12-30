@@ -69,6 +69,7 @@ use super::actions::{
 };
 
 const MAIN_CLASS_NAME: PCWSTR = w!("AnvilBrowserMainWindow");
+const PRIVATE_CLASS_NAME: PCWSTR = w!("AnvilBrowserPrivateWindow");
 const URL_EDIT_SUBCLASS_ID: usize = 1;
 const URL_EDIT_CTRL_ID: usize = 1001;
 const TIMER_ID_MAINTENANCE: usize = 1;
@@ -89,6 +90,11 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         .map_err(|err| format!("GetModuleHandleW failed: {err}"))?;
     let hinst = HINSTANCE(hmod.0);
 
+    let class_name = if is_private {
+        PRIVATE_CLASS_NAME
+    } else {
+        MAIN_CLASS_NAME
+    };
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         style: CS_DBLCLKS,
@@ -97,7 +103,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         hIcon: load_app_icon(hinst, 32, 32),
         hIconSm: load_app_icon(hinst, 16, 16),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
-        lpszClassName: MAIN_CLASS_NAME,
+        lpszClassName: class_name,
         ..Default::default()
     };
     let _ = unsafe { RegisterClassExW(&wc) };
@@ -122,7 +128,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            MAIN_CLASS_NAME,
+            class_name,
             title,
             style,
             120,
@@ -861,6 +867,28 @@ pub(super) fn exec_deferred_ops(
                         exec_deferred_ops(hwnd, url_edit, popup_host, nops);
                     }
                 }
+            }
+            DeferredWinOp::OpenDownloadConfirmed {
+                path,
+                warn_dangerous,
+            } => {
+                if warn_dangerous {
+                    let msg = HSTRING::from(format!(
+                        "Bu dosya çalıştırılabilir bir program veya betik olabilir:\n\n{path}\n\nYalnızca güvendiğiniz kaynaklardan indirilen dosyaları açın. Açmak istiyor musunuz?"
+                    ));
+                    let confirmed = unsafe {
+                        MessageBoxW(
+                            Some(hwnd),
+                            &msg,
+                            w!("Güvenlik Uyarısı"),
+                            MB_YESNO | MB_ICONWARNING,
+                        )
+                    } == IDYES;
+                    if !confirmed {
+                        continue;
+                    }
+                }
+                let _ = shell_open_path(&path);
             }
             DeferredWinOp::ShowMessageBox {
                 title,
@@ -1696,6 +1724,7 @@ unsafe extern "system" fn main_wnd_proc(
                             if let Some(ref db) = app.db {
                                 let _ = db.clear_history();
                             }
+                            app.webview.clear_browsing_data(false, false, true);
                         }
                         app.save_state_if_normal();
                         app.shutdown_resources();
@@ -1705,14 +1734,19 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            let has_active_dl = with_ctx(hwnd, |ctx| {
+            let (has_active_dl, updating_shutdown) = with_ctx(hwnd, |ctx| {
                 ctx.app
                     .try_borrow()
-                    .map(|app| app.download_rows.values().any(|d| d.in_progress))
-                    .unwrap_or(false)
+                    .map(|app| {
+                        (
+                            app.download_rows.values().any(|d| d.in_progress),
+                            app.updating_shutdown,
+                        )
+                    })
+                    .unwrap_or((false, false))
             })
-            .unwrap_or(false);
-            if has_active_dl {
+            .unwrap_or((false, false));
+            if has_active_dl && !updating_shutdown {
                 let confirmed = MessageBoxW(
                     Some(hwnd),
                     w!("Devam eden indirmeler var.\n\nTarayıcıyı kapatırsanız indirmeler kesilecek. Yine de kapatmak istiyor musunuz?"),
@@ -1729,6 +1763,7 @@ unsafe extern "system" fn main_wnd_proc(
                         if let Some(ref db) = app.db {
                             let _ = db.clear_history();
                         }
+                        app.webview.clear_browsing_data(false, false, true);
                     }
                     app.save_state_if_normal();
                     app.shutdown_resources();

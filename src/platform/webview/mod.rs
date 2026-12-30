@@ -76,6 +76,11 @@ pub enum WebViewEvent {
         png_bytes: Vec<u8>,
     },
     WebMessage(TabId, String),
+    FindMatchCount {
+        tab_id: TabId,
+        current: usize,
+        total: usize,
+    },
     ScrollCaptured(TabId, f64),
     TabSlept {
         tab_id: TabId,

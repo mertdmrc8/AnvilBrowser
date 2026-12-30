@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2, ICoreWebView2Controller,
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2_14,
 };
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_NCDESTROY, WM_SIZE,
     WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
-use windows_core::{w, BOOL};
+use windows_core::{w, BOOL, Interface};
 
 
 
@@ -29,6 +29,9 @@ pub(super) struct PopupEntry {
     pub(super) web_resource_token: i64,
     pub(super) source_token: i64,
     pub(super) title_token: i64,
+    pub(super) nav_starting_token: i64,
+    pub(super) cert_error_token: Option<i64>,
+    pub(super) process_failed_token: i64,
 }
 
 pub(super) struct PopupWndState {
@@ -48,6 +51,17 @@ pub(super) fn teardown_popup(popup: PopupEntry) {
         let _ = popup
             .webview
             .remove_DocumentTitleChanged(popup.title_token);
+        let _ = popup
+            .webview
+            .remove_NavigationStarting(popup.nav_starting_token);
+        let _ = popup
+            .webview
+            .remove_ProcessFailed(popup.process_failed_token);
+        if let Some(tok) = popup.cert_error_token {
+            if let Ok(wv14) = popup.webview.cast::<ICoreWebView2_14>() {
+                let _ = wv14.remove_ServerCertificateErrorDetected(tok);
+            }
+        }
         let _ = popup.controller.Close();
     }
     destroy_window_if_valid(popup.hwnd);
@@ -154,6 +168,29 @@ pub(super) fn ensure_popup_class_registered() -> HINSTANCE {
     hinst
 }
 
+pub(super) fn clamp_popup_rect_for_work_area(
+    work: RECT,
+    features: PopupFeatures,
+) -> (i32, i32, i32, i32) {
+    let raw_w = (work.right - work.left).max(1);
+    let raw_h = (work.bottom - work.top).max(1);
+    let w = features.w.clamp(1, raw_w);
+    let h = features.h.clamp(1, raw_h);
+    let max_x = (work.right - w).max(work.left);
+    let max_y = (work.bottom - h).max(work.top);
+    let x = if features.x == CW_USEDEFAULT {
+        work.left + (raw_w - w) / 2
+    } else {
+        features.x.clamp(work.left, max_x)
+    };
+    let y = if features.y == CW_USEDEFAULT {
+        work.top + (raw_h - h) / 2
+    } else {
+        features.y.clamp(work.top, max_y)
+    };
+    (x, y, w, h)
+}
+
 pub(super) fn clamp_popup_rect_to_work_area(
     owner_hwnd: isize,
     features: PopupFeatures,
@@ -187,21 +224,7 @@ pub(super) fn clamp_popup_rect_to_work_area(
             bottom: 800,
         }
     };
-    let work_w = (work.right - work.left).max(400);
-    let work_h = (work.bottom - work.top).max(400);
-    let w = features.w.clamp(400, work_w);
-    let h = features.h.clamp(400, work_h);
-    let x = if features.x == CW_USEDEFAULT {
-        work.left + (work_w - w) / 2
-    } else {
-        features.x.clamp(work.left, work.right - w)
-    };
-    let y = if features.y == CW_USEDEFAULT {
-        work.top + (work_h - h) / 2
-    } else {
-        features.y.clamp(work.top, work.bottom - h)
-    };
-    (x, y, w, h)
+    clamp_popup_rect_for_work_area(work, features)
 }
 
 pub(super) fn create_oauth_popup_window(

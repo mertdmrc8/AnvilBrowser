@@ -362,7 +362,15 @@ fn webview_manager_sleep_uninitialized_tab_emits_tab_slept() {
     assert!(!mgr.is_ready());
     assert_eq!(mgr.browser_process_id(), None);
 
-    mgr.create_or_wake_tab(0, 42, "https://example.com".to_string(), Rect::new(0, 0, 800, 600), 120.0, 1.25);
+    mgr.create_or_wake_tab(
+        0,
+        42,
+        "https://example.com".to_string(),
+        Rect::new(0, 0, 800, 600),
+        120.0,
+        1.25,
+        false,
+    );
     mgr.prepare_and_sleep_tab(42, Some(PathBuf::from("unused.jpg")));
     match rx.try_recv().expect("expected TabSlept event") {
         WebViewEvent::TabSlept {
@@ -378,7 +386,15 @@ fn webview_manager_sleep_uninitialized_tab_emits_tab_slept() {
     }
 
     // Private mode passes `None` preview path and still sleeps cleanly with zero disk capture.
-    mgr.create_or_wake_tab(0, 43, "https://example.org".to_string(), Rect::new(0, 0, 800, 600), 0.0, 1.0);
+    mgr.create_or_wake_tab(
+        0,
+        43,
+        "https://example.org".to_string(),
+        Rect::new(0, 0, 800, 600),
+        0.0,
+        1.0,
+        false,
+    );
     mgr.prepare_and_sleep_tab(43, None);
     assert!(matches!(
         rx.try_recv(),
@@ -400,7 +416,7 @@ fn webview_manager_sleep_uninitialized_tab_emits_tab_slept() {
         })
     ));
 
-    // Queueing anvil://home HTML and navigating away before controller creation updates pending state.
+    // Queueing anvil://home HTML, updating bounds via create_or_wake_tab must preserve pending_html!
     mgr.create_or_wake_tab(
         0,
         44,
@@ -408,8 +424,18 @@ fn webview_manager_sleep_uninitialized_tab_emits_tab_slept() {
         Rect::new(0, 0, 800, 600),
         0.0,
         1.0,
+        true,
     );
     mgr.navigate_to_html(44, "<!DOCTYPE html><title>Home</title>");
+    mgr.create_or_wake_tab(
+        0,
+        44,
+        crate::config::HOME_PAGE_URL.to_string(),
+        Rect::new(0, 0, 1024, 768),
+        0.0,
+        1.1,
+        true,
+    );
     assert_eq!(
         mgr.pending_tab_target(44),
         Some((
@@ -427,8 +453,28 @@ fn webview_manager_sleep_uninitialized_tab_emits_tab_slept() {
         mgr.pending_tab_target(44),
         Some(("https://www.google.com/search?q=anvil", None))
     );
+    mgr.navigate(44, crate::config::SETTINGS_PAGE_URL);
+    assert_eq!(
+        mgr.pending_tab_target(44),
+        Some(("https://www.google.com/search?q=anvil", None))
+    );
     mgr.close_tab(44);
     assert_eq!(mgr.pending_tab_target(44), None);
+
+    // close_all and ClosePopup drain internal_queue and pending_popups safely without RefCell BorrowMutError!
+    mgr.internal_queue
+        .borrow_mut()
+        .push_back(host::InternalMsg::ClosePopup(77));
+    mgr.pending_popups.borrow_mut().insert(77, 0);
+    mgr.poll_internal();
+    assert!(!mgr.pending_popups.borrow().contains_key(&77));
+    mgr.internal_queue
+        .borrow_mut()
+        .push_back(host::InternalMsg::ClosePopup(78));
+    mgr.pending_popups.borrow_mut().insert(78, 0);
+    mgr.close_all();
+    assert!(mgr.internal_queue.borrow().is_empty());
+    assert!(mgr.pending_popups.borrow().is_empty());
 
     // Autofill, default bg, permissions, and download dir state update cleanly even before controllers exist.
     assert_eq!(mgr.autofill_settings(), (true, true));
@@ -594,4 +640,74 @@ fn is_certificate_error_status_matches_webview2_cert_range() {
     assert!(!is_certificate_error_status(0));
     assert!(!is_certificate_error_status(6));
     assert!(!is_certificate_error_status(14));
+}
+
+#[test]
+fn about_blank_fragment_and_bidi_filename_and_find_count_parser() {
+    assert!(is_about_blank_url(""));
+    assert!(is_about_blank_url("about:blank"));
+    assert!(is_about_blank_url("ABOUT:BLANK#gorunum"));
+    assert!(!is_about_blank_url("https://about:blank"));
+    assert!(!is_about_blank_url("about:srcdoc"));
+
+    assert!(is_allowed_home_message_source(true, "about:blank#gorunum"));
+    assert_eq!(
+        update_home_flag_on_nav_starting("about:blank#gorunum", true, false),
+        (true, false)
+    );
+    assert_eq!(
+        update_home_flag_on_nav_starting("about:blank#gorunum", false, false),
+        (false, false)
+    );
+
+    // BiDi override/isolate spoofing chars stripped cleanly.
+    let bidi_spoof = "invoice\u{202E}fdp.exe\u{2066}\u{2069}\u{200E}\u{061C}.pdf";
+    let clean = sanitize_download_filename(bidi_spoof);
+    assert!(!clean.chars().any(|c| matches!(
+        c,
+        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )));
+    assert_eq!(clean, "invoicefdp.exe.pdf");
+
+    assert_eq!(
+        percent_decode_utf8("rapor%20%C5%9Feker.pdf"),
+        "rapor şeker.pdf"
+    );
+
+    assert_eq!(
+        parse_find_match_count_json(r#"{"current":2,"total":14}"#),
+        Some((2, 14))
+    );
+    assert_eq!(
+        parse_find_match_count_json(r#""{\"current\":19,\"total\":5}""#),
+        Some((5, 5))
+    );
+    assert_eq!(parse_find_match_count_json("null"), None);
+
+    let js = build_find_count_js("anvil", false, false);
+    assert!(js.contains("createTreeWalker"));
+    assert!(js.contains("toLowerCase()"));
+    assert!(!js.contains("toLocaleLowerCase"));
+    assert!(js.contains("if(!document.body)"));
+}
+
+#[cfg(windows)]
+#[test]
+fn clamp_popup_rect_handles_small_320x240_work_area_without_panicking() {
+    use windows::Win32::Foundation::RECT;
+    let small_work = RECT {
+        left: 0,
+        top: 0,
+        right: 320,
+        bottom: 240,
+    };
+    let features = popups::PopupFeatures {
+        has_features: true,
+        x: 500,
+        y: 400,
+        w: 520,
+        h: 680,
+    };
+    let (x, y, w, h) = popups::clamp_popup_rect_for_work_area(small_work, features);
+    assert_eq!((x, y, w, h), (0, 0, 320, 240));
 }

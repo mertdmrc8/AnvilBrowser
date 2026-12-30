@@ -1,6 +1,6 @@
 use std::mem::size_of;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     LPARAM, POINT, WPARAM,
@@ -24,7 +24,7 @@ use crate::internal_pages::{
     self,
     InternalPageMessage,
 };
-use crate::platform::webview::WebViewEvent;
+use crate::platform::webview::{is_about_blank_url, WebViewEvent};
 use crate::session::{
     SplitPane, TabId, TabLifecycleState,
 };
@@ -48,6 +48,7 @@ use super::actions::{
 const TIMER_ID_MAINTENANCE: usize = 1;
 
 use super::app_core::*;
+use super::internal_bridge::is_message_allowed_for_route;
 use super::win32_helpers::*;
 
 impl BrowserApp {
@@ -114,9 +115,10 @@ impl BrowserApp {
                     needs_paint = true;
                 }
                 WebViewEvent::UrlChanged(tab_id, url) => {
-                    let pending_dir = self.pending_nav_dir.remove(&tab_id);
+                    let pending_dir = self.pending_nav_dir.get(&tab_id).copied();
                     let mut changed_url = None;
-                    let mut rerender_home = false;
+                    let mut rerender_route: Option<&'static str> = None;
+                    let mut consume_pending_dir = false;
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         let trimmed = url.trim();
                         if step_history_if_about_blank_home(
@@ -124,25 +126,30 @@ impl BrowserApp {
                             trimmed,
                             pending_dir,
                         ) {
-                            tab.url = HOME_PAGE_URL.to_string();
-                            tab.title = "Yeni Sekme".to_string();
-                            changed_url = Some(HOME_PAGE_URL.to_string());
-                            rerender_home = true;
-                        } else if !trimmed.is_empty()
-                            && !trimmed.eq_ignore_ascii_case("about:blank")
-                        {
+                            let route = canonical_internal_url(tab.history.current())
+                                .unwrap_or(HOME_PAGE_URL);
+                            tab.url = route.to_string();
+                            tab.title = Self::internal_page_title(route).to_string();
+                            changed_url = Some(route.to_string());
+                            rerender_route = Some(route);
+                            consume_pending_dir = true;
+                        } else if !is_about_blank_url(trimmed) {
                             tab.url = trimmed.to_string();
                             apply_pending_nav_direction(&mut tab.history, trimmed, pending_dir);
                             changed_url = Some(trimmed.to_string());
+                            consume_pending_dir = true;
                         }
                     }
-                    if rerender_home {
+                    if consume_pending_dir {
+                        self.pending_nav_dir.remove(&tab_id);
+                    }
+                    if let Some(route) = rerender_route {
                         self.loaded_home_tabs.insert(tab_id);
                         self.tab_favicons.remove(&tab_id);
-                        let html = self.render_current_home_html();
+                        let html = self.render_internal_page(route, tab_id);
                         self.webview.navigate_to_html(tab_id, &html);
                     } else if let Some(ref u) = changed_url {
-                        if u != HOME_PAGE_URL {
+                        if !is_internal_url(u) {
                             self.loaded_home_tabs.remove(&tab_id);
                         }
                         self.load_tab_favicon_from_cache(tab_id, u);
@@ -156,6 +163,9 @@ impl BrowserApp {
                 WebViewEvent::LoadingChanged(tab_id, loading) => {
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         tab.is_loading = loading;
+                        if loading {
+                            tab.tls_valid = None;
+                        }
                     }
                     if loading {
                         self.tab_loading_progress
@@ -175,6 +185,13 @@ impl BrowserApp {
                     self.pending_nav_dir.remove(&tab_id);
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         tab.is_loading = false;
+                        if !tab
+                            .url
+                            .get(..8)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                        {
+                            tab.tls_valid = None;
+                        }
                     }
                     self.tab_loading_progress.remove(&tab_id);
                     if ok && !self.is_private {
@@ -198,15 +215,19 @@ impl BrowserApp {
                     needs_paint = true;
                 }
                 WebViewEvent::ProcessCrashed { tab_id, kind } => {
-                    let prev_url = self
+                    let cur_url = self
                         .session
                         .tab(tab_id)
                         .map(|t| t.url.clone())
                         .unwrap_or_default();
-                    self.crashed_tab_info.insert(
-                        tab_id,
-                        (prev_url.clone(), format!("Süreç sonlandı ({kind})")),
-                    );
+                    if cur_url != CRASH_PAGE_URL {
+                        self.crashed_tab_info.insert(
+                            tab_id,
+                            (cur_url, format!("Süreç sonlandı ({kind})")),
+                        );
+                    } else if let Some(info) = self.crashed_tab_info.get_mut(&tab_id) {
+                        info.1 = format!("Süreç sonlandı ({kind})");
+                    }
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         tab.crashed = true;
                         tab.is_loading = false;
@@ -214,8 +235,12 @@ impl BrowserApp {
                         tab.title = "Sekme Hata Verdi".to_string();
                     }
                     self.loaded_home_tabs.insert(tab_id);
-                    let html = self.render_internal_page(CRASH_PAGE_URL, tab_id);
-                    self.webview.navigate_to_html(tab_id, &html);
+                    if kind == "browser" {
+                        self.ensure_visible_tabs_mounted();
+                    } else {
+                        let html = self.render_internal_page(CRASH_PAGE_URL, tab_id);
+                        self.webview.navigate_to_html(tab_id, &html);
+                    }
                     if tab_id == self.session.focused_tab_id() {
                         self.sync_url_display();
                     }
@@ -236,15 +261,8 @@ impl BrowserApp {
                     origin,
                     permission,
                 } => {
-                    if !self.is_private {
-                        self.settings
-                            .site_permissions
-                            .entry(origin)
-                            .or_default()
-                            .entry(permission)
-                            .or_insert(true);
-                        self.save_settings_if_normal();
-                    }
+                    // Track seen origin/permission transiently; do NOT auto-persist ALLOW before user choice.
+                    self.seen_permissions.insert((origin, permission));
                 }
                 WebViewEvent::DownloadProgress {
                     download_id,
@@ -301,7 +319,7 @@ impl BrowserApp {
                     dest_path,
                     state,
                 } => {
-                    let in_progress = state == "in_progress";
+                    let is_active = state == "in_progress" || state == "paused";
                     let mut db_row_id = self
                         .download_rows
                         .get(&download_id)
@@ -309,7 +327,12 @@ impl BrowserApp {
                     if !self.is_private {
                         if let Some(ref db) = self.db {
                             if let Some(row_id) = db_row_id {
-                                let _ = db.update_download_status(row_id, &state);
+                                let _ = db.update_download_details(
+                                    row_id,
+                                    &filename,
+                                    &dest_path,
+                                    &state,
+                                );
                             } else if let Ok(row_id) = db.record_download(
                                 &url,
                                 &filename,
@@ -321,7 +344,7 @@ impl BrowserApp {
                             }
                         }
                     }
-                    if in_progress {
+                    if is_active {
                         self.has_any_downloads = true;
                         let prev = self.download_rows.get(&download_id);
                         self.download_rows.insert(
@@ -393,31 +416,24 @@ impl BrowserApp {
                         if let Some(msg) = home_page::parse_home_message(&json) {
                             home_messages.push((tab_id, msg));
                         }
-                    } else if tab_route.is_some() {
+                    } else if let Some(route) = tab_route {
                         if let Some(msg) = internal_pages::parse_internal_message(&json) {
-                            internal_messages.push((tab_id, msg));
-                        }
-                    } else if self.find_visible_flag.get() {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
-                            if v.get("type").and_then(|t| t.as_str())
-                                == Some("anvil_find_count")
-                            {
-                                let cur = v
-                                    .get("current")
-                                    .and_then(|n| n.as_u64())
-                                    .unwrap_or(0)
-                                    .min(1_000_000) as usize;
-                                let tot = v
-                                    .get("total")
-                                    .and_then(|n| n.as_u64())
-                                    .unwrap_or(0)
-                                    .min(1_000_000) as usize;
-                                self.deferred_ops.push(DeferredWinOp::UpdateFindMatchCount {
-                                    current: cur.min(tot),
-                                    total: tot,
-                                });
+                            if is_message_allowed_for_route(route, &msg) {
+                                internal_messages.push((tab_id, msg));
                             }
                         }
+                    }
+                }
+                WebViewEvent::FindMatchCount {
+                    tab_id,
+                    current,
+                    total,
+                } => {
+                    if tab_id == self.session.focused_tab_id() && self.find_visible_flag.get() {
+                        self.deferred_ops.push(DeferredWinOp::UpdateFindMatchCount {
+                            current: current.min(total),
+                            total,
+                        });
                     }
                 }
                 WebViewEvent::ScrollCaptured(tab_id, scroll_y) => {
@@ -645,9 +661,13 @@ impl BrowserApp {
         {
             self.save_state_if_normal();
         }
+        let backoff_active = self
+            .adblock_backoff_until
+            .is_some_and(|until| Instant::now() < until);
         if !self.is_private
             && self.settings.adblock_enabled
             && !self.adblock_refreshing
+            && !backoff_active
             && AdblockService::should_auto_refresh(
                 self.settings.last_adblock_update_secs,
                 now_secs,

@@ -220,17 +220,6 @@ pub(super) fn format_epoch_label(epoch_ms: i64) -> String {
     }
 }
 
-pub(super) fn build_find_count_js(query: &str, forward: bool, case_sensitive: bool) -> String {
-    let q_json = serde_json::to_string(query)
-        .unwrap_or_else(|_| "\"\"".to_string())
-        .replace("</", "<\\/");
-    let bw = if forward { "false" } else { "true" };
-    let cs = if case_sensitive { "true" } else { "false" };
-    format!(
-        r#"(function(){{try{{var q={q_json};var cs={cs};var found=window.find&&window.find(q,cs,{bw},true,false,false,false);var txt=(document.body&&document.body.innerText)||"";var hay=cs?txt:txt.toLocaleLowerCase("tr-TR");var nd=cs?q:q.toLocaleLowerCase("tr-TR");var total=0;var pos=0;var cur=0;if(nd.length>0){{while((pos=hay.indexOf(nd,pos))!==-1&&total<10000){{total++;pos+=Math.max(1,nd.length);}}if(total>0&&found){{cur=1;var sel=window.getSelection&&window.getSelection();if(sel&&sel.rangeCount>0){{var pre=document.createRange();pre.selectNodeContents(document.body);pre.setEnd(sel.getRangeAt(0).startContainer,sel.getRangeAt(0).startOffset);var before=cs?pre.toString():pre.toString().toLocaleLowerCase("tr-TR");var p=0,c=0;while((p=before.indexOf(nd,p))!==-1&&c<10000){{c++;p+=Math.max(1,nd.length);}}cur=Math.min(total,c+1);}}}}}}window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage(JSON.stringify({{type:"anvil_find_count",current:cur,total:total}}));}}catch(_){{}}}})();"#
-    )
-}
-
 pub(super) fn show_message_box(hwnd: HWND, title: &str, text: &str, is_error: bool) {
     let t = HSTRING::from(title);
     let m = HSTRING::from(text);

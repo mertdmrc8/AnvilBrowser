@@ -15,6 +15,7 @@ mod wnd_proc;
 pub use self::actions::*;
 
 pub const MAIN_WINDOW_CLASS_NAME: &str = "AnvilBrowserMainWindow";
+pub const PRIVATE_WINDOW_CLASS_NAME: &str = "AnvilBrowserPrivateWindow";
 
 #[cfg(windows)]
 pub(crate) use self::win32_helpers::load_app_icon;
