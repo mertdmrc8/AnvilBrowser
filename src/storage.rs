@@ -1235,8 +1235,10 @@ fn is_noisy_speed_dial_title(title: &str) -> bool {
         || folded.ends_with(" - google search")
         || folded == "google account"
         || folded == "google hesabı"
+        || folded == "google hesabi"
         || folded.ends_with(" - google account")
         || folded.ends_with(" - google hesabı")
+        || folded.ends_with(" - google hesabi")
 }
 
 fn select_speed_dial_sites(

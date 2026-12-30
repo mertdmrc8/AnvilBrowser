@@ -1011,14 +1011,20 @@ impl BrowserApp {
         let spawn_res = std::thread::Builder::new()
             .name("anvil-chrome-import".to_string())
             .spawn(move || {
-                let result = match crate::chrome_import::detect_chrome_profile() {
-                    Some(profile) => {
-                        Ok(crate::chrome_import::import_all_from_chrome_profile(&profile))
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match crate::chrome_import::detect_chrome_profile() {
+                        Some(profile) => {
+                            Ok(crate::chrome_import::import_all_from_chrome_profile(&profile))
+                        }
+                        None => Err(
+                            "Bilgisayarda otomatik Chrome veya Edge profili bulunamadı."
+                                .to_string(),
+                        ),
                     }
-                    None => Err(
-                        "Bilgisayarda otomatik Chrome veya Edge profili bulunamadı.".to_string(),
-                    ),
-                };
+                }))
+                .unwrap_or_else(|_| {
+                    Err("Chrome içe aktarma sırasında beklenmeyen bir hata oluştu.".to_string())
+                });
                 let _ = tx.send(result);
                 if alive.load(Ordering::Acquire) {
                     unsafe {
@@ -1197,6 +1203,7 @@ impl BrowserApp {
     }
 
     pub(super) fn on_maintenance_timer(&mut self) {
+        self.drain_chrome_all_import();
         let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
         let wants_ram = !self.settings.game_flow_mode
             && !minimized

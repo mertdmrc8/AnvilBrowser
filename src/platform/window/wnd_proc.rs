@@ -1593,6 +1593,12 @@ unsafe extern "system" fn main_wnd_proc(
                     app.drain_chrome_all_import();
                     app.take_deferred_ops()
                 } else {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_APP_CHROME_ALL_IMPORT_DONE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
                     Vec::new()
                 }
             }) {

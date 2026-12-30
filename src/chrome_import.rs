@@ -74,6 +74,12 @@ impl ChromePasswordImportOutcome {
     }
 }
 
+impl Drop for ChromePasswordImportOutcome {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 #[derive(Debug)]
 pub struct ChromeAllImportBundle {
     pub browser_name: &'static str,
@@ -657,20 +663,27 @@ fn extract_default_zoom_level(val: &Value) -> Option<f64> {
 }
 
 fn push_site_zoom(zoom_map: &mut BTreeMap<String, f64>, raw_host: &str, level: f64) {
-    if zoom_map.len() >= MAX_IMPORTED_SITE_ZOOMS && !zoom_map.contains_key(raw_host) {
-        return;
-    }
     let Some(host) = normalize_site_zoom_host(raw_host) else {
         return;
     };
+    if zoom_map.len() >= MAX_IMPORTED_SITE_ZOOMS && !zoom_map.contains_key(&host) {
+        return;
+    }
     let factor = 1.2_f64.powf(level);
     if !factor.is_finite() {
         return;
     }
     let clamped = factor.clamp(MIN_SITE_ZOOM, MAX_SITE_ZOOM);
-    if zoom_map.len() < MAX_IMPORTED_SITE_ZOOMS || zoom_map.contains_key(&host) {
-        zoom_map.insert(host, clamped);
-    }
+    zoom_map.insert(host, clamped);
+}
+
+fn is_valid_custom_search_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 2048
+        && !trimmed.chars().any(char::is_control)
+        && trimmed.contains("{query}")
+        && is_http_or_https(&trimmed.replace("{query}", "test"))
 }
 
 /// Applies imported Chrome settings onto [`Settings`] and returns the number of
@@ -694,12 +707,17 @@ pub fn apply_imported_chrome_settings(
         settings.show_home_button = show;
         count += 1;
     }
+    let safe_custom_search = imported
+        .custom_search_url
+        .as_deref()
+        .filter(|u| is_valid_custom_search_url(u))
+        .map(|u| u.trim().to_string());
     if let Some(eng) = imported.search_engine {
         settings.search_engine = eng;
-        settings.custom_search_url = imported.custom_search_url.clone();
+        settings.custom_search_url = safe_custom_search;
         count += 1;
-    } else if let Some(ref custom) = imported.custom_search_url {
-        settings.custom_search_url = Some(custom.clone());
+    } else if let Some(custom) = safe_custom_search {
+        settings.custom_search_url = Some(custom);
         count += 1;
     }
     if let Some(ref dir) = imported.download_dir {
@@ -780,8 +798,10 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     if !bytes.len().is_multiple_of(4) {
         return Err("Geçersiz Base64 uzunluğu.".to_string());
     }
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for chunk in bytes.as_chunks::<4>().0 {
+    let chunks = bytes.as_chunks::<4>().0;
+    let last_idx = chunks.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
         let a = val(chunk[0]).ok_or_else(|| "Geçersiz Base64 karakteri.".to_string())?;
         let b = val(chunk[1]).ok_or_else(|| "Geçersiz Base64 karakteri.".to_string())?;
         out.push((a << 2) | (b >> 4));
@@ -791,9 +811,13 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
             if chunk[3] != b'=' {
                 let d = val(chunk[3]).ok_or_else(|| "Geçersiz Base64 karakteri.".to_string())?;
                 out.push((c << 6) | d);
+            } else if idx != last_idx {
+                return Err("Geçersiz Base64 dolgu konumu.".to_string());
             }
         } else if chunk[3] != b'=' {
             return Err("Geçersiz Base64 dolgu karakteri.".to_string());
+        } else if idx != last_idx {
+            return Err("Geçersiz Base64 dolgu konumu.".to_string());
         }
     }
     Ok(out)
@@ -1042,7 +1066,17 @@ mod win_crypto {
         Ok(ZeroizingVec::new(plain))
     }
 
-    fn open_aes_gcm_key(key: &[u8]) -> Result<(AlgGuard, KeyGuard, ZeroizingVec), String> {
+    /// Holds CNG handles in strict Microsoft-documented drop order:
+    /// 1) `key` (`BCryptDestroyKey`) while `pbKeyObject` and `alg` are still live,
+    /// 2) `_key_obj` (zeroize & free `pbKeyObject`),
+    /// 3) `_alg` (`BCryptCloseAlgorithmProvider`).
+    struct AesGcmKey {
+        key: KeyGuard,
+        _key_obj: ZeroizingVec,
+        _alg: AlgGuard,
+    }
+
+    fn open_aes_gcm_key(key: &[u8]) -> Result<AesGcmKey, String> {
         if key.len() != 32 {
             return Err("AES-256-GCM anahtarı 32 bayt olmalıdır.".to_string());
         }
@@ -1108,7 +1142,11 @@ mod win_crypto {
         if st < 0 || h_key.is_null() {
             return Err(format!("BCryptGenerateSymmetricKey başarısız: 0x{:08X}", st as u32));
         }
-        Ok((alg_guard, KeyGuard(h_key), key_obj))
+        Ok(AesGcmKey {
+            key: KeyGuard(h_key),
+            _key_obj: key_obj,
+            _alg: alg_guard,
+        })
     }
 
     pub fn aes_256_gcm_decrypt_cng(
@@ -1122,7 +1160,7 @@ mod win_crypto {
         }
         let ct_len = u32::try_from(ciphertext.len())
             .map_err(|_| "Şifreli veri boyut sınırını aşıyor.".to_string())?;
-        let (_alg, key_guard, _key_obj) = open_aes_gcm_key(key)?;
+        let gcm_key = open_aes_gcm_key(key)?;
         let mut nonce_copy = ZeroizingVec::new(nonce.to_vec());
         let mut tag_copy = ZeroizingVec::new(tag.to_vec());
         let mut auth_info = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
@@ -1150,7 +1188,7 @@ mod win_crypto {
         let out_cap = if ciphertext.is_empty() { 0 } else { ct_len };
         let st = unsafe {
             BCryptDecrypt(
-                key_guard.0,
+                gcm_key.key.0,
                 input_ptr,
                 ct_len,
                 &mut auth_info as *mut _ as *mut c_void,
@@ -1177,7 +1215,7 @@ mod win_crypto {
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         let pt_len = u32::try_from(plaintext.len())
             .map_err(|_| "Veri boyut sınırını aşıyor.".to_string())?;
-        let (_alg, key_guard, _key_obj) = open_aes_gcm_key(key)?;
+        let gcm_key = open_aes_gcm_key(key)?;
         let mut nonce_copy = nonce.to_vec();
         let mut tag = vec![0u8; 16];
         let mut auth_info = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
@@ -1204,7 +1242,7 @@ mod win_crypto {
         };
         let st = unsafe {
             BCryptEncrypt(
-                key_guard.0,
+                gcm_key.key.0,
                 in_ptr,
                 pt_len,
                 &mut auth_info as *mut _ as *mut c_void,
