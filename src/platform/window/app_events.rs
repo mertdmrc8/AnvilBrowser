@@ -1477,10 +1477,25 @@ impl BrowserApp {
                     pixmap,
                     invalidated_host,
                 } => {
-                    if let Some(host_lower) = invalidated_host {
-                        self.home_favicon_cache.borrow_mut().remove(&host_lower);
+                    if let Some(ref host_lower) = invalidated_host {
+                        self.home_favicon_cache.borrow_mut().remove(host_lower);
                     }
                     if let Some(pm) = pixmap {
+                        if let Some(host_lower) = invalidated_host {
+                            if self.settings.show_bookmarks_bar {
+                                if self.domain_favicons.len() >= 128
+                                    && !self.domain_favicons.contains_key(&host_lower)
+                                {
+                                    self.domain_favicons.clear();
+                                }
+                                self.domain_favicons.insert(host_lower, pm.clone());
+                                if !self.layout.bookmarks_bar.is_empty() {
+                                    self.invalidate_rect(self.layout.bookmarks_bar);
+                                }
+                            } else {
+                                self.domain_favicons.remove(&host_lower);
+                            }
+                        }
                         let still_matches = self
                             .session
                             .tab(tab_id)
@@ -2040,7 +2055,9 @@ impl BrowserApp {
             | HitTarget::SplitCloseLeft
             | HitTarget::SplitCloseRight
             | HitTarget::Workspace(_)
-            | HitTarget::Settings => target,
+            | HitTarget::Settings
+            | HitTarget::BookmarkBarItem(_)
+            | HitTarget::BookmarkBarOverflow => target,
             _ => HitTarget::None,
         };
         if next_tip_target != self.hovered_tooltip_target {
@@ -2239,6 +2256,20 @@ impl BrowserApp {
                     self.invalidate();
                 }
             }
+            HitTarget::BookmarkBarItem(idx) => {
+                if let Some(url) = self.bookmark_bar_entries.get(idx).map(|b| b.url.clone()) {
+                    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                    if ctrl {
+                        self.open_new_tab(url);
+                    } else {
+                        let focused = self.session.focused_tab_id();
+                        self.navigate_tab(focused, &url);
+                    }
+                }
+            }
+            HitTarget::BookmarkBarOverflow => {
+                self.open_or_focus_internal_page(HOME_PAGE_URL);
+            }
             HitTarget::DragArea | HitTarget::None => {
                 if self.url_edit_active {
                     self.cancel_url_edit(true);
@@ -2291,6 +2322,11 @@ impl BrowserApp {
             HitTarget::Back => self.open_history_target_in_new_tab(-1),
             HitTarget::Forward => self.open_history_target_in_new_tab(1),
             HitTarget::Home => self.open_new_tab(self.settings.resolved_homepage_url()),
+            HitTarget::BookmarkBarItem(idx) => {
+                if let Some(url) = self.bookmark_bar_entries.get(idx).map(|b| b.url.clone()) {
+                    self.open_new_tab(url);
+                }
+            }
             _ => {}
         }
     }

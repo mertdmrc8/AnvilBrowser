@@ -285,6 +285,7 @@ pub enum PopupAction {
     SetAnimationSpeed(AnimationSpeed),
     ToggleHoverPreview,
     ToggleShowHomeButton,
+    ToggleShowBookmarksBar,
     ToggleShowRamPill,
     ToggleShowWorkspaces,
     SetWorkspaceGraceSeconds(u32),

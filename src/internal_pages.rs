@@ -20,9 +20,10 @@ const MAX_ADBLOCK_RULE_CHARS: usize = 512;
 pub const INTERNAL_PAGE_CSP: &str =
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none';";
 
-const ALLOWED_TOGGLE_KEYS: [&str; 11] = [
+const ALLOWED_TOGGLE_KEYS: [&str; 12] = [
     "hover_preview_enabled",
     "show_home_button",
+    "show_bookmarks_bar",
     "show_ram_pill",
     "show_workspaces",
     "game_flow_mode",
@@ -274,6 +275,9 @@ pub enum InternalPageMessage {
     },
     DeletePassword {
         id: i64,
+    },
+    OpenPasswordSite {
+        url: String,
     },
     ImportPasswordsCsv,
     ExportPasswordsCsv,
@@ -549,6 +553,11 @@ pub fn parse_internal_message(raw_json: &str) -> Option<InternalPageMessage> {
                 None
             }
         }
+        InternalPageMessage::OpenPasswordSite { url } => {
+            Some(InternalPageMessage::OpenPasswordSite {
+                url: validate_http_url(&url)?,
+            })
+        }
         InternalPageMessage::SearchHistory { query } => {
             let trimmed = query.trim();
             if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
@@ -796,7 +805,7 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
 
     // Section 2: Görünüm & 8 D1/D5 Tema
     html.push_str(
-        r#"    <section class="panel" id="gorunum" data-search="gorunum tema d1 d5 swiss editorial sunset glass newsprint blueprint espresso dusk zoom sekme cubugu sol ust kenar oyun flow animasyon hizi animspeed">
+        r#"    <section class="panel" id="gorunum" data-search="gorunum tema d1 d5 swiss editorial sunset glass newsprint blueprint espresso dusk zoom sekme cubugu yer imleri cubugu bookmarks bar sol ust kenar oyun flow animasyon hizi animspeed">
       <h2>Görünüm &amp; Temalar</h2>
 "#,
     );
@@ -919,6 +928,13 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
         "Ana Sayfa Düğmesi",
         "Üst araç çubuğunda Ana Sayfa simgesini göster",
         s.show_home_button,
+    );
+    write_toggle_row(
+        &mut html,
+        "show_bookmarks_bar",
+        "Yer İmleri Çubuğu",
+        "Adres çubuğunun altında yer imleri şeridini göster (Ctrl+Shift+B)",
+        s.show_bookmarks_bar,
     );
     write_toggle_row(
         &mut html,
@@ -1738,6 +1754,56 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     html
 }
 
+/// Validates and normalizes a password entry's navigation URL strictly to `http://` or `https://`.
+///
+/// Uses `url` if it parses as `http://` or `https://`, otherwise builds `https://{host}/` when
+/// `host` is a valid hostname. Explicitly rejects `javascript:`, `data:`, `file:`, and malformed values.
+pub fn password_entry_nav_url(url: &str, host: &str) -> Option<String> {
+    let trimmed_url = url.trim();
+    if !trimmed_url.is_empty() {
+        if let Some(valid) = validate_http_url(trimmed_url) {
+            return Some(valid);
+        }
+        if trimmed_url.contains("://") || url::Url::parse(trimmed_url).is_ok() {
+            return None;
+        }
+    }
+    let trimmed_host = host.trim().trim_end_matches('.');
+    if trimmed_host.is_empty()
+        || trimmed_host.chars().count() > 255
+        || trimmed_host.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '/' | '\\' | '?' | '#' | '@' | '<' | '>' | '"' | '\'')
+        })
+        || trimmed_host.starts_with('.')
+        || trimmed_host.contains("..")
+    {
+        return None;
+    }
+    if let Some((before_colon, after_colon)) = trimmed_host.rsplit_once(':') {
+        let is_ipv6_bare = trimmed_host.starts_with('[') && trimmed_host.ends_with(']');
+        let is_port = !after_colon.is_empty()
+            && after_colon.len() <= 5
+            && after_colon.bytes().all(|b| b.is_ascii_digit())
+            && !before_colon.is_empty();
+        if !is_ipv6_bare && !is_port {
+            return None;
+        }
+    }
+    let candidate = format!("https://{trimmed_host}/");
+    let parsed = url::Url::parse(&candidate).ok()?;
+    if matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+    {
+        validate_http_url(parsed.as_str())
+    } else {
+        None
+    }
+}
+
 pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
     let mut html = String::with_capacity(20 * 1024);
     write_page_head(
@@ -1831,16 +1897,36 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
             let esc_url = escape_html(&e.url);
             let esc_user = escape_html(&e.username);
             let esc_note = escape_html(&e.note);
+            let nav_url = password_entry_nav_url(&e.url, &e.host);
+            let title_inner = match nav_url.as_deref() {
+                Some(nav) => {
+                    let esc_nav = escape_html(nav);
+                    format!(
+                        r#"<button type="button" class="pw-site-link" data-pw-open="{esc_nav}" title="{esc_nav}">{esc_site}</button>"#
+                    )
+                }
+                None => esc_site.clone(),
+            };
+            let open_btn_html = match nav_url.as_deref() {
+                Some(nav) => {
+                    let esc_nav = escape_html(nav);
+                    format!(
+                        r#"<button type="button" class="btn btn-sm" data-pw-open="{esc_nav}" title="{esc_nav}">Siteye Git</button>
+        "#
+                    )
+                }
+                None => String::new(),
+            };
             let _ = write!(
                 html,
                 r#"    <div class="entry" data-id="{id}" data-search="{esc_site} {esc_host} {esc_user}" data-site="{esc_site}" data-url="{esc_url}" data-user="{esc_user}" data-note="{esc_note}">
       <div class="grow">
-        <div class="entry-title">{esc_site} <span class="muted">({esc_host})</span></div>
+        <div class="entry-title">{title_inner} <span class="muted">({esc_host})</span></div>
         <div class="entry-sub">{esc_user}</div>
         <div class="pw-reveal mono" id="pw-val-{id}">••••••••</div>
       </div>
       <div class="row-inline">
-        <button type="button" class="btn btn-sm" data-act="reveal" data-id="{id}" data-revealed="0">Göster</button>
+        {open_btn_html}<button type="button" class="btn btn-sm" data-act="reveal" data-id="{id}" data-revealed="0">Göster</button>
         <button type="button" class="btn btn-sm" data-act="copy" data-id="{id}">Kopyala</button>
         <button type="button" class="btn btn-sm" data-act="edit" data-id="{id}"{priv_dis}>Düzenle</button>
         <button type="button" class="btn btn-sm btn-danger" data-act="delete" data-id="{id}"{priv_dis}>Sil</button>
@@ -1876,6 +1962,30 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
     if(!u)return null;
     if(!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(u)&&u.includes(".")&&!/\s/.test(u)){{u="https://"+u;}}
     try{{const p=new URL(u);if((p.protocol==="http:"||p.protocol==="https:")&&p.hostname)return u;}}catch(_){{}}
+    return null;
+  }};
+  const resolvePasswordNavUrl=(rawUrl,rawHost)=>{{
+    const u=(rawUrl||"").trim();
+    if(u){{
+      try{{
+        const p=new URL(u);
+        if((p.protocol==="http:"||p.protocol==="https:")&&p.hostname)return u;
+        return null;
+      }}catch(_){{
+        if(u.includes("://"))return null;
+      }}
+    }}
+    const h=(rawHost||"").trim().replace(/\.+$/,"");
+    if(!h||/[\s/\\?#@<>'"]/.test(h)||h.startsWith(".")||h.includes(".."))return null;
+    if(h.includes(":")&&!(h.startsWith("[")&&h.endsWith("]"))){{
+      const idx=h.lastIndexOf(":");
+      const port=h.slice(idx+1);
+      if(!/^\d{{1,5}}$/.test(port)||idx===0)return null;
+    }}
+    try{{
+      const p=new URL("https://"+h+"/");
+      if(p.protocol==="https:"&&p.hostname&&!p.username&&!p.password)return p.href;
+    }}catch(_){{}}
     return null;
   }};
   const generateStrongPassword=(len)=>{{
@@ -2012,14 +2122,27 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
       row.setAttribute("data-note",e.note||"");
       if(needle&&!searchStr.toLocaleLowerCase("tr-TR").includes(needle))row.hidden=true;
       const grow=document.createElement("div");grow.className="grow";
+      const navUrl=(typeof e.nav_url==="string"&&e.nav_url)?e.nav_url:resolvePasswordNavUrl(e.url,e.host);
       const title=document.createElement("div");title.className="entry-title";
-      title.appendChild(document.createTextNode((e.site_name||"")+" "));
+      if(navUrl){{
+        const linkBtn=document.createElement("button");linkBtn.type="button";linkBtn.className="pw-site-link";
+        linkBtn.setAttribute("data-pw-open",navUrl);linkBtn.title=navUrl;linkBtn.textContent=e.site_name||"";
+        title.appendChild(linkBtn);
+        title.appendChild(document.createTextNode(" "));
+      }}else{{
+        title.appendChild(document.createTextNode((e.site_name||"")+" "));
+      }}
       const hostSpan=document.createElement("span");hostSpan.className="muted";hostSpan.textContent="("+(e.host||"")+")";
       title.appendChild(hostSpan);
       const sub=document.createElement("div");sub.className="entry-sub";sub.textContent=e.username||"";
       const rev=document.createElement("div");rev.className="pw-reveal mono";rev.id="pw-val-"+id;rev.textContent="••••••••";
       grow.appendChild(title);grow.appendChild(sub);grow.appendChild(rev);
       const acts=document.createElement("div");acts.className="row-inline";
+      if(navUrl){{
+        const goBtn=document.createElement("button");goBtn.type="button";goBtn.className="btn btn-sm";
+        goBtn.setAttribute("data-pw-open",navUrl);goBtn.title=navUrl;goBtn.textContent="Siteye Git";
+        acts.appendChild(goBtn);
+      }}
       const mkBtn=(act,label,cls,dis)=>{{
         const b=document.createElement("button");b.type="button";b.className=cls;b.setAttribute("data-act",act);b.setAttribute("data-id",id);b.textContent=label;
         if(act==="reveal")b.setAttribute("data-revealed","0");
@@ -2094,6 +2217,12 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
   }});
   const list=document.getElementById("pwList");
   if(list)list.addEventListener("click",(e)=>{{
+    const openEl=e.target.closest("[data-pw-open]");
+    if(openEl&&!openEl.disabled){{
+      const targetUrl=openEl.getAttribute("data-pw-open");
+      if(targetUrl)post({{type:"open_password_site",url:targetUrl}});
+      return;
+    }}
     const btn=e.target.closest("[data-act]");
     if(!btn||btn.disabled)return;
     const id=Number(btn.getAttribute("data-id"));
@@ -2892,6 +3021,9 @@ const INTERNAL_LIST_CSS: &str = r#"
 .entry[hidden]{display:none;}
 .entry-link{text-decoration:none;color:inherit;}
 .entry-title{font-size:13.5px;font-weight:600;}
+.pw-site-link{background:none;border:none;padding:0;margin:0;font:inherit;font-weight:600;color:var(--fg);cursor:pointer;text-align:left;text-decoration:none;transition:opacity calc(140ms * var(--anim-scale)) ease;}
+.pw-site-link:hover,.pw-site-link:focus-visible{color:var(--fg);text-decoration:underline;text-decoration-color:var(--accent);text-underline-offset:3px;text-decoration-thickness:2px;}
+.pw-site-link:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px;}
 .entry-sub{font-size:12px;color:var(--muted);margin-top:2px;word-break:break-all;}
 .pw-reveal{font-size:12px;margin-top:4px;color:var(--fg);}
 .edit-inline{width:100%;padding-top:10px;border-top:1px solid var(--border);}
@@ -3754,5 +3886,136 @@ mod tests {
             parse_internal_message(r#"{"type":"clear_browsing_data","history":true,"cookies":false,"cache":false,"range_hours":0}"#),
             None
         );
+    }
+
+    #[test]
+    fn wave2b_bookmarks_bar_toggle_and_passwords_open_site() {
+        // 1. show_bookmarks_bar toggle in anvil://settings.
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_toggle","key":"show_bookmarks_bar","value":true}"#),
+            Some(InternalPageMessage::SetToggle {
+                key: "show_bookmarks_bar".to_string(),
+                value: true,
+            })
+        );
+        let settings_html = render_settings_html(&SettingsPageData {
+            theme: theme_by_id(ThemeId::SunsetGlass),
+            settings: &Settings {
+                show_bookmarks_bar: true,
+                ..Settings::default()
+            },
+            workspaces: &[],
+            site_permissions: &[],
+            adblock_refresh_status: None,
+            adblock_refreshing: false,
+            update: UpdateBannerState::default(),
+            is_private: false,
+            chrome_all_importing: false,
+            chrome_profiles_loading: false,
+            chrome_profiles: &[],
+            is_default_browser: false,
+            status_message: None,
+        });
+        assert!(settings_html.contains(r#"data-toggle="show_bookmarks_bar""#));
+        assert!(settings_html.contains("Yer İmleri Çubuğu"));
+        assert!(settings_html.contains("Ctrl+Shift+B"));
+
+        // 2. password_entry_nav_url normalization & strict http/https scheme validation.
+        assert_eq!(
+            password_entry_nav_url("https://github.com/login", "github.com"),
+            Some("https://github.com/login".to_string())
+        );
+        assert_eq!(
+            password_entry_nav_url("http://localhost:3000/auth", "localhost:3000"),
+            Some("http://localhost:3000/auth".to_string())
+        );
+        assert_eq!(
+            password_entry_nav_url("", "github.com"),
+            Some("https://github.com/".to_string())
+        );
+        assert_eq!(
+            password_entry_nav_url("", "localhost:8080"),
+            Some("https://localhost:8080/".to_string())
+        );
+        assert_eq!(
+            password_entry_nav_url("javascript:alert(1)", "example.com"),
+            None
+        );
+        assert_eq!(
+            password_entry_nav_url("data:text/html,<h1>x</h1>", "example.com"),
+            None
+        );
+        assert_eq!(
+            password_entry_nav_url("file:///C:/Windows/cmd.exe", "example.com"),
+            None
+        );
+        assert_eq!(password_entry_nav_url("", "javascript:alert(1)"), None);
+        assert_eq!(password_entry_nav_url("", "bad host/path"), None);
+        assert_eq!(password_entry_nav_url("", ""), None);
+
+        // 3. OpenPasswordSite message parsing & scheme rejection.
+        assert_eq!(
+            parse_internal_message(r#"{"type":"open_password_site","url":"https://github.com/login"}"#),
+            Some(InternalPageMessage::OpenPasswordSite {
+                url: "https://github.com/login".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"open_password_site","url":"javascript:alert(1)"}"#),
+            None
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"open_password_site","url":"file:///C:/Windows/cmd.exe"}"#),
+            None
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"open_password_site","url":"data:text/html,hi"}"#),
+            None
+        );
+
+        // 4. Siteye Git button + pw-site-link rendering (and omission for invalid schemes).
+        let pw_entries = vec![
+            PasswordPageEntry {
+                id: 10,
+                site_name: "GitHub".to_string(),
+                host: "github.com".to_string(),
+                url: "https://github.com/login".to_string(),
+                username: "dev@example.com".to_string(),
+                note: String::new(),
+            },
+            PasswordPageEntry {
+                id: 11,
+                site_name: "HostOnly".to_string(),
+                host: "accounts.example.org".to_string(),
+                url: String::new(),
+                username: "user".to_string(),
+                note: String::new(),
+            },
+            PasswordPageEntry {
+                id: 12,
+                site_name: "BadScheme".to_string(),
+                host: "evil.example".to_string(),
+                url: "javascript:alert(1)".to_string(),
+                username: "bad".to_string(),
+                note: String::new(),
+            },
+        ];
+        let pw_html = render_passwords_html(&PasswordsPageData {
+            theme: theme_by_id(ThemeId::SwissNewsprint),
+            entries: &pw_entries,
+            total_count: 3,
+            search_query: "",
+            is_private: false,
+            chrome_all_importing: false,
+            status_message: None,
+            animation_speed: AnimationSpeed::Normal,
+            game_mode: false,
+        });
+        assert!(pw_html.contains(r#"class="pw-site-link" data-pw-open="https://github.com/login""#));
+        assert!(pw_html.contains(r#"data-pw-open="https://github.com/login" title="https://github.com/login">Siteye Git</button>"#));
+        assert!(pw_html.contains(r#"data-pw-open="https://accounts.example.org/""#));
+        assert!(!pw_html.contains(r#"data-pw-open="javascript:"#));
+        assert!(pw_html.contains("open_password_site"));
+        assert!(!pw_html.contains("innerHTML"));
     }
 }

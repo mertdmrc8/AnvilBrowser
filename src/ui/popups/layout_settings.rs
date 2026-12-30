@@ -427,6 +427,13 @@ pub(super) fn build_settings_drawer_regions(
                     push_toggle_row(
                         &mut pane_regions,
                         &mut y,
+                        "Yer İmleri Çubuğu",
+                        data.settings.show_bookmarks_bar,
+                        PopupAction::ToggleShowBookmarksBar,
+                    );
+                    push_toggle_row(
+                        &mut pane_regions,
+                        &mut y,
                         "RAM Göstergesi",
                         data.settings.show_ram_pill,
                         PopupAction::ToggleShowRamPill,

@@ -303,6 +303,7 @@ fn popover_hit_testing_covers_all_six_settings_categories_passwords_and_menus() 
         );
     }
     assert!(app_actions.contains(&PopupAction::ToggleShowHomeButton));
+    assert!(app_actions.contains(&PopupAction::ToggleShowBookmarksBar));
     assert!(app_actions.contains(&PopupAction::ToggleShowRamPill));
     assert!(app_actions.contains(&PopupAction::ToggleShowWorkspaces));
     assert!(app_actions.contains(&PopupAction::ToggleHoverPreview));
@@ -454,6 +455,7 @@ fn popover_hit_testing_covers_all_six_settings_categories_passwords_and_menus() 
     assert!(priv_menu.contains(&PopupAction::OpenSettings));
 
     let normal_menu = collect_actions_for(&PopupKind::MainMenu, &data, 1.0);
+    assert!(normal_menu.contains(&PopupAction::ToggleShowBookmarksBar));
     assert!(normal_menu.contains(&PopupAction::Navigate(
         crate::config::PASSWORDS_PAGE_URL.to_string()
     )));

@@ -72,6 +72,8 @@ impl<'a> ChromeRenderState<'a> {
             active_workspace_id: 1,
             active_tab_id: 1,
             tab_favicons: empty_favicons(),
+            bookmark_bar_entries: &[],
+            domain_favicons: empty_domain_favicons(),
             split_focused_pane: layout.secondary_webview.map(|_| SplitPane::Left),
             url_display: "https://example.com/istanbul/şekerleme",
             url_edit_active: false,

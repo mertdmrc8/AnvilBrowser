@@ -52,6 +52,10 @@ fn shortcut_to_action_maps_all_spec_and_navigation_shortcuts() {
     );
     assert_eq!(shortcut_to_action(VK_B, true, false, false), None);
     assert_eq!(
+        shortcut_to_action(VK_B, true, true, false),
+        Some(BrowserAction::ToggleBookmarksBar)
+    );
+    assert_eq!(
         shortcut_to_action(VK_S, true, true, false),
         Some(BrowserAction::ToggleSplitView)
     );

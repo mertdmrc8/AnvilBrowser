@@ -77,6 +77,7 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::RevealPassword { .. }
                 | InternalPageMessage::CopyPassword { .. }
                 | InternalPageMessage::DeletePassword { .. }
+                | InternalPageMessage::OpenPasswordSite { .. }
                 | InternalPageMessage::ImportChromeAll { .. }
                 | InternalPageMessage::RefreshChromeProfiles
                 | InternalPageMessage::ImportPasswordsCsv
@@ -493,11 +494,13 @@ impl BrowserApp {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|p| {
+                    let nav_url = internal_pages::password_entry_nav_url(&p.url, &p.host);
                     serde_json::json!({
                         "id": p.id,
                         "site_name": p.site_name,
                         "host": p.host,
                         "url": p.url,
+                        "nav_url": nav_url,
                         "username": p.username,
                         "note": p.note,
                     })
@@ -1058,6 +1061,10 @@ impl BrowserApp {
                         }
                     }
                     "show_home_button" => self.settings.show_home_button = value,
+                    "show_bookmarks_bar" => {
+                        self.settings.show_bookmarks_bar = value;
+                        self.refresh_bookmark_state_cache();
+                    }
                     "show_ram_pill" => self.settings.show_ram_pill = value,
                     "show_workspaces" => self.settings.show_workspaces = value,
                     "adblock_enabled" => {
@@ -1097,6 +1104,7 @@ impl BrowserApp {
                 self.save_settings_if_normal();
                 self.sync_layout_and_views();
                 self.invalidate();
+                self.refresh_settings_popover();
                 self.patch_open_settings_tabs(serde_json::json!({
                     "toggles": { key: value },
                 }));
@@ -1387,6 +1395,11 @@ impl BrowserApp {
                     } else {
                         self.patch_open_passwords_tabs(Some((&msg, is_err)));
                     }
+                }
+            }
+            InternalPageMessage::OpenPasswordSite { url } => {
+                if let Some(valid_url) = crate::home_page::validate_http_url(&url) {
+                    self.open_new_tab(valid_url);
                 }
             }
             InternalPageMessage::ImportPasswordsCsv => {

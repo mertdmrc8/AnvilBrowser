@@ -46,8 +46,8 @@ use crate::storage::{normalize_site_zoom_host, BrowserDb, PreEncryptedCredential
 use crate::theme::{theme_by_id, Color, ThemeId, ThemeTokens};
 use crate::ui::anim::ChromeMotionState;
 use crate::ui::layout::{
-    compute_active_tab_scroll_target, compute_layout_with_options, scale_px, ChromeLayout,
-    HitTarget, LayoutOptions, Rect,
+    bookmark_chip_logical_width, compute_active_tab_scroll_target, compute_layout_with_options,
+    scale_px, ChromeLayout, HitTarget, LayoutOptions, Rect,
 };
 use crate::ui::popups::{
     HoverPreviewData,
@@ -420,6 +420,8 @@ pub(crate) struct BrowserApp {
     pub(super) command_palette_query: String,
     pub(super) loaded_home_tabs: HashSet<TabId>,
     pub(super) tab_favicons: HashMap<TabId, tiny_skia::Pixmap>,
+    pub(super) bookmark_bar_entries: Vec<crate::storage::Bookmark>,
+    pub(super) domain_favicons: HashMap<String, tiny_skia::Pixmap>,
     pub(super) cached_password_match_count: usize,
     pub(super) cached_focused_bookmarked: bool,
     pub(super) active_permission_request: Option<PendingPermissionUi>,
@@ -657,6 +659,7 @@ impl BrowserApp {
                 && session
                     .tab(session.focused_tab_id())
                     .is_some_and(|t| Self::is_bookmarkable_url(&t.url)),
+            show_bookmarks_bar: settings.show_bookmarks_bar,
             ..LayoutOptions::default()
         };
         let layout = compute_layout_with_options(
@@ -738,6 +741,8 @@ impl BrowserApp {
             command_palette_query: String::new(),
             loaded_home_tabs: HashSet::new(),
             tab_favicons: HashMap::new(),
+            bookmark_bar_entries: Vec::new(),
+            domain_favicons: HashMap::new(),
             cached_password_match_count: 0,
             cached_focused_bookmarked: false,
             active_permission_request: None,
@@ -795,6 +800,7 @@ impl BrowserApp {
         app.sync_url_display();
         app.refresh_password_match_cache();
         app.refresh_bookmark_state_cache();
+        app.recompute_chrome_layout_only();
         app.load_cached_favicons_for_active_workspace();
         app.sync_active_tab_indicator_target(false);
         app.ram_monitor.request(vec![std::process::id()]);
@@ -825,6 +831,21 @@ impl BrowserApp {
                 pinned_tab_ids.push(t.id);
             }
         }
+        let bookmark_bar_widths_logical = if self.settings.show_bookmarks_bar {
+            self.bookmark_bar_entries
+                .iter()
+                .map(|bm| {
+                    let label = if !bm.title.trim().is_empty() {
+                        bm.title.trim()
+                    } else {
+                        bm.url.trim()
+                    };
+                    bookmark_chip_logical_width(label)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         LayoutOptions {
             tab_bar_position: self.settings.tab_bar_position,
             show_home_button: self.settings.show_home_button,
@@ -835,6 +856,8 @@ impl BrowserApp {
             show_downloads_btn: active_dl || self.has_any_downloads,
             show_game_mode_btn: self.settings.game_flow_mode,
             show_bookmark_star: self.focused_shows_bookmark_star(),
+            show_bookmarks_bar: self.settings.show_bookmarks_bar,
+            bookmark_bar_widths_logical,
             audio_tab_ids,
             pinned_tab_ids,
             sidebar_width_override_logical,
@@ -1065,6 +1088,7 @@ impl BrowserApp {
     pub(super) fn refresh_bookmark_state_cache(&mut self) {
         if self.is_private {
             self.cached_focused_bookmarked = false;
+            self.bookmark_bar_entries.clear();
             return;
         }
         let focused_url = self
@@ -1078,6 +1102,62 @@ impl BrowserApp {
                 .as_ref()
                 .and_then(|db| db.is_bookmarked(&focused_url).ok())
                 .unwrap_or(false);
+        let next_entries = if self.settings.show_bookmarks_bar {
+            self.db
+                .as_ref()
+                .and_then(|db| db.list_bookmarks().ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let entries_changed = next_entries != self.bookmark_bar_entries;
+        self.bookmark_bar_entries = next_entries;
+        if self.settings.show_bookmarks_bar {
+            self.ensure_bookmark_bar_favicons_cached();
+            if entries_changed && !self.layout.bookmarks_bar.is_empty() {
+                self.recompute_chrome_layout_only();
+            }
+        }
+    }
+
+    pub(super) fn ensure_bookmark_bar_favicons_cached(&mut self) {
+        if self.is_private || !self.settings.show_bookmarks_bar {
+            return;
+        }
+        let slot_px = scale_px(14, self.dpi_scale).max(12) as u32;
+        let fav_dir = self.paths.favicons_dir();
+        for bm in self.bookmark_bar_entries.iter().take(40) {
+            let Some(domain) = extract_domain(&bm.url) else {
+                continue;
+            };
+            let key = domain.to_ascii_lowercase();
+            if self.domain_favicons.contains_key(&key) {
+                continue;
+            }
+            let path = favicon_cache_path(&fav_dir, &key);
+            if let Ok(bytes) = std::fs::read(&path) {
+                if !bytes.is_empty() && bytes.len() <= MAX_FAVICON_CACHE_BYTES {
+                    if let Some(pm) = decode_favicon_pixmap(&bytes, slot_px) {
+                        if self.domain_favicons.len() >= 128 {
+                            self.domain_favicons.clear();
+                        }
+                        self.domain_favicons.insert(key, pm);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn toggle_bookmarks_bar(&mut self) {
+        self.settings.show_bookmarks_bar = !self.settings.show_bookmarks_bar;
+        self.save_settings_if_normal();
+        self.refresh_bookmark_state_cache();
+        self.sync_layout_and_views();
+        self.invalidate();
+        self.refresh_settings_popover();
+        self.patch_open_settings_tabs(serde_json::json!({
+            "toggles": { "show_bookmarks_bar": self.settings.show_bookmarks_bar },
+        }));
     }
 
     pub(super) fn refresh_password_match_cache(&mut self) {
@@ -1879,6 +1959,9 @@ impl BrowserApp {
             HitTarget::SplitHeaderRight | HitTarget::SplitCloseRight => {
                 self.invalidate_rect(self.layout.split_right_header);
             }
+            HitTarget::BookmarkBarItem(_) | HitTarget::BookmarkBarOverflow => {
+                self.invalidate_rect(self.layout.bookmarks_bar);
+            }
             HitTarget::None | HitTarget::DragArea => {}
             _ => {
                 self.invalidate_rect(self.layout.top_bar);
@@ -2033,6 +2116,8 @@ impl BrowserApp {
             active_workspace_id: self.session.active_workspace_id(),
             active_tab_id: focused_id,
             tab_favicons: &self.tab_favicons,
+            bookmark_bar_entries: &self.bookmark_bar_entries,
+            domain_favicons: &self.domain_favicons,
             split_focused_pane: ws.split.map(|s| s.focused),
             url_display: &self.url_display,
             url_edit_active: self.url_edit_active,
@@ -3384,6 +3469,7 @@ impl BrowserApp {
             BrowserAction::ZoomOut => self.adjust_zoom(Some(-ZOOM_STEP)),
             BrowserAction::ZoomReset => self.adjust_zoom(None),
             BrowserAction::ToggleBookmark => self.toggle_bookmark(),
+            BrowserAction::ToggleBookmarksBar => self.toggle_bookmarks_bar(),
             BrowserAction::OpenPrivateWindow => self.spawn_private_window(),
             BrowserAction::ToggleFullscreen => {
                 if self.html_fullscreen {

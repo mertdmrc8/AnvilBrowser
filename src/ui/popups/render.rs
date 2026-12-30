@@ -197,17 +197,48 @@ pub(super) fn render_tooltip_bgra_into(
         };
         let mut pm = px_buf.as_mut();
         draw_popover_glass_frame(&mut pm, full, 7.0 * dpi, theme, pop_bg, pop_border);
-        chrome.draw_text_line(
-            &mut pm,
-            text,
-            tx,
-            10.5 * dpi,
-            theme.fg,
-            false,
-            true,
-            TextAlign::Center,
-            tx,
-        );
+        if let Some((line1, line2)) = text.split_once('\n') {
+            let pad_y = scale_px(5, dpi);
+            let avail_h = (height as i32 - 2 * pad_y).max(2);
+            let top_h = (avail_h * 54 / 100).max(1);
+            let bot_h = (avail_h - top_h).max(1);
+            let r1 = Rect::new(tx.x, pad_y, tx.w, top_h);
+            let r2 = Rect::new(tx.x, pad_y + top_h, tx.w, bot_h);
+            chrome.draw_text_line(
+                &mut pm,
+                line1.trim(),
+                r1,
+                10.5 * dpi,
+                theme.fg,
+                false,
+                true,
+                TextAlign::Left,
+                r1,
+            );
+            chrome.draw_text_line(
+                &mut pm,
+                line2.trim(),
+                r2,
+                9.5 * dpi,
+                theme.muted_fg,
+                false,
+                false,
+                TextAlign::Left,
+                r2,
+            );
+        } else {
+            chrome.draw_text_line(
+                &mut pm,
+                text,
+                tx,
+                10.5 * dpi,
+                theme.fg,
+                false,
+                true,
+                TextAlign::Center,
+                tx,
+            );
+        }
         PopupRenderer::copy_pixmap_to_bgra(px_buf, bgra, byte_len, out);
     });
 }

@@ -1061,3 +1061,113 @@ fn dirty_rect_render_matches_full_frame_pixels_across_chrome_strips() {
         }
     }
 }
+
+#[test]
+fn bookmarks_bar_renders_cleanly_across_all_eight_themes_empty_and_overflow() {
+    use crate::config::TabBarPosition;
+    use crate::storage::Bookmark;
+    use crate::ui::layout::{
+        bookmark_chip_logical_width, compute_layout_with_options, LayoutOptions,
+    };
+
+    let mut renderer = ChromeRenderer::new();
+    let tab_ids = [1u64, 2, 3];
+    let ws_ids = [1u64, 2, 3];
+    let sample_bookmarks: Vec<Bookmark> = (0..18)
+        .map(|i| Bookmark {
+            id: i as i64 + 1,
+            url: format!("https://site{i}.example.com/"),
+            title: format!("Yer İmi #{i} — İstanbul"),
+            group_name: "Genel".to_string(),
+            created_ms: 1000 + i as i64,
+        })
+        .collect();
+    let widths: Vec<i32> = sample_bookmarks
+        .iter()
+        .map(|b| bookmark_chip_logical_width(&b.title))
+        .collect();
+
+    for pos in [TabBarPosition::Left, TabBarPosition::Top] {
+        // 1. Empty bookmarks bar across all 8 themes.
+        let layout_empty = compute_layout_with_options(
+            1024,
+            640,
+            1.0,
+            true,
+            false,
+            None,
+            &tab_ids,
+            0,
+            &ws_ids,
+            LayoutOptions {
+                tab_bar_position: pos,
+                show_bookmarks_bar: true,
+                bookmark_bar_widths_logical: Vec::new(),
+                ..LayoutOptions::default()
+            },
+        );
+        assert!(!layout_empty.bookmarks_bar.is_empty());
+
+        // 2. Overflowing bookmarks bar across all 8 themes.
+        let layout_ov = compute_layout_with_options(
+            1024,
+            640,
+            1.0,
+            false,
+            false,
+            None,
+            &tab_ids,
+            0,
+            &ws_ids,
+            LayoutOptions {
+                tab_bar_position: pos,
+                show_bookmarks_bar: true,
+                bookmark_bar_widths_logical: widths.clone(),
+                ..LayoutOptions::default()
+            },
+        );
+        assert!(!layout_ov.bookmark_bar_items.is_empty());
+        assert!(!layout_ov.bookmarks_bar_overflow.is_empty());
+
+        for theme in all_themes() {
+            let empty_state = ChromeRenderState::sample(theme, &layout_empty);
+            let buf_empty = renderer.render_to_bgra(1024, 640, &empty_state).to_vec();
+            assert_eq!(buf_empty.len(), 1024 * 640 * 4);
+
+            let mut full_state = ChromeRenderState::sample(theme, &layout_ov);
+            full_state.bookmark_bar_entries = &sample_bookmarks;
+            let buf_full = renderer.render_to_bgra(1024, 640, &full_state).to_vec();
+
+            let mut hov_state = ChromeRenderState::sample(theme, &layout_ov);
+            hov_state.bookmark_bar_entries = &sample_bookmarks;
+            hov_state.hovered_target = HitTarget::BookmarkBarItem(0);
+            let buf_hov = renderer
+                .render_dirty_to_bgra(1024, 640, &hov_state, layout_ov.bookmarks_bar)
+                .to_vec();
+
+            let bar = layout_ov.bookmarks_bar;
+            let bar_differs = |a: &[u8], b: &[u8]| -> bool {
+                for y in bar.y..bar.bottom() {
+                    let s = (y as usize * 1024 + bar.x as usize) * 4;
+                    let e = s + bar.w as usize * 4;
+                    if a[s..e] != b[s..e] {
+                        return true;
+                    }
+                }
+                false
+            };
+            assert!(
+                bar_differs(&buf_empty, &buf_full),
+                "bookmarks bar must differ between empty hint and populated chips for {:?} ({:?})",
+                theme.id,
+                pos
+            );
+            assert!(
+                bar_differs(&buf_full, &buf_hov),
+                "dirty-rect hover must update bookmarks bar chip for {:?} ({:?})",
+                theme.id,
+                pos
+            );
+        }
+    }
+}

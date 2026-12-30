@@ -442,6 +442,7 @@ impl BrowserApp {
             (IconId::Reload, "Geçmiş", "anvil://history", Some("Ctrl+H"), PopupAction::Navigate(HISTORY_PAGE_URL.to_string())),
             (IconId::Download, "İndirmeler", "anvil://downloads", Some("Ctrl+J"), PopupAction::Navigate(DOWNLOADS_PAGE_URL.to_string())),
             (IconId::Home, "Anasayfa", "anvil://home", Some("Alt+Home"), PopupAction::Navigate(self.settings.resolved_homepage_url())),
+            (IconId::Star, "Yer İmleri Çubuğunu Göster / Gizle", "Üst çubuk altında yer imleri şeridi", Some("Ctrl+Shift+B"), PopupAction::ToggleShowBookmarksBar),
             (IconId::Lock, "Yeni Gizli Pencere", "İz bırakmayan oturum", Some("Ctrl+Shift+N"), PopupAction::OpenPrivateWindow),
             (IconId::Reload, "Sayfayı Yenile", "Mevcut sekmeyi yenile", Some("Ctrl+R"), PopupAction::ReloadTab(focused)),
             (IconId::Mute, "Sekme Sesini Aç / Kapat", "Susturmayı değiştir", Some("Alt+M"), PopupAction::ToggleMuteTab(focused)),
@@ -1444,6 +1445,9 @@ impl BrowserApp {
                     "toggles": { "show_home_button": self.settings.show_home_button },
                 }));
             }
+            PopupAction::ToggleShowBookmarksBar => {
+                self.toggle_bookmarks_bar();
+            }
             PopupAction::ToggleShowRamPill => {
                 self.settings.show_ram_pill = !self.settings.show_ram_pill;
                 self.save_settings_if_normal();
@@ -2243,6 +2247,26 @@ impl BrowserApp {
             }
             HitTarget::Settings if !self.layout.settings_btn.is_empty() => {
                 Some((self.layout.settings_btn, "Ayarlar (Ctrl+,)".to_string()))
+            }
+            HitTarget::BookmarkBarItem(idx) => self
+                .layout
+                .bookmark_bar_items
+                .iter()
+                .find(|&&(i, _)| i == idx)
+                .zip(self.bookmark_bar_entries.get(idx))
+                .map(|(&(_, r), bm)| {
+                    let title = if !bm.title.trim().is_empty() {
+                        bm.title.trim()
+                    } else {
+                        bm.url.trim()
+                    };
+                    (r, format!("{title}\n{}", bm.url))
+                }),
+            HitTarget::BookmarkBarOverflow if !self.layout.bookmarks_bar_overflow.is_empty() => {
+                Some((
+                    self.layout.bookmarks_bar_overflow,
+                    "Tüm Yer İmleri (Anasayfa)".to_string(),
+                ))
             }
             _ => None,
         };

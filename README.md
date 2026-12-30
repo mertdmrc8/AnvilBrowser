@@ -2,7 +2,7 @@
   <img src="assets/brand/anvilbrowser_banner.png" alt="AnvilBrowser Banner" width="100%" />
 </p>
 
-# AnvilBrowser v0.7.2
+# AnvilBrowser v0.8.0
 
 **Anvil Forge** ekosisteminin **Windows** için **Rust + Win32 + WebView2** ile geliştirilen, düşük bellek tüketimli, **Windows 11 Mica** cam efektli, dikey veya klasik üst sekmeli ve yerleşik reklam engelleyicili masaüstü web tarayıcısı.
 
@@ -14,6 +14,7 @@
 
 ## Öne Çıkan Özellikler / Highlights
 
+- **v0.8.0 — Anti-Freeze, Kararlılık, Yer İmleri Çubuğu & Windows Hello:** 11 kilitlenme/donma darboğazı giderildi, Windows Hello şifre kasası kimlik doğrulaması ve `anvil://passwords` içinde `Siteye Git` / tıklanabilir site başlığı eklendi, 8 temalı isteğe bağlı **Yer İmleri Çubuğu** (`Ctrl+Shift+B`) ve `anvil://home` için 8 temaya uyumlu özel arama öneri listesi oluşturuldu.
 - **v0.7.1 — 8 Temalı Yerel Modal Diyaloglar:** Tüm uygulama içi standart Windows `MessageBoxW` uyarıları (çoklu sekme / aktif indirme kapatma, güvenlik onayı, dışa aktarma & veritabanı uyarıları), `tiny-skia` + `cosmic-text` + `UpdateLayeredWindow` (`ULW_ALPHA`) ile çizilen, 8 temanın imza estetiğine ve WCAG AA (≥ 4.5:1) kontrastına uyan, kaydırılabilir metinli, klavye odaklı ve "Bir daha gösterme" onay kutulu yerel modal diyaloglarla değiştirildi.
 - **v0.7.0 — 50 Noktalı Güvenlik, Performans & Arayüz İyileştirmesi:** Gizli mod izolasyonu (bağımsız geçici WebView2 profili, izin/geçmiş sızdırmama), `anvil://` sayfalarında tam DOM yamalama & tema uyumu, erişilebilirlik (`aria-live`, klavye sıralama, odak halkaları), asenkron dosya/profil tarama ve CSV dışa aktarma, Firefox `places.sqlite` yer imi içe aktarma, SQLite hazırlanmış sorgu önbellekleme (`prepare_cached`), sıfır-tahsisli reklam engelleyici istek sıcak yolu ve sıfır-boşta-CPU 60Hz animasyon zamanlayıcısı.
 
@@ -48,6 +49,7 @@
 | `Ctrl+J` | İndirmeler (`anvil://downloads`) |
 | `Ctrl+,` | Ayarlar (`anvil://settings`) |
 | `Ctrl+D` | Yer imi ekle / düzenle (`BookmarkPopover`) |
+| `Ctrl+Shift+B` | Yer İmleri Çubuğunu göster / gizle |
 | `Ctrl+Shift+X` | Ekran Görüntüsü Al (PNG) |
 | `Alt+S` | Kenar çubuğunu aç/kapat |
 | `Ctrl+Shift+S` | Bölünmüş görünümü aç/kapat |

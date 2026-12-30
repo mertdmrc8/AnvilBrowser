@@ -268,6 +268,8 @@ pub struct Settings {
     pub hover_preview_enabled: bool,
     #[serde(default = "default_true")]
     pub show_home_button: bool,
+    #[serde(default)]
+    pub show_bookmarks_bar: bool,
     #[serde(default = "default_true")]
     pub show_ram_pill: bool,
     #[serde(default)]
@@ -332,6 +334,7 @@ impl Default for Settings {
             startup_behavior: StartupBehavior::RestoreSession,
             hover_preview_enabled: true,
             show_home_button: true,
+            show_bookmarks_bar: false,
             show_ram_pill: true,
             tab_bar_position: TabBarPosition::Left,
             show_workspaces: true,
@@ -787,6 +790,7 @@ mod tests {
         assert_eq!(s.startup_behavior, StartupBehavior::RestoreSession);
         assert!(s.hover_preview_enabled);
         assert!(s.show_home_button);
+        assert!(!s.show_bookmarks_bar);
         assert!(s.show_ram_pill);
         assert_eq!(s.tab_bar_position, TabBarPosition::Left);
         assert!(s.show_workspaces);

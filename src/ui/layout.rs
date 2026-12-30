@@ -4,6 +4,7 @@ use crate::session::{TabId, WorkspaceId};
 const TOP_BAR_HEIGHT_LOGICAL: i32 = 36;
 const TOP_TAB_STRIP_HEIGHT_LOGICAL: i32 = 36;
 const TOP_TOOLBAR_HEIGHT_LOGICAL: i32 = 40;
+pub const BOOKMARKS_BAR_HEIGHT_LOGICAL: i32 = 30;
 const TOP_TAB_MIN_WIDTH_LOGICAL: i32 = 116;
 const TOP_TAB_MAX_WIDTH_LOGICAL: i32 = 210;
 pub(crate) const TOP_TAB_PINNED_WIDTH_LOGICAL: i32 = 38;
@@ -81,6 +82,8 @@ pub struct LayoutOptions {
     pub show_downloads_btn: bool,
     pub show_game_mode_btn: bool,
     pub show_bookmark_star: bool,
+    pub show_bookmarks_bar: bool,
+    pub bookmark_bar_widths_logical: Vec<i32>,
     pub audio_tab_ids: Vec<TabId>,
     pub pinned_tab_ids: Vec<TabId>,
     pub sidebar_width_override_logical: Option<i32>,
@@ -98,6 +101,8 @@ impl Default for LayoutOptions {
             show_downloads_btn: false,
             show_game_mode_btn: false,
             show_bookmark_star: false,
+            show_bookmarks_bar: false,
+            bookmark_bar_widths_logical: Vec::new(),
             audio_tab_ids: Vec::new(),
             pinned_tab_ids: Vec::new(),
             sidebar_width_override_logical: None,
@@ -110,6 +115,9 @@ pub struct ChromeLayout {
     pub window: Rect,
     pub top_tab_strip: Rect,
     pub top_bar: Rect,
+    pub bookmarks_bar: Rect,
+    pub bookmark_bar_items: Vec<(usize, Rect)>,
+    pub bookmarks_bar_overflow: Rect,
     pub left_rail: Rect,
     pub sidebar_toggle_btn: Rect,
     pub back_btn: Rect,
@@ -182,6 +190,8 @@ pub enum HitTarget {
     SplitCloseLeft,
     SplitCloseRight,
     SplitSwap,
+    BookmarkBarItem(usize),
+    BookmarkBarOverflow,
 }
 
 /// Scales a logical pixel measurement by `dpi_scale` (clamped to `1.0..=4.0`, non-finite -> `1.0`).
@@ -193,6 +203,69 @@ pub fn scale_px(logical: i32, dpi_scale: f32) -> i32 {
     };
     let scaled = (logical as f64 * scale as f64).round();
     scaled.clamp(i32::MIN as f64, i32::MAX as f64) as i32
+}
+
+/// Estimates a compact logical chip width (`56..=150` logical px) for a bookmarks bar item.
+pub fn bookmark_chip_logical_width(title: &str) -> i32 {
+    let chars = title.trim().chars().count().clamp(1, 22) as i32;
+    (35 + (chars * 13 + 1) / 2).clamp(56, 150)
+}
+
+fn layout_bookmarks_bar(
+    bar: Rect,
+    dpi_scale: f32,
+    widths_logical: &[i32],
+) -> (Vec<(usize, Rect)>, Rect) {
+    if bar.is_empty() || widths_logical.is_empty() {
+        return (Vec::new(), Rect::ZERO);
+    }
+    let pad_x = scale_px(8, dpi_scale);
+    let gap = scale_px(4, dpi_scale);
+    let chip_h = scale_px(22, dpi_scale).min((bar.h - scale_px(4, dpi_scale)).max(1));
+    let chip_y = bar.y + (bar.h - chip_h) / 2;
+    let ov_w = scale_px(24, dpi_scale);
+    let avail = (bar.w - 2 * pad_x).max(0);
+    if avail <= 0 {
+        return (Vec::new(), Rect::ZERO);
+    }
+
+    let scaled_widths: Vec<i32> = widths_logical
+        .iter()
+        .map(|&w| scale_px(w.clamp(40, 150), dpi_scale).max(1))
+        .collect();
+    let total_all: i64 = scaled_widths.iter().map(|&w| w as i64).sum::<i64>()
+        + (scaled_widths.len().saturating_sub(1) as i64) * (gap as i64);
+
+    if total_all <= avail as i64 {
+        let mut items = Vec::with_capacity(scaled_widths.len());
+        let mut cur_x = bar.x + pad_x;
+        for (idx, w) in scaled_widths.into_iter().enumerate() {
+            items.push((idx, Rect::new(cur_x, chip_y, w, chip_h)));
+            cur_x += w + gap;
+        }
+        return (items, Rect::ZERO);
+    }
+
+    let overflow = if avail >= ov_w {
+        Rect::new(bar.right() - pad_x - ov_w, chip_y, ov_w, chip_h)
+    } else {
+        Rect::ZERO
+    };
+    let chips_limit = if !overflow.is_empty() {
+        (overflow.x - gap).max(bar.x + pad_x)
+    } else {
+        bar.right() - pad_x
+    };
+    let mut items = Vec::new();
+    let mut cur_x = bar.x + pad_x;
+    for (idx, w) in scaled_widths.into_iter().enumerate() {
+        if cur_x + w > chips_limit {
+            break;
+        }
+        items.push((idx, Rect::new(cur_x, chip_y, w, chip_h)));
+        cur_x += w + gap;
+    }
+    (items, overflow)
 }
 
 /// Computes the bookmark star button rectangle tucked inside the right end of `url_box`
@@ -270,6 +343,9 @@ pub fn compute_layout_with_options(
             window,
             top_tab_strip: Rect::ZERO,
             top_bar: Rect::ZERO,
+            bookmarks_bar: Rect::ZERO,
+            bookmark_bar_items: Vec::new(),
+            bookmarks_bar_overflow: Rect::ZERO,
             left_rail: Rect::ZERO,
             sidebar_toggle_btn: Rect::ZERO,
             back_btn: Rect::ZERO,
@@ -326,12 +402,22 @@ pub fn compute_layout_with_options(
         let top_bar = Rect::new(0, top_tab_strip.bottom(), w, toolbar_h);
         let toolbar_items = layout_top_mode_toolbar(top_bar, dpi_scale, workspace_ids, &options);
 
-        let canvas_outer = Rect::new(
-            0,
-            top_bar.bottom(),
-            w,
-            h.saturating_sub(top_bar.bottom()),
-        );
+        let bookmarks_bar = if options.show_bookmarks_bar {
+            let bm_rem = h.saturating_sub(top_bar.bottom());
+            let bm_h = scale_px(BOOKMARKS_BAR_HEIGHT_LOGICAL, dpi_scale).min(bm_rem);
+            Rect::new(0, top_bar.bottom(), w, bm_h)
+        } else {
+            Rect::ZERO
+        };
+        let (bookmark_bar_items, bookmarks_bar_overflow) =
+            layout_bookmarks_bar(bookmarks_bar, dpi_scale, &options.bookmark_bar_widths_logical);
+        let canvas_top = if !bookmarks_bar.is_empty() {
+            bookmarks_bar.bottom()
+        } else {
+            top_bar.bottom()
+        };
+
+        let canvas_outer = Rect::new(0, canvas_top, w, h.saturating_sub(canvas_top));
         let pad = scale_px(CANVAS_PAD_LOGICAL, dpi_scale);
         let pad_x = pad.min(canvas_outer.w / 2);
         let pad_y = pad.min(canvas_outer.h / 2);
@@ -347,6 +433,9 @@ pub fn compute_layout_with_options(
             window,
             top_tab_strip,
             top_bar,
+            bookmarks_bar,
+            bookmark_bar_items,
+            bookmarks_bar_overflow,
             left_rail: Rect::ZERO,
             sidebar_toggle_btn: Rect::ZERO,
             back_btn: toolbar_items.back_btn,
@@ -418,11 +507,27 @@ pub fn compute_layout_with_options(
         &options.pinned_tab_ids,
     );
 
+    let bookmarks_bar = if options.show_bookmarks_bar {
+        let bm_w = w.saturating_sub(left_rail.right());
+        let bm_rem = h.saturating_sub(top_bar.bottom());
+        let bm_h = scale_px(BOOKMARKS_BAR_HEIGHT_LOGICAL, dpi_scale).min(bm_rem);
+        Rect::new(left_rail.right(), top_bar.bottom(), bm_w, bm_h)
+    } else {
+        Rect::ZERO
+    };
+    let (bookmark_bar_items, bookmarks_bar_overflow) =
+        layout_bookmarks_bar(bookmarks_bar, dpi_scale, &options.bookmark_bar_widths_logical);
+    let canvas_top = if !bookmarks_bar.is_empty() {
+        bookmarks_bar.bottom()
+    } else {
+        top_bar.bottom()
+    };
+
     let canvas_outer = Rect::new(
         left_rail.right(),
-        top_bar.bottom(),
+        canvas_top,
         w.saturating_sub(left_rail.right()),
-        h.saturating_sub(top_bar.bottom()),
+        h.saturating_sub(canvas_top),
     );
     let pad = scale_px(CANVAS_PAD_LOGICAL, dpi_scale);
     let pad_x = pad.min(canvas_outer.w / 2);
@@ -439,6 +544,9 @@ pub fn compute_layout_with_options(
         window,
         top_tab_strip: Rect::ZERO,
         top_bar,
+        bookmarks_bar,
+        bookmark_bar_items,
+        bookmarks_bar_overflow,
         left_rail,
         sidebar_toggle_btn: top_items.sidebar_toggle_btn,
         back_btn: top_items.back_btn,
@@ -552,6 +660,17 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
         if layout.top_bar.contains(x, y) {
             return HitTarget::DragArea;
         }
+        if layout.bookmarks_bar.contains(x, y) {
+            if layout.bookmarks_bar_overflow.contains(x, y) {
+                return HitTarget::BookmarkBarOverflow;
+            }
+            for &(idx, rect) in &layout.bookmark_bar_items {
+                if rect.contains(x, y) {
+                    return HitTarget::BookmarkBarItem(idx);
+                }
+            }
+            return HitTarget::None;
+        }
         if layout.split_left_close.contains(x, y) {
             return HitTarget::SplitCloseLeft;
         }
@@ -602,6 +721,17 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
     }
     if layout.top_bar.contains(x, y) {
         return HitTarget::DragArea;
+    }
+    if layout.bookmarks_bar.contains(x, y) {
+        if layout.bookmarks_bar_overflow.contains(x, y) {
+            return HitTarget::BookmarkBarOverflow;
+        }
+        for &(idx, rect) in &layout.bookmark_bar_items {
+            if rect.contains(x, y) {
+                return HitTarget::BookmarkBarItem(idx);
+            }
+        }
+        return HitTarget::None;
     }
 
     if layout.tab_list_clip.contains(x, y) {
@@ -3463,5 +3593,156 @@ mod tests {
         let scroll_pin_top =
             compute_active_tab_scroll_target(&top_ov, &many, &pinned_subset, 2, scroll_last_top, 1.0);
         assert!(scroll_pin_top < 60, "pinned tab 2 should scroll cleanly near start (got {scroll_pin_top})");
+    }
+
+    #[test]
+    fn bookmarks_bar_layout_and_hit_test_in_left_rail_and_top_tabs() {
+        let tabs = [1u64, 2];
+        let workspaces = [1u64, 2];
+
+        for pos in [TabBarPosition::Left, TabBarPosition::Top] {
+            // Disabled by default -> empty bookmarks_bar.
+            let off = compute_layout_with_options(
+                1280,
+                720,
+                1.0,
+                false,
+                false,
+                None,
+                &tabs,
+                0,
+                &workspaces,
+                LayoutOptions {
+                    tab_bar_position: pos,
+                    show_bookmarks_bar: false,
+                    bookmark_bar_widths_logical: vec![100, 120],
+                    ..LayoutOptions::default()
+                },
+            );
+            assert!(off.bookmarks_bar.is_empty());
+            assert!(off.bookmark_bar_items.is_empty());
+            assert!(off.bookmarks_bar_overflow.is_empty());
+
+            // Enabled with 0 bookmarks -> 30px strip directly below top_bar and above canvas_outer.
+            let empty_on = compute_layout_with_options(
+                1280,
+                720,
+                1.0,
+                true,
+                false,
+                None,
+                &tabs,
+                0,
+                &workspaces,
+                LayoutOptions {
+                    tab_bar_position: pos,
+                    show_bookmarks_bar: true,
+                    bookmark_bar_widths_logical: Vec::new(),
+                    ..LayoutOptions::default()
+                },
+            );
+            assert_eq!(empty_on.bookmarks_bar.h, BOOKMARKS_BAR_HEIGHT_LOGICAL);
+            assert_eq!(empty_on.bookmarks_bar.y, empty_on.top_bar.bottom());
+            assert_eq!(empty_on.canvas_outer.y, empty_on.bookmarks_bar.bottom());
+            assert_eq!(empty_on.bookmarks_bar.x, empty_on.canvas_outer.x);
+            assert_eq!(empty_on.bookmarks_bar.w, empty_on.canvas_outer.w);
+            assert!(empty_on.bookmark_bar_items.is_empty());
+            assert!(empty_on.bookmarks_bar_overflow.is_empty());
+            assert_eq!(
+                hit_test(
+                    &empty_on,
+                    empty_on.bookmarks_bar.x + 12,
+                    empty_on.bookmarks_bar.y + 12
+                ),
+                HitTarget::None
+            );
+
+            // Enabled with a few fitting bookmarks -> no overflow button, exact hit targets.
+            let fitting = compute_layout_with_options(
+                1280,
+                720,
+                1.0,
+                false,
+                false,
+                None,
+                &tabs,
+                0,
+                &workspaces,
+                LayoutOptions {
+                    tab_bar_position: pos,
+                    show_bookmarks_bar: true,
+                    bookmark_bar_widths_logical: vec![
+                        bookmark_chip_logical_width("GitHub"),
+                        bookmark_chip_logical_width("Rust Documentation"),
+                        bookmark_chip_logical_width("MDN"),
+                    ],
+                    ..LayoutOptions::default()
+                },
+            );
+            assert_eq!(fitting.bookmark_bar_items.len(), 3);
+            assert!(fitting.bookmarks_bar_overflow.is_empty());
+            for &(idx, rect) in &fitting.bookmark_bar_items {
+                assert!(rect.x >= fitting.bookmarks_bar.x);
+                assert!(rect.right() <= fitting.bookmarks_bar.right());
+                assert!(rect.y >= fitting.bookmarks_bar.y);
+                assert!(rect.bottom() <= fitting.bookmarks_bar.bottom());
+                assert_eq!(
+                    hit_test(&fitting, rect.x + rect.w / 2, rect.y + rect.h / 2),
+                    HitTarget::BookmarkBarItem(idx)
+                );
+            }
+
+            // Overflowing bookmarks -> subset fits + overflow button hit-tests cleanly with zero overlap.
+            let many_widths = vec![140; 20];
+            let overflow = compute_layout_with_options(
+                800,
+                600,
+                1.0,
+                true,
+                false,
+                None,
+                &tabs,
+                0,
+                &workspaces,
+                LayoutOptions {
+                    tab_bar_position: pos,
+                    show_bookmarks_bar: true,
+                    bookmark_bar_widths_logical: many_widths,
+                    ..LayoutOptions::default()
+                },
+            );
+            assert!(!overflow.bookmarks_bar_overflow.is_empty());
+            assert!(overflow.bookmark_bar_items.len() < 20);
+            assert!(!overflow.bookmark_bar_items.is_empty());
+            let last_chip = overflow.bookmark_bar_items.last().unwrap().1;
+            assert!(last_chip.right() < overflow.bookmarks_bar_overflow.x);
+            let ov = overflow.bookmarks_bar_overflow;
+            assert_eq!(
+                hit_test(&overflow, ov.x + ov.w / 2, ov.y + ov.h / 2),
+                HitTarget::BookmarkBarOverflow
+            );
+
+            // Fullscreen hides bookmarks bar completely.
+            let fs = compute_layout_with_options(
+                1280,
+                720,
+                1.0,
+                false,
+                true,
+                None,
+                &tabs,
+                0,
+                &workspaces,
+                LayoutOptions {
+                    tab_bar_position: pos,
+                    show_bookmarks_bar: true,
+                    bookmark_bar_widths_logical: vec![120; 5],
+                    ..LayoutOptions::default()
+                },
+            );
+            assert!(fs.bookmarks_bar.is_empty());
+            assert!(fs.bookmark_bar_items.is_empty());
+            assert!(fs.bookmarks_bar_overflow.is_empty());
+        }
     }
 }

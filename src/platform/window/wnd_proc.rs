@@ -1664,6 +1664,8 @@ unsafe extern "system" fn main_wnd_proc(
                             | HitTarget::NewTab
                             | HitTarget::Workspace(_)
                             | HitTarget::Settings
+                            | HitTarget::BookmarkBarItem(_)
+                            | HitTarget::BookmarkBarOverflow
                     ) {
                         IDC_HAND
                     } else {
@@ -1792,6 +1794,8 @@ unsafe extern "system" fn main_wnd_proc(
                     app.dpi_scale = new_scale;
                     app.edit_style
                         .apply(app.url_edit, app.theme(), new_scale);
+                    app.domain_favicons.clear();
+                    app.ensure_bookmark_bar_favicons_cached();
                     app.load_cached_favicons_for_active_workspace();
                     app.dismiss_popups();
                     app.sync_layout_and_views();

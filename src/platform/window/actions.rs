@@ -36,6 +36,7 @@ pub enum BrowserAction {
     ZoomOut,
     ZoomReset,
     ToggleBookmark,
+    ToggleBookmarksBar,
     OpenPrivateWindow,
     ToggleFullscreen,
     OpenDevTools,
@@ -55,7 +56,6 @@ pub(super) const VK_RIGHT: u16 = 0x27;
 pub(super) const VK_0: u16 = 0x30;
 pub(super) const VK_1: u16 = 0x31;
 pub(super) const VK_9: u16 = 0x39;
-#[cfg(test)]
 pub(super) const VK_B: u16 = 0x42;
 pub(super) const VK_D: u16 = 0x44;
 pub(super) const VK_F: u16 = 0x46;
@@ -198,6 +198,7 @@ pub fn shortcut_to_action_with_char(
         return match vk {
             VK_T => Some(BrowserAction::ReopenClosedTab),
             VK_TAB => Some(BrowserAction::PrevTab),
+            VK_B => Some(BrowserAction::ToggleBookmarksBar),
             VK_P => Some(BrowserAction::OpenCommandPalette),
             VK_S => Some(BrowserAction::ToggleSplitView),
             VK_X => Some(BrowserAction::TakeScreenshot),
