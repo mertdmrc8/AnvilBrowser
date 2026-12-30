@@ -238,7 +238,7 @@ fn render_hover_preview_card_handles_active_jpeg_and_sleeping_placeholder_across
         preview_path: None,
     };
 
-    for tid in [ThemeId::OledCarbon, ThemeId::FrostedGlass, ThemeId::NordicTeal] {
+    for tid in [ThemeId::SwissNocturne, ThemeId::DawnApricotGlass, ThemeId::SwissNewsprint] {
         let theme = theme_by_id(tid);
         let active_buf = render_hover_preview_card(&active_data, theme, 1.0, 248, 174);
         assert_eq!(active_buf.len(), 248 * 174 * 4);
@@ -408,7 +408,7 @@ fn popover_hit_testing_covers_all_six_settings_categories_passwords_and_menus() 
     let pbuf = render_popover_bgra_scrolled_sel(
         &PopupKind::CommandPalette,
         &data,
-        theme_by_id(ThemeId::LiquidGlass),
+        theme_by_id(ThemeId::SunsetGlass),
         1.0,
         pw as u32,
         ph as u32,
@@ -421,7 +421,7 @@ fn popover_hit_testing_covers_all_six_settings_categories_passwords_and_menus() 
 
     let (fw, fh) = find_bar_size(1.0);
     let fbuf = render_find_bar_bgra_ex(
-        theme_by_id(ThemeId::LiquidGlass),
+        theme_by_id(ThemeId::SunsetGlass),
         1.0,
         fw as u32,
         fh as u32,
@@ -463,8 +463,25 @@ fn popover_hit_testing_covers_all_six_settings_categories_passwords_and_menus() 
     assert!(auto_actions.contains(&PopupAction::SwitchToTab(2)));
     assert!(auto_actions.contains(&PopupAction::Navigate("https://rust-lang.org/".to_string())));
 
-    let frosted = theme_by_id(ThemeId::LiquidGlass);
+    let frosted = theme_by_id(ThemeId::SunsetGlass);
     let (sw, sh) = popover_preferred_size(&PopupKind::SettingsDrawer(SettingsCategory::Appearance), &data, 1.0);
+    let (appearance_regions, _, _) =
+        build_popover_regions_with_scroll(&PopupKind::SettingsDrawer(SettingsCategory::Appearance), &data, sw, sh, 1.0, 0);
+    assert!(appearance_regions.iter().any(|r| matches!(
+        &r.kind,
+        RegionKind::StaticLabel { text, .. } if text == "D1 · SWISS EDITORIAL"
+    )));
+    assert!(appearance_regions.iter().any(|r| matches!(
+        &r.kind,
+        RegionKind::StaticLabel { text, .. } if text == "D5 · SUNSET GLASS"
+    )));
+    assert_eq!(
+        appearance_regions
+            .iter()
+            .filter(|r| matches!(r.kind, RegionKind::ThemeTile { .. }))
+            .count(),
+        8
+    );
     let buf = render_popover_bgra(
         &PopupKind::SettingsDrawer(SettingsCategory::Appearance),
         &data,
@@ -623,7 +640,7 @@ fn passwords_popover_scrolls_all_eight_matches_and_status_pill_and_tooltip_dpi_w
     let placed = compute_status_pill_rect(vp, sw, sh, 1.0);
     assert_eq!(placed.x, vp.x + 8);
     assert_eq!(placed.bottom(), vp.bottom() - 8);
-    let buf = render_status_pill_bgra(url, theme_by_id(ThemeId::LiquidGlass), 1.0, sw as u32, sh as u32);
+    let buf = render_status_pill_bgra(url, theme_by_id(ThemeId::SunsetGlass), 1.0, sw as u32, sh as u32);
     assert_eq!(buf.len(), (sw * sh * 4) as usize);
     assert!(buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
 
@@ -828,7 +845,7 @@ fn bookmark_downloads_and_permission_popovers_hit_test_scroll_and_render_wcag_aa
         remember: false,
     }));
 
-    // Render all 3 new popovers across ALL 10 themes (including light FrostedGlass) & verify opaque + WCAG AA.
+    // Render all 3 new popovers across ALL 8 D1/D5 themes (including light DawnApricotGlass) & verify opaque + WCAG AA.
     for theme in all_themes() {
         for backdrop in [Color::hex(0x000000), Color::hex(0xFFFFFF)] {
             let base = theme.bg.opaque_over(backdrop);

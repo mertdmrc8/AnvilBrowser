@@ -70,7 +70,9 @@ pub(super) fn draw_popover_glass_frame(
     draw_rounded_rect(pm, full, radius, Some(pop_bg), None);
 
     let sheen_h = ((full.h as f32 * 0.36).round() as i32).clamp(16, 140).min(full.h);
-    let max_alpha = if !theme.is_dark {
+    let max_alpha = if theme.is_swiss() {
+        0u8
+    } else if !theme.is_dark {
         0x52u8
     } else if theme.uses_mica {
         0x16u8
@@ -556,7 +558,9 @@ pub(super) fn render_popover_bgra_scrolled_sel_into(
     let danger_red = Color::hex(0xEF4444);
 
     let full = Rect::new(0, 0, width as i32, height as i32);
-    let radius = if matches!(kind, PopupKind::SettingsDrawer(_)) {
+    let radius = if theme.is_swiss() {
+        (theme.ctrl_radius * dpi).clamp(2.0 * dpi, 6.0 * dpi)
+    } else if matches!(kind, PopupKind::SettingsDrawer(_)) {
         12.0 * dpi
     } else {
         9.0 * dpi
@@ -1056,7 +1060,8 @@ pub(super) fn draw_single_region(
             let t_muted_soft =
                 Color::rgba(t_muted.r, t_muted.g, t_muted.b, 0x55).opaque_over(t_bg);
 
-            draw_rounded_rect(pm, pv, 5.0 * dpi, Some(t_bg), Some((t_border, 1.0)));
+            let sw_r = if tok.is_swiss() { 2.0 * dpi } else { 5.0 * dpi };
+            draw_rounded_rect(pm, pv, sw_r, Some(t_bg), Some((t_border, 1.0)));
 
             // Mini left rail + top bar strip.
             let bar_h = scale_px(9, dpi).max(6).min(pv.h - 4);
@@ -1071,7 +1076,7 @@ pub(super) fn draw_single_region(
                 rail_w,
                 (pv.bottom() - 1 - (bar_r.bottom() + 1)).max(1),
             );
-            fill_rect(pm, rail_r, t_surf);
+            fill_rect(pm, rail_r, if tok.is_swiss() { t_bg } else { t_surf });
             fill_rect(pm, Rect::new(rail_r.right(), rail_r.y, 1, rail_r.h), t_border);
 
             // Mini URL pill + accent pill dot inside top bar.
@@ -1083,7 +1088,8 @@ pub(super) fn draw_single_region(
                 url_w,
                 url_h,
             );
-            draw_rounded_rect(pm, url_r, url_h as f32 * 0.5, Some(t_input), Some((t_border, 0.5)));
+            let url_sw_r = if tok.is_swiss() { 1.0 } else { url_h as f32 * 0.5 };
+            draw_rounded_rect(pm, url_r, url_sw_r, Some(t_input), Some((t_border, 0.5)));
             let dot_sz = scale_px(5, dpi).max(4);
             let dot_r = Rect::new(
                 pv.right() - scale_px(4, dpi) - dot_sz,
@@ -1098,14 +1104,14 @@ pub(super) fn draw_single_region(
             draw_rounded_rect(
                 pm,
                 Rect::new(rail_r.x + 2, rail_r.y + scale_px(4, dpi), 2, ind_h),
-                1.0,
+                if tok.is_swiss() { 0.0 } else { 1.0 },
                 Some(tok.accent),
                 None,
             );
             draw_rounded_rect(
                 pm,
                 Rect::new(rail_r.x + 5, rail_r.y + scale_px(5, dpi), (rail_r.w - 7).max(2), scale_px(4, dpi).max(3)),
-                1.5,
+                if tok.is_swiss() { 0.0 } else { 1.5 },
                 Some(tok.accent_soft.opaque_over(t_surf)),
                 None,
             );
@@ -1129,7 +1135,7 @@ pub(super) fn draw_single_region(
             }
 
             // Re-stroke frame outline on top so inner strips stay crisp inside rounded corners.
-            draw_rounded_rect(pm, pv, 5.0 * dpi, None, Some((t_border, 1.0)));
+            draw_rounded_rect(pm, pv, sw_r, None, Some((t_border, 1.0)));
 
             let check_space = if *selected { scale_px(22, dpi) } else { 0 };
             if *selected {
@@ -1147,14 +1153,64 @@ pub(super) fn draw_single_region(
                 );
             }
 
-            let name_x = pv.right() + scale_px(9, dpi);
+            let name_x = pv.right() + scale_px(8, dpi);
             let name_w = (r.right() - scale_px(8, dpi) - check_space - name_x).max(1);
-            let name_r = Rect::new(name_x, r.y, name_w, r.h);
+            let code_h = scale_px(14, dpi).max(12);
+            let name_h = scale_px(16, dpi).max(12);
+            let block_h = code_h + scale_px(3, dpi) + name_h;
+            let top_y = r.y + (r.h - block_h) / 2;
+
+            let code_w = scale_px(if tok.code.len() > 2 { 30 } else { 24 }, dpi).min(name_w);
+            let code_r = Rect::new(name_x, top_y, code_w, code_h);
+            let code_pill_r = if tok.is_swiss() { 2.0 * dpi } else { 4.0 * dpi };
+            let (code_bg, code_border, code_fg) = if *selected {
+                (theme.accent, None, theme.accent_fg())
+            } else {
+                (pop_bg, Some((pop_border, 1.0)), theme.fg)
+            };
+            draw_rounded_rect(pm, code_r, code_pill_r, Some(code_bg), code_border);
+            renderer.draw_text_line(
+                pm,
+                tok.code,
+                code_r,
+                8.5 * dpi,
+                code_fg,
+                true,
+                true,
+                TextAlign::Center,
+                intersect_rect(code_r, eff_clip),
+            );
+
+            let mode_x = code_r.right() + scale_px(5, dpi);
+            let mode_w = (name_x + name_w - mode_x).max(0);
+            if mode_w >= scale_px(24, dpi) {
+                let mode_tag = if tok.uses_mica {
+                    if tok.is_dark { "Koyu · Cam" } else { "Açık · Cam" }
+                } else if tok.is_dark {
+                    "Koyu"
+                } else {
+                    "Açık"
+                };
+                let mode_r = Rect::new(mode_x, top_y, mode_w, code_h);
+                renderer.draw_text_line(
+                    pm,
+                    mode_tag,
+                    mode_r,
+                    8.5 * dpi,
+                    theme.muted_fg,
+                    false,
+                    false,
+                    TextAlign::Left,
+                    intersect_rect(mode_r, eff_clip),
+                );
+            }
+
+            let name_r = Rect::new(name_x, top_y + code_h + scale_px(3, dpi), name_w, name_h);
             renderer.draw_text_line(
                 pm,
                 label,
                 name_r,
-                10.6 * dpi,
+                9.8 * dpi,
                 if *selected { theme.fg } else { theme.muted_fg },
                 false,
                 *selected,

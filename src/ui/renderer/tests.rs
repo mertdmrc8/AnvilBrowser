@@ -43,7 +43,7 @@ fn chrome_renderer_produces_bgra_frame_for_all_eight_themes() {
 #[test]
 fn chrome_renderer_handles_zero_tiny_fullscreen_hover_and_url_edit() {
     let mut renderer = ChromeRenderer::new();
-    let theme = theme_by_id(ThemeId::OledCarbon);
+    let theme = theme_by_id(ThemeId::SwissNocturne);
     let tab_ids = [1u64, 2, 3];
     let ws_ids = [1u64, 2, 3];
 
@@ -168,7 +168,7 @@ fn shield_count_formatting_stays_compact() {
 #[test]
 fn regression_viewport_border_and_split_outline_render_outside_webview_rect() {
     let mut renderer = ChromeRenderer::new();
-    let theme = theme_by_id(ThemeId::OledCarbon);
+    let theme = theme_by_id(ThemeId::SwissNocturne);
     let tab_ids = [1u64, 2, 3];
     let ws_ids = [1u64, 2, 3];
     let layout = compute_layout(1280, 720, 1.0, true, false, Some(0.5), &tab_ids, 0, &ws_ids);
@@ -209,7 +209,7 @@ fn regression_viewport_border_and_split_outline_render_outside_webview_rect() {
 #[test]
 fn regression_shield_pill_renders_k_and_m_counts_in_widened_slot() {
     let mut renderer = ChromeRenderer::new();
-    let theme = theme_by_id(ThemeId::MidnightShield);
+    let theme = theme_by_id(ThemeId::SwissBlueprint);
     let tab_ids = [1u64, 2, 3];
     let ws_ids = [1u64, 2, 3];
     let layout = compute_layout(1280, 720, 1.0, true, false, None, &tab_ids, 0, &ws_ids);
@@ -270,7 +270,7 @@ fn regression_blend_color_glyph_respects_premultiplied_vs_straight_rgba() {
 #[test]
 fn regression_partially_scrolled_tab_slides_cleanly_without_squishing() {
     let mut renderer = ChromeRenderer::new();
-    let theme = theme_by_id(ThemeId::OledCarbon);
+    let theme = theme_by_id(ThemeId::SwissNocturne);
     let tab_ids: Vec<TabId> = (1..=20).collect();
     let ws_ids = [1u64, 2, 3];
 
@@ -303,19 +303,19 @@ fn regression_partially_scrolled_tab_slides_cleanly_without_squishing() {
         );
     }
 
-    // Above clip.y inside left_rail must remain untouched surface color (no bleed).
-    let surface_bgra = [theme.surface.b, theme.surface.g, theme.surface.r, 255];
+    // Above clip.y inside left_rail must remain untouched paper base_bg color (no bleed).
+    let rail_bgra = [theme.bg.b, theme.bg.g, theme.bg.r, 255];
     let above_y = (clip.y - 1) as usize;
     for x in clip.x..clip.right() {
         let off = (above_y * 1024 + x as usize) * 4;
-        assert_eq!(&buf_half[off..off + 4], &surface_bgra);
+        assert_eq!(&buf_half[off..off + 4], &rail_bgra);
     }
 }
 
 #[test]
 fn regression_split_state_unified_with_layout_and_font_size_clamps() {
     let mut renderer = ChromeRenderer::new();
-    let theme = theme_by_id(ThemeId::NordicTeal);
+    let theme = theme_by_id(ThemeId::SwissNewsprint);
     let tab_ids = [1u64, 2, 3];
     let ws_ids = [1u64, 2, 3];
     let layout_single =
@@ -390,7 +390,7 @@ fn decode_favicon_pixmap_validates_limits_resizes_and_premultiplies() {
 #[test]
 fn home_button_real_favicon_and_workspace_icons_render_properly() {
     let mut renderer = ChromeRenderer::new();
-    let theme = theme_by_id(ThemeId::OledCarbon);
+    let theme = theme_by_id(ThemeId::SwissNocturne);
     let tab_ids = [1u64, 2, 3];
     let ws_ids = [1u64, 2, 3];
     let layout = compute_layout(1024, 640, 1.0, false, false, None, &tab_ids, 0, &ws_ids);
@@ -548,7 +548,7 @@ fn top_tabs_and_password_key_button_render_for_all_eight_themes() {
     }
 
     // Verify password badge visibly changes passwords_btn pixels vs count=0.
-    let theme = theme_by_id(ThemeId::OledCarbon);
+    let theme = theme_by_id(ThemeId::SwissInk);
     let mut s0 = ChromeRenderState::sample(theme, &layout);
     s0.password_match_count = 0;
     let b0 = renderer.render_to_bgra(1280, 720, &s0).to_vec();
@@ -590,13 +590,18 @@ fn top_tabs_and_password_key_button_render_for_all_eight_themes() {
 }
 
 #[test]
-fn liquid_glass_and_aurora_glass_render_sheen_glow_and_url_focus_halo() {
+fn sunset_glass_renders_sheen_glow_and_halo_while_swiss_stays_crisp_opaque() {
     let mut renderer = ChromeRenderer::new();
     let tab_ids = [1u64, 2, 3];
     let ws_ids = [1u64, 2, 3];
     let layout = compute_layout(1280, 720, 1.0, false, false, None, &tab_ids, 0, &ws_ids);
 
-    for tid in [ThemeId::LiquidGlass, ThemeId::AuroraGlass] {
+    for tid in [
+        ThemeId::SunsetGlass,
+        ThemeId::DawnApricotGlass,
+        ThemeId::VelvetEspressoGlass,
+        ThemeId::DuskSplitGlass,
+    ] {
         let theme = theme_by_id(tid);
         assert!(theme.uses_mica);
         let mut rest = ChromeRenderState::sample(theme, &layout);
@@ -631,12 +636,39 @@ fn liquid_glass_and_aurora_glass_render_sheen_glow_and_url_focus_halo() {
             theme.name
         );
     }
+
+    // D1 Swiss Editorial has zero glow/sheen (top & bottom empty left rail match flat paper base_bg)
+    // and zero outer halo blur outside url_box on focus.
+    let swiss = theme_by_id(ThemeId::SwissInk);
+    assert!(swiss.is_swiss());
+    let mut s_rest = ChromeRenderState::sample(swiss, &layout);
+    s_rest.url_edit_active = false;
+    let s_rest_buf = renderer.render_to_bgra(1280, 720, &s_rest).to_vec();
+    let sample_x = (layout.left_rail.x + 12) as usize;
+    let top_y = (layout.left_rail.y + 4) as usize;
+    let bot_y = (layout.tab_list_clip.bottom() - 8) as usize;
+    let px = |buf: &[u8], x: usize, y: usize| {
+        let o = (y * 1280 + x) * 4;
+        [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]
+    };
+    assert_eq!(px(&s_rest_buf, sample_x, top_y), [swiss.bg.b, swiss.bg.g, swiss.bg.r, 255]);
+    assert_eq!(px(&s_rest_buf, sample_x, bot_y), [swiss.bg.b, swiss.bg.g, swiss.bg.r, 255]);
+    let mut s_foc = ChromeRenderState::sample(swiss, &layout);
+    s_foc.url_edit_active = true;
+    let s_foc_buf = renderer.render_to_bgra(1280, 720, &s_foc);
+    let halo_x = (layout.url_box.x + layout.url_box.w / 2) as usize;
+    let halo_y = (layout.url_box.y - 2) as usize;
+    assert_eq!(
+        px(&s_rest_buf, halo_x, halo_y),
+        px(s_foc_buf, halo_x, halo_y),
+        "Swiss Editorial URL focus must use crisp border only, no outer glow halo"
+    );
 }
 
 #[test]
 fn chrome_motion_snapshot_modulates_hover_focus_indicator_and_labels() {
     let mut renderer = ChromeRenderer::new();
-    let theme = theme_by_id(ThemeId::LiquidGlass);
+    let theme = theme_by_id(ThemeId::SunsetGlass);
     let tab_ids = [1u64, 2, 3];
     let ws_ids = [1u64, 2, 3];
     let layout = compute_layout(1280, 720, 1.0, true, false, None, &tab_ids, 0, &ws_ids);
@@ -725,7 +757,7 @@ fn wave3_text_cache_glass_alpha_and_new_chrome_indicators() {
     );
 
     // Text shaping cache hits on repeated draw and respects MAX_TEXT_CACHE_ENTRIES cap.
-    let theme = theme_by_id(ThemeId::LiquidGlass);
+    let theme = theme_by_id(ThemeId::SunsetGlass);
     let mut s = ChromeRenderState::sample(theme, &layout);
     let _ = renderer.render_to_bgra(1440, 800, &s);
     let misses_after_first = renderer.text.cache_misses;
@@ -761,7 +793,7 @@ fn wave3_text_cache_glass_alpha_and_new_chrome_indicators() {
     let vp_cy = layout.primary_webview.y + layout.primary_webview.h / 2;
     assert_eq!(glass_dark[((vp_cy as usize * 1440 + vp_cx as usize) * 4) + 3], 255);
 
-    let light_glass = theme_by_id(ThemeId::FrostedGlass);
+    let light_glass = theme_by_id(ThemeId::DawnApricotGlass);
     let mut s_light = ChromeRenderState::sample(light_glass, &layout);
     s_light.transparent_glass_backdrop = true;
     let glass_light = renderer.render_to_bgra(1440, 800, &s_light).to_vec();
@@ -824,7 +856,7 @@ fn url_bookmark_star_renders_muted_accent_and_hover_states() {
     use crate::ui::layout::{compute_layout_with_options, LayoutOptions};
 
     let mut renderer = ChromeRenderer::new();
-    let theme = theme_by_id(ThemeId::LiquidGlass);
+    let theme = theme_by_id(ThemeId::SunsetGlass);
     let layout = compute_layout_with_options(
         1280,
         720,

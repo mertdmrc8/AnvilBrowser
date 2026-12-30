@@ -172,9 +172,42 @@ pub enum StartupBehavior {
     OpenNewTab,
 }
 
+fn deserialize_theme_with_legacy<'de, D>(deserializer: D) -> Result<ThemeId, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(match raw {
+        serde_json::Value::String(s) => migrate_theme_id(&s),
+        _ => ThemeId::default(),
+    })
+}
+
+fn migrate_theme_id(raw: &str) -> ThemeId {
+    match raw {
+        "swiss-ink" => ThemeId::SwissInk,
+        "swiss-nocturne" => ThemeId::SwissNocturne,
+        "swiss-blueprint" => ThemeId::SwissBlueprint,
+        "swiss-newsprint" => ThemeId::SwissNewsprint,
+        "sunset-glass" => ThemeId::SunsetGlass,
+        "dawn-apricot-glass" => ThemeId::DawnApricotGlass,
+        "velvet-espresso-glass" => ThemeId::VelvetEspressoGlass,
+        "dusk-split-glass" => ThemeId::DuskSplitGlass,
+        // Legacy v0.1.0–v0.5.0 settings.json migration:
+        "liquid-glass" | "aurora-glass" | "IndigoEmber" => ThemeId::SunsetGlass,
+        "FrostedGlass" => ThemeId::DawnApricotGlass,
+        "GraphiteAmber" => ThemeId::VelvetEspressoGlass,
+        "OledCarbon" | "MidnightShield" | "StudioCanvas" => ThemeId::SwissNocturne,
+        "NordicTeal" => ThemeId::SwissNewsprint,
+        "SwissMono" => ThemeId::SwissInk,
+        _ => ThemeId::default(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default, deserialize_with = "deserialize_theme_with_legacy")]
     pub theme: ThemeId,
     pub search_engine: SearchEngine,
     pub auto_sleep_minutes: u32,
@@ -240,7 +273,7 @@ impl Default for Settings {
         let mut never_sleep_domains = BTreeSet::new();
         never_sleep_domains.insert("labs.google".to_string());
         Self {
-            theme: ThemeId::LiquidGlass,
+            theme: ThemeId::default(),
             search_engine: SearchEngine::Google,
             auto_sleep_minutes: 10,
             workspace_grace_seconds: 45,
@@ -553,7 +586,7 @@ mod tests {
     #[test]
     fn settings_defaults_match_spec() {
         let s = Settings::default();
-        assert_eq!(s.theme, ThemeId::LiquidGlass);
+        assert_eq!(s.theme, ThemeId::SunsetGlass);
         assert_eq!(s.search_engine, SearchEngine::Google);
         assert_eq!(s.auto_sleep_minutes, 10);
         assert_eq!(s.workspace_grace_seconds, 45);
@@ -732,7 +765,7 @@ mod tests {
             "never_sleep_domains": ["labs.google"]
         }"#;
         let upgraded: Settings = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(upgraded.theme, ThemeId::MidnightShield);
+        assert_eq!(upgraded.theme, ThemeId::SwissNocturne);
         assert_eq!(upgraded.search_engine, SearchEngine::Brave);
         assert_eq!(upgraded.auto_sleep_minutes, 15);
         assert_eq!(upgraded.homepage_url, HOME_PAGE_URL);
@@ -749,7 +782,7 @@ mod tests {
         let file = dir.join("nested").join("settings.json");
 
         let mut first = Settings {
-            theme: ThemeId::MidnightShield,
+            theme: ThemeId::SwissNocturne,
             auto_sleep_minutes: 20,
             ..Default::default()
         };
@@ -758,7 +791,7 @@ mod tests {
         assert_eq!(Settings::load(&file), first);
 
         let mut second = first.clone();
-        second.theme = ThemeId::SwissMono;
+        second.theme = ThemeId::SwissInk;
         second.search_engine = SearchEngine::DuckDuckGo;
         second.sidebar_expanded = true;
         second.save(&file).unwrap();
@@ -792,7 +825,7 @@ mod tests {
         std::fs::write(&partial, r#"{"auto_sleep_minutes": 30}"#).unwrap();
         let loaded = Settings::load(&partial);
         assert_eq!(loaded.auto_sleep_minutes, 30);
-        assert_eq!(loaded.theme, ThemeId::LiquidGlass);
+        assert_eq!(loaded.theme, ThemeId::SunsetGlass);
         assert_eq!(loaded.workspace_grace_seconds, 45);
         assert!(loaded.adblock_enabled);
         assert!(loaded.never_sleep_domains.contains("labs.google"));
@@ -840,5 +873,50 @@ mod tests {
         assert!(dest_dir.is_dir());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_migrates_all_ten_legacy_theme_ids_and_unknown_strings() {
+        let cases = [
+            ("liquid-glass", ThemeId::SunsetGlass),
+            ("aurora-glass", ThemeId::SunsetGlass),
+            ("IndigoEmber", ThemeId::SunsetGlass),
+            ("FrostedGlass", ThemeId::DawnApricotGlass),
+            ("GraphiteAmber", ThemeId::VelvetEspressoGlass),
+            ("OledCarbon", ThemeId::SwissNocturne),
+            ("MidnightShield", ThemeId::SwissNocturne),
+            ("StudioCanvas", ThemeId::SwissNocturne),
+            ("NordicTeal", ThemeId::SwissNewsprint),
+            ("SwissMono", ThemeId::SwissInk),
+            ("completely-unknown-theme", ThemeId::SunsetGlass),
+            ("swiss-ink", ThemeId::SwissInk),
+            ("swiss-nocturne", ThemeId::SwissNocturne),
+            ("swiss-blueprint", ThemeId::SwissBlueprint),
+            ("swiss-newsprint", ThemeId::SwissNewsprint),
+            ("sunset-glass", ThemeId::SunsetGlass),
+            ("dawn-apricot-glass", ThemeId::DawnApricotGlass),
+            ("velvet-espresso-glass", ThemeId::VelvetEspressoGlass),
+            ("dusk-split-glass", ThemeId::DuskSplitGlass),
+        ];
+        for (raw, expected) in cases {
+            let json = format!(r#"{{"theme": "{raw}", "auto_sleep_minutes": 17}}"#);
+            let parsed: Settings = serde_json::from_str(&json).expect("legacy JSON must load");
+            assert_eq!(parsed.theme, expected, "raw={raw}");
+            assert_eq!(parsed.auto_sleep_minutes, 17, "settings wiped for raw={raw}");
+        }
+    }
+
+    #[test]
+    fn settings_null_and_non_string_theme_preserve_other_settings() {
+        for bad_theme in ["null", "123", "true", "{}", "[]"] {
+            let json = format!(r#"{{"theme": {bad_theme}, "auto_sleep_minutes": 25}}"#);
+            let parsed: Settings =
+                serde_json::from_str(&json).expect("non-string theme JSON must load");
+            assert_eq!(parsed.theme, ThemeId::SunsetGlass, "theme={bad_theme}");
+            assert_eq!(
+                parsed.auto_sleep_minutes, 25,
+                "settings wiped for theme={bad_theme}"
+            );
+        }
     }
 }

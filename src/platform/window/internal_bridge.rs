@@ -118,6 +118,13 @@ pub(crate) fn is_dangerous_download_ext(path: &str) -> bool {
 
 impl BrowserApp {
     pub(super) fn render_current_home_html(&self) -> String {
+        self.render_current_home_html_with_error(None)
+    }
+
+    pub(super) fn render_current_home_html_with_error(
+        &self,
+        initial_error: Option<&str>,
+    ) -> String {
         let (bookmarks, groups, raw_top_sites) = if self.is_private {
             (Vec::new(), Vec::new(), Vec::new())
         } else if let Some(ref db) = self.db {
@@ -171,14 +178,28 @@ impl BrowserApp {
                 }
             })
             .collect();
-        home_page::render_home_html_with_top_sites(
+        home_page::render_home_html_full(
             self.theme(),
             self.settings.search_engine.name(),
             &cards,
             &groups,
             &top_sites,
             self.is_private,
+            initial_error,
         )
+    }
+
+    pub(super) fn refresh_home_with_error(&mut self, tab_id: TabId, message: &str) {
+        let is_target_home = self.loaded_home_tabs.contains(&tab_id)
+            && self.session.tab(tab_id).is_some_and(|t| {
+                t.lifecycle != TabLifecycleState::Sleeping
+                    && canonical_internal_url(&t.url) == Some(HOME_PAGE_URL)
+            });
+        if is_target_home {
+            let html = self.render_current_home_html_with_error(Some(message));
+            self.webview.navigate_to_html(tab_id, &html);
+        }
+        self.refresh_other_home_tabs(tab_id);
     }
 
     pub(super) fn push_home_error(&mut self, tab_id: TabId, message: &str) {
@@ -389,6 +410,28 @@ impl BrowserApp {
 
     pub(super) fn refresh_open_home_tabs(&mut self) {
         self.refresh_open_internal_tabs(Some(HOME_PAGE_URL));
+    }
+
+    pub(super) fn refresh_other_home_tabs(&mut self, exclude_tab_id: TabId) {
+        let targets: Vec<TabId> = self
+            .loaded_home_tabs
+            .iter()
+            .copied()
+            .filter(|&tid| {
+                if tid == exclude_tab_id {
+                    return false;
+                }
+                let Some(tab) = self.session.tab(tid) else {
+                    return false;
+                };
+                tab.lifecycle != TabLifecycleState::Sleeping
+                    && canonical_internal_url(&tab.url) == Some(HOME_PAGE_URL)
+            })
+            .collect();
+        for tid in targets {
+            let html = self.render_internal_page(HOME_PAGE_URL, tid);
+            self.webview.navigate_to_html(tid, &html);
+        }
     }
 
     pub(super) fn refresh_open_internal_tabs(&mut self, only_route: Option<&str>) {

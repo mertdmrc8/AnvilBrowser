@@ -1211,7 +1211,7 @@ fn live_webview2_internal_bridge_home_and_settings() {
     assert!(mgr.is_ready(), "WebView2 environment failed to initialize");
 
     // --- TEST 1: anvil://home ---
-    let theme = theme_by_id(ThemeId::LiquidGlass);
+    let theme = theme_by_id(ThemeId::SunsetGlass);
     let bookmarks = vec![HomeBookmarkCard {
         url: "https://example.com/".to_string(),
         title: "Example".to_string(),
@@ -1274,6 +1274,8 @@ fn live_webview2_internal_bridge_home_and_settings() {
                 document.getElementById('settingsBtn').click();
                 document.querySelector('.top-tile').click();
                 document.querySelector('.card-link').click();
+                document.querySelector('.top-tile-rm').click();
+                document.querySelector('[data-act="remove"]').click();
                 return 'clicked_ok';
             } catch (e) {
                 return 'err:' + String(e);
@@ -1334,7 +1336,7 @@ fn live_webview2_internal_bridge_home_and_settings() {
             return JSON.stringify({
                 href: location.href,
                 origin: location.origin,
-                hasThemeBtn: !!document.querySelector('[data-theme="OledCarbon"]'),
+                hasThemeBtn: !!document.querySelector('[data-theme="swiss-nocturne"]'),
                 hasToggleBtn: !!document.querySelector('[data-toggle="show_ram_pill"]')
             });
         })()"#,
@@ -1347,7 +1349,7 @@ fn live_webview2_internal_bridge_home_and_settings() {
         2,
         r#"(function(){
             try {
-                document.querySelector('[data-theme="OledCarbon"]').click();
+                document.querySelector('[data-theme="swiss-nocturne"]').click();
                 document.querySelector('[data-toggle="show_ram_pill"]').click();
                 return 'clicked_ok';
             } catch (e) {
@@ -1453,6 +1455,14 @@ fn live_webview2_internal_bridge_home_and_settings() {
     assert!(
         home_msgs.iter().any(|m| m.contains("example.com")),
         "expected card-link navigate from home, got {home_msgs:?}"
+    );
+    assert!(
+        home_msgs.iter().any(|m| m.contains("remove_top_site")),
+        "expected remove_top_site from home, got {home_msgs:?}"
+    );
+    assert!(
+        home_msgs.iter().any(|m| m.contains("remove_bookmark")),
+        "expected remove_bookmark from home, got {home_msgs:?}"
     );
     assert!(
         settings_msgs.iter().any(|m| m.contains("set_theme")),

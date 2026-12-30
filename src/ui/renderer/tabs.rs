@@ -106,7 +106,11 @@ pub(super) fn draw_top_tab_strip(
 
             if is_active {
                 let border = if is_primary_active {
-                    pal.accent_border_eff
+                    if pal.is_swiss {
+                        pal.border_eff
+                    } else {
+                        pal.accent_border_eff
+                    }
                 } else {
                     pal.border_eff
                 };
@@ -116,26 +120,52 @@ pub(super) fn draw_top_tab_strip(
                     pal.surface_eff
                 };
                 let (fill_top, fill_bot) = pill_sheen(active_base, pal, 0.09);
-                draw_glass_pill_clipped(
-                    pm,
-                    unclipped_tab,
-                    ctrl_r,
-                    fill_top,
-                    fill_bot,
-                    pal.specular_top,
-                    border,
-                    1.0,
-                    clip,
-                );
-                let bar_h = scale_px(2, dpi).max(2);
-                let inset = scale_px(8, dpi).min(unclipped_tab.w / 4);
+                if pal.is_swiss {
+                    draw_rounded_rect_clipped(
+                        pm,
+                        unclipped_tab,
+                        ctrl_r,
+                        Some(active_base),
+                        Some((border, 1.0)),
+                        clip,
+                    );
+                } else {
+                    draw_glass_pill_clipped(
+                        pm,
+                        unclipped_tab,
+                        ctrl_r,
+                        fill_top,
+                        fill_bot,
+                        pal.specular_top,
+                        border,
+                        1.0,
+                        clip,
+                    );
+                }
+                let bar_h = scale_px(if pal.is_swiss { 3 } else { 2 }, dpi).max(2);
+                let inset = if pal.is_swiss {
+                    0
+                } else {
+                    scale_px(8, dpi).min(unclipped_tab.w / 4)
+                };
                 let bar_w = (unclipped_tab.w - 2 * inset).max(0);
                 if is_primary_active && gliding_indicator_x.is_some() {
-                    primary_indicator_meta = Some((unclipped_tab.y + 1, bar_w));
+                    primary_indicator_meta = Some((
+                        if pal.is_swiss {
+                            unclipped_tab.y
+                        } else {
+                            unclipped_tab.y + 1
+                        },
+                        bar_w,
+                    ));
                 } else if bar_w > 0 {
                     let accent_bar = Rect::new(
                         unclipped_tab.x + inset,
-                        unclipped_tab.y + 1,
+                        if pal.is_swiss {
+                            unclipped_tab.y
+                        } else {
+                            unclipped_tab.y + 1
+                        },
                         bar_w,
                         bar_h,
                     );
@@ -155,10 +185,11 @@ pub(super) fn draw_top_tab_strip(
                             clip,
                         );
                     }
+                    let ind_r = if pal.is_swiss { 0.0 } else { bar_h as f32 * 0.5 };
                     draw_rounded_rect_clipped(
                         pm,
                         accent_bar,
-                        bar_h as f32 * 0.5,
+                        ind_r,
                         Some(theme.accent),
                         None,
                         clip,
@@ -211,7 +242,37 @@ pub(super) fn draw_top_tab_strip(
             };
             let opacity = if is_sleeping { SLEEP_OPACITY } else { 1.0 };
             let pad_x = scale_px(8, dpi);
-            let ix = unclipped_tab.x + pad_x;
+            let show_swiss_idx = pal.is_swiss && unclipped_tab.w >= scale_px(76, dpi);
+            let ix = if show_swiss_idx {
+                let tab_num = state
+                    .tabs
+                    .iter()
+                    .position(|t| t.id == tab_id)
+                    .unwrap_or(0)
+                    + 1;
+                let idx_label = format!("{tab_num:02}");
+                let idx_w = scale_px(if tab_num >= 100 { 22 } else { 16 }, dpi);
+                let idx_rect = Rect::new(unclipped_tab.x + pad_x, unclipped_tab.y, idx_w, unclipped_tab.h);
+                let idx_fg = if is_primary_active {
+                    theme.accent
+                } else {
+                    theme.muted_fg
+                };
+                text.draw_line(
+                    pm,
+                    &idx_label,
+                    idx_rect,
+                    9.5 * dpi,
+                    idx_fg,
+                    true,
+                    is_primary_active,
+                    TextAlign::Left,
+                    clip,
+                );
+                idx_rect.right() + scale_px(3, dpi)
+            } else {
+                unclipped_tab.x + pad_x
+            };
             let iy = unclipped_tab.y + (unclipped_tab.h - icon_sz as i32) / 2;
             if let Some(fav_pm) = favicon {
                 blit_favicon_clipped(pm, fav_pm, ix, iy, icon_sz, clip, opacity);
@@ -371,7 +432,7 @@ pub(super) fn draw_top_tab_strip(
             (gliding_indicator_x, primary_indicator_meta)
         {
             if bar_w > 0 {
-                let bar_h = scale_px(2, dpi).max(2);
+                let bar_h = scale_px(if pal.is_swiss { 3 } else { 2 }, dpi).max(2);
                 let min_x = clip.x;
                 let max_x = (clip.right() - bar_w).max(min_x);
                 let bar_x = (ind_cx.round() as i32 - bar_w / 2).clamp(min_x, max_x);
@@ -392,10 +453,11 @@ pub(super) fn draw_top_tab_strip(
                         clip,
                     );
                 }
+                let ind_r = if pal.is_swiss { 0.0 } else { bar_h as f32 * 0.5 };
                 draw_rounded_rect_clipped(
                     pm,
                     accent_bar,
-                    bar_h as f32 * 0.5,
+                    ind_r,
                     Some(theme.accent),
                     None,
                     clip,
@@ -526,6 +588,8 @@ pub(super) fn draw_left_rail(
             scale_alpha(pal.secondary_glow, 0.38),
             pal.use_transparent_glass,
         );
+    } else if pal.is_swiss {
+        fill_rect(pm, rail, pal.base_bg);
     } else {
         fill_rect(pm, rail, pal.surface_eff);
     }
@@ -568,7 +632,11 @@ pub(super) fn draw_left_rail(
 
             if is_active {
                 let border = if is_primary_active {
-                    pal.accent_border_eff
+                    if pal.is_swiss {
+                        pal.border_eff
+                    } else {
+                        pal.accent_border_eff
+                    }
                 } else {
                     pal.border_eff
                 };
@@ -598,9 +666,13 @@ pub(super) fn draw_left_rail(
                 if is_primary_active && gliding_indicator_y.is_some() {
                     has_primary_visible = true;
                 } else {
-                    let bar_h = (unclipped_tab.h - scale_px(10, dpi))
-                        .max(4)
-                        .min(unclipped_tab.h);
+                    let bar_h = if pal.is_swiss {
+                        unclipped_tab.h
+                    } else {
+                        (unclipped_tab.h - scale_px(10, dpi))
+                            .max(4)
+                            .min(unclipped_tab.h)
+                    };
                     let accent_bar = Rect::new(
                         unclipped_tab.x,
                         unclipped_tab.y + (unclipped_tab.h - bar_h) / 2,
@@ -623,10 +695,11 @@ pub(super) fn draw_left_rail(
                             clip,
                         );
                     }
+                    let ind_r = if pal.is_swiss { 0.0 } else { bar_w as f32 * 0.5 };
                     draw_rounded_rect_clipped(
                         pm,
                         accent_bar,
-                        bar_w as f32 * 0.5,
+                        ind_r,
                         Some(theme.accent),
                         None,
                         clip,
@@ -677,10 +750,49 @@ pub(super) fn draw_left_rail(
                 theme.muted_fg
             };
             let opacity = if is_sleeping { SLEEP_OPACITY } else { 1.0 };
+            let tab_num = state
+                .tabs
+                .iter()
+                .position(|t| t.id == tab_id)
+                .unwrap_or(0)
+                + 1;
+            let idx_label = format!("{tab_num:02}");
             let (ix, iy) = if state.sidebar_expanded {
                 let pad_x = scale_px(9, dpi);
+                let icon_x = if pal.is_swiss && unclipped_tab.w >= scale_px(108, dpi) {
+                    let idx_w = scale_px(if tab_num >= 100 { 25 } else { 18 }, dpi);
+                    let gap = scale_px(3, dpi);
+                    let idx_rect = Rect::new(
+                        unclipped_tab.x + pad_x,
+                        unclipped_tab.y,
+                        idx_w,
+                        unclipped_tab.h,
+                    );
+                    let idx_fg = if is_primary_active {
+                        theme.accent
+                    } else {
+                        theme.muted_fg
+                    };
+                    if label_a > 0.01 {
+                        text.draw_line(
+                            pm,
+                            &idx_label,
+                            idx_rect,
+                            9.5 * dpi,
+                            scale_alpha(idx_fg, label_a),
+                            true,
+                            is_primary_active,
+                            TextAlign::Left,
+                            clip,
+                        );
+                    }
+                    let shift = ((idx_w + gap) as f32 * label_a).round() as i32;
+                    unclipped_tab.x + pad_x + shift
+                } else {
+                    unclipped_tab.x + pad_x
+                };
                 (
-                    unclipped_tab.x + pad_x,
+                    icon_x,
                     unclipped_tab.y + (unclipped_tab.h - icon_sz as i32) / 2,
                 )
             } else {
@@ -689,24 +801,71 @@ pub(super) fn draw_left_rail(
                     unclipped_tab.y + (unclipped_tab.h - icon_sz as i32) / 2,
                 )
             };
+            let is_collapsed_swiss_index =
+                pal.is_swiss && !state.sidebar_expanded && !is_home_tab && favicon.is_none();
             if let Some(fav_pm) = favicon {
                 blit_favicon_clipped(pm, fav_pm, ix, iy, icon_sz, clip, opacity);
+            } else if is_collapsed_swiss_index {
+                let idx_fg = if is_primary_active {
+                    theme.accent
+                } else if is_active {
+                    theme.fg
+                } else {
+                    theme.muted_fg
+                };
+                let idx_color = if is_sleeping {
+                    Color::rgba(idx_fg.r, idx_fg.g, idx_fg.b, 0x80).opaque_over(pal.base_bg)
+                } else {
+                    idx_fg
+                };
+                text.draw_line(
+                    pm,
+                    &idx_label,
+                    unclipped_tab,
+                    11.0 * dpi,
+                    idx_color,
+                    true,
+                    is_primary_active,
+                    TextAlign::Center,
+                    clip,
+                );
             } else {
                 draw_icon(pm, icons, fallback_icon, icon_sz, icon_tint, ix, iy, clip, opacity);
             }
 
+            let mute_rect = layout
+                .tab_mute_rects
+                .iter()
+                .find(|&&(id, _)| id == tab_id)
+                .map_or(Rect::ZERO, |&(_, r)| intersect_rect(r, tab_rect));
+            let is_mute_hovered = state.hovered_target == HitTarget::TabMute(tab_id);
+            let show_mute = !mute_rect.is_empty()
+                && tab.is_some_and(|t| t.muted || t.playing_audio);
+
             let show_audio = tab.is_some_and(|t| t.playing_audio);
             let show_pinned = tab.is_some_and(|t| t.pinned);
-            if show_audio || show_pinned {
+            let suppress_dot = is_collapsed_swiss_index && show_mute;
+            if (show_audio || show_pinned) && !suppress_dot {
                 let dot_sz = scale_px(if show_audio { 6 } else { 5 }, dpi).max(4);
                 let ring_pad = scale_px(1, dpi).max(1);
                 let outer_sz = dot_sz + ring_pad * 2;
-                let dot_x = ix + icon_sz as i32 - dot_sz + scale_px(2, dpi);
-                let dot_y = iy + icon_sz as i32 - dot_sz + scale_px(2, dpi);
+                let (dot_x, dot_y) = if is_collapsed_swiss_index {
+                    (
+                        unclipped_tab.right() - dot_sz - scale_px(2, dpi),
+                        unclipped_tab.bottom() - dot_sz - scale_px(2, dpi),
+                    )
+                } else {
+                    (
+                        ix + icon_sz as i32 - dot_sz + scale_px(2, dpi),
+                        iy + icon_sz as i32 - dot_sz + scale_px(2, dpi),
+                    )
+                };
                 let row_bg = if is_active {
                     pal.tab_active_eff
                 } else if is_hovered {
                     pal.hover_eff
+                } else if pal.is_swiss {
+                    pal.base_bg
                 } else {
                     pal.surface_eff
                 };
@@ -731,15 +890,6 @@ pub(super) fn draw_left_rail(
                 );
             }
 
-            let mute_rect = layout
-                .tab_mute_rects
-                .iter()
-                .find(|&&(id, _)| id == tab_id)
-                .map_or(Rect::ZERO, |&(_, r)| intersect_rect(r, tab_rect));
-            let is_mute_hovered = state.hovered_target == HitTarget::TabMute(tab_id);
-            let show_mute = !mute_rect.is_empty()
-                && tab.is_some_and(|t| t.muted || t.playing_audio);
-
             if state.sidebar_expanded {
                 let show_close =
                     !close_rect.is_empty() && (is_primary_active || is_hovered || is_close_hovered || is_mute_hovered);
@@ -756,8 +906,12 @@ pub(super) fn draw_left_rail(
                     let title = tab.map_or("", |t| t.title.as_str());
                     let base_fg = if is_active { theme.fg } else { theme.muted_fg };
                     let text_color = if is_sleeping {
-                        Color::rgba(base_fg.r, base_fg.g, base_fg.b, 0x80)
-                            .opaque_over(pal.surface_eff)
+                        let sleep_bg = if pal.is_swiss {
+                            pal.base_bg
+                        } else {
+                            pal.surface_eff
+                        };
+                        Color::rgba(base_fg.r, base_fg.g, base_fg.b, 0x80).opaque_over(sleep_bg)
                     } else {
                         base_fg
                     };
@@ -883,7 +1037,11 @@ pub(super) fn draw_left_rail(
 
         if let Some(ind_cy) = gliding_indicator_y {
             if has_primary_visible {
-                let glide_h = scale_px(18, dpi).max(6).min(clip.h);
+                let glide_h = if pal.is_swiss {
+                    full_tab_h.min(clip.h)
+                } else {
+                    scale_px(18, dpi).max(6).min(clip.h)
+                };
                 let min_y = clip.y;
                 let max_y = (clip.bottom() - glide_h).max(min_y);
                 let bar_y = (ind_cy.round() as i32 - glide_h / 2).clamp(min_y, max_y);
@@ -904,10 +1062,11 @@ pub(super) fn draw_left_rail(
                         clip,
                     );
                 }
+                let ind_r = if pal.is_swiss { 0.0 } else { bar_w as f32 * 0.5 };
                 draw_rounded_rect_clipped(
                     pm,
                     accent_bar,
-                    bar_w as f32 * 0.5,
+                    ind_r,
                     Some(theme.accent),
                     None,
                     clip,

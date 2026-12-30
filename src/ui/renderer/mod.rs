@@ -313,6 +313,7 @@ impl ChromeRenderer {
             ambient_glow: theme.ambient_glow(),
             secondary_glow: theme.secondary_glow(),
             is_glass: theme.uses_mica,
+            is_swiss: theme.is_swiss(),
             use_transparent_glass,
             glass_alpha,
             is_dark: theme.is_dark,
@@ -414,6 +415,7 @@ pub(super) struct ChromePalette {
     pub(super) ambient_glow: Color,
     pub(super) secondary_glow: Color,
     pub(super) is_glass: bool,
+    pub(super) is_swiss: bool,
     pub(super) use_transparent_glass: bool,
     pub(super) glass_alpha: u8,
     pub(super) is_dark: bool,
@@ -428,20 +430,24 @@ pub(super) fn compute_chrome_surfaces(
 ) -> (Color, Color, Color, Color) {
     use crate::theme::ThemeId;
     if !theme.uses_mica {
-        return (surface_eff, surface_eff, surface_eff, surface_eff);
+        return (surface_eff, surface_eff, base_bg, base_bg);
     }
     let (bar_base, rail_base) = match theme.id {
-        ThemeId::LiquidGlass => (
-            Color::rgba(16, 19, 25, 228).opaque_over(base_bg),
-            Color::rgba(12, 14, 19, 232).opaque_over(base_bg),
+        ThemeId::SunsetGlass => (
+            Color::rgba(36, 17, 27, 224).opaque_over(base_bg),
+            Color::rgba(28, 13, 21, 232).opaque_over(base_bg),
         ),
-        ThemeId::AuroraGlass => (
-            Color::rgba(9, 23, 28, 226).opaque_over(base_bg),
-            Color::rgba(7, 18, 22, 232).opaque_over(base_bg),
+        ThemeId::DawnApricotGlass => (
+            Color::rgba(255, 248, 240, 228).opaque_over(base_bg),
+            Color::rgba(255, 243, 232, 235).opaque_over(base_bg),
         ),
-        ThemeId::FrostedGlass => (
-            Color::rgba(244, 247, 251, 228).opaque_over(base_bg),
-            Color::rgba(236, 241, 247, 235).opaque_over(base_bg),
+        ThemeId::VelvetEspressoGlass => (
+            Color::rgba(30, 18, 14, 228).opaque_over(base_bg),
+            Color::rgba(24, 14, 11, 235).opaque_over(base_bg),
+        ),
+        ThemeId::DuskSplitGlass => (
+            Color::rgba(30, 18, 40, 226).opaque_over(base_bg),
+            Color::rgba(23, 14, 31, 234).opaque_over(base_bg),
         ),
         _ => (
             surface_eff,
@@ -717,7 +723,8 @@ pub(super) fn draw_viewport_frame(
     );
     let outer = intersect_rect(outer_raw, canvas_outer);
     if !outer.is_empty() {
-        draw_rounded_rect(pm, outer, radius + 1.0, None, Some((border_color, 1.0)));
+        let outer_r = if radius > 0.0 { radius + 1.0 } else { 0.0 };
+        draw_rounded_rect(pm, outer, outer_r, None, Some((border_color, 1.0)));
     }
 
     if is_focused_split && draw_split_bar {
@@ -1321,45 +1328,53 @@ fn draw_url_box(
     };
 
     if focus_a > 0.005 {
-        // Luminous 2-ring accent glass focus halo (outer soft glow + inner crisp accent border).
-        let halo_pad = scale_px(2, dpi).max(1);
-        let halo_rect = Rect::new(
-            rect.x - halo_pad,
-            rect.y - halo_pad,
-            rect.w + halo_pad * 2,
-            rect.h + halo_pad * 2,
-        );
-        let halo_stroke = (
-            scale_alpha(
-                theme.accent,
-                (if pal.is_glass { 0.34 } else { 0.26 }) * focus_a,
-            ),
-            (2.5 * dpi).max(2.0),
-        );
-        draw_rounded_rect_clipped(
-            pm,
-            halo_rect,
-            radius + halo_pad as f32,
-            None,
-            Some(halo_stroke),
-            state.layout.top_bar,
-        );
-        let stroke_w = 1.0 + ((1.5 * dpi).max(1.0) - 1.0) * focus_a;
-        let inner_border = mix_color_alpha(rest_border, theme.accent, focus_a);
-        let inner_spec = scale_alpha(
-            pal.specular_top,
-            rest_spec_alpha + (0.88 - rest_spec_alpha) * focus_a,
-        );
-        draw_glass_pill(
-            pm,
-            rect,
-            radius,
-            fill_top,
-            fill_bot,
-            inner_spec,
-            inner_border,
-            stroke_w,
-        );
+        if pal.is_swiss {
+            let stroke_w = 1.0 + ((1.5 * dpi).max(1.0) - 1.0) * focus_a;
+            let inner_border = mix_color_alpha(rest_border, theme.accent, focus_a);
+            draw_rounded_rect(pm, rect, radius, Some(pal.input_bg_eff), Some((inner_border, stroke_w)));
+        } else {
+            // Luminous 2-ring accent glass focus halo (outer soft glow + inner crisp accent border).
+            let halo_pad = scale_px(2, dpi).max(1);
+            let halo_rect = Rect::new(
+                rect.x - halo_pad,
+                rect.y - halo_pad,
+                rect.w + halo_pad * 2,
+                rect.h + halo_pad * 2,
+            );
+            let halo_stroke = (
+                scale_alpha(
+                    theme.accent,
+                    (if pal.is_glass { 0.34 } else { 0.26 }) * focus_a,
+                ),
+                (2.5 * dpi).max(2.0),
+            );
+            draw_rounded_rect_clipped(
+                pm,
+                halo_rect,
+                radius + halo_pad as f32,
+                None,
+                Some(halo_stroke),
+                state.layout.top_bar,
+            );
+            let stroke_w = 1.0 + ((1.5 * dpi).max(1.0) - 1.0) * focus_a;
+            let inner_border = mix_color_alpha(rest_border, theme.accent, focus_a);
+            let inner_spec = scale_alpha(
+                pal.specular_top,
+                rest_spec_alpha + (0.88 - rest_spec_alpha) * focus_a,
+            );
+            draw_glass_pill(
+                pm,
+                rect,
+                radius,
+                fill_top,
+                fill_bot,
+                inner_spec,
+                inner_border,
+                stroke_w,
+            );
+        }
+    } else if pal.is_swiss {
+        draw_rounded_rect(pm, rect, radius, Some(pal.input_bg_eff), Some((rest_border, 1.0)));
     } else {
         draw_glass_pill(
             pm,
@@ -1486,7 +1501,7 @@ fn draw_url_box(
                 text_rect,
                 12.0 * dpi,
                 theme.fg,
-                false,
+                pal.is_swiss,
                 false,
                 TextAlign::Left,
                 text_rect,

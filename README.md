@@ -2,7 +2,7 @@
   <img src="assets/brand/anvilbrowser_banner.png" alt="AnvilBrowser Banner" width="100%" />
 </p>
 
-# AnvilBrowser v0.5.0
+# AnvilBrowser v0.5.1
 
 **Anvil Forge** ekosisteminin **Windows** için **Rust + Win32 + WebView2** ile geliştirilen, düşük bellek tüketimli, **Windows 11 Mica** cam efektli, dikey veya klasik üst sekmeli ve yerleşik reklam engelleyicili masaüstü web tarayıcısı.
 
@@ -14,7 +14,7 @@
 
 ## Öne Çıkan Özellikler / Highlights
 
-- **Gerçek Windows 11 Mica Cam & 10 Tema:** Gerçek Windows 11 Mica/backdrop cam efekti, 1px specular parlama, 60 FPS akıcı animasyonlar ve WCAG AA doğrulamalı **10 yerleşik tema** — boşta **%0 CPU**.
+- **D1 Swiss Editorial & D5 Sunset Glass (8 Yerleşik Tema):** İki tasarım ailesi altında WCAG AA (≥ 4.5:1) doğrulamalı **8 tema**: sıfır gölge/parıltı, keskin `1px` mimari çizgiler ve numaralı sekmeli (`01`, `02`, `03`…) **D1 Swiss Editorial** (`D1` Swiss Editorial Ink, `D1a` Swiss Obsidian Nocturne, `D1b` Swiss Cobalt Blueprint, `D1c` Swiss Warm Newsprint) ile gerçek Windows 11 Mica/backdrop cam efekti ve sıcak çift radyal ışıltılı **D5 Sunset Glass** (`D5` Golden-Hour Sunset Glass, `D5a` Dawn Apricot Light Glass, `D5b` Velvet Espresso & Copper, `D5c` Dusk Violet & Peach Glass). Eski v0.1.0–v0.5.0 `settings.json` temaları otomatik olarak en yakın D1/D5 temasına taşınır.
 - **`Ctrl+K` Komut Paleti & Tam Sayfa `anvil://` Uygulamaları:** Açık sekmeler, yer imleri, geçmiş ve hızlı eylemler için `Ctrl+K` Komut Paleti; ayrıca tam sayfa `anvil://settings`, `anvil://passwords`, `anvil://history` ve `anvil://downloads` görünümleri.
 - **Sol Kenar veya Klasik Üst Sekmeler:** Ayarlar'dan tek tıkla minimal sol dikey sekme rayı veya klasik Chrome tarzı üst yatay sekme şeridi arasında geçiş; gerçek site favicon'ları, çalışma alanı ipuçları ve yan yana bölünmüş görünüm (`Ctrl+Shift+S`).
 - **Gruplanmış Yer İmi Kartlı Anasayfa (`anvil://home`) & URL Yıldızı:** Aktif temayla tam uyumlu buzlu cam anasayfa, kategori grupları, kart ekleme/taşıma/silme, üst çubuk Anasayfa düğmesi ve adres çubuğu içindeki tıklanabilir **Yer İmi Yıldızı** (`Ctrl+D`) ile hızlı klasör seçme popover'ı.

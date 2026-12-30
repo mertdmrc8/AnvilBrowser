@@ -6,7 +6,7 @@ use crate::config::{
     NewTabBehavior, SearchEngine, Settings, StartupBehavior, TabBarPosition, DOWNLOADS_PAGE_URL,
     HISTORY_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
 };
-use crate::theme::{all_themes, Color, ThemeId, ThemeTokens};
+use crate::theme::{themes_in_family, Color, ThemeFamily, ThemeId, ThemeTokens};
 
 const MAX_INTERNAL_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_FIELD_CHARS: usize = 2048;
@@ -649,29 +649,48 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
 "#
     );
 
-    // Section 2: Görünüm & 10 Tema
+    // Section 2: Görünüm & 8 D1/D5 Tema
     html.push_str(
-        r#"    <section class="panel" id="gorunum" data-search="gorunum tema liquid aurora oled zoom sekme cubugu sol ust kenar oyun flow">
+        r#"    <section class="panel" id="gorunum" data-search="gorunum tema d1 d5 swiss editorial sunset glass newsprint blueprint espresso dusk zoom sekme cubugu sol ust kenar oyun flow">
       <h2>Görünüm &amp; Temalar</h2>
-      <div class="theme-grid">
 "#,
     );
-    for t in all_themes() {
-        let tid = serde_enum_str(&t.id);
-        let active = if s.theme == t.id { " active" } else { "" };
-        let bg = color_css(t.bg);
-        let surf = color_css(t.surface);
-        let acc = color_css(t.accent);
-        let fg = color_css(t.fg);
-        let esc_name = escape_html(t.name);
+    for family in [ThemeFamily::SwissEditorial, ThemeFamily::SunsetGlass] {
+        let fam_label = escape_html(family.label());
         let _ = write!(
             html,
-            r#"        <button type="button" class="theme-card{active}" data-theme="{tid}">
-          <div class="swatches"><span style="background:{bg}"></span><span style="background:{surf}"></span><span style="background:{acc}"></span><span style="background:{fg}"></span></div>
-          <div class="theme-name">{esc_name}</div>
-        </button>
+            r#"      <div class="theme-group">
+        <div class="theme-group-title">{fam_label}</div>
+        <div class="theme-grid">
 "#
         );
+        for t in themes_in_family(family) {
+            let tid = serde_enum_str(&t.id);
+            let active = if s.theme == t.id { " active" } else { "" };
+            let bg = color_css(t.bg);
+            let surf = color_css(t.surface);
+            let acc = color_css(t.accent);
+            let fg = color_css(t.fg);
+            let esc_code = escape_html(t.code);
+            let esc_name = escape_html(t.name);
+            let mode_tag = if t.uses_mica {
+                if t.is_dark { "Koyu · Cam" } else { "Açık · Cam" }
+            } else if t.is_dark {
+                "Koyu"
+            } else {
+                "Açık"
+            };
+            let _ = write!(
+                html,
+                r#"          <button type="button" class="theme-card{active}" data-theme="{tid}">
+            <div class="theme-card-top"><span class="theme-code">{esc_code}</span><span class="theme-mode">{mode_tag}</span></div>
+            <div class="swatches"><span style="background:{bg}"></span><span style="background:{surf}"></span><span style="background:{acc}"></span><span style="background:{fg}"></span></div>
+            <div class="theme-name">{esc_name}</div>
+          </button>
+"#
+            );
+        }
+        html.push_str("        </div>\n      </div>\n");
     }
     let left_sel = if s.tab_bar_position == TabBarPosition::Left {
         " active"
@@ -687,8 +706,7 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     let sb_col = if !s.sidebar_expanded { " active" } else { "" };
     let _ = write!(
         html,
-        r#"      </div>
-      <div class="row">
+        r#"      <div class="row">
         <div class="row-meta"><div class="row-title">Sekme Çubuğu Konumu</div><div class="row-sub">Sol Kenar dikey sekme paneli veya klasik üst şerit</div></div>
         <div class="seg">
           <button type="button" class="seg-btn{left_sel}" data-tabpos="left">Sol Kenar</button>
@@ -1770,11 +1788,27 @@ fn write_page_head(html: &mut String, title: &str, theme: &ThemeTokens, extra_cs
     let spec_top = color_css(theme.specular_top());
     let glow_a = color_css(theme.ambient_glow());
     let glow_b = color_css(theme.secondary_glow());
-    let danger_fg = if theme.is_dark { "#EF4444" } else { "#B91C1C" };
+    let danger_fg = if theme.is_dark { "#F87171" } else { "#B91C1C" };
     let danger_border = if theme.is_dark {
-        "rgba(239,68,68,.55)"
+        "rgba(248,113,113,.55)"
     } else {
         "rgba(185,28,28,.45)"
+    };
+    let backdrop_opacity = if theme.is_swiss() { "0" } else { "1" };
+    let glass_blur = if theme.is_swiss() {
+        "none"
+    } else {
+        "blur(24px) saturate(160%)"
+    };
+    let card_radius = if theme.is_swiss() {
+        theme.ctrl_radius.max(0.0)
+    } else {
+        14.0
+    };
+    let spec_shadow = if theme.is_swiss() {
+        "none"
+    } else {
+        "inset 0 1px 0 var(--spec-top)"
     };
     let esc_title = escape_html(title);
 
@@ -1788,7 +1822,7 @@ fn write_page_head(html: &mut String, title: &str, theme: &ThemeTokens, extra_cs
 <meta http-equiv="Content-Security-Policy" content="{INTERNAL_PAGE_CSP}">
 <title>{esc_title}</title>
 <style>
-:root{{color-scheme:{color_scheme};--bg-base:{bg_base};--surface:{surface};--fg:{fg};--muted:{muted};--border:{border};--input-bg:{input_bg};--hover:{hover};--accent:{accent};--accent-fg:{accent_fg};--accent-soft:{accent_soft};--accent-border:{accent_border};--danger-fg:{danger_fg};--danger-border:{danger_border};--spec-top:{spec_top};--glow-a:{glow_a};--glow-b:{glow_b};--ctrl-r:{ctrl_r}px;}}
+:root{{color-scheme:{color_scheme};--bg-base:{bg_base};--surface:{surface};--fg:{fg};--muted:{muted};--border:{border};--input-bg:{input_bg};--hover:{hover};--accent:{accent};--accent-fg:{accent_fg};--accent-soft:{accent_soft};--accent-border:{accent_border};--danger-fg:{danger_fg};--danger-border:{danger_border};--spec-top:{spec_top};--glow-a:{glow_a};--glow-b:{glow_b};--backdrop-op:{backdrop_opacity};--glass-blur:{glass_blur};--spec-shadow:{spec_shadow};--card-r:{card_radius}px;--ctrl-r:{ctrl_r}px;}}
 *{{box-sizing:border-box;margin:0;padding:0;}}
 ::-webkit-scrollbar{{width:8px;height:8px;}}
 ::-webkit-scrollbar-track{{background:transparent;}}
@@ -1796,7 +1830,7 @@ fn write_page_head(html: &mut String, title: &str, theme: &ThemeTokens, extra_cs
 ::-webkit-scrollbar-thumb:hover{{background:var(--accent-border);border:2px solid transparent;background-clip:content-box;}}
 html{{min-height:100%;background:var(--bg-base);}}
 body{{min-height:100vh;color:var(--fg);font-family:"Segoe UI Variable","Segoe UI",system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;background:transparent;}}
-.backdrop{{position:fixed;inset:0;pointer-events:none;z-index:0;background:radial-gradient(960px 460px at 50% -140px,var(--glow-a),transparent 72%),radial-gradient(760px 420px at 88% 12%,var(--glow-b),transparent 74%);}}
+.backdrop{{position:fixed;inset:0;pointer-events:none;z-index:0;opacity:var(--backdrop-op);background:radial-gradient(960px 460px at 50% -140px,var(--glow-a),transparent 72%),radial-gradient(760px 420px at 88% 12%,var(--glow-b),transparent 74%);}}
 button,input,select,textarea{{font:inherit;color:inherit;}}
 .mono{{font-family:"JetBrains Mono","Consolas",monospace;}}
 .muted{{color:var(--muted);font-size:12px;}}
@@ -1806,7 +1840,7 @@ button,input,select,textarea{{font:inherit;color:inherit;}}
 .stack-end{{display:flex;flex-direction:column;align-items:flex-end;gap:4px;}}
 .form-err{{font-size:11.5px;color:var(--danger-fg);}}
 .form-err[hidden]{{display:none;}}
-.btn{{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:7px 13px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--surface);box-shadow:inset 0 1px 0 var(--spec-top);font-size:12.5px;font-weight:500;cursor:pointer;transition:border-color .15s,background .15s;}}
+.btn{{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:7px 13px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--surface);box-shadow:var(--spec-shadow);font-size:12.5px;font-weight:500;cursor:pointer;transition:border-color .15s,background .15s;}}
 .btn:hover:not(:disabled){{border-color:var(--accent-border);background:var(--hover);}}
 .btn:disabled{{opacity:.55;cursor:not-allowed;}}
 .btn-sm{{padding:4px 9px;font-size:11.5px;}}
@@ -1818,11 +1852,11 @@ button,input,select,textarea{{font:inherit;color:inherit;}}
 .inp:focus,.textarea:focus{{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);}}
 .inp-sm{{min-width:140px;}}
 .textarea{{width:100%;resize:vertical;font-family:"JetBrains Mono","Consolas",monospace;font-size:12px;}}
-.panel{{position:relative;z-index:1;border:1px solid var(--border);border-radius:14px;background:var(--surface);box-shadow:inset 0 1px 0 var(--spec-top);padding:18px;display:flex;flex-direction:column;gap:14px;}}
+.panel{{position:relative;z-index:1;border:1px solid var(--border);border-radius:var(--card-r);background:var(--surface);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);box-shadow:var(--spec-shadow);padding:18px;display:flex;flex-direction:column;gap:14px;}}
 .pill-badge{{padding:2px 8px;border-radius:999px;background:var(--accent-soft);border:1px solid var(--accent-border);font-size:11px;font-weight:600;}}
 .progress-track{{width:100%;height:6px;border-radius:999px;background:var(--input-bg);overflow:hidden;border:1px solid var(--border);margin-top:6px;}}
 .progress-fill{{height:100%;background:var(--accent);transition:width .2s ease;}}
-.status-banner{{padding:10px 14px;border-radius:10px;border:1px solid var(--accent-border);background:var(--accent-soft);font-size:12.5px;}}
+.status-banner{{padding:10px 14px;border-radius:var(--ctrl-r);border:1px solid var(--accent-border);background:var(--accent-soft);font-size:12.5px;}}
 .empty-msg{{padding:28px;text-align:center;color:var(--muted);font-size:13px;}}
 {extra_css}
 </style>
@@ -1830,20 +1864,20 @@ button,input,select,textarea{{font:inherit;color:inherit;}}
 <body>
 <div class="backdrop" aria-hidden="true"></div>
 "#,
-        ctrl_r = theme.ctrl_radius.max(6.0),
+        ctrl_r = theme.ctrl_radius.max(0.0),
     );
 }
 
 const SETTINGS_CSS: &str = r#"
 .shell{position:relative;z-index:1;max-width:1120px;margin:0 auto;padding:24px;display:grid;grid-template-columns:230px 1fr;gap:22px;}
-.nav{position:sticky;top:24px;height:fit-content;border:1px solid var(--border);border-radius:14px;background:var(--surface);box-shadow:inset 0 1px 0 var(--spec-top);padding:16px;display:flex;flex-direction:column;gap:12px;}
+.nav{position:sticky;top:24px;height:fit-content;border:1px solid var(--border);border-radius:var(--card-r);background:var(--surface);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);box-shadow:var(--spec-shadow);padding:16px;display:flex;flex-direction:column;gap:12px;}
 .nav-brand{display:flex;align-items:center;gap:9px;font-weight:600;font-size:15px;}
 .search-box{width:100%;padding:7px 10px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:12.5px;outline:none;}
 .nav-links{display:flex;flex-direction:column;gap:4px;}
-.nav-item{padding:7px 10px;border-radius:9px;text-decoration:none;color:var(--muted);font-size:13px;font-weight:500;border:1px solid transparent;}
+.nav-item{padding:7px 10px;border-radius:var(--ctrl-r);text-decoration:none;color:var(--muted);font-size:13px;font-weight:500;border:1px solid transparent;}
 .nav-item:hover,.nav-item.active{background:var(--accent-soft);color:var(--fg);border:1px solid var(--accent-border);}
 .nav-footer{border-top:1px solid var(--border);padding-top:10px;display:flex;flex-direction:column;gap:4px;}
-.nav-link-btn{text-align:left;padding:6px 10px;border:none;border-radius:8px;background:transparent;color:var(--muted);cursor:pointer;font-size:12px;}
+.nav-link-btn{text-align:left;padding:6px 10px;border:none;border-radius:var(--ctrl-r);background:transparent;color:var(--muted);cursor:pointer;font-size:12px;}
 .nav-link-btn:hover{background:var(--hover);color:var(--fg);}
 .content{display:flex;flex-direction:column;gap:18px;min-width:0;}
 .panel h2{font-size:16px;font-weight:600;letter-spacing:-0.015em;padding-bottom:6px;border-bottom:1px solid var(--border);}
@@ -1853,12 +1887,19 @@ const SETTINGS_CSS: &str = r#"
 .row-title{font-size:13.5px;font-weight:600;}
 .row-sub{font-size:12px;color:var(--muted);}
 .stack{display:flex;flex-direction:column;gap:8px;}
-.theme-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:10px;}
-.theme-card{padding:10px;border-radius:12px;border:1px solid var(--border);background:var(--input-bg);cursor:pointer;display:flex;flex-direction:column;gap:8px;text-align:left;}
+.theme-group{display:flex;flex-direction:column;gap:8px;}
+.theme-group-title{font-size:11.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted);}
+.theme-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:10px;}
+.theme-card{padding:11px;border-radius:var(--card-r);border:1px solid var(--border);background:var(--input-bg);cursor:pointer;display:flex;flex-direction:column;gap:8px;text-align:left;transition:border-color .15s,background .15s;}
+.theme-card:hover{border-color:var(--accent-border);background:var(--hover);}
 .theme-card.active{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);}
+.theme-card-top{display:flex;align-items:center;justify-content:space-between;gap:6px;}
+.theme-code{padding:1px 6px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--surface);color:var(--fg);font-family:"JetBrains Mono","Consolas",monospace;font-size:10.5px;font-weight:700;}
+.theme-card.active .theme-code{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);}
+.theme-mode{font-size:10.5px;color:var(--muted);font-weight:500;}
 .swatches{display:flex;gap:4px;height:20px;}
-.swatches span{flex:1;border-radius:6px;border:1px solid rgba(128,128,128,.25);}
-.theme-name{font-size:12px;font-weight:600;}
+.swatches span{flex:1;border-radius:calc(var(--ctrl-r) * 0.75);border:1px solid rgba(128,128,128,.25);}
+.theme-name{font-size:12px;font-weight:600;line-height:1.25;}
 .seg{display:inline-flex;border:1px solid var(--border);border-radius:var(--ctrl-r);overflow:hidden;background:var(--input-bg);}
 .seg-btn{padding:6px 12px;border:none;background:transparent;color:var(--muted);cursor:pointer;font-size:12px;font-weight:500;}
 .seg-btn.active{background:var(--accent-soft);color:var(--fg);font-weight:600;}
@@ -1866,13 +1907,13 @@ const SETTINGS_CSS: &str = r#"
 .toggle.on{background:var(--accent);border-color:var(--accent);justify-content:flex-end;}
 .knob{width:18px;height:18px;border-radius:999px;background:var(--muted);box-shadow:0 1px 3px rgba(0,0,0,.22);transition:background .15s;}
 .toggle.on .knob{background:var(--accent-fg);}
-.mono-pill{padding:3px 9px;border-radius:8px;border:1px solid var(--border);background:var(--input-bg);font-size:12px;font-family:"JetBrains Mono","Consolas",monospace;}
+.mono-pill{padding:3px 9px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:12px;font-family:"JetBrains Mono","Consolas",monospace;}
 .list{display:flex;flex-direction:column;gap:8px;}
-.list-row{display:flex;align-items:center;gap:8px;padding:8px;border-radius:10px;border:1px solid var(--border);background:var(--input-bg);flex-wrap:wrap;}
+.list-row{display:flex;align-items:center;gap:8px;padding:8px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);flex-wrap:wrap;}
 .chips{display:flex;gap:6px;flex-wrap:wrap;}
 .chip{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;border:1px solid var(--border);background:var(--input-bg);font-size:12px;}
 .chip-x{border:none;background:transparent;cursor:pointer;color:var(--muted);font-weight:700;}
-.notes-box{padding:10px;border-radius:10px;border:1px solid var(--border);background:var(--input-bg);font-size:12px;white-space:pre-wrap;color:var(--muted);}
+.notes-box{padding:10px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:12px;white-space:pre-wrap;color:var(--muted);}
 @media(max-width:780px){.shell{grid-template-columns:1fr;}.nav{position:static;}}
 "#;
 
@@ -1888,7 +1929,7 @@ const INTERNAL_LIST_CSS: &str = r#"
 .form-grid[hidden]{display:none;}
 .span-2{grid-column:span 2;}
 .list{gap:10px;}
-.entry{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px;border-radius:12px;border:1px solid var(--border);background:var(--input-bg);}
+.entry{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px;border-radius:var(--card-r);border:1px solid var(--border);background:var(--input-bg);}
 .entry[hidden]{display:none;}
 .entry-link{text-decoration:none;color:inherit;}
 .entry-title{font-size:13.5px;font-weight:600;}
@@ -1900,10 +1941,10 @@ const INTERNAL_LIST_CSS: &str = r#"
 
 const CRASH_CSS: &str = r#"
 .crash-wrap{position:relative;z-index:1;min-height:100vh;display:grid;place-items:center;padding:24px;}
-.crash-card{max-width:480px;width:100%;border:1px solid var(--border);border-radius:18px;background:var(--surface);box-shadow:inset 0 1px 0 var(--spec-top);padding:32px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:14px;}
-.crash-ico{width:56px;height:56px;border-radius:16px;display:grid;place-items:center;color:#EF4444;background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.40);}
+.crash-card{max-width:480px;width:100%;border:1px solid var(--border);border-radius:var(--card-r);background:var(--surface);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);box-shadow:var(--spec-shadow);padding:32px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:14px;}
+.crash-ico{width:56px;height:56px;border-radius:var(--card-r);display:grid;place-items:center;color:var(--danger-fg);background:rgba(239,68,68,.12);border:1px solid var(--danger-border);}
 .crash-card h1{font-size:18px;font-weight:600;}
-.crash-url{width:100%;padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--input-bg);font-size:11.5px;word-break:break-all;color:var(--muted);}
+.crash-url{width:100%;padding:8px 10px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:11.5px;word-break:break-all;color:var(--muted);}
 "#;
 
 fn serde_enum_str<T: serde::Serialize>(val: &T) -> String {
@@ -2033,7 +2074,7 @@ mod tests {
     use crate::theme::{all_themes, theme_by_id};
 
     #[test]
-    fn all_five_internal_pages_render_across_all_ten_themes_with_csp() {
+    fn all_five_internal_pages_render_across_all_eight_themes_with_csp() {
         let mut settings = Settings::default();
         settings.adblock_paused_domains.insert("example.com".to_string());
         settings.custom_adblock_rules.push("||ads.example^".to_string());
@@ -2088,7 +2129,9 @@ mod tests {
             },
         ];
 
-        assert_eq!(all_themes().len(), 10);
+        assert_eq!(all_themes().len(), 8);
+        assert_eq!(themes_in_family(ThemeFamily::SwissEditorial).len(), 4);
+        assert_eq!(themes_in_family(ThemeFamily::SunsetGlass).len(), 4);
         for theme in all_themes() {
             let s_data = SettingsPageData {
                 theme,
@@ -2127,8 +2170,24 @@ mod tests {
                 is_private: false,
                 status_message: None,
             };
+            let settings_html = render_settings_html(&s_data);
+            assert!(settings_html.contains("D1 · Swiss Editorial"));
+            assert!(settings_html.contains("D5 · Sunset Glass"));
+            for code in ["D1", "D1a", "D1b", "D1c", "D5", "D5a", "D5b", "D5c"] {
+                assert!(
+                    settings_html.contains(&format!(r#"<span class="theme-code">{code}</span>"#)),
+                    "missing code pill {code}"
+                );
+            }
+            if theme.is_swiss() {
+                assert!(settings_html.contains("--backdrop-op:0;"));
+                assert!(settings_html.contains("--glass-blur:none;"));
+            } else {
+                assert!(settings_html.contains("--backdrop-op:1;"));
+                assert!(settings_html.contains("--glass-blur:blur(24px) saturate(160%);"));
+            }
             let pages = [
-                render_settings_html(&s_data),
+                settings_html,
                 render_passwords_html(&p_data),
                 render_history_html(&h_data),
                 render_downloads_html(&d_data),
@@ -2139,9 +2198,15 @@ mod tests {
             } else {
                 "color-scheme:light;"
             };
+            let expected_danger = if theme.is_dark {
+                "--danger-fg:#F87171;"
+            } else {
+                "--danger-fg:#B91C1C;"
+            };
             for page in pages {
                 assert!(page.contains(INTERNAL_PAGE_CSP));
                 assert!(page.contains(expected_scheme));
+                assert!(page.contains(expected_danger));
                 assert!(page.contains("::-webkit-scrollbar"));
                 assert!(!page.contains("https://cdn"));
             }
@@ -2150,7 +2215,7 @@ mod tests {
 
     #[test]
     fn internal_pages_escape_xss_and_never_embed_plaintext_passwords() {
-        let theme = theme_by_id(ThemeId::LiquidGlass);
+        let theme = theme_by_id(ThemeId::SunsetGlass);
         let xss = "<script>alert('xss')</script>\"'&";
         let crash = render_crash_html(theme, xss, xss);
         assert!(!crash.contains("<script>alert("));
@@ -2180,7 +2245,7 @@ mod tests {
 
         // Verify light theme toggle knob & WCAG danger contrast fixes.
         let light_settings = render_settings_html(&SettingsPageData {
-            theme: theme_by_id(ThemeId::SwissMono),
+            theme: theme_by_id(ThemeId::SwissInk),
             settings: &Settings::default(),
             workspaces: &[WorkspaceSummary {
                 id: 1,
@@ -2303,12 +2368,26 @@ mod tests {
             None
         );
 
-        // Verify parse_internal_message validation rules.
+        // Verify parse_internal_message validation rules (strictly accepts only the 8 new ThemeIds).
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_theme","theme_id":"sunset-glass"}"#),
+            Some(InternalPageMessage::SetTheme {
+                theme_id: ThemeId::SunsetGlass
+            })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_theme","theme_id":"swiss-ink"}"#),
+            Some(InternalPageMessage::SetTheme {
+                theme_id: ThemeId::SwissInk
+            })
+        );
         assert_eq!(
             parse_internal_message(r#"{"type":"set_theme","theme_id":"liquid-glass"}"#),
-            Some(InternalPageMessage::SetTheme {
-                theme_id: ThemeId::LiquidGlass
-            })
+            None
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_theme","theme_id":"OledCarbon"}"#),
+            None
         );
         assert_eq!(
             parse_internal_message(

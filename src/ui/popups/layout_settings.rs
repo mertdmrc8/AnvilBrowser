@@ -1,7 +1,7 @@
 
 
 use crate::config::{NewTabBehavior, SearchEngine, StartupBehavior, TabBarPosition};
-use crate::theme::all_themes;
+use crate::theme::{themes_in_family, ThemeFamily};
 use crate::ui::icons::IconId;
 use crate::ui::layout::{scale_px, Rect};
 use crate::ui::renderer::TextAlign;
@@ -320,31 +320,38 @@ pub(super) fn build_settings_drawer_regions(
                     });
                     y += s(34);
 
-                    push_section(&mut pane_regions, &mut y, "TEMALAR");
                     let gap = s(8);
                     let tile_w = (pw - gap) / 2;
-                    let tile_h = s(48);
-                    for (idx, theme_tok) in all_themes().iter().enumerate() {
-                        let col = (idx % 2) as i32;
-                        let row = (idx / 2) as i32;
-                        pane_regions.push(HitRegion {
-                            clip: Some(pane_clip),
-                            rect: Rect::new(
-                                px + col * (tile_w + gap),
-                                y + row * (tile_h + gap),
-                                tile_w,
-                                tile_h,
-                            ),
-                            action: Some(PopupAction::SelectTheme(theme_tok.id)),
-                            kind: RegionKind::ThemeTile {
-                                theme_id: theme_tok.id,
-                                label: theme_tok.name,
-                                selected: theme_tok.id == data.settings.theme,
-                            },
-                        });
+                    let tile_h = s(54);
+                    for family in [ThemeFamily::SwissEditorial, ThemeFamily::SunsetGlass] {
+                        push_section(
+                            &mut pane_regions,
+                            &mut y,
+                            &family.label().to_uppercase(),
+                        );
+                        let fam_themes = themes_in_family(family);
+                        for (idx, theme_tok) in fam_themes.iter().enumerate() {
+                            let col = (idx % 2) as i32;
+                            let row = (idx / 2) as i32;
+                            pane_regions.push(HitRegion {
+                                clip: Some(pane_clip),
+                                rect: Rect::new(
+                                    px + col * (tile_w + gap),
+                                    y + row * (tile_h + gap),
+                                    tile_w,
+                                    tile_h,
+                                ),
+                                action: Some(PopupAction::SelectTheme(theme_tok.id)),
+                                kind: RegionKind::ThemeTile {
+                                    theme_id: theme_tok.id,
+                                    label: theme_tok.name,
+                                    selected: theme_tok.id == data.settings.theme,
+                                },
+                            });
+                        }
+                        let theme_rows = fam_themes.len().div_ceil(2) as i32;
+                        y += theme_rows * (tile_h + gap) + s(10);
                     }
-                    let theme_rows = all_themes().len().div_ceil(2) as i32;
-                    y += theme_rows * (tile_h + gap) + s(10);
 
                     push_section(&mut pane_regions, &mut y, "SEKME KONUMU");
                     let bw2 = (pw - gap) / 2;

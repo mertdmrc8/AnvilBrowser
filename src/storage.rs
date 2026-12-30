@@ -153,6 +153,16 @@ impl BrowserDb {
                 host TEXT PRIMARY KEY,
                 zoom_factor REAL NOT NULL,
                 updated_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS speed_dial_hidden (
+                domain TEXT PRIMARY KEY,
+                hidden_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS speed_dial_order (
+                domain TEXT PRIMARY KEY,
+                sort_order INTEGER NOT NULL
             );",
         )?;
         ensure_bookmarks_group_column(&conn)?;
@@ -203,7 +213,88 @@ impl BrowserDb {
     }
 
     pub fn clear_history(&self) -> Result<(), rusqlite::Error> {
-        self.conn.execute("DELETE FROM history", [])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM history", [])?;
+        tx.execute("DELETE FROM speed_dial_hidden", [])?;
+        tx.execute("DELETE FROM speed_dial_order", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn hide_speed_dial_domain(
+        &self,
+        url_or_domain: &str,
+        now_ms: i64,
+    ) -> Result<bool, String> {
+        let Some(domain) = normalize_speed_dial_key(url_or_domain) else {
+            return Ok(false);
+        };
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|err| format!("Veritabanı işlemi başlatılamadı: {err}"))?;
+        tx.execute(
+            "INSERT INTO speed_dial_hidden (domain, hidden_ms)
+             VALUES (?1, ?2)
+             ON CONFLICT(domain) DO UPDATE SET hidden_ms = excluded.hidden_ms",
+            params![domain, now_ms],
+        )
+        .map_err(|err| format!("Hızlı erişim öğesi gizlenemedi: {err}"))?;
+        tx.execute(
+            "DELETE FROM speed_dial_order WHERE domain = ?1",
+            params![domain],
+        )
+        .map_err(|err| format!("Hızlı erişim sırası temizlenemedi: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("Veritabanı işlemi onaylanamadı: {err}"))?;
+        Ok(true)
+    }
+
+    pub fn reorder_speed_dial_domains(&self, ordered_urls: &[String]) -> Result<(), String> {
+        let mut normalized = Vec::with_capacity(ordered_urls.len());
+        let mut seen = HashSet::new();
+        for raw in ordered_urls {
+            let Some(domain) = normalize_speed_dial_key(raw) else {
+                continue;
+            };
+            if seen.insert(domain.clone()) {
+                normalized.push(domain);
+            }
+        }
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|err| format!("Veritabanı işlemi başlatılamadı: {err}"))?;
+        let hidden: HashSet<String> = {
+            let mut stmt = tx
+                .prepare("SELECT domain FROM speed_dial_hidden")
+                .map_err(|err| format!("Gizli alan adları okunamadı: {err}"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|err| format!("Gizli alan adları sorgulanamadı: {err}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| format!("Gizli alan adları okunamadı: {err}"))?;
+            rows.into_iter().collect()
+        };
+        tx.execute("DELETE FROM speed_dial_order", [])
+            .map_err(|err| format!("Hızlı erişim sırası temizlenemedi: {err}"))?;
+        let mut sort_idx = 0i64;
+        for domain in &normalized {
+            if hidden.contains(domain) {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO speed_dial_order (domain, sort_order) VALUES (?1, ?2)",
+                params![domain, sort_idx],
+            )
+            .map_err(|err| format!("Hızlı erişim sırası kaydedilemedi: {err}"))?;
+            sort_idx += 1;
+        }
+        tx.commit()
+            .map_err(|err| format!("Veritabanı işlemi onaylanamadı: {err}"))?;
         Ok(())
     }
 
@@ -211,6 +302,24 @@ impl BrowserDb {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let hidden: HashSet<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT domain FROM speed_dial_hidden")?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter().collect()
+        };
+        let order_map: std::collections::HashMap<String, i64> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT domain, sort_order FROM speed_dial_order")?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter().collect()
+        };
         let scan_limit = limit.saturating_mul(50).clamp(200, 2000);
         let mut stmt = self.conn.prepare(
             "SELECT id, url, title, visit_count, last_visited_ms
@@ -229,7 +338,7 @@ impl BrowserDb {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(select_speed_dial_sites(rows, limit))
+        Ok(select_speed_dial_sites(rows, limit, &hidden, &order_map))
     }
 
     pub fn delete_history_entry(&self, url: &str) -> Result<bool, rusqlite::Error> {
@@ -1098,6 +1207,11 @@ fn normalize_speed_dial_domain(parsed: &url::Url) -> Option<String> {
     Some(stripped.to_string())
 }
 
+fn normalize_speed_dial_key(url_or_domain: &str) -> Option<String> {
+    let parsed = parse_http_url(url_or_domain)?;
+    normalize_speed_dial_domain(&parsed)
+}
+
 fn speed_dial_entry_rank(entry: &HistoryEntry, parsed: &url::Url) -> (u8, u8, std::cmp::Reverse<usize>, i64, i64, i64) {
     let is_root = u8::from(parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none());
     let no_query = u8::from(parsed.query().is_none() && parsed.fragment().is_none());
@@ -1111,7 +1225,12 @@ fn speed_dial_entry_rank(entry: &HistoryEntry, parsed: &url::Url) -> (u8, u8, st
     )
 }
 
-fn select_speed_dial_sites(rows: Vec<HistoryEntry>, limit: usize) -> Vec<HistoryEntry> {
+fn select_speed_dial_sites(
+    rows: Vec<HistoryEntry>,
+    limit: usize,
+    hidden: &HashSet<String>,
+    order_map: &std::collections::HashMap<String, i64>,
+) -> Vec<HistoryEntry> {
     struct DomainBucket {
         best: HistoryEntry,
         best_rank: (u8, u8, std::cmp::Reverse<usize>, i64, i64, i64),
@@ -1131,6 +1250,9 @@ fn select_speed_dial_sites(rows: Vec<HistoryEntry>, limit: usize) -> Vec<History
         let Some(domain) = normalize_speed_dial_domain(&parsed) else {
             continue;
         };
+        if hidden.contains(&domain) {
+            continue;
+        }
         let rank = speed_dial_entry_rank(&entry, &parsed);
         let visits = entry.visit_count.max(0);
         let ts = entry.last_visited_ms;
@@ -1159,17 +1281,22 @@ fn select_speed_dial_sites(rows: Vec<HistoryEntry>, limit: usize) -> Vec<History
         }
     }
 
-    let mut ranked: Vec<DomainBucket> = buckets.into_values().collect();
-    ranked.sort_by(|a, b| {
-        b.total_visits
-            .cmp(&a.total_visits)
-            .then_with(|| b.max_last_visited_ms.cmp(&a.max_last_visited_ms))
-            .then_with(|| b.best.id.cmp(&a.best.id))
+    let mut ranked: Vec<(String, DomainBucket)> = buckets.into_iter().collect();
+    ranked.sort_by(|(da, a), (db, b)| {
+        match (order_map.get(da), order_map.get(db)) {
+            (Some(sa), Some(sb)) => sa.cmp(sb),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+        .then_with(|| b.total_visits.cmp(&a.total_visits))
+        .then_with(|| b.max_last_visited_ms.cmp(&a.max_last_visited_ms))
+        .then_with(|| b.best.id.cmp(&a.best.id))
     });
     ranked
         .into_iter()
         .take(limit)
-        .map(|mut b| {
+        .map(|(_, mut b)| {
             b.best.visit_count = b.total_visits;
             b.best.last_visited_ms = b.max_last_visited_ms;
             b.best
@@ -2152,5 +2279,113 @@ mod tests {
         assert_eq!(top[1].visit_count, 4);
         assert_eq!(top[2].url, "https://github.com/");
         assert_eq!(top[2].visit_count, 2);
+    }
+
+    #[test]
+    fn speed_dial_hide_preserves_history_and_reorder_persists_custom_order() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        for i in 0..5 {
+            db.add_history("https://alpha.example/", "Alpha", 100 + i)
+                .unwrap();
+        }
+        for i in 0..3 {
+            db.add_history("https://beta.example/", "Beta", 200 + i)
+                .unwrap();
+        }
+        db.add_history("https://gamma.example/", "Gamma", 300)
+            .unwrap();
+        db.add_history("https://delta.example/", "Delta", 400)
+            .unwrap();
+
+        // Default order is by combined visit_count DESC, last_visited_ms DESC.
+        let initial: Vec<String> = db
+            .top_visited_sites(8)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.url)
+            .collect();
+        assert_eq!(
+            initial,
+            vec![
+                "https://alpha.example/",
+                "https://beta.example/",
+                "https://delta.example/",
+                "https://gamma.example/",
+            ]
+        );
+
+        // Reordering puts specified domains first in exact sort_order; remaining follow by visits.
+        db.reorder_speed_dial_domains(&[
+            "https://www.gamma.example/path".to_string(),
+            "https://beta.example/".to_string(),
+            "https://gamma.example/".to_string(),
+        ])
+        .unwrap();
+        let reordered: Vec<String> = db
+            .top_visited_sites(8)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.url)
+            .collect();
+        assert_eq!(
+            reordered,
+            vec![
+                "https://gamma.example/",
+                "https://beta.example/",
+                "https://alpha.example/",
+                "https://delta.example/",
+            ]
+        );
+
+        // Hiding removes normalized domain from Speed Dial & custom order without deleting history.
+        assert!(db
+            .hide_speed_dial_domain("https://www.gamma.example/foo", 999)
+            .unwrap());
+        assert!(!db.hide_speed_dial_domain("javascript:alert(1)", 999).unwrap());
+        let after_hide: Vec<String> = db
+            .top_visited_sites(8)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.url)
+            .collect();
+        assert_eq!(
+            after_hide,
+            vec![
+                "https://beta.example/",
+                "https://alpha.example/",
+                "https://delta.example/",
+            ]
+        );
+        // History entry is untouched.
+        assert_eq!(db.search_history("gamma.example", 10).unwrap().len(), 1);
+
+        // Stale reorder including a hidden domain must NOT re-insert it into speed_dial_order.
+        db.reorder_speed_dial_domains(&[
+            "https://gamma.example/".to_string(),
+            "https://delta.example/".to_string(),
+        ])
+        .unwrap();
+        let hidden_order_count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM speed_dial_order WHERE domain = 'gamma.example'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hidden_order_count, 0);
+
+        // clear_history wipes speed_dial_hidden and speed_dial_order too (no privacy leak).
+        db.clear_history().unwrap();
+        let remaining_hidden: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM speed_dial_hidden", [], |r| r.get(0))
+            .unwrap();
+        let remaining_order: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM speed_dial_order", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_hidden, 0);
+        assert_eq!(remaining_order, 0);
     }
 }
