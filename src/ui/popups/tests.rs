@@ -579,3 +579,53 @@ fn active_pill_labels_meet_wcag_aa_contrast_across_all_eight_themes() {
         }
     }
 }
+
+#[test]
+fn passwords_popover_scrolls_all_eight_matches_and_status_pill_and_tooltip_dpi_work() {
+    let mut data = sample_popover_data();
+    data.matching_passwords = (1..=8)
+        .map(|i| PasswordSummary {
+            id: 200 + i,
+            site_name: format!("Hesap {i}"),
+            host: "example.com".to_string(),
+            username: format!("user{i}@example.com"),
+        })
+        .collect();
+
+    let (pw, ph) = popover_preferred_size(&PopupKind::PasswordsPopover, &data, 1.0);
+    let (_, max_scroll, content_clip) =
+        build_popover_regions_with_scroll(&PopupKind::PasswordsPopover, &data, pw, ph, 1.0, 0);
+    assert!(content_clip.is_some(), "PasswordsPopover must define scrollable content_clip");
+    assert!(max_scroll > 0, "8 matching passwords must scroll cleanly (max_scroll={max_scroll})");
+
+    let actions = collect_actions_for(&PopupKind::PasswordsPopover, &data, 1.0);
+    for i in 1..=8 {
+        assert!(
+            actions.contains(&PopupAction::AutofillPassword(200 + i)),
+            "missing AutofillPassword for scrolled item {i}"
+        );
+        assert!(
+            actions.contains(&PopupAction::CopyPassword(200 + i)),
+            "missing CopyPassword for scrolled item {i}"
+        );
+    }
+
+    // Status pill layout & render check.
+    let vp = Rect::new(200, 100, 1000, 600);
+    let url = "https://doc.rust-lang.org/std/collections/struct.HashMap.html";
+    let (sw, sh) = status_pill_preferred_size(url, vp.w, 1.0);
+    assert!((64..=460).contains(&sw));
+    assert_eq!(sh, 24);
+    let placed = compute_status_pill_rect(vp, sw, sh, 1.0);
+    assert_eq!(placed.x, vp.x + 8);
+    assert_eq!(placed.bottom(), vp.bottom() - 8);
+    let buf = render_status_pill_bgra(url, theme_by_id(ThemeId::LiquidGlass), 1.0, sw as u32, sh as u32);
+    assert_eq!(buf.len(), (sw * sh * 4) as usize);
+    assert!(buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+
+    // HiDPI tooltip threshold scaling (at 2.0x, 96px left-edge narrow icon still places right).
+    let mon = Rect::new(0, 0, 2560, 1440);
+    let hidpi_btn = Rect::new(100, 400, 96, 60);
+    let tip = compute_tooltip_rect_dpi(hidpi_btn, 220, 56, mon, 2.0);
+    assert_eq!(tip.x, hidpi_btn.right() + 12);
+}

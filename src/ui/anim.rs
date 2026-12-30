@@ -179,6 +179,15 @@ impl ChromeMotionState {
             || self.tab_scroll.is_active()
     }
 
+    /// Immediately settles all motion channels to their targets so chrome uses 0% CPU.
+    pub fn snap_all(&mut self) {
+        self.sidebar_progress.snap(self.sidebar_progress.target());
+        self.active_tab_pos.snap(self.active_tab_pos.target());
+        self.url_focus_alpha.snap(self.url_focus_alpha.target());
+        self.hover_alpha.snap(self.hover_alpha.target());
+        self.tab_scroll.snap(self.tab_scroll.target());
+    }
+
     pub fn step(&mut self, dt_secs: f32) -> MotionStepResult {
         let sidebar_changed = self.sidebar_progress.step(dt_secs);
         let tab_changed = self.active_tab_pos.step(dt_secs);
@@ -332,6 +341,14 @@ mod tests {
         m.tab_scroll
             .set_target(68.0, ChromeMotionState::TAB_SCROLL_DURATION_SECS);
         assert!(m.is_animating());
+
+        // snap_all immediately settles every channel to 0% idle CPU.
+        let mut snapped = m.clone();
+        snapped.snap_all();
+        assert!(!snapped.is_animating());
+        assert_eq!(snapped.sidebar_width_logical(), RAIL_EXPANDED_WIDTH_LOGICAL);
+        assert_eq!(snapped.tab_scroll.value(), 68.0);
+        assert_eq!(snapped.snapshot(true).active_tab_indicator_pos, Some(168.0));
 
         // Step once at 16ms: all channels progress smoothly.
         let s1 = m.step(0.016);

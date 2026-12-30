@@ -9,15 +9,17 @@ mod host_procs;
 pub use self::layout::{
     compute_anchored_popup_rect, compute_find_bar_buttons, compute_find_bar_controls,
     compute_find_bar_edit_rect, compute_hover_preview_rect, compute_hover_preview_rect_at,
-    compute_palette_edit_rect, compute_tooltip_rect, find_bar_size, popover_preferred_size,
+    compute_palette_edit_rect, compute_status_pill_rect, compute_tooltip_rect,
+    compute_tooltip_rect_dpi, find_bar_size, popover_preferred_size, status_pill_preferred_size,
     tooltip_preferred_size,
 };
 pub(crate) use self::layout::hit_test_popover_scrolled;
 pub use self::render::{
     render_find_bar_bgra, render_find_bar_bgra_ex, render_hover_preview_card,
     render_popover_bgra, render_popover_bgra_scrolled, render_popover_bgra_scrolled_sel,
-    render_tooltip_bgra,
+    render_status_pill_bgra, render_tooltip_bgra,
 };
+use self::render::PopupRenderer;
 #[cfg(windows)]
 pub use self::host::PopupHost;
 #[cfg(not(windows))]
@@ -33,10 +35,7 @@ use crate::storage::{Bookmark, DownloadEntry, HistoryEntry};
 use crate::theme::ThemeId;
 use crate::ui::icons::IconId;
 use crate::ui::layout::Rect;
-use crate::ui::renderer::{
-    ChromeRenderer,
-    TextAlign,
-};
+use crate::ui::renderer::TextAlign;
 
 pub const HOVER_CARD_WIDTH_LOGICAL: i32 = 248;
 pub const HOVER_CARD_HEIGHT_LOGICAL: i32 = 174;
@@ -55,7 +54,7 @@ pub(super) const SETTINGS_HDR_H_LOGICAL: i32 = 44;
 pub(super) const DWM_BORDER_COLOR_ATTR: u32 = 34;
 
 thread_local! {
-    pub(super) static POPUP_RENDERER: RefCell<ChromeRenderer> = RefCell::new(ChromeRenderer::new());
+    pub(super) static POPUP_RENDERER: RefCell<PopupRenderer> = RefCell::new(PopupRenderer::new());
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +198,7 @@ pub enum PopupAction {
     OpenDevTools,
     ToggleBookmark,
     RemoveBookmark(String),
+    OpenDownload(i64),
     FindQuery { query: String, forward: bool },
     FindToggleCase,
     CloseFindBar,

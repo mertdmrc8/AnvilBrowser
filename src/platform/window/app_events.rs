@@ -1,6 +1,6 @@
 use std::mem::size_of;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     LPARAM, POINT, WPARAM,
@@ -24,7 +24,7 @@ use crate::internal_pages::{
     self,
     InternalPageMessage,
 };
-use crate::platform::webview::WebViewEvent;
+use crate::platform::webview::{is_about_blank_url, WebViewEvent};
 use crate::session::{
     SplitPane, TabId, TabLifecycleState,
 };
@@ -40,14 +40,15 @@ use crate::ui::renderer::{
 use crate::url_input::{extract_domain, resolve_omnibox_with_custom};
 
 use super::actions::{
-    apply_pending_nav_direction,
-    favicon_source_matches_tab, should_intercept_webview_accelerator,
-    shortcut_to_action, split_pane_for_tab, step_history_if_about_blank_home, BrowserAction,
+    apply_pending_nav_direction, favicon_source_matches_tab,
+    should_intercept_webview_accelerator, shortcut_to_action_with_char, split_pane_for_tab,
+    step_history_if_about_blank_home, BrowserAction,
 };
 
 const TIMER_ID_MAINTENANCE: usize = 1;
 
 use super::app_core::*;
+use super::internal_bridge::is_message_allowed_for_route;
 use super::win32_helpers::*;
 
 impl BrowserApp {
@@ -58,7 +59,9 @@ impl BrowserApp {
         let mut pending_actions: Vec<BrowserAction> = Vec::new();
         let mut new_tabs: Vec<String> = Vec::new();
         let mut home_messages: Vec<(TabId, HomeBridgeMessage)> = Vec::new();
-        let mut internal_messages: Vec<(TabId, InternalPageMessage)> = Vec::new();
+        let mut internal_messages: Vec<(TabId, &'static str, InternalPageMessage)> = Vec::new();
+        let mut dl_dom_pushes: std::collections::HashMap<i64, (Option<u8>, u64, Option<u64>)> =
+            std::collections::HashMap::new();
         let mut refresh_pw_badge = false;
         let now_ms = now_epoch_ms();
 
@@ -101,6 +104,8 @@ impl BrowserApp {
                         if split.is_some_and(|s| s.focused != pane) {
                             self.session.focus_split_pane(pane);
                             self.sync_url_display();
+                            self.refresh_password_match_cache();
+                            self.sync_status_pill();
                             needs_paint = true;
                         }
                     }
@@ -114,9 +119,10 @@ impl BrowserApp {
                     needs_paint = true;
                 }
                 WebViewEvent::UrlChanged(tab_id, url) => {
-                    let pending_dir = self.pending_nav_dir.remove(&tab_id);
+                    let pending_dir = self.pending_nav_dir.get(&tab_id).copied();
                     let mut changed_url = None;
-                    let mut rerender_home = false;
+                    let mut rerender_route: Option<&'static str> = None;
+                    let mut consume_pending_dir = false;
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         let trimmed = url.trim();
                         if step_history_if_about_blank_home(
@@ -124,25 +130,30 @@ impl BrowserApp {
                             trimmed,
                             pending_dir,
                         ) {
-                            tab.url = HOME_PAGE_URL.to_string();
-                            tab.title = "Yeni Sekme".to_string();
-                            changed_url = Some(HOME_PAGE_URL.to_string());
-                            rerender_home = true;
-                        } else if !trimmed.is_empty()
-                            && !trimmed.eq_ignore_ascii_case("about:blank")
-                        {
+                            let route = canonical_internal_url(tab.history.current())
+                                .unwrap_or(HOME_PAGE_URL);
+                            tab.url = route.to_string();
+                            tab.title = Self::internal_page_title(route).to_string();
+                            changed_url = Some(route.to_string());
+                            rerender_route = Some(route);
+                            consume_pending_dir = true;
+                        } else if !is_about_blank_url(trimmed) {
                             tab.url = trimmed.to_string();
                             apply_pending_nav_direction(&mut tab.history, trimmed, pending_dir);
                             changed_url = Some(trimmed.to_string());
+                            consume_pending_dir = true;
                         }
                     }
-                    if rerender_home {
+                    if consume_pending_dir {
+                        self.pending_nav_dir.remove(&tab_id);
+                    }
+                    if let Some(route) = rerender_route {
                         self.loaded_home_tabs.insert(tab_id);
                         self.tab_favicons.remove(&tab_id);
-                        let html = self.render_current_home_html();
+                        let html = self.render_internal_page(route, tab_id);
                         self.webview.navigate_to_html(tab_id, &html);
                     } else if let Some(ref u) = changed_url {
-                        if u != HOME_PAGE_URL {
+                        if !is_internal_url(u) {
                             self.loaded_home_tabs.remove(&tab_id);
                         }
                         self.load_tab_favicon_from_cache(tab_id, u);
@@ -156,6 +167,9 @@ impl BrowserApp {
                 WebViewEvent::LoadingChanged(tab_id, loading) => {
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         tab.is_loading = loading;
+                        if loading {
+                            tab.tls_valid = None;
+                        }
                     }
                     if loading {
                         self.tab_loading_progress
@@ -175,6 +189,13 @@ impl BrowserApp {
                     self.pending_nav_dir.remove(&tab_id);
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         tab.is_loading = false;
+                        if !tab
+                            .url
+                            .get(..8)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                        {
+                            tab.tls_valid = None;
+                        }
                     }
                     self.tab_loading_progress.remove(&tab_id);
                     if ok && !self.is_private {
@@ -198,15 +219,19 @@ impl BrowserApp {
                     needs_paint = true;
                 }
                 WebViewEvent::ProcessCrashed { tab_id, kind } => {
-                    let prev_url = self
+                    let cur_url = self
                         .session
                         .tab(tab_id)
                         .map(|t| t.url.clone())
                         .unwrap_or_default();
-                    self.crashed_tab_info.insert(
-                        tab_id,
-                        (prev_url.clone(), format!("Süreç sonlandı ({kind})")),
-                    );
+                    if cur_url != CRASH_PAGE_URL {
+                        self.crashed_tab_info.insert(
+                            tab_id,
+                            (cur_url, format!("Süreç sonlandı ({kind})")),
+                        );
+                    } else if let Some(info) = self.crashed_tab_info.get_mut(&tab_id) {
+                        info.1 = format!("Süreç sonlandı ({kind})");
+                    }
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         tab.crashed = true;
                         tab.is_loading = false;
@@ -214,8 +239,12 @@ impl BrowserApp {
                         tab.title = "Sekme Hata Verdi".to_string();
                     }
                     self.loaded_home_tabs.insert(tab_id);
-                    let html = self.render_internal_page(CRASH_PAGE_URL, tab_id);
-                    self.webview.navigate_to_html(tab_id, &html);
+                    if kind == "browser" {
+                        self.ensure_visible_tabs_mounted();
+                    } else {
+                        let html = self.render_internal_page(CRASH_PAGE_URL, tab_id);
+                        self.webview.navigate_to_html(tab_id, &html);
+                    }
                     if tab_id == self.session.focused_tab_id() {
                         self.sync_url_display();
                     }
@@ -228,7 +257,7 @@ impl BrowserApp {
                         self.tab_status_text.insert(tab_id, text);
                     }
                     if tab_id == self.session.focused_tab_id() {
-                        needs_paint = true;
+                        self.sync_status_pill();
                     }
                 }
                 WebViewEvent::PermissionSeen {
@@ -236,15 +265,8 @@ impl BrowserApp {
                     origin,
                     permission,
                 } => {
-                    if !self.is_private {
-                        self.settings
-                            .site_permissions
-                            .entry(origin)
-                            .or_default()
-                            .entry(permission)
-                            .or_insert(true);
-                        self.save_settings_if_normal();
-                    }
+                    // Track seen origin/permission transiently; do NOT auto-persist ALLOW before user choice.
+                    self.seen_permissions.insert((origin, permission));
                 }
                 WebViewEvent::DownloadProgress {
                     download_id,
@@ -254,6 +276,12 @@ impl BrowserApp {
                     if let Some(track) = self.download_rows.get_mut(&download_id) {
                         track.bytes_received = bytes_received.max(0) as u64;
                         track.total_bytes = total_bytes.filter(|&t| t > 0).map(|t| t as u64);
+                        if let Some(db_id) = track.db_row_id {
+                            let pct = track.total_bytes.filter(|&tot| tot > 0).map(|tot| {
+                                ((track.bytes_received.saturating_mul(100)) / tot).min(100) as u8
+                            });
+                            dl_dom_pushes.insert(db_id, (pct, track.bytes_received, track.total_bytes));
+                        }
                     }
                     needs_paint = true;
                 }
@@ -275,8 +303,17 @@ impl BrowserApp {
                     ctrl,
                     shift,
                     alt,
+                    alt_gr,
+                    mapped_char,
                 } => {
-                    if let Some(action) = shortcut_to_action(vk, ctrl, shift, alt) {
+                    if let Some(action) = shortcut_to_action_with_char(
+                        vk,
+                        ctrl,
+                        shift,
+                        alt,
+                        alt_gr,
+                        mapped_char,
+                    ) {
                         if should_intercept_webview_accelerator(action) {
                             pending_actions.push(action);
                         }
@@ -301,7 +338,7 @@ impl BrowserApp {
                     dest_path,
                     state,
                 } => {
-                    let in_progress = state == "in_progress";
+                    let is_active = state == "in_progress" || state == "paused";
                     let mut db_row_id = self
                         .download_rows
                         .get(&download_id)
@@ -309,7 +346,12 @@ impl BrowserApp {
                     if !self.is_private {
                         if let Some(ref db) = self.db {
                             if let Some(row_id) = db_row_id {
-                                let _ = db.update_download_status(row_id, &state);
+                                let _ = db.update_download_details(
+                                    row_id,
+                                    &filename,
+                                    &dest_path,
+                                    &state,
+                                );
                             } else if let Ok(row_id) = db.record_download(
                                 &url,
                                 &filename,
@@ -321,7 +363,7 @@ impl BrowserApp {
                             }
                         }
                     }
-                    if in_progress {
+                    if is_active {
                         self.has_any_downloads = true;
                         let prev = self.download_rows.get(&download_id);
                         self.download_rows.insert(
@@ -393,31 +435,24 @@ impl BrowserApp {
                         if let Some(msg) = home_page::parse_home_message(&json) {
                             home_messages.push((tab_id, msg));
                         }
-                    } else if tab_route.is_some() {
+                    } else if let Some(route) = tab_route {
                         if let Some(msg) = internal_pages::parse_internal_message(&json) {
-                            internal_messages.push((tab_id, msg));
-                        }
-                    } else if self.find_visible_flag.get() {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
-                            if v.get("type").and_then(|t| t.as_str())
-                                == Some("anvil_find_count")
-                            {
-                                let cur = v
-                                    .get("current")
-                                    .and_then(|n| n.as_u64())
-                                    .unwrap_or(0)
-                                    .min(1_000_000) as usize;
-                                let tot = v
-                                    .get("total")
-                                    .and_then(|n| n.as_u64())
-                                    .unwrap_or(0)
-                                    .min(1_000_000) as usize;
-                                self.deferred_ops.push(DeferredWinOp::UpdateFindMatchCount {
-                                    current: cur.min(tot),
-                                    total: tot,
-                                });
+                            if is_message_allowed_for_route(route, &msg) {
+                                internal_messages.push((tab_id, route, msg));
                             }
                         }
+                    }
+                }
+                WebViewEvent::FindMatchCount {
+                    tab_id,
+                    current,
+                    total,
+                } => {
+                    if tab_id == self.session.focused_tab_id() && self.find_visible_flag.get() {
+                        self.deferred_ops.push(DeferredWinOp::UpdateFindMatchCount {
+                            current: current.min(total),
+                            total,
+                        });
                     }
                 }
                 WebViewEvent::ScrollCaptured(tab_id, scroll_y) => {
@@ -448,6 +483,47 @@ impl BrowserApp {
             }
         }
 
+        if !dl_dom_pushes.is_empty() {
+            let any_complete = dl_dom_pushes.values().any(|(pct, _, _)| *pct == Some(100));
+            let should_push = self
+                .last_dl_dom_push
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(300))
+                || any_complete;
+            if should_push {
+                let dl_tabs: Vec<TabId> = self
+                    .loaded_home_tabs
+                    .iter()
+                    .copied()
+                    .filter(|&tid| {
+                        self.session.tab(tid).is_some_and(|t| {
+                            t.lifecycle != TabLifecycleState::Sleeping
+                                && canonical_internal_url(&t.url) == Some(DOWNLOADS_PAGE_URL)
+                        })
+                    })
+                    .collect();
+                if !dl_tabs.is_empty() {
+                    let mut js = String::new();
+                    for (db_id, (pct, recv, total)) in dl_dom_pushes {
+                        let pct_js = pct
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "null".to_string());
+                        let tot_js = total
+                            .map(|t| t.to_string())
+                            .unwrap_or_else(|| "0".to_string());
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut js,
+                            format_args!(
+                                "window.__anvilUpdateDownloadProgress&&window.__anvilUpdateDownloadProgress({db_id},{pct_js},{recv},{tot_js});"
+                            ),
+                        );
+                    }
+                    for tid in dl_tabs {
+                        self.webview.execute_script(tid, &js);
+                    }
+                    self.last_dl_dom_push = Some(Instant::now());
+                }
+            }
+        }
         if refresh_pw_badge {
             self.refresh_password_match_cache();
         }
@@ -485,31 +561,58 @@ impl BrowserApp {
                     group_name,
                 } => {
                     if !self.is_private {
-                        if let Some(ref db) = self.db {
-                            let _ = db.add_bookmark_in_group(
-                                &url,
-                                &title,
-                                &group_name,
-                                now_ms as i64,
-                            );
+                        let res = self.db.as_ref().map(|db| {
+                            db.add_bookmark_in_group(&url, &title, &group_name, now_ms as i64)
+                        });
+                        match res {
+                            Some(Ok(())) => self.refresh_open_home_tabs(),
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Yer imi eklenemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
                         }
-                        self.refresh_open_home_tabs();
                     }
                 }
                 HomeBridgeMessage::RemoveBookmark { url } => {
                     if !self.is_private {
-                        if let Some(ref db) = self.db {
-                            let _ = db.remove_bookmark(&url);
+                        let res = self.db.as_ref().map(|db| db.remove_bookmark(&url));
+                        match res {
+                            Some(Ok(_)) => self.refresh_open_home_tabs(),
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Yer imi silinemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
                         }
-                        self.refresh_open_home_tabs();
                     }
                 }
                 HomeBridgeMessage::MoveBookmarkGroup { url, group_name } => {
                     if !self.is_private {
-                        if let Some(ref db) = self.db {
-                            let _ = db.update_bookmark_group(&url, &group_name);
+                        let res = self
+                            .db
+                            .as_ref()
+                            .map(|db| db.update_bookmark_group(&url, &group_name));
+                        match res {
+                            Some(Ok(_)) => self.refresh_open_home_tabs(),
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Yer imi taşınamadı: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
                         }
-                        self.refresh_open_home_tabs();
                     }
                 }
                 HomeBridgeMessage::OpenNewTab { url } => {
@@ -522,23 +625,48 @@ impl BrowserApp {
                     group_name,
                 } => {
                     if !self.is_private {
-                        if let Some(ref db) = self.db {
-                            let _ = db.update_bookmark(
-                                &old_url,
-                                &url,
-                                &title,
-                                &group_name,
-                            );
+                        let res = self
+                            .db
+                            .as_ref()
+                            .map(|db| db.update_bookmark(&old_url, &url, &title, &group_name));
+                        match res {
+                            Some(Ok(true)) => self.refresh_open_home_tabs(),
+                            Some(Ok(false)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    "Güncellenecek yer imi bulunamadı.",
+                                );
+                            }
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Yer imi güncellenemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
                         }
-                        self.refresh_open_home_tabs();
                     }
                 }
                 HomeBridgeMessage::ReorderBookmarks { ordered_urls } => {
                     if !self.is_private {
-                        if let Some(ref db) = self.db {
-                            let _ = db.reorder_bookmarks_in_group(&ordered_urls);
+                        let res = self
+                            .db
+                            .as_ref()
+                            .map(|db| db.reorder_bookmarks_in_group(&ordered_urls));
+                        match res {
+                            Some(Ok(())) => self.refresh_open_home_tabs(),
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Sıralama kaydedilemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
                         }
-                        self.refresh_open_home_tabs();
                     }
                 }
                 HomeBridgeMessage::OpenSettings => {
@@ -546,8 +674,8 @@ impl BrowserApp {
                 }
             }
         }
-        for (tab_id, msg) in internal_messages {
-            self.handle_internal_page_message(tab_id, msg, now_ms);
+        for (tab_id, route, msg) in internal_messages {
+            self.handle_internal_page_message(tab_id, route, msg, now_ms);
         }
         if needs_paint {
             self.invalidate();
@@ -570,9 +698,24 @@ impl BrowserApp {
         if let Some(breakdown) = self.ram_monitor.try_recv() {
             if breakdown.total_mb != self.ram_mb {
                 self.ram_mb = breakdown.total_mb;
-                self.invalidate();
+                if !self.layout.ram_btn.is_empty() {
+                    let r = self.layout.ram_btn;
+                    let ram_rc = windows::Win32::Foundation::RECT {
+                        left: r.x,
+                        top: r.y,
+                        right: r.right(),
+                        bottom: r.bottom(),
+                    };
+                    unsafe {
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                            Some(self.hwnd),
+                            Some(&ram_rc),
+                            false,
+                        );
+                    }
+                }
                 if matches!(self.last_popover_kind, Some(PopupKind::RamMenu)) {
-                    let data = self.build_popover_data(None, Vec::new(), false);
+                    let data = self.build_popover_data(None, Vec::new(), false, false);
                     self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                         only_kind: Some(PopupKind::RamMenu),
                         data,
@@ -604,10 +747,12 @@ impl BrowserApp {
                     for cred in &mut creds {
                         zeroize_string(&mut cred.password);
                     }
+                    self.internal_status_msgs.remove(PASSWORDS_PAGE_URL);
                     self.password_import_status = Some(msg);
                     self.refresh_password_match_cache();
                 }
                 Err(err) => {
+                    self.internal_status_msgs.remove(PASSWORDS_PAGE_URL);
                     self.password_import_status = Some(err);
                 }
             }
@@ -621,7 +766,8 @@ impl BrowserApp {
 
     pub(super) fn on_maintenance_timer(&mut self) {
         let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
-        let wants_ram = !minimized
+        let wants_ram = !self.settings.game_flow_mode
+            && !minimized
             && !self.is_fullscreen()
             && (self.settings.show_ram_pill
                 || matches!(self.last_popover_kind, Some(PopupKind::RamMenu)));
@@ -645,9 +791,13 @@ impl BrowserApp {
         {
             self.save_state_if_normal();
         }
+        let backoff_active = self
+            .adblock_backoff_until
+            .is_some_and(|until| Instant::now() < until);
         if !self.is_private
             && self.settings.adblock_enabled
             && !self.adblock_refreshing
+            && !backoff_active
             && AdblockService::should_auto_refresh(
                 self.settings.last_adblock_update_secs,
                 now_secs,
@@ -736,6 +886,7 @@ impl BrowserApp {
                         {
                             if from_idx != to_idx {
                                 self.session.reorder_tab(from_idx, to_idx);
+                                self.session_dirty = true;
                                 self.sync_layout_and_views();
                                 self.sync_active_tab_indicator_target(false);
                                 self.invalidate();
@@ -752,11 +903,13 @@ impl BrowserApp {
         if target != self.hovered_target {
             self.hovered_target = target;
             if target != HitTarget::None && target != HitTarget::DragArea {
-                self.motion.hover_alpha.snap(0.15);
-                self.motion
-                    .hover_alpha
-                    .set_target(1.0, ChromeMotionState::HOVER_DURATION_SECS);
-                self.ensure_anim_timer();
+                if !self.settings.game_flow_mode {
+                    self.motion.hover_alpha.snap(0.15);
+                    self.motion
+                        .hover_alpha
+                        .set_target(1.0, ChromeMotionState::HOVER_DURATION_SECS);
+                    self.ensure_anim_timer();
+                }
             } else {
                 self.motion.hover_alpha.snap(1.0);
             }
@@ -894,7 +1047,7 @@ impl BrowserApp {
                 }
             }
             HitTarget::TabMute(tab_id) => self.toggle_mute_tab(tab_id),
-            HitTarget::TabClose(tab_id) => self.close_tab_by_id_ex(tab_id, true, false),
+            HitTarget::TabClose(tab_id) => self.close_tab_by_id_ex(tab_id, false, false),
             HitTarget::NewTab => {
                 let url = self.settings.resolved_new_tab_url();
                 let focus = url == HOME_PAGE_URL || url == "about:blank";
@@ -931,6 +1084,7 @@ impl BrowserApp {
                     self.sync_layout_and_views();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
+                    self.sync_status_pill();
                     self.invalidate();
                 }
             }
@@ -938,6 +1092,9 @@ impl BrowserApp {
                 if self.session.swap_split_panes() {
                     self.session_dirty = true;
                     self.sync_layout_and_views();
+                    self.sync_url_display();
+                    self.refresh_password_match_cache();
+                    self.sync_status_pill();
                     self.invalidate();
                 }
             }

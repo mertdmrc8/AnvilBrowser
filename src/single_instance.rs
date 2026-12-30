@@ -59,7 +59,8 @@ where
 }
 
 /// Returns `true` if `raw` is a syntactically valid URL with an allowed launch scheme
-/// (`http`, `https`, `anvil`, or `file`) and contains no ASCII control characters.
+/// (`http`, `https`, safe non-crash `anvil`, or local `.html`/`.htm`/`.pdf` `file`)
+/// and contains no ASCII control characters.
 pub fn is_safe_launch_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -70,8 +71,26 @@ pub fn is_safe_launch_url(raw: &str) -> bool {
     };
     match url.scheme() {
         "http" | "https" => url.host_str().is_some(),
-        "anvil" => true,
-        "file" => true,
+        "anvil" => crate::config::canonical_internal_url(trimmed)
+            .is_some_and(|route| route != crate::config::CRASH_PAGE_URL),
+        "file" => {
+            let host_ok = url
+                .host_str()
+                .is_none_or(|h| h.is_empty() || h.eq_ignore_ascii_case("localhost"));
+            if !host_ok {
+                return false;
+            }
+            let Ok(path) = url.to_file_path() else {
+                return false;
+            };
+            let path_str = path.to_string_lossy();
+            if path_str.starts_with("\\\\") || path_str.starts_with("//") {
+                return false;
+            }
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ALLOWED_LOCAL_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+        }
         _ => false,
     }
 }
@@ -369,6 +388,10 @@ mod tests {
         let valid_json = serde_json::to_vec(&vec![
             "https://example.com",
             "anvil://home",
+            "anvil://crash",
+            "anvil://unknown",
+            "file://evil-server/share/doc.pdf",
+            "file:///C:/Windows/System32/cmd.exe",
             "javascript:alert(1)",
             "data:text/html,hi",
             "ms-msdt:/id foo",
@@ -384,6 +407,13 @@ mod tests {
                 "file:///C:/docs/guide.pdf".to_string(),
             ])
         );
+
+        assert!(!is_safe_launch_url("anvil://crash"));
+        assert!(!is_safe_launch_url("anvil://settings-evil"));
+        assert!(is_safe_launch_url("anvil://settings#gorunum"));
+        assert!(!is_safe_launch_url("file://smbserver/share/a.html"));
+        assert!(!is_safe_launch_url("file:///C:/tools/app.exe"));
+        assert!(is_safe_launch_url("file:///C:/docs/page.htm"));
 
         // Wrong magic rejected.
         assert_eq!(decode_copydata_urls(0xDEAD_BEEF, &valid_json), None);

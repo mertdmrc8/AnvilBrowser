@@ -97,9 +97,20 @@ pub fn compute_tooltip_rect(
     tip_h: i32,
     monitor_bounds: Rect,
 ) -> Rect {
+    compute_tooltip_rect_dpi(anchor_screen_rect, tip_w, tip_h, monitor_bounds, 1.0)
+}
+
+pub fn compute_tooltip_rect_dpi(
+    anchor_screen_rect: Rect,
+    tip_w: i32,
+    tip_h: i32,
+    monitor_bounds: Rect,
+    dpi_scale: f32,
+) -> Rect {
+    let dpi = safe_dpi(dpi_scale);
     let raw_w = tip_w.max(1);
     let raw_h = tip_h.max(1);
-    let gap = 6;
+    let gap = scale_px(6, dpi);
     if monitor_bounds.is_empty() {
         return Rect::new(anchor_screen_rect.x, anchor_screen_rect.bottom() + gap, raw_w, raw_h);
     }
@@ -109,7 +120,9 @@ pub fn compute_tooltip_rect(
     let max_y = (monitor_bounds.bottom() - h).max(monitor_bounds.y);
 
     // Narrow vertical buttons hugging the left edge show tooltips to their right so the icon stays visible.
-    if anchor_screen_rect.x - monitor_bounds.x < 72 && anchor_screen_rect.w <= 68 {
+    if anchor_screen_rect.x - monitor_bounds.x < scale_px(72, dpi)
+        && anchor_screen_rect.w <= scale_px(68, dpi)
+    {
         let right_x = anchor_screen_rect.right() + gap;
         if right_x + w <= monitor_bounds.right() {
             let cy = anchor_screen_rect.y + (anchor_screen_rect.h - h) / 2;
@@ -129,6 +142,38 @@ pub fn compute_tooltip_rect(
         below_y
     }
     .clamp(monitor_bounds.y, max_y);
+    Rect::new(x, y, w, h)
+}
+
+pub fn status_pill_preferred_size(text: &str, max_viewport_w: i32, dpi_scale: f32) -> (i32, i32) {
+    let dpi = safe_dpi(dpi_scale);
+    let pad_outer = scale_px(8, dpi);
+    let min_w = scale_px(64, dpi);
+    let max_w = scale_px(460, dpi).min((max_viewport_w - pad_outer * 2).max(min_w));
+    let chars = text.trim().chars().count().clamp(1, 96) as f32;
+    let est_w = ((chars * 6.4 + 22.0) * dpi).ceil() as i32;
+    let w = est_w.clamp(min_w, max_w.max(min_w));
+    let h = scale_px(24, dpi);
+    (w, h)
+}
+
+pub fn compute_status_pill_rect(
+    viewport_screen_rect: Rect,
+    pill_w: i32,
+    pill_h: i32,
+    dpi_scale: f32,
+) -> Rect {
+    let dpi = safe_dpi(dpi_scale);
+    if viewport_screen_rect.is_empty() {
+        return Rect::ZERO;
+    }
+    let pad = scale_px(8, dpi);
+    let avail_w = (viewport_screen_rect.w - pad * 2).max(1);
+    let avail_h = (viewport_screen_rect.h - pad * 2).max(1);
+    let w = pill_w.clamp(1, avail_w);
+    let h = pill_h.clamp(1, avail_h);
+    let x = viewport_screen_rect.x + pad;
+    let y = (viewport_screen_rect.bottom() - pad - h).max(viewport_screen_rect.y + pad);
     Rect::new(x, y, w, h)
 }
 
@@ -702,22 +747,23 @@ pub(super) fn build_popover_regions_with_scroll(
                     },
                 });
             } else {
+                let list_clip = Rect::new(0, y, width, (height - y - s(6)).max(1));
+                content_clip = Some(list_clip);
                 let card_h = s(76);
                 let gap = s(8);
                 let btn_h = s(26);
                 let btn_w = (inner_w - s(24)) / 2;
+                let mut list_regions = Vec::new();
+                let mut cur_y = y + s(2);
                 for item in data.matching_passwords.iter().take(MAX_MATCHING_PASSWORD_ROWS) {
-                    if y + card_h > height - s(4) {
-                        break;
-                    }
                     let uname = if item.username.trim().is_empty() {
                         "(Kullanıcı adı yok)".to_string()
                     } else {
                         item.username.clone()
                     };
-                    regions.push(HitRegion {
-                        clip: None,
-                        rect: Rect::new(pad, y, inner_w, card_h),
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(pad, cur_y, inner_w, card_h),
                         action: None,
                         kind: RegionKind::PasswordCard {
                             site_name: if item.site_name.trim().is_empty() {
@@ -728,9 +774,9 @@ pub(super) fn build_popover_regions_with_scroll(
                             username: uname,
                         },
                     });
-                    let by = y + card_h - btn_h - s(8);
-                    regions.push(HitRegion {
-                        clip: None,
+                    let by = cur_y + card_h - btn_h - s(8);
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
                         rect: Rect::new(pad + s(8), by, btn_w, btn_h),
                         action: Some(PopupAction::AutofillPassword(item.id)),
                         kind: RegionKind::PillButton {
@@ -740,8 +786,8 @@ pub(super) fn build_popover_regions_with_scroll(
                             disabled: false,
                         },
                     });
-                    regions.push(HitRegion {
-                        clip: None,
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
                         rect: Rect::new(pad + s(16) + btn_w, by, inner_w - s(24) - btn_w, btn_h),
                         action: Some(PopupAction::CopyPassword(item.id)),
                         kind: RegionKind::PillButton {
@@ -751,8 +797,16 @@ pub(super) fn build_popover_regions_with_scroll(
                             disabled: false,
                         },
                     });
-                    y += card_h + gap;
+                    cur_y += card_h + gap;
                 }
+                let total_h = (cur_y - gap + s(8)) - list_clip.y;
+                let calc_max = (total_h - list_clip.h).max(0);
+                let clamped = scroll_offset.clamp(0, calc_max);
+                for r in &mut list_regions {
+                    r.rect.y -= clamped;
+                }
+                regions.extend(list_regions);
+                max_scroll = calc_max;
             }
         }
 
@@ -945,7 +999,7 @@ pub(super) fn build_popover_regions_with_scroll(
                             regions.push(HitRegion {
                 clip: None,
                                 rect: Rect::new(s(8), y, width - s(16), row_h),
-                                action: None,
+                                action: Some(PopupAction::OpenDownload(dl.id)),
                                 kind: RegionKind::ListRow {
                                     icon: IconId::Download,
                                     title: dl.filename.clone(),

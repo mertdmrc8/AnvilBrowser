@@ -454,6 +454,7 @@ fn home_button_real_favicon_and_workspace_icons_render_properly() {
     // Workspace icon mapping check.
     assert_eq!(workspace_icon("Genel"), IconId::WsGeneral);
     assert_eq!(workspace_icon("Video / Flow"), IconId::WsVideo);
+    assert_eq!(workspace_icon("VİDEO"), IconId::WsVideo);
     assert_eq!(workspace_icon("Medya"), IconId::WsVideo);
     assert_eq!(workspace_icon("Oyun"), IconId::WsGame);
     assert_eq!(workspace_icon("Game Lab"), IconId::WsGame);
@@ -812,5 +813,8 @@ fn wave3_text_cache_glass_alpha_and_new_chrome_indicators() {
         240,
         40,
     );
-    assert!(rect_differs(bottom_left_vp), "status_text must render hover link preview pill");
+    assert!(
+        !rect_differs(bottom_left_vp),
+        "status_text must not render occluded inside primary_webview (rendered by floating status_hwnd)"
+    );
 }

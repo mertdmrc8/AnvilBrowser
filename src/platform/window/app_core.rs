@@ -12,10 +12,9 @@ use windows::Win32::Foundation::{
     HWND, LPARAM, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_AUTO, DWMSBT_MAINWINDOW,
-    DWMSBT_TRANSIENTWINDOW, DWMWINDOWATTRIBUTE, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-    DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
+    DWMWINDOWATTRIBUTE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     InvalidateRect, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
@@ -24,7 +23,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, GetWindowPlacement, IsWindowVisible, IsZoomed, PostMessageW, SetWindowPos, GWL_STYLE, HWND_TOP, SHOW_WINDOW_CMD, SWP_NOACTIVATE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_APP, WS_MAXIMIZE, WS_THICKFRAME,
+    GetWindowLongPtrW, GetWindowPlacement, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
+    SetWindowPos, GWL_STYLE, HWND_TOP, SHOW_WINDOW_CMD, SWP_NOACTIVATE, SW_SHOWMAXIMIZED,
+    WINDOWPLACEMENT, WM_APP, WS_MAXIMIZE, WS_THICKFRAME,
 };
 
 use crate::adblock_engine::AdblockService;
@@ -111,8 +112,8 @@ pub(super) const XBUTTON2: u16 = 0x0002;
 pub(super) const DWM_BORDER_COLOR_ATTR: i32 = 34;
 pub(super) const DWM_COLOR_NONE: u32 = 0xFFFF_FFFE;
 pub(super) const MAX_CSV_IMPORT_BYTES: u64 = 20 * 1024 * 1024;
+pub(super) const MAX_BOOKMARKS_IMPORT_BYTES: u64 = 20 * 1024 * 1024;
 pub(super) const MAX_FAVICON_CACHE_BYTES: usize = 1024 * 1024;
-pub(super) const MAX_HOME_FAVICON_BYTES: usize = 32 * 1024;
 pub(super) const ES_AUTOHSCROLL: u32 = 0x0080;
 pub(super) const ES_LEFT: u32 = 0x0000;
 
@@ -194,6 +195,13 @@ pub(super) enum DeferredWinOp {
         theme_id: ThemeId,
         dpi_scale: f32,
     },
+    ShowStatusPill {
+        viewport_screen_rect: Rect,
+        text: String,
+        theme_id: ThemeId,
+        dpi_scale: f32,
+    },
+    HideStatusPill,
     ArmHoverTimer,
     CancelHoverTimerAndHide,
     TogglePopover {
@@ -238,9 +246,13 @@ pub(super) enum DeferredWinOp {
     PickBookmarksAndImport,
     ExportBookmarksHtml,
     ExportPasswordsCsv,
-    PickDownloadDir,
+    PickDownloadDir { reopen_drawer: bool },
     ArmClipboardClearTimer,
     ConfirmCloseTab(TabId),
+    OpenDownloadConfirmed {
+        path: String,
+        warn_dangerous: bool,
+    },
     ShowMessageBox {
         title: String,
         text: String,
@@ -267,6 +279,8 @@ pub(crate) struct BrowserApp {
     pub(super) sleep: SleepCoordinator,
     pub(super) adblock_shared: Arc<RwLock<AdblockService>>,
     pub(super) adblock_refreshing: bool,
+    pub(super) adblock_fail_count: u32,
+    pub(super) adblock_backoff_until: Option<Instant>,
     pub(super) adblock_refresh_status: Option<String>,
     pub(super) adblock_refresh_tx: mpsc::Sender<Result<usize, String>>,
     pub(super) adblock_refresh_rx: Receiver<Result<usize, String>>,
@@ -274,11 +288,13 @@ pub(crate) struct BrowserApp {
     pub(super) csv_import_rx: Receiver<Result<Vec<ImportedCredential>, String>>,
     pub(super) update_state: UpdateUiState,
     pub(super) update_check_silent: bool,
+    pub(super) updating_shutdown: bool,
     pub(super) update_tx: mpsc::Sender<UpdateEvent>,
     pub(super) update_rx: Receiver<UpdateEvent>,
     pub(super) update_cancel: Arc<AtomicBool>,
     pub(super) paused_domains_shared: Arc<RwLock<BTreeSet<String>>>,
     pub(super) adblock_enabled_shared: Arc<AtomicBool>,
+    pub(super) seen_permissions: HashSet<(String, String)>,
     pub(super) webview: WebViewManager,
     pub(super) event_rx: Receiver<WebViewEvent>,
     pub(super) popup_action_rx: Receiver<PopupAction>,
@@ -293,7 +309,10 @@ pub(crate) struct BrowserApp {
     pub(super) tab_favicons: HashMap<TabId, tiny_skia::Pixmap>,
     pub(super) cached_password_match_count: usize,
     pub(super) password_import_status: Option<String>,
-    pub(super) internal_status_msg: Option<String>,
+    pub(super) password_search_query: String,
+    pub(super) internal_status_msgs: HashMap<&'static str, String>,
+    pub(super) last_dl_dom_push: Option<Instant>,
+    pub(super) last_update_dom_push: Option<Instant>,
     pub(super) confirm_clear_passwords_until: Option<Instant>,
     pub(super) privacy_status: Option<String>,
     pub(super) last_copied_pw_sha256: Option<String>,
@@ -312,6 +331,10 @@ pub(crate) struct BrowserApp {
     pub(super) hovered_preview_tab: Option<TabId>,
     pub(super) hovered_tooltip_target: HitTarget,
     pub(super) tracking_mouse_leave: bool,
+    pub(super) tracking_nc_mouse_leave: bool,
+    pub(super) win_max_pressed: bool,
+    pub(super) glass_backdrop_supported: bool,
+    pub(super) glass_active_flag: Rc<Cell<bool>>,
     pub(super) url_edit_active: bool,
     pub(super) url_display: String,
     pub(super) dragging_split: bool,
@@ -336,6 +359,7 @@ pub(super) struct WindowContext {
     pub(super) url_edit: HWND,
     pub(super) edit_style: Rc<EditStyle>,
     pub(super) popup_host: PopupHost,
+    pub(super) glass_active: Rc<Cell<bool>>,
     pub(super) fullscreen_flag: Cell<bool>,
     pub(super) suppress_en_change: Cell<bool>,
     pub(super) pending_url_submit: RefCell<Option<String>>,
@@ -417,6 +441,35 @@ impl BrowserApp {
                 .as_ref()
                 .and_then(|d| d.list_downloads(1).ok())
                 .is_some_and(|v| !v.is_empty());
+
+        if !is_private {
+            let live_ids: HashSet<TabId> = session
+                .workspaces()
+                .iter()
+                .flat_map(|w| w.tabs.iter().map(|t| t.id))
+                .collect();
+            if let Ok(entries) = std::fs::read_dir(paths.previews_dir()) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if let Some(id_str) = name
+                        .strip_prefix("tab-")
+                        .and_then(|r| r.strip_suffix(".jpg"))
+                    {
+                        if let Ok(tid) = id_str.parse::<TabId>() {
+                            if !live_ids.contains(&tid) {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let adblock = Arc::new(RwLock::new(AdblockService::from_cache_with_custom_rules(
             &paths.filters_dir(),
@@ -510,6 +563,8 @@ impl BrowserApp {
             sleep: SleepCoordinator::new(),
             adblock_shared: adblock,
             adblock_refreshing: false,
+            adblock_fail_count: 0,
+            adblock_backoff_until: None,
             adblock_refresh_status: None,
             adblock_refresh_tx,
             adblock_refresh_rx,
@@ -517,11 +572,13 @@ impl BrowserApp {
             csv_import_rx,
             update_state: UpdateUiState::Idle,
             update_check_silent: false,
+            updating_shutdown: false,
             update_tx,
             update_rx,
             update_cancel: Arc::new(AtomicBool::new(false)),
             paused_domains_shared,
             adblock_enabled_shared,
+            seen_permissions: HashSet::new(),
             webview,
             event_rx,
             popup_action_rx,
@@ -536,7 +593,10 @@ impl BrowserApp {
             tab_favicons: HashMap::new(),
             cached_password_match_count: 0,
             password_import_status: None,
-            internal_status_msg: None,
+            password_search_query: String::new(),
+            internal_status_msgs: HashMap::new(),
+            last_dl_dom_push: None,
+            last_update_dom_push: None,
             confirm_clear_passwords_until: None,
             privacy_status: None,
             last_copied_pw_sha256: None,
@@ -555,6 +615,10 @@ impl BrowserApp {
             hovered_preview_tab: None,
             hovered_tooltip_target: HitTarget::None,
             tracking_mouse_leave: false,
+            tracking_nc_mouse_leave: false,
+            win_max_pressed: false,
+            glass_backdrop_supported: false,
+            glass_active_flag: Rc::new(Cell::new(false)),
             url_edit_active: false,
             url_display: String::new(),
             dragging_split: false,
@@ -602,6 +666,14 @@ impl BrowserApp {
             .filter(|t| t.playing_audio || t.muted)
             .map(|t| t.id)
             .collect();
+        let pinned_tab_ids: Vec<TabId> = self
+            .session
+            .active_workspace()
+            .tabs
+            .iter()
+            .filter(|t| t.pinned)
+            .map(|t| t.id)
+            .collect();
         LayoutOptions {
             tab_bar_position: self.settings.tab_bar_position,
             show_home_button: self.settings.show_home_button,
@@ -612,6 +684,7 @@ impl BrowserApp {
             show_downloads_btn: active_dl || self.has_any_downloads,
             show_game_mode_btn: self.settings.game_flow_mode,
             audio_tab_ids,
+            pinned_tab_ids,
             sidebar_width_override_logical,
         }
     }
@@ -656,10 +729,33 @@ impl BrowserApp {
     }
 
     pub(super) fn ensure_anim_timer(&mut self) {
+        if self.settings.game_flow_mode {
+            let prev_scroll = self.tab_scroll_offset;
+            self.motion.snap_all();
+            let next_scroll = self.motion.tab_scroll.value().round() as i32;
+            if next_scroll != prev_scroll {
+                self.tab_scroll_offset = next_scroll;
+                self.sync_layout_and_views();
+            }
+            if self.anim_timer_running {
+                self.anim_timer_running = false;
+                self.deferred_ops.push(DeferredWinOp::StopAnimTimer);
+            }
+            return;
+        }
         if self.motion.is_animating() && !self.anim_timer_running {
             self.anim_timer_running = true;
             self.last_anim_tick = Instant::now();
             self.deferred_ops.push(DeferredWinOp::StartAnimTimer);
+        }
+    }
+
+    pub(super) fn reset_find_match_count_if_visible(&mut self) {
+        if self.find_visible_flag.get() {
+            self.deferred_ops.push(DeferredWinOp::UpdateFindMatchCount {
+                current: 0,
+                total: 0,
+            });
         }
     }
 
@@ -783,10 +879,7 @@ impl BrowserApp {
         let title = if let Some(route) = internal_route {
             Self::internal_page_title(route).to_string()
         } else {
-            self.session
-                .tab(tab_id)
-                .map(|t| t.title.clone())
-                .unwrap_or_default()
+            String::new()
         };
         let final_url = internal_route.unwrap_or(trimmed);
         if let Some(tab) = self.session.tab_mut(tab_id) {
@@ -810,6 +903,9 @@ impl BrowserApp {
             if !self.wake_tab_if_sleeping(tab_id) {
                 self.webview.navigate(tab_id, final_url);
             }
+        }
+        if tab_id == self.session.focused_tab_id() {
+            self.reset_find_match_count_if_visible();
         }
         self.sync_url_display();
         self.refresh_password_match_cache();
@@ -854,6 +950,11 @@ impl BrowserApp {
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from),
         );
+        for (origin, perms) in &self.settings.site_permissions {
+            for (perm, &allow) in perms {
+                self.webview.set_site_permission(origin, perm, Some(allow));
+            }
+        }
         let _ = self.webview.init_environment();
         self.ensure_visible_tabs_mounted();
     }
@@ -971,12 +1072,20 @@ impl BrowserApp {
                 let url = tab.url.clone();
                 let scroll_y = tab.scroll_y;
                 let zoom = tab.zoom_factor;
+                let muted = tab.muted;
                 let was_sleeping = tab.lifecycle == TabLifecycleState::Sleeping;
                 if was_sleeping {
                     self.loaded_home_tabs.remove(&tab_id);
                 }
-                self.webview
-                    .create_or_wake_tab(parent, tab_id, url.clone(), bounds, scroll_y, zoom);
+                self.webview.create_or_wake_tab(
+                    parent,
+                    tab_id,
+                    url.clone(),
+                    bounds,
+                    scroll_y,
+                    zoom,
+                    muted,
+                );
                 if let Some(route) = canonical_internal_url(&url) {
                     if !self.loaded_home_tabs.contains(&tab_id) {
                         let html = self.render_internal_page(route, tab_id);
@@ -1130,8 +1239,8 @@ impl BrowserApp {
                 .unwrap_or("Sağ Panel");
             (lt, rt)
         });
-        let no_frame = self.is_fullscreen() || unsafe { IsZoomed(self.hwnd).as_bool() };
-        let transparent_glass_backdrop = self.theme().uses_mica && !no_frame;
+        let transparent_glass_backdrop =
+            self.theme().uses_mica && self.glass_backdrop_supported && !self.is_fullscreen();
 
         let sidebar_w = self.motion.sidebar_width_logical();
         let render_sidebar_expanded = sidebar_w >= 130;
@@ -1268,26 +1377,20 @@ impl BrowserApp {
         }
     }
 
-    pub(super) fn apply_dwm_attributes(&self) {
+    pub(super) fn apply_dwm_attributes(&mut self) {
         let theme = self.theme();
         let dark_mode: i32 = i32::from(theme.is_dark);
-        let no_frame = self.is_fullscreen() || unsafe { IsZoomed(self.hwnd).as_bool() };
-        let use_glass = theme.uses_mica && !no_frame;
+        let maximized = self.was_maximized || unsafe { IsZoomed(self.hwnd).as_bool() };
+        let no_frame = self.is_fullscreen() || maximized;
         let corners: i32 = if no_frame {
             DWMWCP_DONOTROUND.0
         } else {
             DWMWCP_ROUND.0
         };
-        let backdrop: i32 = if use_glass {
-            if theme.id == ThemeId::LiquidGlass || theme.id == ThemeId::FrostedGlass {
-                DWMSBT_TRANSIENTWINDOW.0
-            } else {
-                DWMSBT_MAINWINDOW.0
-            }
-        } else if theme.uses_mica {
+        let backdrop: i32 = if theme.uses_mica {
             DWMSBT_MAINWINDOW.0
         } else {
-            DWMSBT_AUTO.0
+            DWMSBT_NONE.0
         };
         let border_color: u32 = if no_frame {
             DWM_COLOR_NONE
@@ -1301,6 +1404,37 @@ impl BrowserApp {
             let effective_border = theme.border.opaque_over(base_bg);
             color_to_colorref(effective_border).0
         };
+        let hr_backdrop = unsafe {
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_mode as *const _ as *const _,
+                size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corners as *const _ as *const _,
+                size_of::<i32>() as u32,
+            );
+            let hr = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &backdrop as *const _ as *const _,
+                size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWINDOWATTRIBUTE(DWM_BORDER_COLOR_ATTR),
+                &border_color as *const _ as *const _,
+                size_of::<u32>() as u32,
+            );
+            hr
+        };
+        self.glass_backdrop_supported = theme.uses_mica && hr_backdrop.is_ok();
+        let use_glass =
+            theme.uses_mica && self.glass_backdrop_supported && !self.is_fullscreen();
+        self.glass_active_flag.set(use_glass);
         let margins = if use_glass {
             MARGINS {
                 cxLeftWidth: -1,
@@ -1317,31 +1451,38 @@ impl BrowserApp {
             }
         };
         unsafe {
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dark_mode as *const _ as *const _,
-                size_of::<i32>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &corners as *const _ as *const _,
-                size_of::<i32>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                &backdrop as *const _ as *const _,
-                size_of::<i32>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWINDOWATTRIBUTE(DWM_BORDER_COLOR_ATTR),
-                &border_color as *const _ as *const _,
-                size_of::<u32>() as u32,
-            );
             let _ = DwmExtendFrameIntoClientArea(self.hwnd, &margins);
+        }
+    }
+
+    pub(super) fn sync_status_pill(&mut self) {
+        let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
+        if minimized || self.is_fullscreen() {
+            self.deferred_ops.push(DeferredWinOp::HideStatusPill);
+            return;
+        }
+        let focused_id = self.session.focused_tab_id();
+        let text = self
+            .tab_status_text
+            .get(&focused_id)
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim();
+        let target_vp = match self.session.active_workspace().split {
+            Some(split) if split.focused == crate::session::SplitPane::Right => {
+                self.layout.secondary_webview.unwrap_or(self.layout.primary_webview)
+            }
+            _ => self.layout.primary_webview,
+        };
+        if text.is_empty() || target_vp.is_empty() {
+            self.deferred_ops.push(DeferredWinOp::HideStatusPill);
+        } else {
+            self.deferred_ops.push(DeferredWinOp::ShowStatusPill {
+                viewport_screen_rect: client_rect_to_screen(self.hwnd, target_vp),
+                text: text.to_string(),
+                theme_id: self.settings.theme,
+                dpi_scale: self.dpi_scale,
+            });
         }
     }
 
@@ -1521,6 +1662,7 @@ impl BrowserApp {
         self.ensure_visible_tabs_mounted();
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.sync_status_pill();
         self.invalidate();
     }
 
@@ -1562,6 +1704,7 @@ impl BrowserApp {
         self.ensure_visible_tabs_mounted();
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.sync_status_pill();
         self.invalidate();
     }
 
@@ -1612,23 +1755,41 @@ impl BrowserApp {
     pub(super) fn reopen_closed_tab(&mut self) {
         self.dismiss_tab_scoped_popovers();
         let now_ms = now_epoch_ms();
+        let prev_ws_id = self.session.active_workspace_id();
         let old_visible = self.session.visible_tab_ids();
         self.capture_visible_previews(&old_visible);
-        let Some(new_id) = self.session.reopen_closed_tab(now_ms) else {
+        let Some((new_id, switched_candidates)) =
+            self.session.reopen_closed_tab_with_candidates(now_ms)
+        else {
             return;
         };
         self.session_dirty = true;
+        self.sleep
+            .cancel_grace_for_workspace(self.session.active_workspace());
+        if !switched_candidates.is_empty() {
+            self.sleep.schedule_workspace_grace(
+                switched_candidates.iter().copied(),
+                now_ms,
+                self.settings.workspace_grace_seconds,
+            );
+        }
+        if self.session.active_workspace_id() != prev_ws_id {
+            self.load_cached_favicons_for_active_workspace();
+        }
         if let Some(url) = self.session.tab(new_id).map(|t| t.url.clone()) {
             if !is_internal_url(&url) {
                 self.load_tab_favicon_from_cache(new_id, &url);
             }
         }
-        self.sleep
-            .cancel_grace_for_workspace(self.session.active_workspace());
         let new_visible = self.session.visible_tab_ids();
         for prev_id in old_visible {
             if !new_visible.contains(&prev_id) {
                 self.webview.set_tab_visible(prev_id, false, true);
+            }
+        }
+        for cand_id in switched_candidates {
+            if !new_visible.contains(&cand_id) {
+                self.webview.set_tab_visible(cand_id, false, true);
             }
         }
         self.sync_layout_and_views();
@@ -1637,6 +1798,7 @@ impl BrowserApp {
         self.ensure_visible_tabs_mounted();
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.sync_status_pill();
         self.invalidate();
     }
 
@@ -1663,8 +1825,10 @@ impl BrowserApp {
         self.ensure_active_tab_scrolled_into_view();
         self.sync_active_tab_indicator_target(true);
         self.ensure_visible_tabs_mounted();
+        self.reset_find_match_count_if_visible();
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.sync_status_pill();
         self.invalidate();
     }
 
@@ -1699,6 +1863,9 @@ impl BrowserApp {
         if ws_id == self.session.active_workspace_id() {
             return;
         }
+        if self.url_edit_active {
+            self.cancel_url_edit(true);
+        }
         let now_ms = now_epoch_ms();
         let old_visible = self.session.visible_tab_ids();
         self.capture_visible_previews(&old_visible);
@@ -1728,8 +1895,10 @@ impl BrowserApp {
         self.sync_active_tab_indicator_target(false);
         self.load_cached_favicons_for_active_workspace();
         self.ensure_visible_tabs_mounted();
+        self.reset_find_match_count_if_visible();
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.sync_status_pill();
         self.invalidate();
     }
 
@@ -1819,29 +1988,29 @@ impl BrowserApp {
         if self.navigate_history_home(tab_id, -1) {
             return;
         }
-        let currently_home = self
+        let currently_internal = self
             .session
             .tab(tab_id)
-            .is_some_and(|t| t.url == HOME_PAGE_URL);
-        if !currently_home && self.webview.go_back(tab_id) {
+            .is_some_and(|t| is_internal_url(&t.url));
+        if !currently_internal && self.webview.go_back(tab_id) {
             self.pending_nav_dir.insert(tab_id, -1);
             return;
         }
         let fallback = self.session.tab_mut(tab_id).and_then(|t| {
             let prev = t.history.go_back()?.to_string();
             t.url = prev.clone();
-            if prev == HOME_PAGE_URL {
-                t.title = "Yeni Sekme".to_string();
+            if let Some(route) = canonical_internal_url(&prev) {
+                t.title = Self::internal_page_title(route).to_string();
             }
             Some(prev)
         });
         if let Some(url) = fallback {
             self.pending_nav_dir.remove(&tab_id);
-            if url == HOME_PAGE_URL {
+            if let Some(route) = canonical_internal_url(&url) {
                 self.loaded_home_tabs.insert(tab_id);
                 self.tab_favicons.remove(&tab_id);
                 if !self.wake_tab_if_sleeping(tab_id) {
-                    let html = self.render_current_home_html();
+                    let html = self.render_internal_page(route, tab_id);
                     self.webview.navigate_to_html(tab_id, &html);
                 }
             } else {
@@ -1862,29 +2031,29 @@ impl BrowserApp {
         if self.navigate_history_home(tab_id, 1) {
             return;
         }
-        let currently_home = self
+        let currently_internal = self
             .session
             .tab(tab_id)
-            .is_some_and(|t| t.url == HOME_PAGE_URL);
-        if !currently_home && self.webview.go_forward(tab_id) {
+            .is_some_and(|t| is_internal_url(&t.url));
+        if !currently_internal && self.webview.go_forward(tab_id) {
             self.pending_nav_dir.insert(tab_id, 1);
             return;
         }
         let fallback = self.session.tab_mut(tab_id).and_then(|t| {
             let next = t.history.go_forward()?.to_string();
             t.url = next.clone();
-            if next == HOME_PAGE_URL {
-                t.title = "Yeni Sekme".to_string();
+            if let Some(route) = canonical_internal_url(&next) {
+                t.title = Self::internal_page_title(route).to_string();
             }
             Some(next)
         });
         if let Some(url) = fallback {
             self.pending_nav_dir.remove(&tab_id);
-            if url == HOME_PAGE_URL {
+            if let Some(route) = canonical_internal_url(&url) {
                 self.loaded_home_tabs.insert(tab_id);
                 self.tab_favicons.remove(&tab_id);
                 if !self.wake_tab_if_sleeping(tab_id) {
-                    let html = self.render_current_home_html();
+                    let html = self.render_internal_page(route, tab_id);
                     self.webview.navigate_to_html(tab_id, &html);
                 }
             } else {
@@ -1985,12 +2154,36 @@ impl BrowserApp {
         }
     }
 
-    pub(super) fn toggle_game_flow_mode(&mut self) {
-        self.settings.game_flow_mode = !self.settings.game_flow_mode;
+    pub(super) fn set_game_flow_mode(&mut self, enabled: bool) {
+        self.settings.game_flow_mode = enabled;
         self.save_settings_if_normal();
+        if enabled {
+            let due = self
+                .sleep
+                .sleep_all_inactive_now(&self.session, &self.settings);
+            for tid in due {
+                let preview = self.preview_path_for(tid);
+                self.loaded_home_tabs.remove(&tid);
+                self.webview.prepare_and_sleep_tab(tid, preview);
+            }
+            self.pending_hover = None;
+            self.hovered_preview_tab = None;
+            self.deferred_ops
+                .push(DeferredWinOp::CancelHoverTimerAndHide);
+            self.motion.snap_all();
+            self.tab_scroll_offset = self.motion.tab_scroll.value().round() as i32;
+            if self.anim_timer_running {
+                self.anim_timer_running = false;
+                self.deferred_ops.push(DeferredWinOp::StopAnimTimer);
+            }
+        }
         self.sync_layout_and_views();
         self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
         self.invalidate();
+    }
+
+    pub(super) fn toggle_game_flow_mode(&mut self) {
+        self.set_game_flow_mode(!self.settings.game_flow_mode);
     }
 
     pub(super) fn set_fullscreen_state(&mut self, user: bool, html: bool) {
@@ -2034,6 +2227,7 @@ impl BrowserApp {
         self.apply_dwm_attributes();
         self.sync_layout_and_views();
         self.sync_active_tab_indicator_target(false);
+        self.sync_status_pill();
         self.invalidate();
     }
 
@@ -2058,7 +2252,7 @@ impl BrowserApp {
                     | BrowserAction::OpenSettingsPage
             )
         {
-            self.cancel_url_edit(true);
+            self.cancel_url_edit(action != BrowserAction::OpenCommandPalette);
         }
         if matches!(
             action,

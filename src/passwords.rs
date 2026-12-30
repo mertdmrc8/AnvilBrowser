@@ -49,7 +49,10 @@ pub fn normalize_credential_host(raw_url: &str) -> Option<String> {
         return None;
     }
 
-    let parsed = if trimmed.contains("://") {
+    let has_scheme = trimmed
+        .find("://")
+        .is_some_and(|pos| !trimmed[..pos].contains(['/', '?', '#']));
+    let parsed = if has_scheme {
         Url::parse(trimmed).ok()?
     } else {
         if let Ok(direct) = Url::parse(trimmed) {
@@ -93,7 +96,7 @@ pub fn normalize_credential_host(raw_url: &str) -> Option<String> {
     if normalized.is_empty() {
         None
     } else if is_loopback_host(normalized) {
-        if let Some(port) = parsed.port() {
+        if let Some(port) = parsed.port_or_known_default() {
             Some(format!("{normalized}:{port}"))
         } else {
             Some(normalized.to_string())
@@ -895,7 +898,23 @@ mod tests {
         );
         assert_eq!(
             normalize_credential_host("http://localhost:80/app"),
-            Some("localhost".to_string())
+            Some("localhost:80".to_string())
+        );
+        assert_eq!(
+            normalize_credential_host("http://localhost/app"),
+            Some("localhost:80".to_string())
+        );
+        assert_eq!(
+            normalize_credential_host("https://localhost/app"),
+            Some("localhost:443".to_string())
+        );
+        assert_ne!(
+            normalize_credential_host("http://localhost/"),
+            normalize_credential_host("https://localhost/")
+        );
+        assert_eq!(
+            normalize_credential_host("example.com/redirect?next=https://evil.com"),
+            Some("example.com".to_string())
         );
         assert_eq!(
             normalize_credential_host("http://127.0.0.1:5173/login"),

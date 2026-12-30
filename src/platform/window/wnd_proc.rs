@@ -10,9 +10,10 @@ use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint,
-    GetMonitorInfoW, MonitorFromRect, ScreenToClient,
-    SetBkColor, SetTextColor, UpdateWindow, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
+    GdiFlush, GetMonitorInfoW, MonitorFromRect, ScreenToClient, SelectObject, SetBkColor,
+    SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -22,7 +23,8 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetKeyState, MapVirtualKeyW, SetFocus, TrackMouseEvent, MAPVK_VK_TO_CHAR, TME_LEAVE,
+    TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
@@ -47,7 +49,7 @@ use windows_core::{w, HSTRING, PCWSTR};
 
 use crate::chrome_import;
 use crate::config::{
-    atomic_write_bytes, AppPaths, Settings,
+    atomic_write_bytes, AppPaths, Settings, SETTINGS_PAGE_URL,
 };
 use crate::passwords::{self};
 use crate::platform::webview::check_webview2_runtime_version;
@@ -64,11 +66,15 @@ use crate::ui::popups::{
 use crate::updater::{self};
 
 use super::actions::{
-    compute_restored_window_rect,
-    shortcut_to_action, BrowserAction,
+    compute_restored_window_rect, shortcut_to_action_with_char, BrowserAction,
 };
 
+const WM_PRINTCLIENT: u32 = 0x0318;
+const PRF_ERASEBKGND: usize = 0x0008;
+const PRF_CLIENT: usize = 0x0004;
+
 const MAIN_CLASS_NAME: PCWSTR = w!("AnvilBrowserMainWindow");
+const PRIVATE_CLASS_NAME: PCWSTR = w!("AnvilBrowserPrivateWindow");
 const URL_EDIT_SUBCLASS_ID: usize = 1;
 const URL_EDIT_CTRL_ID: usize = 1001;
 const TIMER_ID_MAINTENANCE: usize = 1;
@@ -89,6 +95,11 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         .map_err(|err| format!("GetModuleHandleW failed: {err}"))?;
     let hinst = HINSTANCE(hmod.0);
 
+    let class_name = if is_private {
+        PRIVATE_CLASS_NAME
+    } else {
+        MAIN_CLASS_NAME
+    };
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         style: CS_DBLCLKS,
@@ -97,7 +108,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         hIcon: load_app_icon(hinst, 32, 32),
         hIconSm: load_app_icon(hinst, 16, 16),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
-        lpszClassName: MAIN_CLASS_NAME,
+        lpszClassName: class_name,
         ..Default::default()
     };
     let _ = unsafe { RegisterClassExW(&wc) };
@@ -122,7 +133,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            MAIN_CLASS_NAME,
+            class_name,
             title,
             style,
             120,
@@ -276,7 +287,9 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         client_h,
     );
     let db_err_warning = app.db_open_error.take();
+    app.was_maximized = initial_settings.window_maximized;
     app.apply_dwm_attributes();
+    let glass_active = Rc::clone(&app.glass_active_flag);
     app.init_webview_and_initial_tabs();
     app.apply_launch_urls(&args.open_urls);
     let show_cmd = if initial_settings.window_maximized {
@@ -290,6 +303,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         url_edit,
         edit_style,
         popup_host,
+        glass_active,
         fullscreen_flag: Cell::new(false),
         suppress_en_change: Cell::new(false),
         pending_url_submit: RefCell::new(None),
@@ -361,7 +375,9 @@ pub(super) fn try_handle_shortcut(msg: &MSG, main_hwnd: HWND) -> bool {
             let raw = target.0 as isize;
             let popover_raw = ctx.popup_host.popover_hwnd_raw();
             let find_raw = ctx.popup_host.find_hwnd_raw();
-            (popover_raw != 0 && raw == popover_raw)
+            (popover_raw != 0
+                && (raw == popover_raw
+                    || unsafe { IsChild(HWND(popover_raw as *mut _), target).as_bool() }))
                 || (find_raw != 0
                     && (raw == find_raw
                         || unsafe { IsChild(HWND(find_raw as *mut _), target).as_bool() }))
@@ -374,8 +390,25 @@ pub(super) fn try_handle_shortcut(msg: &MSG, main_hwnd: HWND) -> bool {
     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+    let alt_gr = unsafe { GetKeyState(VK_RMENU.0 as i32) } < 0
+        && unsafe { GetKeyState(VK_LCONTROL.0 as i32) } < 0;
+    if alt_gr {
+        return false;
+    }
     let vk = msg.wParam.0 as u16;
-    let Some(action) = shortcut_to_action(vk, ctrl, shift, alt) else {
+    let mapped_char = if ctrl && !alt {
+        let ch_bits = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_CHAR) };
+        if ch_bits == 0 || (ch_bits & 0x8000_0000) != 0 {
+            None
+        } else {
+            char::from_u32(ch_bits & 0xFFFF)
+        }
+    } else {
+        None
+    };
+    let Some(action) =
+        shortcut_to_action_with_char(vk, ctrl, shift, alt, alt_gr, mapped_char)
+    else {
         return false;
     };
 
@@ -541,6 +574,22 @@ pub(super) fn exec_deferred_ops(
                     dpi_scale,
                 );
             }
+            DeferredWinOp::ShowStatusPill {
+                viewport_screen_rect,
+                text,
+                theme_id,
+                dpi_scale,
+            } => {
+                popup_host.show_status_pill(
+                    viewport_screen_rect,
+                    &text,
+                    theme_by_id(theme_id),
+                    dpi_scale,
+                );
+            }
+            DeferredWinOp::HideStatusPill => {
+                popup_host.hide_status_pill();
+            }
             DeferredWinOp::ArmHoverTimer => unsafe {
                 SetTimer(Some(hwnd), TIMER_ID_HOVER_PREVIEW, HOVER_PREVIEW_DELAY_MS, None);
             },
@@ -569,6 +618,12 @@ pub(super) fn exec_deferred_ops(
                         dpi_scale,
                     );
                 }
+                let synced_kind = popup_host.current_popover_kind();
+                let _ = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        app.last_popover_kind = synced_kind;
+                    }
+                });
             }
             DeferredWinOp::ShowPopover {
                 kind,
@@ -711,16 +766,19 @@ pub(super) fn exec_deferred_ops(
             }
             DeferredWinOp::PickBookmarksAndImport => {
                 if let Some(bm_path) = passwords::pick_bookmarks_file_dialog(hwnd.0 as isize) {
-                    let status_res = std::fs::read_to_string(&bm_path)
-                        .map_err(|e| format!("Dosya okunamadı: {e}"))
-                        .and_then(|raw| {
-                            let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
-                            if trimmed.starts_with('{') {
-                                chrome_import::parse_chrome_bookmarks_json(trimmed)
-                            } else {
-                                Ok(chrome_import::parse_netscape_bookmarks_html(trimmed))
-                            }
-                        });
+                    let status_res = read_file_bounded_utf8(
+                        &bm_path,
+                        MAX_BOOKMARKS_IMPORT_BYTES,
+                        "Yer imleri dosyası çok büyük (en fazla 20 MB).",
+                    )
+                    .and_then(|raw| {
+                        let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
+                        if trimmed.starts_with('{') {
+                            chrome_import::parse_chrome_bookmarks_json(trimmed)
+                        } else {
+                            Ok(chrome_import::parse_netscape_bookmarks_html(trimmed))
+                        }
+                    });
                     let mut msg_box = None;
                     let _ = with_ctx(hwnd, |ctx| {
                         if let Ok(mut app) = ctx.app.try_borrow_mut() {
@@ -862,6 +920,28 @@ pub(super) fn exec_deferred_ops(
                     }
                 }
             }
+            DeferredWinOp::OpenDownloadConfirmed {
+                path,
+                warn_dangerous,
+            } => {
+                if warn_dangerous {
+                    let msg = HSTRING::from(format!(
+                        "Bu dosya çalıştırılabilir bir program veya betik olabilir:\n\n{path}\n\nYalnızca güvendiğiniz kaynaklardan indirilen dosyaları açın. Açmak istiyor musunuz?"
+                    ));
+                    let confirmed = unsafe {
+                        MessageBoxW(
+                            Some(hwnd),
+                            &msg,
+                            w!("Güvenlik Uyarısı"),
+                            MB_YESNO | MB_ICONWARNING,
+                        )
+                    } == IDYES;
+                    if !confirmed {
+                        continue;
+                    }
+                }
+                let _ = shell_open_path(&path);
+            }
             DeferredWinOp::ShowMessageBox {
                 title,
                 text,
@@ -869,7 +949,7 @@ pub(super) fn exec_deferred_ops(
             } => {
                 show_message_box(hwnd, &title, &text, is_error);
             }
-            DeferredWinOp::PickDownloadDir => {
+            DeferredWinOp::PickDownloadDir { reopen_drawer } => {
                 if let Some(dir) =
                     passwords::pick_folder_dialog(hwnd.0 as isize, "İndirme Klasörü Seç")
                 {
@@ -880,9 +960,13 @@ pub(super) fn exec_deferred_ops(
                         app.settings.download_dir = Some(dir.to_string_lossy().to_string());
                         app.webview.set_download_dir(Some(dir));
                         app.save_settings_if_normal();
+                        app.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+                        if !reopen_drawer {
+                            return None;
+                        }
                         let anchor = app.settings_anchor_screen_rect();
                         let kind = PopupKind::SettingsDrawer(SettingsCategory::Updates);
-                        let data = app.build_popover_data(None, Vec::new(), false);
+                        let data = app.build_popover_data(None, Vec::new(), false, false);
                         let theme_id = app.settings.theme;
                         let dpi = app.dpi_scale;
                         app.last_popover_kind = Some(kind.clone());
@@ -1003,8 +1087,28 @@ unsafe extern "system" fn main_wnd_proc(
             if wparam.0 as i32 == HTMAXBUTTON as i32 {
                 let _ = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        if !app.tracking_nc_mouse_leave {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_NONCLIENT | TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            if TrackMouseEvent(&mut tme).is_ok() {
+                                app.tracking_nc_mouse_leave = true;
+                            }
+                        }
                         if app.hovered_target != HitTarget::WinMax {
                             app.hovered_target = HitTarget::WinMax;
+                            app.invalidate();
+                        }
+                    }
+                });
+            } else {
+                let _ = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        if app.hovered_target == HitTarget::WinMax {
+                            app.hovered_target = HitTarget::None;
                             app.invalidate();
                         }
                     }
@@ -1015,6 +1119,8 @@ unsafe extern "system" fn main_wnd_proc(
         WM_NCMOUSELEAVE => {
             let _ = with_ctx(hwnd, |ctx| {
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                    app.tracking_nc_mouse_leave = false;
+                    app.win_max_pressed = false;
                     if app.hovered_target == HitTarget::WinMax {
                         app.hovered_target = HitTarget::None;
                         app.invalidate();
@@ -1025,18 +1131,33 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_NCLBUTTONDOWN => {
             if wparam.0 as i32 == HTMAXBUTTON as i32 {
+                let _ = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        app.win_max_pressed = true;
+                    }
+                });
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_NCLBUTTONUP => {
             if wparam.0 as i32 == HTMAXBUTTON as i32 {
-                let cmd = if IsZoomed(hwnd).as_bool() {
-                    SW_RESTORE
-                } else {
-                    SW_MAXIMIZE
-                };
-                let _ = ShowWindow(hwnd, cmd);
+                let should_toggle = with_ctx(hwnd, |ctx| {
+                    ctx.app
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut app| std::mem::replace(&mut app.win_max_pressed, false))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+                if should_toggle {
+                    let cmd = if IsZoomed(hwnd).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    };
+                    let _ = ShowWindow(hwnd, cmd);
+                }
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1132,6 +1253,7 @@ unsafe extern "system" fn main_wnd_proc(
                     let scroll_snap = app.tab_scroll_offset as f32;
                     app.motion.tab_scroll.snap(scroll_snap);
                     app.sync_active_tab_indicator_target(false);
+                    app.sync_status_pill();
                     app.invalidate();
                     ctx.fullscreen_flag.set(app.is_fullscreen());
                     let ops = app.take_deferred_ops();
@@ -1168,6 +1290,7 @@ unsafe extern "system" fn main_wnd_proc(
                     app.pending_hover = None;
                     app.hovered_preview_tab = None;
                     app.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
+                    app.sync_status_pill();
                     let ops = app.take_deferred_ops();
                     let sa = if !app.layout.settings_btn.is_empty() {
                         client_rect_to_screen(hwnd, app.layout.settings_btn)
@@ -1210,6 +1333,7 @@ unsafe extern "system" fn main_wnd_proc(
                     let scroll_snap = app.tab_scroll_offset as f32;
                     app.motion.tab_scroll.snap(scroll_snap);
                     app.sync_active_tab_indicator_target(false);
+                    app.sync_status_pill();
                     app.invalidate();
                     app.take_deferred_ops()
                 } else {
@@ -1498,11 +1622,16 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_ID_MAINTENANCE {
-                let _ = with_ctx(hwnd, |ctx| {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.on_maintenance_timer();
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
                     }
-                });
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
             } else if wparam.0 == TIMER_ID_HOVER_PREVIEW {
                 let _ = KillTimer(Some(hwnd), TIMER_ID_HOVER_PREVIEW);
                 if let Some(ops) = with_ctx(hwnd, |ctx| {
@@ -1588,6 +1717,7 @@ unsafe extern "system" fn main_wnd_proc(
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
             let _ = with_ctx(hwnd, |ctx| {
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                    app.win_max_pressed = false;
                     app.on_left_button_up();
                 }
             });
@@ -1600,6 +1730,7 @@ unsafe extern "system" fn main_wnd_proc(
                     let was_auto = if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.pending_hover = None;
                         app.hovered_preview_tab = None;
+                        app.win_max_pressed = false;
                         app.confirm_clear_passwords_until = None;
                         if matches!(app.last_popover_kind, Some(PopupKind::Autocomplete)) {
                             app.last_popover_kind = None;
@@ -1614,6 +1745,7 @@ unsafe extern "system" fn main_wnd_proc(
                         false
                     };
                     ctx.popup_host.hide_hover_preview();
+                    ctx.popup_host.hide_status_pill();
                     was_auto
                 })
                 .unwrap_or(false);
@@ -1696,6 +1828,7 @@ unsafe extern "system" fn main_wnd_proc(
                             if let Some(ref db) = app.db {
                                 let _ = db.clear_history();
                             }
+                            app.webview.clear_browsing_data(false, false, true);
                         }
                         app.save_state_if_normal();
                         app.shutdown_resources();
@@ -1705,14 +1838,19 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            let has_active_dl = with_ctx(hwnd, |ctx| {
+            let (has_active_dl, updating_shutdown) = with_ctx(hwnd, |ctx| {
                 ctx.app
                     .try_borrow()
-                    .map(|app| app.download_rows.values().any(|d| d.in_progress))
-                    .unwrap_or(false)
+                    .map(|app| {
+                        (
+                            app.download_rows.values().any(|d| d.in_progress),
+                            app.updating_shutdown,
+                        )
+                    })
+                    .unwrap_or((false, false))
             })
-            .unwrap_or(false);
-            if has_active_dl {
+            .unwrap_or((false, false));
+            if has_active_dl && !updating_shutdown {
                 let confirmed = MessageBoxW(
                     Some(hwnd),
                     w!("Devam eden indirmeler var.\n\nTarayıcıyı kapatırsanız indirmeler kesilecek. Yine de kapatmak istiyor musunuz?"),
@@ -1729,6 +1867,7 @@ unsafe extern "system" fn main_wnd_proc(
                         if let Some(ref db) = app.db {
                             let _ = db.clear_history();
                         }
+                        app.webview.clear_browsing_data(false, false, true);
                     }
                     app.save_state_if_normal();
                     app.shutdown_resources();
@@ -1777,6 +1916,79 @@ unsafe extern "system" fn url_edit_subclass_proc(
 ) -> LRESULT {
     let main_hwnd = HWND(dw_ref_data as *mut _);
     match msg {
+        WM_PAINT => {
+            let glass_active =
+                with_ctx(main_hwnd, |ctx| ctx.glass_active.get()).unwrap_or(false);
+            if !glass_active {
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            if w <= 0 || h <= 0 {
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mem_dc = CreateCompatibleDC(Some(hdc));
+            let mut painted = false;
+            if !mem_dc.is_invalid() {
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+                if let Ok(hbmp) =
+                    CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                {
+                    if !hbmp.is_invalid() && !bits.is_null() {
+                        let old_obj = SelectObject(mem_dc, hbmp.into());
+                        let _ = DefSubclassProc(
+                            hwnd,
+                            WM_PRINTCLIENT,
+                            WPARAM(mem_dc.0 as usize),
+                            LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize),
+                        );
+                        let _ = GdiFlush();
+                        if let Some(byte_len) = (w as usize)
+                            .checked_mul(h as usize)
+                            .and_then(|px| px.checked_mul(4))
+                        {
+                            let buf = std::slice::from_raw_parts_mut(bits as *mut u8, byte_len);
+                            for px in buf.as_chunks_mut::<4>().0 {
+                                px[3] = 0xFF;
+                            }
+                        }
+                        let _ = BitBlt(hdc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
+                        let _ = SelectObject(mem_dc, old_obj);
+                        let _ = DeleteObject(hbmp.into());
+                        painted = true;
+                    } else if !hbmp.is_invalid() {
+                        let _ = DeleteObject(hbmp.into());
+                    }
+                }
+                let _ = DeleteDC(mem_dc);
+            }
+            if !painted {
+                let _ = DefSubclassProc(
+                    hwnd,
+                    WM_PRINTCLIENT,
+                    WPARAM(hdc.0 as usize),
+                    LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize),
+                );
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;

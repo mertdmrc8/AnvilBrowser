@@ -53,6 +53,8 @@ pub enum WebViewEvent {
         ctrl: bool,
         shift: bool,
         alt: bool,
+        alt_gr: bool,
+        mapped_char: Option<char>,
     },
     AdBlocked(TabId),
     OpenNewTab(String),
@@ -76,6 +78,11 @@ pub enum WebViewEvent {
         png_bytes: Vec<u8>,
     },
     WebMessage(TabId, String),
+    FindMatchCount {
+        tab_id: TabId,
+        current: usize,
+        total: usize,
+    },
     ScrollCaptured(TabId, f64),
     TabSlept {
         tab_id: TabId,

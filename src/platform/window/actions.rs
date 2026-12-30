@@ -131,6 +131,35 @@ pub(crate) fn split_pane_for_tab(split: Option<SplitState>, tab_id: TabId) -> Op
 /// Leaves standard text-editing combos (`Ctrl+A/C/V/X/Z`) and unmodified typing keys as `None`
 /// so native inputs handle them directly.
 pub fn shortcut_to_action(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<BrowserAction> {
+    shortcut_to_action_with_char(vk, ctrl, shift, alt, false, None)
+}
+
+/// Layout-aware shortcut resolver that suppresses Windows `AltGr` chords (so international
+/// characters such as Turkish Q/F `@`, `{`, `}`, `[`, `]`, `\`, `|`, `€`, `₺`, `~` never fire
+/// browser shortcuts) and maps character keys (`+`, `=`, `-`, `,`) across layouts.
+pub fn shortcut_to_action_with_char(
+    vk: u16,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    alt_gr: bool,
+    mapped_char: Option<char>,
+) -> Option<BrowserAction> {
+    if alt_gr {
+        return None;
+    }
+
+    if ctrl && !alt {
+        if let Some(ch) = mapped_char {
+            match ch {
+                '+' | '=' => return Some(BrowserAction::ZoomIn),
+                '-' if !shift => return Some(BrowserAction::ZoomOut),
+                ',' if !shift => return Some(BrowserAction::OpenSettingsPage),
+                _ => {}
+            }
+        }
+    }
+
     if ctrl && !shift && !alt {
         return match vk {
             VK_T => Some(BrowserAction::NewTab),
@@ -312,7 +341,7 @@ pub(crate) fn step_history_if_about_blank_home(
     url: &str,
     pending_dir: Option<i8>,
 ) -> bool {
-    if !url.trim().eq_ignore_ascii_case("about:blank") {
+    if !crate::platform::webview::is_about_blank_url(url) {
         return false;
     }
     let Some(dir) = pending_dir else {
@@ -335,13 +364,13 @@ pub(crate) fn target_history_is_home(history: &NavHistory, dir: i8) -> bool {
             && history
                 .entries
                 .get(history.index - 1)
-                .is_some_and(|u| u == crate::config::HOME_PAGE_URL)
+                .is_some_and(|u| crate::config::is_internal_url(u))
     } else if dir > 0 {
         history.can_go_forward()
             && history
                 .entries
                 .get(history.index + 1)
-                .is_some_and(|u| u == crate::config::HOME_PAGE_URL)
+                .is_some_and(|u| crate::config::is_internal_url(u))
     } else {
         false
     }

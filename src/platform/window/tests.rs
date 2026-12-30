@@ -169,6 +169,46 @@ fn shortcut_to_action_ignores_unmodified_edit_and_mismatched_modifiers() {
     assert_eq!(shortcut_to_action(VK_NEXT, true, false, false), Some(BrowserAction::NextTab));
     assert_eq!(shortcut_to_action(VK_PRIOR, true, false, false), Some(BrowserAction::PrevTab));
 
+    // AltGr suppresses all shortcuts (e.g. Turkish Q AltGr+G, @, {, }, [, ], \, |, €).
+    assert_eq!(
+        shortcut_to_action_with_char(VK_G, true, false, true, true, None),
+        None
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(VK_K, true, false, true, true, None),
+        None
+    );
+    // Genuine Ctrl+Alt+G (not AltGr) still toggles Game/Flow mode.
+    assert_eq!(
+        shortcut_to_action_with_char(VK_G, true, false, true, false, None),
+        Some(BrowserAction::ToggleGameFlowMode)
+    );
+    // Layout-independent mapped characters support Turkish Q/F, DE, FR zoom & settings.
+    assert_eq!(
+        shortcut_to_action_with_char(0xDF, true, false, false, false, Some('+')),
+        Some(BrowserAction::ZoomIn)
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(0xDF, true, true, false, false, Some('=')),
+        Some(BrowserAction::ZoomIn)
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(0xDF, true, false, false, false, Some('-')),
+        Some(BrowserAction::ZoomOut)
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(0xDF, true, false, false, false, Some(',')),
+        Some(BrowserAction::OpenSettingsPage)
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(0xDF, true, true, false, false, Some(',')),
+        None
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(0xDF, true, true, false, false, Some('-')),
+        None
+    );
+
     // Multi-monitor unplug recovery clamps persisted geometry cleanly inside primary work area.
     let primary = Rect::new(0, 0, 1920, 1040);
     let recovered = compute_restored_window_rect(Some((-2500, -400, 3000, 2000)), primary, 1280, 800, 420, 300);
@@ -365,4 +405,179 @@ fn home_history_and_favicon_domain_helpers_work() {
         "https://example.com/",
         crate::config::HOME_PAGE_URL
     ));
+
+    // All internal routes are recognized by target_history_is_home & about:blank# fragments.
+    let mut int_hist = NavHistory::new(crate::config::SETTINGS_PAGE_URL);
+    int_hist.push_url("https://example.com/");
+    assert!(target_history_is_home(&int_hist, -1));
+    assert!(step_history_if_about_blank_home(
+        &mut int_hist,
+        "about:blank#gorunum",
+        Some(-1)
+    ));
+    assert_eq!(int_hist.current(), crate::config::SETTINGS_PAGE_URL);
+}
+
+#[cfg(windows)]
+#[test]
+fn internal_page_message_route_authorization_blocks_cross_route_access() {
+    use crate::config::{
+        CRASH_PAGE_URL, DOWNLOADS_PAGE_URL, HISTORY_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL,
+        SETTINGS_PAGE_URL,
+    };
+    use crate::internal_pages::InternalPageMessage;
+    use super::internal_bridge::is_message_allowed_for_route;
+
+    let reveal_pw = InternalPageMessage::RevealPassword { id: 1 };
+    let copy_pw = InternalPageMessage::CopyPassword { id: 1 };
+    let clear_pw = InternalPageMessage::ClearAllPasswords;
+    let open_dl = InternalPageMessage::OpenDownload { id: 1 };
+    let cancel_dl = InternalPageMessage::CancelDownload { id: 1 };
+    let clear_data = InternalPageMessage::ClearBrowsingData {
+        history: true,
+        cookies: false,
+        cache: false,
+    };
+    let toggle_adblock = InternalPageMessage::SetToggle {
+        key: "adblock_enabled".to_string(),
+        value: true,
+    };
+    let reload = InternalPageMessage::ReloadTab;
+    let go_home = InternalPageMessage::GoHome;
+    let nav = InternalPageMessage::Navigate {
+        url: "https://example.com/".to_string(),
+    };
+
+    // SETTINGS allows settings + navigate, rejects passwords/downloads/history.
+    assert!(is_message_allowed_for_route(SETTINGS_PAGE_URL, &toggle_adblock));
+    assert!(is_message_allowed_for_route(SETTINGS_PAGE_URL, &nav));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &reveal_pw));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &copy_pw));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &clear_pw));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &open_dl));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &cancel_dl));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &clear_data));
+
+    // PASSWORDS allows vault + navigate only.
+    assert!(is_message_allowed_for_route(PASSWORDS_PAGE_URL, &reveal_pw));
+    assert!(is_message_allowed_for_route(PASSWORDS_PAGE_URL, &copy_pw));
+    assert!(is_message_allowed_for_route(PASSWORDS_PAGE_URL, &clear_pw));
+    assert!(is_message_allowed_for_route(PASSWORDS_PAGE_URL, &nav));
+    assert!(!is_message_allowed_for_route(PASSWORDS_PAGE_URL, &open_dl));
+    assert!(!is_message_allowed_for_route(PASSWORDS_PAGE_URL, &toggle_adblock));
+
+    // HISTORY allows history + navigate only.
+    assert!(is_message_allowed_for_route(HISTORY_PAGE_URL, &clear_data));
+    assert!(is_message_allowed_for_route(HISTORY_PAGE_URL, &nav));
+    assert!(!is_message_allowed_for_route(HISTORY_PAGE_URL, &reveal_pw));
+    assert!(!is_message_allowed_for_route(HISTORY_PAGE_URL, &open_dl));
+
+    // DOWNLOADS allows downloads + navigate only.
+    assert!(is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &open_dl));
+    assert!(is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &cancel_dl));
+    assert!(is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &nav));
+    assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &reveal_pw));
+    assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &clear_data));
+
+    // CRASH allows ReloadTab, GoHome, Navigate only.
+    assert!(is_message_allowed_for_route(CRASH_PAGE_URL, &reload));
+    assert!(is_message_allowed_for_route(CRASH_PAGE_URL, &go_home));
+    assert!(is_message_allowed_for_route(CRASH_PAGE_URL, &nav));
+    assert!(!is_message_allowed_for_route(CRASH_PAGE_URL, &reveal_pw));
+    assert!(!is_message_allowed_for_route(CRASH_PAGE_URL, &open_dl));
+    assert!(!is_message_allowed_for_route(CRASH_PAGE_URL, &toggle_adblock));
+
+    // HOME rejects InternalPageMessage routes.
+    assert!(!is_message_allowed_for_route(HOME_PAGE_URL, &toggle_adblock));
+    assert!(!is_message_allowed_for_route("https://example.com/", &nav));
+
+    // Wave 3 route authorization for 5 new settings, SearchPasswords, and OpenNewTab.
+    let new_settings_msgs = [
+        InternalPageMessage::SetStartupBehavior {
+            behavior: crate::config::StartupBehavior::OpenHomepage,
+        },
+        InternalPageMessage::SetNewTabBehavior {
+            behavior: crate::config::NewTabBehavior::Blank,
+        },
+        InternalPageMessage::SetAutoSleepMinutes { minutes: 5 },
+        InternalPageMessage::SetWorkspaceGraceSeconds { seconds: 45 },
+        InternalPageMessage::AddNeverSleepDomain {
+            domain: "labs.google".to_string(),
+        },
+        InternalPageMessage::RemoveNeverSleepDomain {
+            domain: "labs.google".to_string(),
+        },
+    ];
+    for msg in &new_settings_msgs {
+        assert!(is_message_allowed_for_route(SETTINGS_PAGE_URL, msg));
+        assert!(!is_message_allowed_for_route(PASSWORDS_PAGE_URL, msg));
+        assert!(!is_message_allowed_for_route(HISTORY_PAGE_URL, msg));
+        assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, msg));
+        assert!(!is_message_allowed_for_route(CRASH_PAGE_URL, msg));
+        assert!(!is_message_allowed_for_route(HOME_PAGE_URL, msg));
+    }
+
+    let search_pw = InternalPageMessage::SearchPasswords {
+        query: "github".to_string(),
+    };
+    assert!(is_message_allowed_for_route(PASSWORDS_PAGE_URL, &search_pw));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &search_pw));
+    assert!(!is_message_allowed_for_route(HISTORY_PAGE_URL, &search_pw));
+    assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &search_pw));
+
+    let open_new = InternalPageMessage::OpenNewTab {
+        url: "https://example.com/".to_string(),
+    };
+    assert!(is_message_allowed_for_route(HISTORY_PAGE_URL, &open_new));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &open_new));
+    assert!(!is_message_allowed_for_route(PASSWORDS_PAGE_URL, &open_new));
+    assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &open_new));
+}
+
+#[cfg(windows)]
+#[test]
+fn load_home_favicon_data_uri_accepts_large_png_and_downscales() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use super::win32_helpers::{favicon_cache_path, load_home_favicon_data_uri, read_file_bounded_utf8};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "anvil_wave3_fav_test_{}_{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Create a noisy 256x256 PNG that exceeds 32 KB on disk (> 32 KB, < 1 MiB).
+    let mut img = image::RgbaImage::new(256, 256);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let v = x.wrapping_mul(37).wrapping_add(y.wrapping_mul(17)).wrapping_add((x ^ y).wrapping_mul(7));
+        *px = image::Rgba([(v & 0xFF) as u8, ((v >> 3) & 0xFF) as u8, ((v >> 6) & 0xFF) as u8, 255]);
+    }
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+    assert!(png_bytes.len() > 32 * 1024, "expected >32KB PNG, got {}", png_bytes.len());
+
+    let path = favicon_cache_path(&dir, "large.example");
+    std::fs::write(&path, &png_bytes).unwrap();
+    let uri = load_home_favicon_data_uri(&dir, "large.example").expect("should downscale large png");
+    assert!(uri.starts_with("data:image/png;base64,"));
+    assert!(uri.len() < 16 * 1024, "expected compact downscaled data uri, got {}", uri.len());
+
+    // Verify bounded UTF-8 file reader rejects oversized files.
+    let txt_path = dir.join("tiny.txt");
+    std::fs::write(&txt_path, "hello world").unwrap();
+    assert_eq!(
+        read_file_bounded_utf8(&txt_path, 64, "too big").as_deref(),
+        Ok("hello world")
+    );
+    assert_eq!(
+        read_file_bounded_utf8(&txt_path, 5, "too big"),
+        Err("too big".to_string())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

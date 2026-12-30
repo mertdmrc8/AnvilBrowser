@@ -378,6 +378,14 @@ impl BrowserSession {
     }
 
     pub fn reopen_closed_tab(&mut self, now_ms: u64) -> Option<TabId> {
+        self.reopen_closed_tab_with_candidates(now_ms)
+            .map(|(id, _)| id)
+    }
+
+    pub fn reopen_closed_tab_with_candidates(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<(TabId, Vec<TabId>)> {
         let record = self.closed_tabs.pop()?;
         let target_ws_idx = self
             .workspaces
@@ -386,9 +394,11 @@ impl BrowserSession {
             .unwrap_or_else(|| self.active_workspace_index());
         let target_ws_id = self.workspaces[target_ws_idx].id;
 
+        let mut switched_candidates = Vec::new();
         if target_ws_id != self.active_workspace {
             let old_idx = self.active_workspace_index();
-            let _ = demote_workspace_tabs_on_switch(&mut self.workspaces[old_idx], now_ms);
+            switched_candidates =
+                demote_workspace_tabs_on_switch(&mut self.workspaces[old_idx], now_ms);
             self.active_workspace = target_ws_id;
         }
 
@@ -414,7 +424,7 @@ impl BrowserSession {
         let ws = &mut self.workspaces[target_ws_idx];
         place_opened_tab_in_workspace(ws, tab, true, now_ms);
         activate_visible_tabs(ws, now_ms);
-        Some(tab_id)
+        Some((tab_id, switched_candidates))
     }
 
     /// Deep-copies `tab_id` (`history`, `scroll_y`, `zoom_factor`) and inserts the clone

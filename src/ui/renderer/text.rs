@@ -18,7 +18,6 @@ pub(super) struct TextCacheKey {
     bold: bool,
     mono: bool,
     max_width: i32,
-    color_or_mask_key: u32,
 }
 
 pub(super) struct CachedTextMask {
@@ -30,6 +29,7 @@ pub(super) struct CachedTextMask {
     line_height: f32,
     line_y: f32,
     coverage: Vec<u8>,
+    last_used: u64,
 }
 
 pub(super) struct TextPainter {
@@ -39,6 +39,7 @@ pub(super) struct TextPainter {
     ui_family_name: Option<&'static str>,
     mono_family_name: Option<&'static str>,
     pub(super) cache: HashMap<TextCacheKey, CachedTextMask>,
+    access_seq: u64,
     #[cfg(test)]
     pub(super) cache_hits: usize,
     #[cfg(test)]
@@ -58,6 +59,7 @@ impl TextPainter {
             ui_family_name,
             mono_family_name,
             cache: HashMap::new(),
+            access_seq: 0,
             #[cfg(test)]
             cache_hits: 0,
             #[cfg(test)]
@@ -101,7 +103,6 @@ impl TextPainter {
                 bold,
                 mono: monospace,
                 max_width: rect.w,
-                color_or_mask_key: 0,
             })
         } else {
             None
@@ -111,7 +112,9 @@ impl TextPainter {
         let data = pixmap.data_mut();
 
         if let Some(ref key) = cache_key {
-            if let Some(cached) = self.cache.get(key) {
+            if let Some(cached) = self.cache.get_mut(key) {
+                self.access_seq = self.access_seq.wrapping_add(1);
+                cached.last_used = self.access_seq;
                 #[cfg(test)]
                 {
                     self.cache_hits += 1;
@@ -264,6 +267,7 @@ impl TextPainter {
                                 }
                             }
                         }
+                        self.access_seq = self.access_seq.wrapping_add(1);
                         let mask = CachedTextMask {
                             width: bw,
                             height: bh,
@@ -273,11 +277,19 @@ impl TextPainter {
                             line_height: run.line_height,
                             line_y: run.line_y,
                             coverage,
+                            last_used: self.access_seq,
                         };
                         blit_cached_text_mask(data, pm_w, &mask, rect, align, color, eff_clip);
                         if let Some(key) = cache_key {
                             if self.cache.len() >= MAX_TEXT_CACHE_ENTRIES {
-                                self.cache.clear();
+                                let target_evict = MAX_TEXT_CACHE_ENTRIES / 2;
+                                let mut ages: Vec<u64> =
+                                    self.cache.values().map(|v| v.last_used).collect();
+                                if ages.len() > target_evict {
+                                    let (_, &mut cutoff, _) =
+                                        ages.select_nth_unstable(target_evict);
+                                    self.cache.retain(|_, v| v.last_used > cutoff);
+                                }
                             }
                             self.cache.insert(key, mask);
                         }
