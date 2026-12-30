@@ -2,7 +2,7 @@
 ; Varsayılan kurulum yeri: C:\Program Files\AnvilBrowser (kullanıcı değiştirebilir veya kullanıcı bazlı kurabilir)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.0"
+  #define MyAppVersion "0.4.0"
 #endif
 
 #define MyAppName "AnvilBrowser"
@@ -13,6 +13,7 @@
 
 [Setup]
 AppId={{BC62C329-58B9-4CF7-8D80-063DE8A24C3E}
+AppMutex=Local\AnvilBrowser_SingleInstance_v1
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
@@ -82,6 +83,17 @@ Root: HKA; Subkey: "Software\Classes\AnvilBrowserHTML"; ValueType: string; Value
 Root: HKA; Subkey: "Software\Classes\AnvilBrowserHTML\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppIconFile},0"
 Root: HKA; Subkey: "Software\Classes\AnvilBrowserHTML\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
+Root: HKA; Subkey: "Software\Classes\AnvilBrowserPDF"; ValueType: string; ValueName: ""; ValueData: "AnvilBrowser PDF Document"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\AnvilBrowserPDF\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppIconFile},0"
+Root: HKA; Subkey: "Software\Classes\AnvilBrowserPDF\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+
+Root: HKA; Subkey: "Software\Classes\.html\OpenWithProgids"; ValueType: none; ValueName: "AnvilBrowserHTML"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.htm\OpenWithProgids"; ValueType: none; ValueName: "AnvilBrowserHTML"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: none; ValueName: "AnvilBrowserPDF"; Flags: uninsdeletevalue
+
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppExeName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName}"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppExeName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
+
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser"; ValueType: string; ValueName: ""; ValueData: "{#MyAppName}"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppIconFile},0"
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"""
@@ -92,7 +104,7 @@ Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\URLAssociations"; ValueType: string; ValueName: "https"; ValueData: "AnvilBrowserHTML"
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\FileAssociations"; ValueType: string; ValueName: ".html"; ValueData: "AnvilBrowserHTML"
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\FileAssociations"; ValueType: string; ValueName: ".htm"; ValueData: "AnvilBrowserHTML"
-Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\FileAssociations"; ValueType: string; ValueName: ".pdf"; ValueData: "AnvilBrowserHTML"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities\FileAssociations"; ValueType: string; ValueName: ".pdf"; ValueData: "AnvilBrowserPDF"
 Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "AnvilBrowser"; ValueData: "Software\Clients\StartMenuInternet\AnvilBrowser\Capabilities"; Flags: uninsdeletevalue
 
 [Run]
@@ -104,21 +116,21 @@ Filename: "{win}\explorer.exe"; Parameters: """{app}\{#MyAppExeName}"""; Flags: 
 procedure SHChangeNotify(wEventId: LongInt; uFlags: Cardinal; dwItem1, dwItem2: LongInt);
   external 'SHChangeNotify@shell32.dll stdcall';
 
-function IsWebView2Installed: Boolean;
+function HasValidWebView2Version(const RootKey: Integer; const SubKey: String): Boolean;
 var
   Ver: String;
 begin
-  Result := False;
-  if RegQueryStringValue(HKLM, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Trim(Ver) <> '') then
-    Result := True
-  else if RegQueryStringValue(HKLM, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Trim(Ver) <> '') then
-    Result := True
-  else if RegQueryStringValue(HKLM32, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Trim(Ver) <> '') then
-    Result := True
-  else if RegQueryStringValue(HKCU, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Trim(Ver) <> '') then
-    Result := True
-  else if RegQueryStringValue(HKCU, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Trim(Ver) <> '') then
-    Result := True;
+  Result := RegQueryStringValue(RootKey, SubKey, 'pv', Ver) and (Trim(Ver) <> '') and (Trim(Ver) <> '0.0.0.0');
+end;
+
+function IsWebView2Installed: Boolean;
+begin
+  Result :=
+    HasValidWebView2Version(HKLM, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}') or
+    HasValidWebView2Version(HKLM, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}') or
+    HasValidWebView2Version(HKLM32, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}') or
+    HasValidWebView2Version(HKCU, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}') or
+    HasValidWebView2Version(HKCU, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}');
 end;
 
 function InitializeSetup: Boolean;
@@ -137,6 +149,18 @@ begin
     ) = IDYES then
     begin
       ShellExec('open', 'https://go.microsoft.com/fwlink/p/?LinkId=2124703', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+    end
+    else
+    begin
+      if MsgBox(
+        'Microsoft Edge WebView2 Runtime olmadan AnvilBrowser çalışmayacaktır.' + #13#10 +
+        'Kurulumu iptal etmek ister misiniz?',
+        mbConfirmation,
+        MB_YESNO
+      ) = IDYES then
+      begin
+        Result := False;
+      end;
     end;
   end;
 end;
@@ -160,13 +184,22 @@ begin
     if DirExists(DataDir) then
     begin
       if MsgBox(
-        'Yer imleri, kayıtlı şifreler ve önbellek dahil tüm AnvilBrowser kullanıcı verilerini silmek ister misiniz?' + #13#10 + #13#10 +
+        'Yer imleri, kayıtlı şifreler ve önbellek dahil tüm AnvilBrowser kullanıcı verilerini aşağıdaki klasörden silmek ister misiniz?' + #13#10 + #13#10 +
         DataDir,
         mbConfirmation,
         MB_YESNO or MB_DEFBUTTON2
       ) = IDYES then
       begin
-        DelTree(DataDir, True, True, True);
+        if not DelTree(DataDir, True, True, True) then
+        begin
+          MsgBox(
+            'Bazı kullanıcı veri dosyaları kullanımda veya kilitli olduğu için tamamen silinemedi.' + #13#10 +
+            'Kalan dosyaları aşağıdaki klasörden elle silebilirsiniz:' + #13#10 + #13#10 +
+            DataDir,
+            mbError,
+            MB_OK
+          );
+        end;
       end;
     end;
   end;

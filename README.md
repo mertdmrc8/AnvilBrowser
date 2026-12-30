@@ -2,11 +2,11 @@
   <img src="assets/brand/anvilbrowser_banner.png" alt="AnvilBrowser Banner" width="100%" />
 </p>
 
-# AnvilBrowser v0.3.0
+# AnvilBrowser v0.4.0
 
-**Anvil Forge** ekosisteminin **Windows** için **Rust + Win32 + WebView2** ile geliştirilen, düşük bellek tüketimli, **Liquid Glass** tasarımlı, dikey veya klasik üst sekmeli ve yerleşik reklam engelleyicili masaüstü web tarayıcısı.
+**Anvil Forge** ekosisteminin **Windows** için **Rust + Win32 + WebView2** ile geliştirilen, düşük bellek tüketimli, **Windows 11 Mica** cam efektli, dikey veya klasik üst sekmeli ve yerleşik reklam engelleyicili masaüstü web tarayıcısı.
 
-*A lightweight Windows web browser built with Rust, native Win32 Liquid Glass chrome, and WebView2, featuring 60fps zero-idle-CPU animations, left-rail or classic top tabs, a DPAPI-encrypted Google/Chrome CSV password vault, grouped bookmark home page, real site favicons, automatic tab sleeping, built-in ad blocking, split view, workspaces, and GitHub Releases auto-update.*
+*A lightweight Windows web browser built with Rust, native Win32 + Windows 11 Mica glass chrome, and WebView2, featuring a `Ctrl+K` Command Palette, full-page `anvil://` apps (`settings`, `passwords`, `history`, `downloads`), Chrome Bookmarks & Passwords import/export with a DPAPI-encrypted vault, Game/Flow Focus Mode, automatic tab sleeping, built-in ad blocking, split view, workspaces, and a SHA-256 fail-closed GitHub Releases auto-updater.*
 
 > Marka varlıkları, uygulama simgeleri (`.ico`, PNG, SVG), koyu/açık logolar ve arayüz simge kataloğu için bkz. **[docs/BRAND_ASSETS.md](docs/BRAND_ASSETS.md)**.
 
@@ -14,14 +14,15 @@
 
 ## Öne Çıkan Özellikler / Highlights
 
-- **Liquid Glass Arayüz & 60 FPS Akıcı Animasyonlar:** Yeni **Liquid Glass** ve **Aurora Glass** dahil **10 yerleşik tema** (WCAG AA doğrulamalı), 1px specular parlama, kenar çubuğu genişleme, aktif sekme kayması, odak halesi ve açılır panel fade/slide geçişleri — boşta **%0 CPU**.
+- **Gerçek Windows 11 Mica Cam & 10 Tema:** Gerçek Windows 11 Mica/backdrop cam efekti, 1px specular parlama, 60 FPS akıcı animasyonlar ve WCAG AA doğrulamalı **10 yerleşik tema** — boşta **%0 CPU**.
+- **`Ctrl+K` Komut Paleti & Tam Sayfa `anvil://` Uygulamaları:** Açık sekmeler, yer imleri, geçmiş ve hızlı eylemler için `Ctrl+K` Komut Paleti; ayrıca tam sayfa `anvil://settings`, `anvil://passwords`, `anvil://history` ve `anvil://downloads` görünümleri.
 - **Sol Kenar veya Klasik Üst Sekmeler:** Ayarlar'dan tek tıkla minimal sol dikey sekme rayı veya klasik Chrome tarzı üst yatay sekme şeridi arasında geçiş; gerçek site favicon'ları, çalışma alanı ipuçları ve yan yana bölünmüş görünüm (`Ctrl+Shift+S`).
 - **Gruplanmış Yer İmi Kartlı Anasayfa (`anvil://home`):** Aktif temayla tam uyumlu buzlu cam anasayfa, kategori grupları, kart ekleme/taşıma/silme ve üst çubuk Anasayfa düğmesi.
-- **Google / Chrome Şifre İçe Aktarma & DPAPI Şifre Kasası:** Google Şifre Yöneticisi / Chrome `.csv` dışa aktarımını tek tıkla içe aktarır, şifreleri **Windows DPAPI** ile şifreleyerek saklar; eşleşen sitelerde adres çubuğu yanındaki anahtar menüsünden tek tıkla otomatik doldurma/kopyalama sunar.
-- **6 Kategorili Geniş Ayarlar Paneli:** Genel & Başlangıç, Görünüm & Düzen, Şifreler, Performans & Uyku, Gizlilik & Reklam Engelleyici, İndirme & Güncelleme.
+- **Chrome Yer İmleri & Şifre İçe/Dışa Aktarma + DPAPI Kasa:** Google/Chrome yer imlerini (Netscape HTML dışa aktarım dahil) ve şifre `.csv` dosyalarını tek tıkla içe/dışa aktarır; şifreleri **Windows DPAPI** ile şifreleyerek saklar ve eşleşen sitelerde adres çubuğu yanındaki anahtar menüsünden tek tıkla otomatik doldurma/kopyalama sunar.
+- **Oyun / Akış Odak Modu (`Ctrl+Alt+G`):** Dikkati dağıtan tarayıcı öğelerini azaltıp arka plan yükünü hafifleten tek tuş odak modu.
 - **Otomatik Sekme Uyutma (Memory Saver):** Pasif arka plan sekmelerini belirlenen süre sonunda otomatik uyutur; ses çalan, sabitlenen, aktif indirmesi olan veya "Asla Uyutma" listesindeki alan adlarını korur.
 - **Yerleşik Kalkan & Reklam Engelleyici:** `adblock` motoruyla site bazlı ve genel engelleme kontrolü, arka planda çevrimiçi filtre listesi güncelleme; Google Auth & Flow uyumluluğu.
-- **Otomatik Güncelleme (GitHub Releases):** `releases/latest` yönlendirmesi üzerinden sürüm denetimi, sıkı HTTPS alan adı doğrulaması, PE `MZ` + `Content-Length` bütünlük kontrolü ve Inno Setup sessiz güncelleme.
+- **SHA-256 Fail-Closed Otomatik Güncelleme:** GitHub `releases/latest` üzerinden sürüm denetimi, sıkı HTTPS alan adı doğrulaması, `SHA256SUMS.txt` ile **fail-closed** bütünlük doğrulaması, PE `MZ` + `Content-Length` kontrolü ve Inno Setup sessiz güncelleme.
 
 ## Klavye Kısayolları / Shortcuts
 
@@ -30,16 +31,30 @@
 | `Ctrl+T` / `Ctrl+W` | Yeni sekme / Sekmeyi kapat |
 | `Ctrl+Shift+T` | Kapatılan sekmeyi geri aç |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Sonraki / Önceki sekme |
+| `Ctrl+PgDn` / `Ctrl+PgUp` | Sonraki / Önceki sekme |
 | `Ctrl+1` .. `Ctrl+9` | Sekmeye doğrudan git |
-| `Ctrl+L` | Adres çubuğuna odaklan |
+| `Ctrl+N` / `Ctrl+Shift+N` | Yeni pencere / Yeni gizli pencere |
+| `Ctrl+K` | Komut Paletini aç (`Command Palette`) |
+| `Ctrl+L` / `Alt+D` / `F6` | Adres çubuğuna odaklan |
+| `Alt+Home` | Anasayfaya git (`anvil://home`) |
+| `Alt+Sol` / `Alt+Sağ` | Geri / İleri |
+| `F5` / `Ctrl+R` | Yenile |
+| `Ctrl+Shift+R` / `Ctrl+F5` | Önbelleği atlayarak yenile (Hard Reload) |
+| `Ctrl+H` | Geçmiş (`anvil://history`) |
+| `Ctrl+J` | İndirmeler (`anvil://downloads`) |
+| `Ctrl+,` | Ayarlar (`anvil://settings`) |
+| `Ctrl+D` | Yer imi ekle/kaldır |
 | `Ctrl+B` | Kenar çubuğunu aç/kapat |
 | `Ctrl+Shift+S` | Bölünmüş görünümü aç/kapat |
+| `Ctrl+M` | Aktif sekmeyi sessize al/aç |
+| `Ctrl+Alt+G` | Oyun / Akış Odak Modu (`Game/Flow Focus Mode`) |
 | `Ctrl+F` | Sayfa içinde bul |
-| `Ctrl+D` | Yer imi ekle/kaldır |
-| `Ctrl+Shift+N` | Yeni gizli pencere |
-| `F5` / `Ctrl+R` | Yenile |
+| `F3` / `Ctrl+G` | Sonraki eşleşmeyi bul |
+| `Shift+F3` / `Ctrl+Shift+G` | Önceki eşleşmeyi bul |
+| `Ctrl+0` / `Ctrl++` / `Ctrl+-` | Yakınlaştırmayı sıfırla / Yakınlaştır / Uzaklaştır |
+| `Ctrl+P` / `Ctrl+S` / `Ctrl+U` | Yazdır / Sayfayı kaydet / Sayfa kaynağını görüntüle |
 | `F11` / `F12` | Tam ekran / Geliştirici araçları |
-| `Alt+Sol` / `Alt+Sağ` | Geri / İleri |
+| `Esc` | Açık paneli, adres çubuğunu veya tam ekranı kapat |
 
 ## Kurulum / Installation
 

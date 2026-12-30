@@ -81,6 +81,20 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+fn copy_bytes_if_changed(src: &Path, dst: &Path) -> (bool, u64) {
+    let src_bytes = fs::read(src)
+        .unwrap_or_else(|err| panic!("Failed to read {}: {err}", src.display()));
+    let hash = fnv1a_64(&src_bytes);
+    if let Ok(dst_bytes) = fs::read(dst) {
+        if dst_bytes == src_bytes {
+            return (false, hash);
+        }
+    }
+    fs::write(dst, &src_bytes)
+        .unwrap_or_else(|err| panic!("Failed to write {}: {err}", dst.display()));
+    (true, hash)
+}
+
 fn write_if_changed(path: &Path, content: &str) -> bool {
     if let Ok(existing) = fs::read_to_string(path) {
         if existing == content {
@@ -150,21 +164,13 @@ fn build_manifest_xml(major: u32, minor: u32, patch: u32) -> String {
     )
 }
 
-fn build_rc_content(
-    ico_path: Option<&Path>,
-    manifest_path: &Path,
-    version: &str,
-    major: u32,
-    minor: u32,
-    patch: u32,
-) -> String {
-    let manifest_escaped = manifest_path.to_string_lossy().replace('\\', "/");
+fn build_rc_content(has_ico: bool, version: &str, major: u32, minor: u32, patch: u32) -> String {
     let mut rc = String::new();
-    if let Some(ico) = ico_path {
-        let ico_escaped = ico.to_string_lossy().replace('\\', "/");
-        rc.push_str(&format!("1 ICON \"{ico_escaped}\"\n"));
+    // Reference resources by basename so non-ASCII user directory paths never break GNU windres.
+    if has_ico {
+        rc.push_str("1 ICON \"anvilbrowser.ico\"\n");
     }
-    rc.push_str(&format!("1 24 \"{manifest_escaped}\"\n\n"));
+    rc.push_str("1 24 \"anvilbrowser.manifest\"\n\n");
     rc.push_str(&format!(
         r#"1 VERSIONINFO
 FILEVERSION {major},{minor},{patch},0
@@ -206,27 +212,35 @@ fn embed_windows_resources(out_dir: &Path, target_arch: &str, target_env: &str) 
     let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let (major, minor, patch) = parse_pkg_version(&version);
 
-    let ico_path = manifest_dir.join("installer").join("anvilbrowser.ico");
-    let ico_bytes_hash = fs::read(&ico_path).map(|b| fnv1a_64(&b)).unwrap_or(0);
-    let ico_opt = ico_path.is_file().then_some(ico_path.as_path());
-
-    let manifest_path = out_dir.join("anvilbrowser.manifest");
-    let rc_path = out_dir.join("anvilbrowser.rc");
-    let stamp_path = out_dir.join("anvilbrowser_res.stamp");
-    let res_obj_path = if target_env == "msvc" {
-        out_dir.join("anvilbrowser_res.res")
+    let ico_src_path = manifest_dir.join("installer").join("anvilbrowser.ico");
+    let ico_out_path = out_dir.join("anvilbrowser.ico");
+    let (has_ico, ico_changed, ico_bytes_hash) = if ico_src_path.is_file() {
+        let (changed, hash) = copy_bytes_if_changed(&ico_src_path, &ico_out_path);
+        (true, changed, hash)
     } else {
-        out_dir.join("anvilbrowser_res.o")
+        (false, false, 0)
     };
 
+    let manifest_name = "anvilbrowser.manifest";
+    let rc_name = "anvilbrowser.rc";
+    let manifest_path = out_dir.join(manifest_name);
+    let rc_path = out_dir.join(rc_name);
+    let stamp_path = out_dir.join("anvilbrowser_res.stamp");
+    let res_obj_name = if target_env == "msvc" {
+        "anvilbrowser_res.res"
+    } else {
+        "anvilbrowser_res.o"
+    };
+    let res_obj_path = out_dir.join(res_obj_name);
+
     let manifest_xml = build_manifest_xml(major, minor, patch);
-    let rc_content = build_rc_content(ico_opt, &manifest_path, &version, major, minor, patch);
+    let rc_content = build_rc_content(has_ico, &version, major, minor, patch);
 
     let manifest_changed = write_if_changed(&manifest_path, &manifest_xml);
     let rc_changed = write_if_changed(&rc_path, &rc_content);
 
     let stamp_content = format!(
-        "arch={target_arch}\nenv={target_env}\nico_hash={ico_bytes_hash:016x}\nmanifest_hash={:016x}\nrc_hash={:016x}\n",
+        "arch={target_arch}\nenv={target_env}\nhas_ico={has_ico}\nico_hash={ico_bytes_hash:016x}\nmanifest_hash={:016x}\nrc_hash={:016x}\n",
         fnv1a_64(manifest_xml.as_bytes()),
         fnv1a_64(rc_content.as_bytes()),
     );
@@ -235,14 +249,18 @@ fn embed_windows_resources(out_dir: &Path, target_arch: &str, target_env: &str) 
         Err(_) => true,
     };
 
-    let needs_compile = manifest_changed || rc_changed || stamp_changed || !res_obj_path.is_file();
+    let needs_compile =
+        manifest_changed || rc_changed || ico_changed || stamp_changed || !res_obj_path.is_file();
     if needs_compile {
         if target_env == "msvc" {
             let output = Command::new("rc.exe")
+                .current_dir(out_dir)
                 .arg("/nologo")
+                .arg("/I")
+                .arg(".")
                 .arg("/fo")
-                .arg(&res_obj_path)
-                .arg(&rc_path)
+                .arg(res_obj_name)
+                .arg(rc_name)
                 .output()
                 .unwrap_or_else(|err| {
                     panic!(
@@ -261,10 +279,13 @@ fn embed_windows_resources(out_dir: &Path, target_arch: &str, target_env: &str) 
             }
         } else {
             let mut cmd = Command::new("windres");
-            cmd.arg("-i")
-                .arg(&rc_path)
+            cmd.current_dir(out_dir)
+                .arg("--include-dir")
+                .arg(".")
+                .arg("-i")
+                .arg(rc_name)
                 .arg("-o")
-                .arg(&res_obj_path)
+                .arg(res_obj_name)
                 .arg("-O")
                 .arg("coff");
             match target_arch {
@@ -313,6 +334,7 @@ fn write_no_default_manifest_specs(out_dir: &Path) -> Option<PathBuf> {
         return None;
     }
     let specs = String::from_utf8_lossy(&output.stdout);
+    let saw_default_manifest = specs.contains("default-manifest.o");
     let mut lines = specs.lines();
     let mut endfile_line: Option<String> = None;
     while let Some(line) = lines.next() {
@@ -323,12 +345,35 @@ fn write_no_default_manifest_specs(out_dir: &Path) -> Option<PathBuf> {
             break;
         }
     }
-    let body = endfile_line?;
-    let target = "%{!shared:%:if-exists(default-manifest.o%s)}";
-    if !body.contains(target) {
+    let Some(body) = endfile_line else {
+        if saw_default_manifest {
+            println!(
+                "cargo:warning=default-manifest.o was seen in gcc specs but *endfile: section was not found; duplicate manifest warnings may occur"
+            );
+        }
+        return None;
+    };
+    let mut removed = 0usize;
+    let kept: Vec<&str> = body
+        .split_whitespace()
+        .filter(|tok| {
+            if tok.contains("default-manifest.o") {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    let patched = kept.join(" ");
+    if removed == 0 || patched.contains("default-manifest.o") {
+        if saw_default_manifest {
+            println!(
+                "cargo:warning=default-manifest.o was seen in gcc specs but was not removed from *endfile:; duplicate manifest warnings may occur"
+            );
+        }
         return None;
     }
-    let patched = body.replace(target, "");
     let specs_content = format!("*endfile:\n{patched}\n\n");
     let specs_path = out_dir.join("anvilbrowser_no_default_manifest.specs");
     write_if_changed(&specs_path, &specs_content);
