@@ -25,9 +25,9 @@ impl Color {
     /// Composites `self` over an opaque backdrop `bg` using source-over alpha blending.
     ///
     /// Invariant: `bg` must already be opaque (`bg.a == 0xFF`); translucent themes
-    /// (such as `FrostedGlass`, `LiquidGlass`, or `AuroraGlass` with `uses_mica == true`)
-    /// must paint `bg` first across the window backdrop before layering `surface`,
-    /// `input_bg`, `tab_active`, or `pop_bg`.
+    /// (the D5 Sunset Glass family with `uses_mica == true`) must paint `bg` first
+    /// across the window backdrop before layering `surface`, `input_bg`, `tab_active`,
+    /// or `pop_bg`.
     pub fn opaque_over(self, bg: Color) -> Color {
         if self.a == 0xFF {
             return self;
@@ -52,26 +52,47 @@ impl Color {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThemeFamily {
+    SwissEditorial,
+    SunsetGlass,
+}
+
+impl ThemeFamily {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeFamily::SwissEditorial => "D1 · Swiss Editorial",
+            ThemeFamily::SunsetGlass => "D5 · Sunset Glass",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ThemeId {
+    #[serde(rename = "swiss-ink")]
+    SwissInk,
+    #[serde(rename = "swiss-nocturne")]
+    SwissNocturne,
+    #[serde(rename = "swiss-blueprint")]
+    SwissBlueprint,
+    #[serde(rename = "swiss-newsprint")]
+    SwissNewsprint,
     #[default]
-    #[serde(rename = "liquid-glass")]
-    LiquidGlass,
-    #[serde(rename = "aurora-glass")]
-    AuroraGlass,
-    OledCarbon,
-    MidnightShield,
-    FrostedGlass,
-    StudioCanvas,
-    IndigoEmber,
-    GraphiteAmber,
-    NordicTeal,
-    SwissMono,
+    #[serde(rename = "sunset-glass")]
+    SunsetGlass,
+    #[serde(rename = "dawn-apricot-glass")]
+    DawnApricotGlass,
+    #[serde(rename = "velvet-espresso-glass")]
+    VelvetEspressoGlass,
+    #[serde(rename = "dusk-split-glass")]
+    DuskSplitGlass,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemeTokens {
     pub id: ThemeId,
+    pub family: ThemeFamily,
+    pub code: &'static str,
     pub name: &'static str,
     pub is_dark: bool,
     pub uses_mica: bool,
@@ -94,278 +115,261 @@ pub struct ThemeTokens {
 }
 
 impl ThemeTokens {
-    /// Returns a crisp, subtle 1px top-edge specular rim highlight tuned for glass vs solid themes.
+    pub fn is_swiss(&self) -> bool {
+        self.family == ThemeFamily::SwissEditorial
+    }
+
+    /// Returns a 1px top-edge specular rim highlight for Sunset Glass themes,
+    /// and fully transparent (`a == 0`) for D1 Swiss Editorial themes.
     pub fn specular_top(&self) -> Color {
-        if !self.is_dark {
-            Color::rgba(0xFF, 0xFF, 0xFF, 0xBF)
-        } else if self.uses_mica {
-            Color::rgba(0xFF, 0xFF, 0xFF, 0x26)
-        } else {
-            Color::rgba(0xFF, 0xFF, 0xFF, 0x17)
+        if self.is_swiss() {
+            return Color::rgba(0, 0, 0, 0);
+        }
+        match self.id {
+            ThemeId::SunsetGlass => Color::rgba(0xFF, 0xE0, 0xC6, 0x38),
+            ThemeId::DawnApricotGlass => Color::rgba(0xFF, 0xFF, 0xFF, 0xD9),
+            ThemeId::VelvetEspressoGlass => Color::rgba(0xFA, 0xDF, 0xBA, 0x36),
+            ThemeId::DuskSplitGlass => Color::rgba(0xFF, 0xE1, 0xD7, 0x38),
+            _ => Color::rgba(0, 0, 0, 0),
         }
     }
 
-    /// Returns a soft ambient glow color derived from `accent` for atmospheric glass backdrops.
+    /// Returns the primary atmospheric glow hue for D5 Sunset Glass themes,
+    /// and fully transparent (`a == 0`) for D1 Swiss Editorial themes.
     pub fn ambient_glow(&self) -> Color {
-        let alpha = if self.uses_mica {
-            if self.is_dark { 0x16 } else { 0x12 }
-        } else {
-            0x0B
-        };
+        if self.is_swiss() {
+            return Color::rgba(0, 0, 0, 0);
+        }
+        let alpha = if self.is_dark { 0x24 } else { 0x1A };
         Color::rgba(self.accent.r, self.accent.g, self.accent.b, alpha)
     }
 
-    /// Returns a secondary atmospheric glow hue harmonious with the theme accent.
+    /// Returns the secondary dual-glow hue for D5 Sunset Glass themes,
+    /// and fully transparent (`a == 0`) for D1 Swiss Editorial themes.
     pub fn secondary_glow(&self) -> Color {
-        let (r, g, b) = match self.id {
-            ThemeId::LiquidGlass => (0x38, 0xBD, 0xF8), // crisp glacier sky depth glow
-            ThemeId::AuroraGlass => (0x06, 0xB6, 0xD4), // deep fjord cyan pairing with arctic mint
-            ThemeId::FrostedGlass => (0x93, 0xC5, 0xFD), // delicate pearl-ice blue
-            ThemeId::IndigoEmber => (0x38, 0xBD, 0xF8), // arctic cyan pairing with forge orange
-            ThemeId::NordicTeal => (0x0D, 0x94, 0x88), // muted eucalyptus teal
-            _ => (self.accent.r, self.accent.g, self.accent.b),
-        };
-        let alpha = if self.uses_mica {
-            if self.is_dark { 0x0E } else { 0x0C }
-        } else {
-            0x07
-        };
-        Color::rgba(r, g, b, alpha)
+        if self.is_swiss() {
+            return Color::rgba(0, 0, 0, 0);
+        }
+        match self.id {
+            ThemeId::SunsetGlass => Color::rgba(0xE1, 0x1D, 0x48, 0x18),
+            ThemeId::DawnApricotGlass => Color::rgba(0xE1, 0x1D, 0x48, 0x12),
+            ThemeId::VelvetEspressoGlass => Color::rgba(0xB4, 0x53, 0x09, 0x1A),
+            ThemeId::DuskSplitGlass => Color::rgba(0xA8, 0x55, 0xF7, 0x1E),
+            _ => Color::rgba(0, 0, 0, 0),
+        }
     }
 
     /// Returns high-contrast foreground ink intended for solid `accent` fills (e.g. badges).
     pub fn accent_fg(&self) -> Color {
         match self.id {
-            ThemeId::LiquidGlass => Color::hex(0x090D14),
-            ThemeId::AuroraGlass => Color::hex(0x051114),
-            ThemeId::IndigoEmber => Color::hex(0x0B0F1D),
-            ThemeId::StudioCanvas => Color::hex(0x141113),
-            _ if self.is_dark => Color::hex(0x0B0F17),
-            _ => Color::hex(0xFFFFFF),
+            ThemeId::SwissInk => Color::hex(0xFFFFFF),
+            ThemeId::SwissNocturne => Color::hex(0x111110),
+            ThemeId::SwissBlueprint => Color::hex(0xFFFFFF),
+            ThemeId::SwissNewsprint => Color::hex(0xFFFFFF),
+            ThemeId::SunsetGlass => Color::hex(0x1A0C14),
+            ThemeId::DawnApricotGlass => Color::hex(0x1A0C10),
+            ThemeId::VelvetEspressoGlass => Color::hex(0x180F0C),
+            ThemeId::DuskSplitGlass => Color::hex(0x180F20),
         }
     }
 }
 
-const ALL_THEMES: [ThemeTokens; 10] = [
+const ALL_THEMES: [ThemeTokens; 8] = [
+    // --- D1 · Swiss Editorial family (4 themes, opaque, zero sheen/glow) ---
     ThemeTokens {
-        id: ThemeId::LiquidGlass,
-        name: "Liquid Glass",
-        is_dark: true,
-        uses_mica: true,
-        bg: Color::hex(0x0D0F14),
-        surface: Color::rgba(0xFF, 0xFF, 0xFF, 0x13),
-        fg: Color::hex(0xF4F7FB),
-        muted_fg: Color::hex(0xA2ACC0),
-        border: Color::rgba(0xFF, 0xFF, 0xFF, 0x24),
-        input_bg: Color::rgba(0x09, 0x0B, 0x10, 0xC7),
-        hover: Color::rgba(0xFF, 0xFF, 0xFF, 0x1F),
-        tab_active: Color::rgba(0xFF, 0xFF, 0xFF, 0x1C),
-        accent: Color::hex(0x60A5FA),
-        accent_soft: Color::rgba(0x60, 0xA5, 0xFA, 0x33),
-        accent_border: Color::rgba(0x60, 0xA5, 0xFA, 0x85),
-        pop_bg: Color::rgba(0x10, 0x13, 0x1A, 0xF2),
-        pop_border: Color::rgba(0xFF, 0xFF, 0xFF, 0x29),
-        url_radius: 11.0,
-        ctrl_radius: 9.0,
-        canvas_radius: 10.0,
+        id: ThemeId::SwissInk,
+        family: ThemeFamily::SwissEditorial,
+        code: "D1",
+        name: "Swiss Editorial Ink",
+        is_dark: false,
+        uses_mica: false,
+        bg: Color::hex(0xF4F2ED),
+        surface: Color::hex(0xFAF9F6),
+        fg: Color::hex(0x141413),
+        muted_fg: Color::hex(0x6B6A65),
+        border: Color::hex(0xD6D3CB),
+        input_bg: Color::hex(0xFAF9F6),
+        hover: Color::hex(0xEAE7DF),
+        tab_active: Color::hex(0xFAF9F6),
+        // Tuned from spec #E63900 (4.24:1 vs #FFFFFF) to #D63500 (4.81:1 vs #FFFFFF) for WCAG AA.
+        accent: Color::hex(0xD63500),
+        accent_soft: Color::rgba(0xD6, 0x35, 0x00, 0x1A),
+        accent_border: Color::rgba(0xD6, 0x35, 0x00, 0x7A),
+        pop_bg: Color::hex(0xFAF9F6),
+        pop_border: Color::hex(0xD6D3CB),
+        url_radius: 4.0,
+        ctrl_radius: 4.0,
+        canvas_radius: 0.0,
     },
     ThemeTokens {
-        id: ThemeId::AuroraGlass,
-        name: "Kuzey Camı (Aurora)",
-        is_dark: true,
-        uses_mica: true,
-        bg: Color::hex(0x071317),
-        surface: Color::rgba(0xFF, 0xFF, 0xFF, 0x13),
-        fg: Color::hex(0xECFEFF),
-        muted_fg: Color::hex(0x8BB5BE),
-        border: Color::rgba(0x94, 0xE2, 0xD5, 0x2E),
-        input_bg: Color::rgba(0x05, 0x0F, 0x13, 0xCC),
-        hover: Color::rgba(0x94, 0xE2, 0xD5, 0x1F),
-        tab_active: Color::rgba(0x2D, 0xD4, 0xBF, 0x2E),
-        accent: Color::hex(0x2DD4BF),
-        accent_soft: Color::rgba(0x2D, 0xD4, 0xBF, 0x33),
-        accent_border: Color::rgba(0x2D, 0xD4, 0xBF, 0x85),
-        pop_bg: Color::rgba(0x09, 0x17, 0x1C, 0xF2),
-        pop_border: Color::rgba(0x94, 0xE2, 0xD5, 0x38),
-        url_radius: 11.0,
-        ctrl_radius: 9.0,
-        canvas_radius: 10.0,
-    },
-    ThemeTokens {
-        id: ThemeId::OledCarbon,
-        name: "Saf Karbon (OLED)",
+        id: ThemeId::SwissNocturne,
+        family: ThemeFamily::SwissEditorial,
+        code: "D1a",
+        name: "Swiss Obsidian Nocturne",
         is_dark: true,
         uses_mica: false,
-        bg: Color::hex(0x060608),
-        surface: Color::hex(0x101115),
-        fg: Color::hex(0xF4F4F5),
-        muted_fg: Color::hex(0x9498A3),
-        border: Color::hex(0x22242C),
-        input_bg: Color::hex(0x0C0D10),
-        hover: Color::hex(0x17181E),
-        tab_active: Color::hex(0x1B1D24),
-        accent: Color::hex(0x10B981),
-        accent_soft: Color::rgba(0x10, 0xB9, 0x81, 0x2E),
-        accent_border: Color::rgba(0x10, 0xB9, 0x81, 0x7A),
-        pop_bg: Color::hex(0x0E0F13),
-        pop_border: Color::hex(0x262832),
-        url_radius: 8.0,
-        ctrl_radius: 8.0,
-        canvas_radius: 8.0,
+        bg: Color::hex(0x111110),
+        surface: Color::hex(0x171715),
+        fg: Color::hex(0xF2EFE9),
+        muted_fg: Color::hex(0x8C8980),
+        border: Color::hex(0x2C2B27),
+        input_bg: Color::hex(0x171715),
+        hover: Color::hex(0x1E1E1B),
+        tab_active: Color::hex(0x171715),
+        accent: Color::hex(0xFF4500),
+        accent_soft: Color::rgba(0xFF, 0x45, 0x00, 0x24),
+        accent_border: Color::rgba(0xFF, 0x45, 0x00, 0x80),
+        pop_bg: Color::hex(0x171715),
+        pop_border: Color::hex(0x2C2B27),
+        url_radius: 4.0,
+        ctrl_radius: 4.0,
+        canvas_radius: 0.0,
     },
     ThemeTokens {
-        id: ThemeId::MidnightShield,
-        name: "Safir Gece (Linear)",
-        is_dark: true,
+        id: ThemeId::SwissBlueprint,
+        family: ThemeFamily::SwissEditorial,
+        code: "D1b",
+        name: "Swiss Cobalt Blueprint",
+        is_dark: false,
         uses_mica: false,
-        bg: Color::hex(0x0E131F),
-        surface: Color::hex(0x151C2C),
-        fg: Color::hex(0xEDF2F9),
-        muted_fg: Color::hex(0x94A3B8),
-        border: Color::hex(0x263149),
-        input_bg: Color::hex(0x0A0F1A),
-        hover: Color::hex(0x1C253A),
-        tab_active: Color::hex(0x202B44),
-        accent: Color::hex(0x38BDF8),
-        accent_soft: Color::rgba(0x38, 0xBD, 0xF8, 0x2E),
-        accent_border: Color::rgba(0x38, 0xBD, 0xF8, 0x80),
-        pop_bg: Color::hex(0x121826),
-        pop_border: Color::hex(0x2A3650),
-        url_radius: 8.0,
-        ctrl_radius: 8.0,
-        canvas_radius: 8.0,
+        bg: Color::hex(0xF6F8FB),
+        surface: Color::hex(0xFFFFFF),
+        fg: Color::hex(0x0F172A),
+        muted_fg: Color::hex(0x64748B),
+        border: Color::hex(0xCBD5E1),
+        input_bg: Color::hex(0xFFFFFF),
+        hover: Color::hex(0xEBF2FC),
+        tab_active: Color::hex(0xFFFFFF),
+        accent: Color::hex(0x0047AB),
+        accent_soft: Color::rgba(0x00, 0x47, 0xAB, 0x1A),
+        accent_border: Color::rgba(0x00, 0x47, 0xAB, 0x70),
+        pop_bg: Color::hex(0xFFFFFF),
+        pop_border: Color::hex(0xCBD5E1),
+        url_radius: 4.0,
+        ctrl_radius: 4.0,
+        canvas_radius: 0.0,
     },
     ThemeTokens {
-        id: ThemeId::FrostedGlass,
-        name: "Buzul Cam (Açık Cam)",
+        id: ThemeId::SwissNewsprint,
+        family: ThemeFamily::SwissEditorial,
+        code: "D1c",
+        name: "Swiss Warm Newsprint",
+        is_dark: false,
+        uses_mica: false,
+        bg: Color::hex(0xEDE7DC),
+        surface: Color::hex(0xF6F2EA),
+        fg: Color::hex(0x1F1A17),
+        muted_fg: Color::hex(0x756A61),
+        border: Color::hex(0xCFC6B8),
+        input_bg: Color::hex(0xF6F2EA),
+        hover: Color::hex(0xE4DDD0),
+        tab_active: Color::hex(0xF6F2EA),
+        accent: Color::hex(0x26533B),
+        accent_soft: Color::rgba(0x26, 0x53, 0x3B, 0x1F),
+        accent_border: Color::rgba(0x26, 0x53, 0x3B, 0x75),
+        pop_bg: Color::hex(0xF6F2EA),
+        pop_border: Color::hex(0xCFC6B8),
+        url_radius: 6.0,
+        ctrl_radius: 8.0,
+        canvas_radius: 6.0,
+    },
+    // --- D5 · Sunset Glass family (4 themes, Win11 Mica glass + warm dual glow) ---
+    ThemeTokens {
+        id: ThemeId::SunsetGlass,
+        family: ThemeFamily::SunsetGlass,
+        code: "D5",
+        name: "Golden-Hour Sunset Glass",
+        is_dark: true,
+        uses_mica: true,
+        bg: Color::hex(0x1E0F18),
+        surface: Color::rgba(42, 20, 30, 0xAD),
+        fg: Color::hex(0xFFF7ED),
+        muted_fg: Color::hex(0xFED7AA),
+        border: Color::rgba(255, 224, 198, 0x3D),
+        input_bg: Color::rgba(26, 12, 20, 0xCC),
+        hover: Color::rgba(255, 224, 198, 0x22),
+        tab_active: Color::rgba(249, 115, 22, 0x4D),
+        accent: Color::hex(0xF97316),
+        accent_soft: Color::rgba(249, 115, 22, 0x38),
+        accent_border: Color::rgba(249, 115, 22, 0x8F),
+        pop_bg: Color::rgba(30, 15, 24, 0xF2),
+        pop_border: Color::rgba(255, 224, 198, 0x3D),
+        url_radius: 14.0,
+        ctrl_radius: 12.0,
+        canvas_radius: 18.0,
+    },
+    ThemeTokens {
+        id: ThemeId::DawnApricotGlass,
+        family: ThemeFamily::SunsetGlass,
+        code: "D5a",
+        name: "Dawn Apricot Light Glass",
         is_dark: false,
         uses_mica: true,
-        bg: Color::hex(0xEEF2F7),
-        surface: Color::rgba(0xFF, 0xFF, 0xFF, 0xCC),
-        fg: Color::hex(0x0F172A),
-        muted_fg: Color::hex(0x475569),
-        border: Color::rgba(0x0F, 0x17, 0x2A, 0x1F),
-        input_bg: Color::rgba(0xFF, 0xFF, 0xFF, 0xE6),
-        hover: Color::rgba(0x0F, 0x17, 0x2A, 0x0F),
-        tab_active: Color::rgba(0xFF, 0xFF, 0xFF, 0xF0),
-        accent: Color::hex(0x2563EB),
-        accent_soft: Color::rgba(0x25, 0x63, 0xEB, 0x1F),
-        accent_border: Color::rgba(0x25, 0x63, 0xEB, 0x61),
-        pop_bg: Color::rgba(0xF8, 0xFA, 0xFC, 0xF5),
-        pop_border: Color::rgba(0x0F, 0x17, 0x2A, 0x24),
-        url_radius: 11.0,
-        ctrl_radius: 9.0,
-        canvas_radius: 10.0,
+        bg: Color::hex(0xFFF3E8),
+        surface: Color::rgba(255, 255, 255, 0xB8),
+        fg: Color::hex(0x2D181E),
+        muted_fg: Color::hex(0x7C5861),
+        border: Color::rgba(124, 88, 97, 0x2E),
+        input_bg: Color::rgba(255, 255, 255, 0xD9),
+        hover: Color::rgba(234, 88, 12, 0x16),
+        tab_active: Color::rgba(255, 255, 255, 0xEC),
+        // Exact spec #EA580C paired with deep plum ink accent_fg #1A0C10 (5.34:1 WCAG AA).
+        accent: Color::hex(0xEA580C),
+        accent_soft: Color::rgba(234, 88, 12, 0x24),
+        accent_border: Color::rgba(234, 88, 12, 0x7A),
+        pop_bg: Color::rgba(255, 248, 242, 0xF5),
+        pop_border: Color::rgba(124, 88, 97, 0x30),
+        url_radius: 14.0,
+        ctrl_radius: 12.0,
+        canvas_radius: 18.0,
     },
     ThemeTokens {
-        id: ThemeId::StudioCanvas,
-        name: "Gül Kömürü (Velvet Rose)",
+        id: ThemeId::VelvetEspressoGlass,
+        family: ThemeFamily::SunsetGlass,
+        code: "D5b",
+        name: "Velvet Espresso & Copper",
         is_dark: true,
-        uses_mica: false,
-        bg: Color::hex(0x141113),
-        surface: Color::hex(0x1D181B),
-        fg: Color::hex(0xFAF5F7),
-        muted_fg: Color::hex(0xB3A3AB),
-        border: Color::hex(0x322A2F),
-        input_bg: Color::hex(0x100D0F),
-        hover: Color::hex(0x262024),
-        tab_active: Color::hex(0x2C2328),
-        accent: Color::hex(0xFB7185),
-        accent_soft: Color::rgba(0xFB, 0x71, 0x85, 0x2E),
-        accent_border: Color::rgba(0xFB, 0x71, 0x85, 0x80),
-        pop_bg: Color::hex(0x1A1518),
-        pop_border: Color::hex(0x382E34),
-        url_radius: 9.0,
-        ctrl_radius: 8.0,
-        canvas_radius: 8.0,
-    },
-    ThemeTokens {
-        id: ThemeId::IndigoEmber,
-        name: "Anvil Kor (Vortex)",
-        is_dark: true,
-        uses_mica: false,
-        bg: Color::hex(0x0B0F1D),
-        surface: Color::hex(0x12182B),
-        fg: Color::hex(0xF8FAFC),
-        muted_fg: Color::hex(0x94A3B8),
-        border: Color::hex(0x232D47),
-        input_bg: Color::hex(0x080C17),
-        hover: Color::hex(0x1A223A),
-        tab_active: Color::hex(0x1D2742),
-        accent: Color::hex(0xF97316),
-        accent_soft: Color::rgba(0xF9, 0x73, 0x16, 0x33),
-        accent_border: Color::rgba(0xF9, 0x73, 0x16, 0x85),
-        pop_bg: Color::hex(0x101627),
-        pop_border: Color::hex(0x283352),
-        url_radius: 10.0,
-        ctrl_radius: 9.0,
-        canvas_radius: 10.0,
-    },
-    ThemeTokens {
-        id: ThemeId::GraphiteAmber,
-        name: "Espresso & Altın",
-        is_dark: true,
-        uses_mica: false,
-        bg: Color::hex(0x13100E),
-        surface: Color::hex(0x1C1815),
-        fg: Color::hex(0xF7F3ED),
-        muted_fg: Color::hex(0xAFA59B),
-        border: Color::hex(0x302A24),
-        input_bg: Color::hex(0x0F0C0B),
-        hover: Color::hex(0x25201C),
-        tab_active: Color::hex(0x2B241E),
+        uses_mica: true,
+        bg: Color::hex(0x180F0C),
+        surface: Color::rgba(34, 21, 16, 0xC2),
+        fg: Color::hex(0xFAF3EB),
+        muted_fg: Color::hex(0xBFA691),
+        border: Color::rgba(245, 158, 11, 0x3D),
+        input_bg: Color::rgba(20, 12, 9, 0xD0),
+        hover: Color::rgba(245, 158, 11, 0x1E),
+        tab_active: Color::rgba(245, 158, 11, 0x36),
         accent: Color::hex(0xF59E0B),
-        accent_soft: Color::rgba(0xF5, 0x9E, 0x0B, 0x2E),
-        accent_border: Color::rgba(0xF5, 0x9E, 0x0B, 0x80),
-        pop_bg: Color::hex(0x191512),
-        pop_border: Color::hex(0x362F28),
+        accent_soft: Color::rgba(245, 158, 11, 0x30),
+        accent_border: Color::rgba(245, 158, 11, 0x85),
+        pop_bg: Color::rgba(24, 15, 12, 0xF2),
+        pop_border: Color::rgba(245, 158, 11, 0x42),
         url_radius: 999.0,
         ctrl_radius: 10.0,
-        canvas_radius: 8.0,
+        canvas_radius: 14.0,
     },
     ThemeTokens {
-        id: ThemeId::NordicTeal,
-        name: "İskandinav Kâğıt (Sage)",
-        is_dark: false,
-        uses_mica: false,
-        bg: Color::hex(0xF3F7F5),
-        surface: Color::hex(0xFFFFFF),
-        fg: Color::hex(0x122922),
-        muted_fg: Color::hex(0x4B635B),
-        border: Color::hex(0xD4E4DD),
-        input_bg: Color::hex(0xFFFFFF),
-        hover: Color::hex(0xE7F0EC),
-        tab_active: Color::hex(0xFFFFFF),
-        accent: Color::hex(0x0F766E),
-        accent_soft: Color::rgba(0x0F, 0x76, 0x6E, 0x1F),
-        accent_border: Color::rgba(0x0F, 0x76, 0x6E, 0x66),
-        pop_bg: Color::hex(0xFFFFFF),
-        pop_border: Color::hex(0xCBE0D7),
-        url_radius: 9.0,
-        ctrl_radius: 8.0,
-        canvas_radius: 8.0,
-    },
-    ThemeTokens {
-        id: ThemeId::SwissMono,
-        name: "İsviçre Minimal (Monokrom)",
-        is_dark: false,
-        uses_mica: false,
-        bg: Color::hex(0xFAFAFA),
-        surface: Color::hex(0xFFFFFF),
-        fg: Color::hex(0x09090B),
-        muted_fg: Color::hex(0x52525B),
-        border: Color::hex(0xE4E4E7),
-        input_bg: Color::hex(0xFFFFFF),
-        hover: Color::hex(0xF4F4F5),
-        tab_active: Color::hex(0xFFFFFF),
-        accent: Color::hex(0xA16207),
-        accent_soft: Color::rgba(0xA1, 0x62, 0x07, 0x1F),
-        accent_border: Color::rgba(0xA1, 0x62, 0x07, 0x66),
-        pop_bg: Color::hex(0xFFFFFF),
-        pop_border: Color::hex(0xD4D4D8),
-        url_radius: 6.0,
-        ctrl_radius: 6.0,
-        canvas_radius: 6.0,
+        id: ThemeId::DuskSplitGlass,
+        family: ThemeFamily::SunsetGlass,
+        code: "D5c",
+        name: "Dusk Violet & Peach Glass",
+        is_dark: true,
+        uses_mica: true,
+        bg: Color::hex(0x180F20),
+        surface: Color::rgba(34, 21, 44, 0xBD),
+        fg: Color::hex(0xFFF5F0),
+        muted_fg: Color::hex(0xE2C8D8),
+        border: Color::rgba(255, 225, 215, 0x38),
+        input_bg: Color::rgba(20, 12, 28, 0xD0),
+        hover: Color::rgba(168, 85, 247, 0x22),
+        tab_active: Color::rgba(251, 146, 60, 0x38),
+        accent: Color::hex(0xFB923C),
+        accent_soft: Color::rgba(251, 146, 60, 0x30),
+        accent_border: Color::rgba(251, 146, 60, 0x85),
+        pop_bg: Color::rgba(24, 15, 32, 0xF2),
+        pop_border: Color::rgba(255, 225, 215, 0x3D),
+        url_radius: 10.0,
+        ctrl_radius: 10.0,
+        canvas_radius: 16.0,
     },
 ];
 
@@ -373,18 +377,23 @@ pub fn all_themes() -> &'static [ThemeTokens] {
     &ALL_THEMES
 }
 
+pub fn themes_in_family(family: ThemeFamily) -> &'static [ThemeTokens] {
+    match family {
+        ThemeFamily::SwissEditorial => &ALL_THEMES[0..4],
+        ThemeFamily::SunsetGlass => &ALL_THEMES[4..8],
+    }
+}
+
 pub fn theme_by_id(id: ThemeId) -> &'static ThemeTokens {
     let idx = match id {
-        ThemeId::LiquidGlass => 0,
-        ThemeId::AuroraGlass => 1,
-        ThemeId::OledCarbon => 2,
-        ThemeId::MidnightShield => 3,
-        ThemeId::FrostedGlass => 4,
-        ThemeId::StudioCanvas => 5,
-        ThemeId::IndigoEmber => 6,
-        ThemeId::GraphiteAmber => 7,
-        ThemeId::NordicTeal => 8,
-        ThemeId::SwissMono => 9,
+        ThemeId::SwissInk => 0,
+        ThemeId::SwissNocturne => 1,
+        ThemeId::SwissBlueprint => 2,
+        ThemeId::SwissNewsprint => 3,
+        ThemeId::SunsetGlass => 4,
+        ThemeId::DawnApricotGlass => 5,
+        ThemeId::VelvetEspressoGlass => 6,
+        ThemeId::DuskSplitGlass => 7,
     };
     &ALL_THEMES[idx]
 }
@@ -426,49 +435,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_ten_themes_exist_with_unique_ids_and_default_is_liquid_glass() {
+    fn all_eight_d1_d5_themes_exist_with_unique_ids_and_family_traits() {
         let themes = all_themes();
-        assert_eq!(themes.len(), 10);
+        assert_eq!(themes.len(), 8);
         let unique_ids: HashSet<ThemeId> = themes.iter().map(|t| t.id).collect();
-        assert_eq!(unique_ids.len(), 10);
-        assert_eq!(ThemeId::default(), ThemeId::LiquidGlass);
-        assert!(theme_by_id(ThemeId::LiquidGlass).uses_mica);
-        assert_eq!(theme_by_id(ThemeId::LiquidGlass).accent, Color::hex(0x60A5FA));
-        assert_eq!(theme_by_id(ThemeId::LiquidGlass).accent_fg(), Color::hex(0x090D14));
-        assert!(theme_by_id(ThemeId::AuroraGlass).uses_mica);
-        assert_eq!(theme_by_id(ThemeId::AuroraGlass).accent, Color::hex(0x2DD4BF));
-        assert_eq!(theme_by_id(ThemeId::AuroraGlass).accent_fg(), Color::hex(0x051114));
-        assert!(!theme_by_id(ThemeId::FrostedGlass).is_dark);
-        assert!(theme_by_id(ThemeId::FrostedGlass).uses_mica);
-        assert_eq!(theme_by_id(ThemeId::OledCarbon).accent, Color::hex(0x10B981));
-        assert_eq!(theme_by_id(ThemeId::IndigoEmber).accent, Color::hex(0xF97316));
+        assert_eq!(unique_ids.len(), 8);
+        assert_eq!(ThemeId::default(), ThemeId::SunsetGlass);
+
+        let swiss = themes_in_family(ThemeFamily::SwissEditorial);
+        assert_eq!(swiss.len(), 4);
+        for t in swiss {
+            assert!(t.is_swiss());
+            assert!(!t.uses_mica);
+            assert_eq!(t.specular_top().a, 0, "{} must have zero sheen", t.code);
+            assert_eq!(t.ambient_glow().a, 0, "{} must have zero ambient glow", t.code);
+            assert_eq!(t.secondary_glow().a, 0, "{} must have zero secondary glow", t.code);
+        }
+
+        let sunset = themes_in_family(ThemeFamily::SunsetGlass);
+        assert_eq!(sunset.len(), 4);
+        for t in sunset {
+            assert!(!t.is_swiss());
+            assert!(t.uses_mica);
+            assert!(t.specular_top().a > 0, "{} must have glass specular rim", t.code);
+            assert!(t.ambient_glow().a > 0, "{} must have warm ambient glow", t.code);
+            assert!(t.secondary_glow().a > 0, "{} must have dual secondary glow", t.code);
+        }
+
+        assert_eq!(theme_by_id(ThemeId::SwissInk).code, "D1");
+        assert_eq!(theme_by_id(ThemeId::SwissNocturne).code, "D1a");
+        assert_eq!(theme_by_id(ThemeId::SwissBlueprint).code, "D1b");
+        assert_eq!(theme_by_id(ThemeId::SwissNewsprint).code, "D1c");
+        assert_eq!(theme_by_id(ThemeId::SunsetGlass).code, "D5");
+        assert_eq!(theme_by_id(ThemeId::DawnApricotGlass).code, "D5a");
+        assert_eq!(theme_by_id(ThemeId::VelvetEspressoGlass).code, "D5b");
+        assert_eq!(theme_by_id(ThemeId::DuskSplitGlass).code, "D5c");
+
+        assert!(!theme_by_id(ThemeId::SwissInk).is_dark);
+        assert!(theme_by_id(ThemeId::SwissNocturne).is_dark);
+        assert!(!theme_by_id(ThemeId::SwissBlueprint).is_dark);
+        assert!(!theme_by_id(ThemeId::SwissNewsprint).is_dark);
+        assert!(theme_by_id(ThemeId::SunsetGlass).is_dark);
+        assert!(!theme_by_id(ThemeId::DawnApricotGlass).is_dark);
+        assert!(theme_by_id(ThemeId::VelvetEspressoGlass).is_dark);
+        assert!(theme_by_id(ThemeId::DuskSplitGlass).is_dark);
+
         assert_eq!(
-            theme_by_id(ThemeId::IndigoEmber).secondary_glow(),
-            Color::rgba(0x38, 0xBD, 0xF8, 0x07)
-        );
-        assert_eq!(theme_by_id(ThemeId::SwissMono).ctrl_radius, 6.0);
-        assert_eq!(
-            serde_json::to_string(&ThemeId::LiquidGlass).unwrap(),
-            "\"liquid-glass\""
+            serde_json::to_string(&ThemeId::SunsetGlass).unwrap(),
+            "\"sunset-glass\""
         );
         assert_eq!(
-            serde_json::to_string(&ThemeId::AuroraGlass).unwrap(),
-            "\"aurora-glass\""
+            serde_json::to_string(&ThemeId::SwissInk).unwrap(),
+            "\"swiss-ink\""
         );
         assert_eq!(
-            theme_by_id(ThemeId::LiquidGlass).specular_top(),
-            Color::rgba(0xFF, 0xFF, 0xFF, 0x26)
+            serde_json::to_string(&ThemeId::DuskSplitGlass).unwrap(),
+            "\"dusk-split-glass\""
         );
-        assert_eq!(
-            theme_by_id(ThemeId::OledCarbon).specular_top(),
-            Color::rgba(0xFF, 0xFF, 0xFF, 0x17)
-        );
-        assert_eq!(
-            theme_by_id(ThemeId::NordicTeal).specular_top(),
-            Color::rgba(0xFF, 0xFF, 0xFF, 0xBF)
-        );
-        assert_eq!(theme_by_id(ThemeId::LiquidGlass).ambient_glow().a, 0x16);
-        assert_eq!(theme_by_id(ThemeId::LiquidGlass).secondary_glow().a, 0x0E);
     }
 
     #[test]
@@ -488,7 +511,8 @@ mod tests {
                     let muted_ratio = contrast_ratio(t.muted_fg, effective_bg);
                     assert!(
                         fg_ratio >= 4.5,
-                        "{} fg/{} over {} contrast {:.2} < 4.5",
+                        "{} ({}) fg/{} over {} contrast {:.2} < 4.5",
+                        t.code,
                         t.name,
                         layer_name,
                         backdrop.to_hex_rgb(),
@@ -496,7 +520,8 @@ mod tests {
                     );
                     assert!(
                         muted_ratio >= 4.5,
-                        "{} muted_fg/{} over {} contrast {:.2} < 4.5",
+                        "{} ({}) muted_fg/{} over {} contrast {:.2} < 4.5",
+                        t.code,
                         t.name,
                         layer_name,
                         backdrop.to_hex_rgb(),
@@ -513,7 +538,8 @@ mod tests {
             let ratio = contrast_ratio(t.accent_fg(), t.accent);
             assert!(
                 ratio >= 4.5,
-                "{} accent_fg/accent contrast {:.2} < 4.5",
+                "{} ({}) accent_fg/accent contrast {:.2} < 4.5",
+                t.code,
                 t.name,
                 ratio
             );
@@ -532,5 +558,7 @@ mod tests {
             let roundtrip: ThemeId = serde_json::from_str(&json).unwrap();
             assert_eq!(roundtrip, t.id);
         }
+        assert!(serde_json::from_str::<ThemeId>("\"liquid-glass\"").is_err());
+        assert!(serde_json::from_str::<ThemeId>("\"OledCarbon\"").is_err());
     }
 }
