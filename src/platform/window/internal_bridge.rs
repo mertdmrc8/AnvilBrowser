@@ -41,6 +41,7 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::SetCustomSearchUrl { .. }
                 | InternalPageMessage::SetTabBarPosition { .. }
                 | InternalPageMessage::SetSidebarExpanded { .. }
+                | InternalPageMessage::SetAnimationSpeed { .. }
                 | InternalPageMessage::SetDefaultZoomPercent { .. }
                 | InternalPageMessage::SetAutoSleepMinutes { .. }
                 | InternalPageMessage::SetWorkspaceGraceSeconds { .. }
@@ -181,7 +182,7 @@ impl BrowserApp {
                 }
             })
             .collect();
-        home_page::render_home_html_full(
+        home_page::render_home_html_with_options(
             self.theme(),
             self.settings.search_engine.name(),
             &cards,
@@ -189,6 +190,7 @@ impl BrowserApp {
             &top_sites,
             self.is_private,
             initial_error,
+            self.settings.animation_speed,
         )
     }
 
@@ -342,6 +344,7 @@ impl BrowserApp {
                     is_private: self.is_private,
                     chrome_all_importing: self.chrome_all_importing,
                     status_message: pw_status,
+                    animation_speed: self.settings.animation_speed,
                 };
                 internal_pages::render_passwords_html(&data)
             }
@@ -368,6 +371,7 @@ impl BrowserApp {
                     entries: &entries,
                     is_private: self.is_private,
                     status_message: status,
+                    animation_speed: self.settings.animation_speed,
                 };
                 internal_pages::render_history_html(&data)
             }
@@ -410,6 +414,7 @@ impl BrowserApp {
                     entries: &entries,
                     is_private: self.is_private,
                     status_message: status,
+                    animation_speed: self.settings.animation_speed,
                 };
                 internal_pages::render_downloads_html(&data)
             }
@@ -419,7 +424,12 @@ impl BrowserApp {
                     .get(&tab_id)
                     .map(|(u, r)| (u.as_str(), r.as_str()))
                     .unwrap_or(("", "Render süreci beklenmedik şekilde sonlandı."));
-                internal_pages::render_crash_html(theme, url, reason)
+                internal_pages::render_crash_html_with_anim(
+                    theme,
+                    url,
+                    reason,
+                    self.settings.animation_speed,
+                )
             }
             _ => self.render_current_home_html(),
         }
@@ -565,6 +575,9 @@ impl BrowserApp {
             InternalPageMessage::SetSidebarExpanded { expanded } => {
                 self.handle_popup_action(PopupAction::SetSidebarExpanded(expanded));
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+            }
+            InternalPageMessage::SetAnimationSpeed { speed } => {
+                self.set_animation_speed(speed);
             }
             InternalPageMessage::SetDefaultZoomPercent { percent } => {
                 self.handle_popup_action(PopupAction::SetDefaultZoomPercent(percent));

@@ -17,8 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::adblock_engine::AdblockService;
 use crate::config::{
-    atomic_write_bytes, canonical_internal_url, is_internal_url, CRASH_PAGE_URL, DOWNLOADS_PAGE_URL,
-    HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
+    atomic_write_bytes, canonical_internal_url, is_internal_url, AnimationSpeed, CRASH_PAGE_URL,
+    DOWNLOADS_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
 };
 use crate::home_page::{self, HomeBridgeMessage};
 use crate::internal_pages::{
@@ -1342,7 +1342,9 @@ impl BrowserApp {
         if target != self.hovered_target {
             self.hovered_target = target;
             if target != HitTarget::None && target != HitTarget::DragArea {
-                if !self.settings.game_flow_mode {
+                if !self.settings.game_flow_mode
+                    && self.settings.animation_speed != AnimationSpeed::Off
+                {
                     self.motion.hover_alpha.snap(0.15);
                     self.motion
                         .hover_alpha

@@ -1293,6 +1293,9 @@ impl BrowserApp {
                 self.refresh_settings_popover();
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
+            PopupAction::SetAnimationSpeed(speed) => {
+                self.set_animation_speed(speed);
+            }
             PopupAction::ToggleHoverPreview => {
                 self.settings.hover_preview_enabled = !self.settings.hover_preview_enabled;
                 if !self.settings.hover_preview_enabled {

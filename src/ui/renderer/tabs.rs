@@ -67,6 +67,7 @@ pub(super) fn draw_top_tab_strip(
 
     let split_active = is_split_active(layout);
     let hover_a = state.motion.hover_alpha.clamp(0.0, 1.0);
+    let tab_pulse = state.motion.tab_switch_pulse.clamp(0.0, 1.0);
     let gliding_indicator_x = state.motion.active_tab_indicator_pos;
     let clip = layout.tab_list_clip;
     if !clip.is_empty() {
@@ -121,14 +122,29 @@ pub(super) fn draw_top_tab_strip(
                 };
                 let (fill_top, fill_bot) = pill_sheen(active_base, pal, 0.09);
                 if pal.is_swiss {
+                    let active_border = if is_primary_active && tab_pulse > 0.005 {
+                        mix_color_alpha(border, theme.accent, tab_pulse * 0.85)
+                    } else {
+                        border
+                    };
                     draw_rounded_rect_clipped(
                         pm,
                         unclipped_tab,
                         ctrl_r,
                         Some(active_base),
-                        Some((border, 1.0)),
+                        Some((active_border, 1.0)),
                         clip,
                     );
+                    if is_primary_active && tab_pulse > 0.005 {
+                        draw_rounded_rect_clipped(
+                            pm,
+                            unclipped_tab,
+                            ctrl_r,
+                            Some(scale_alpha(pal.accent, 0.11 * tab_pulse)),
+                            None,
+                            clip,
+                        );
+                    }
                 } else {
                     draw_glass_pill_clipped(
                         pm,
@@ -141,6 +157,16 @@ pub(super) fn draw_top_tab_strip(
                         1.0,
                         clip,
                     );
+                    if is_primary_active && tab_pulse > 0.005 {
+                        draw_rounded_rect_clipped(
+                            pm,
+                            unclipped_tab,
+                            ctrl_r,
+                            Some(scale_alpha(pal.accent, 0.16 * tab_pulse)),
+                            Some((scale_alpha(theme.accent, 0.35 * tab_pulse), 1.0)),
+                            clip,
+                        );
+                    }
                 }
                 let bar_h = scale_px(if pal.is_swiss { 3 } else { 2 }, dpi).max(2);
                 let inset = if pal.is_swiss {
@@ -180,7 +206,7 @@ pub(super) fn draw_top_tab_strip(
                             pm,
                             glow_bar,
                             glow_bar.h as f32 * 0.5,
-                            Some(scale_alpha(pal.accent, 0.28)),
+                            Some(scale_alpha(pal.accent, 0.28 + 0.32 * tab_pulse)),
                             None,
                             clip,
                         );
@@ -448,7 +474,7 @@ pub(super) fn draw_top_tab_strip(
                         pm,
                         glow_bar,
                         glow_bar.h as f32 * 0.5,
-                        Some(scale_alpha(pal.accent, 0.28)),
+                        Some(scale_alpha(pal.accent, 0.28 + 0.32 * tab_pulse)),
                         None,
                         clip,
                     );
@@ -600,6 +626,7 @@ pub(super) fn draw_left_rail(
     let split_active = is_split_active(layout);
     let hover_a = state.motion.hover_alpha.clamp(0.0, 1.0);
     let label_a = state.motion.sidebar_label_alpha.clamp(0.0, 1.0);
+    let tab_pulse = state.motion.tab_switch_pulse.clamp(0.0, 1.0);
     let gliding_indicator_y = state.motion.active_tab_indicator_pos;
     let icon_sz = tab_favicon_slot_px(dpi);
     let clip = layout.tab_list_clip;
@@ -653,15 +680,40 @@ pub(super) fn draw_left_rail(
                         1.0,
                         clip,
                     );
+                    if is_primary_active && tab_pulse > 0.005 {
+                        draw_rounded_rect_clipped(
+                            pm,
+                            unclipped_tab,
+                            ctrl_r,
+                            Some(scale_alpha(pal.accent, 0.16 * tab_pulse)),
+                            Some((scale_alpha(theme.accent, 0.35 * tab_pulse), 1.0)),
+                            clip,
+                        );
+                    }
                 } else {
+                    let active_border = if is_primary_active && tab_pulse > 0.005 {
+                        mix_color_alpha(border, theme.accent, tab_pulse * 0.85)
+                    } else {
+                        border
+                    };
                     draw_rounded_rect_clipped(
                         pm,
                         unclipped_tab,
                         ctrl_r,
                         Some(pal.tab_active_eff),
-                        Some((border, 1.0)),
+                        Some((active_border, 1.0)),
                         clip,
                     );
+                    if is_primary_active && tab_pulse > 0.005 {
+                        draw_rounded_rect_clipped(
+                            pm,
+                            unclipped_tab,
+                            ctrl_r,
+                            Some(scale_alpha(pal.accent, 0.11 * tab_pulse)),
+                            None,
+                            clip,
+                        );
+                    }
                 }
                 if is_primary_active && gliding_indicator_y.is_some() {
                     has_primary_visible = true;

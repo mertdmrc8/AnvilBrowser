@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::adblock_engine::AdblockService;
 use crate::config::{
-    canonical_internal_url, is_internal_url, AppPaths, Settings,
+    canonical_internal_url, is_internal_url, AnimationSpeed, AppPaths, Settings,
     StartupBehavior, TabBarPosition, CRASH_PAGE_URL, DOWNLOADS_PAGE_URL, HISTORY_PAGE_URL,
     HOME_PAGE_URL, SETTINGS_PAGE_URL,
 };
@@ -591,6 +591,9 @@ impl BrowserApp {
         );
 
         let sidebar_expanded = settings.sidebar_expanded;
+        let anim_scale = settings.animation_speed.duration_scale();
+        let mut motion = ChromeMotionState::new(sidebar_expanded);
+        motion.set_speed_scale(anim_scale);
         let mut app = Self {
             hwnd,
             url_edit,
@@ -685,7 +688,7 @@ impl BrowserApp {
             pending_nav_dir: HashMap::new(),
             download_rows: HashMap::new(),
             private_completed_downloads: VecDeque::new(),
-            motion: ChromeMotionState::new(sidebar_expanded),
+            motion,
             anim_timer_running: false,
             last_anim_tick: Instant::now(),
             deferred_ops: Vec::new(),
@@ -784,7 +787,7 @@ impl BrowserApp {
     }
 
     pub(super) fn ensure_anim_timer(&mut self) {
-        if self.settings.game_flow_mode {
+        if self.settings.game_flow_mode || self.settings.animation_speed == AnimationSpeed::Off {
             let prev_scroll = self.tab_scroll_offset;
             self.motion.snap_all();
             let next_scroll = self.motion.tab_scroll.value().round() as i32;
@@ -1875,6 +1878,7 @@ impl BrowserApp {
         }
         self.sync_layout_and_views();
         self.ensure_active_tab_scrolled_into_view();
+        self.motion.trigger_tab_switch_pulse();
         self.sync_active_tab_indicator_target(true);
         self.ensure_visible_tabs_mounted();
         self.sync_url_display();
@@ -2014,6 +2018,7 @@ impl BrowserApp {
         }
         self.sync_layout_and_views();
         self.ensure_active_tab_scrolled_into_view();
+        self.motion.trigger_tab_switch_pulse();
         self.sync_active_tab_indicator_target(true);
         self.ensure_visible_tabs_mounted();
         self.sync_url_display();
@@ -2044,6 +2049,7 @@ impl BrowserApp {
         }
         self.sync_layout_and_views();
         self.ensure_active_tab_scrolled_into_view();
+        self.motion.trigger_tab_switch_pulse();
         self.sync_active_tab_indicator_target(true);
         self.ensure_visible_tabs_mounted();
         self.reset_find_match_count_if_visible();
@@ -2432,6 +2438,23 @@ impl BrowserApp {
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe).arg("--private").spawn();
         }
+    }
+
+    pub(super) fn set_animation_speed(&mut self, speed: AnimationSpeed) {
+        self.settings.animation_speed = speed;
+        self.motion.set_speed_scale(speed.duration_scale());
+        if speed == AnimationSpeed::Off {
+            self.tab_scroll_offset = self.motion.tab_scroll.value().round() as i32;
+            if self.anim_timer_running {
+                self.anim_timer_running = false;
+                self.deferred_ops.push(DeferredWinOp::StopAnimTimer);
+            }
+        }
+        self.save_settings_if_normal();
+        self.sync_layout_and_views();
+        self.invalidate();
+        self.refresh_settings_popover();
+        self.refresh_open_internal_tabs(None);
     }
 
     pub(super) fn set_game_flow_mode(&mut self, enabled: bool) {

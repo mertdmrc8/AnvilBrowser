@@ -291,6 +291,12 @@ fn popover_hit_testing_covers_all_six_settings_categories_passwords_and_menus() 
     }
     assert!(app_actions.contains(&PopupAction::SetTabBarPosition(TabBarPosition::Top)));
     assert!(app_actions.contains(&PopupAction::SetSidebarExpanded(true)));
+    for speed in AnimationSpeed::ALL {
+        assert!(
+            app_actions.contains(&PopupAction::SetAnimationSpeed(speed)),
+            "missing SetAnimationSpeed pill for {speed:?}"
+        );
+    }
     assert!(app_actions.contains(&PopupAction::ToggleShowHomeButton));
     assert!(app_actions.contains(&PopupAction::ToggleShowRamPill));
     assert!(app_actions.contains(&PopupAction::ToggleShowWorkspaces));

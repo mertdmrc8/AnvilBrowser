@@ -1,6 +1,8 @@
 
 
-use crate::config::{NewTabBehavior, SearchEngine, StartupBehavior, TabBarPosition};
+use crate::config::{
+    AnimationSpeed, NewTabBehavior, SearchEngine, StartupBehavior, TabBarPosition,
+};
 use crate::theme::{themes_in_family, ThemeFamily};
 use crate::ui::icons::IconId;
 use crate::ui::layout::{scale_px, Rect};
@@ -395,6 +397,24 @@ pub(super) fn build_settings_drawer_regions(
                         });
                     }
                     y += s(46);
+
+                    push_section(&mut pane_regions, &mut y, "ANİMASYON HIZI");
+                    let spd_gap = s(5);
+                    let bw5 = (pw - 4 * spd_gap) / 5;
+                    for (idx, speed) in AnimationSpeed::ALL.into_iter().enumerate() {
+                        pane_regions.push(HitRegion {
+                            clip: Some(pane_clip),
+                            rect: Rect::new(px + idx as i32 * (bw5 + spd_gap), y, bw5, s(30)),
+                            action: Some(PopupAction::SetAnimationSpeed(speed)),
+                            kind: RegionKind::PillButton {
+                                label: speed.label_tr().to_string(),
+                                active: data.settings.animation_speed == speed,
+                                primary: false,
+                                disabled: false,
+                            },
+                        });
+                    }
+                    y += s(44);
 
                     push_section(&mut pane_regions, &mut y, "ARAYÜZ ÖĞELERİ");
                     push_toggle_row(

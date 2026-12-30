@@ -121,6 +121,7 @@ pub struct ChromeMotionSnapshot {
     pub url_focus_alpha: f32,
     pub active_tab_indicator_pos: Option<f32>,
     pub sidebar_label_alpha: f32,
+    pub tab_switch_pulse: f32,
 }
 
 impl Default for ChromeMotionSnapshot {
@@ -130,6 +131,7 @@ impl Default for ChromeMotionSnapshot {
             url_focus_alpha: 0.0,
             active_tab_indicator_pos: None,
             sidebar_label_alpha: 1.0,
+            tab_switch_pulse: 0.0,
         }
     }
 }
@@ -150,6 +152,8 @@ pub struct ChromeMotionState {
     pub url_focus_alpha: TweenFloat,
     pub hover_alpha: TweenFloat,
     pub tab_scroll: TweenFloat,
+    pub tab_switch_pulse: TweenFloat,
+    speed_scale: f32,
     active_tab_pos_initialized: bool,
 }
 
@@ -159,6 +163,7 @@ impl ChromeMotionState {
     pub const URL_FOCUS_DURATION_SECS: f32 = 0.14;
     pub const HOVER_DURATION_SECS: f32 = 0.10;
     pub const TAB_SCROLL_DURATION_SECS: f32 = 0.13;
+    pub const TAB_SWITCH_PULSE_DURATION_SECS: f32 = 0.28;
 
     pub fn new(sidebar_expanded: bool) -> Self {
         Self {
@@ -167,8 +172,39 @@ impl ChromeMotionState {
             url_focus_alpha: TweenFloat::new_settled(0.0),
             hover_alpha: TweenFloat::new_settled(1.0),
             tab_scroll: TweenFloat::new_settled(0.0),
+            tab_switch_pulse: TweenFloat::new_settled(0.0),
+            speed_scale: 1.0,
             active_tab_pos_initialized: false,
         }
+    }
+
+    #[inline]
+    pub fn speed_scale(&self) -> f32 {
+        self.speed_scale
+    }
+
+    /// Sets duration multiplier (`0.0` disables motion and immediately snaps all channels).
+    pub fn set_speed_scale(&mut self, scale: f32) {
+        let clamped = if scale.is_finite() {
+            scale.max(0.0)
+        } else {
+            1.0
+        };
+        self.speed_scale = clamped;
+        if clamped <= 0.01 {
+            self.snap_all();
+        }
+    }
+
+    /// Fires a brief accent/ink arrival pulse on the newly focused tab.
+    pub fn trigger_tab_switch_pulse(&mut self) {
+        if self.speed_scale <= 0.01 {
+            self.tab_switch_pulse.snap(0.0);
+            return;
+        }
+        self.tab_switch_pulse.snap(1.0);
+        self.tab_switch_pulse
+            .set_target(0.0, Self::TAB_SWITCH_PULSE_DURATION_SECS);
     }
 
     pub fn is_animating(&self) -> bool {
@@ -177,6 +213,7 @@ impl ChromeMotionState {
             || self.url_focus_alpha.is_active()
             || self.hover_alpha.is_active()
             || self.tab_scroll.is_active()
+            || self.tab_switch_pulse.is_active()
     }
 
     /// Immediately settles all motion channels to their targets so chrome uses 0% CPU.
@@ -186,17 +223,35 @@ impl ChromeMotionState {
         self.url_focus_alpha.snap(self.url_focus_alpha.target());
         self.hover_alpha.snap(self.hover_alpha.target());
         self.tab_scroll.snap(self.tab_scroll.target());
+        self.tab_switch_pulse.snap(0.0);
     }
 
     pub fn step(&mut self, dt_secs: f32) -> MotionStepResult {
-        let sidebar_changed = self.sidebar_progress.step(dt_secs);
-        let tab_changed = self.active_tab_pos.step(dt_secs);
-        let url_changed = self.url_focus_alpha.step(dt_secs);
-        let hover_changed = self.hover_alpha.step(dt_secs);
-        let scroll_changed = self.tab_scroll.step(dt_secs);
+        if self.speed_scale <= 0.01 {
+            let was_sidebar = self.sidebar_progress.is_active();
+            let was_scroll = self.tab_scroll.is_active();
+            let was_any = self.is_animating();
+            self.snap_all();
+            return MotionStepResult {
+                changed: was_any,
+                layout_changed: was_sidebar || was_scroll,
+                scroll_changed: was_scroll,
+            };
+        }
+        let scaled_dt = if dt_secs.is_finite() {
+            dt_secs.max(0.0) / self.speed_scale
+        } else {
+            0.0
+        };
+        let sidebar_changed = self.sidebar_progress.step(scaled_dt);
+        let tab_changed = self.active_tab_pos.step(scaled_dt);
+        let url_changed = self.url_focus_alpha.step(scaled_dt);
+        let hover_changed = self.hover_alpha.step(scaled_dt);
+        let scroll_changed = self.tab_scroll.step(scaled_dt);
+        let pulse_changed = self.tab_switch_pulse.step(scaled_dt);
         let layout_changed = sidebar_changed || scroll_changed;
         MotionStepResult {
-            changed: layout_changed || tab_changed || url_changed || hover_changed,
+            changed: layout_changed || tab_changed || url_changed || hover_changed || pulse_changed,
             layout_changed,
             scroll_changed,
         }
@@ -207,7 +262,7 @@ impl ChromeMotionState {
         if !pos.is_finite() {
             return;
         }
-        if !self.active_tab_pos_initialized {
+        if !self.active_tab_pos_initialized || self.speed_scale <= 0.01 {
             self.active_tab_pos.snap(pos);
             self.active_tab_pos_initialized = true;
         } else {
@@ -242,6 +297,7 @@ impl ChromeMotionState {
                 None
             },
             sidebar_label_alpha: self.sidebar_progress.value().clamp(0.0, 1.0),
+            tab_switch_pulse: self.tab_switch_pulse.value().clamp(0.0, 1.0),
         }
     }
 
@@ -385,5 +441,40 @@ mod tests {
                 scroll_changed: false,
             }
         );
+    }
+
+    #[test]
+    fn speed_scale_snaps_when_zero_and_scales_step_progression_proportionally() {
+        let mut fast = ChromeMotionState::new(false);
+        fast.set_speed_scale(0.6);
+        fast.sidebar_progress
+            .set_target(1.0, ChromeMotionState::SIDEBAR_DURATION_SECS);
+        fast.trigger_tab_switch_pulse();
+        assert_eq!(fast.snapshot(false).tab_switch_pulse, 1.0);
+        assert!(fast.step(0.06).changed);
+
+        let mut slow = ChromeMotionState::new(false);
+        slow.set_speed_scale(1.95);
+        slow.sidebar_progress
+            .set_target(1.0, ChromeMotionState::SIDEBAR_DURATION_SECS);
+        slow.trigger_tab_switch_pulse();
+        assert!(slow.step(0.06).changed);
+
+        // Fast (0.6x duration) travels further and decays pulse faster than Cinematic (1.95x).
+        assert!(fast.sidebar_progress.value() > slow.sidebar_progress.value());
+        assert!(fast.tab_switch_pulse.value() < slow.tab_switch_pulse.value());
+
+        // Speed 0.0 snaps every active channel immediately and suppresses pulse.
+        slow.set_speed_scale(0.0);
+        assert!(!slow.is_animating());
+        assert_eq!(slow.sidebar_progress.value(), 1.0);
+        assert_eq!(slow.tab_switch_pulse.value(), 0.0);
+        slow.trigger_tab_switch_pulse();
+        assert_eq!(slow.tab_switch_pulse.value(), 0.0);
+        assert!(!slow.is_animating());
+        slow.set_active_tab_target(120.0, ChromeMotionState::ACTIVE_TAB_DURATION_SECS);
+        slow.set_active_tab_target(240.0, ChromeMotionState::ACTIVE_TAB_DURATION_SECS);
+        assert_eq!(slow.snapshot(false).active_tab_indicator_pos, Some(240.0));
+        assert!(!slow.is_animating());
     }
 }

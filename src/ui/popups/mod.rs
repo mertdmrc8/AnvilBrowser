@@ -29,7 +29,9 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 
 
-use crate::config::{NewTabBehavior, SearchEngine, Settings, StartupBehavior, TabBarPosition};
+use crate::config::{
+    AnimationSpeed, NewTabBehavior, SearchEngine, Settings, StartupBehavior, TabBarPosition,
+};
 use crate::session::{TabId, WorkspaceId};
 use crate::storage::{Bookmark, DownloadEntry, HistoryEntry};
 use crate::theme::ThemeId;
@@ -267,6 +269,7 @@ pub enum PopupAction {
     SetDefaultZoomPercent(u16),
     SetTabBarPosition(TabBarPosition),
     SetSidebarExpanded(bool),
+    SetAnimationSpeed(AnimationSpeed),
     ToggleHoverPreview,
     ToggleShowHomeButton,
     ToggleShowRamPill,

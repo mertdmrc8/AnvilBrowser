@@ -523,6 +523,9 @@ fn internal_page_message_route_authorization_blocks_cross_route_access() {
         InternalPageMessage::RemoveNeverSleepDomain {
             domain: "labs.google".to_string(),
         },
+        InternalPageMessage::SetAnimationSpeed {
+            speed: crate::config::AnimationSpeed::Smooth,
+        },
     ];
     for msg in &new_settings_msgs {
         assert!(is_message_allowed_for_route(SETTINGS_PAGE_URL, msg));

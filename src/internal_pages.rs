@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 use serde::Deserialize;
 
 use crate::config::{
-    NewTabBehavior, SearchEngine, Settings, StartupBehavior, TabBarPosition, DOWNLOADS_PAGE_URL,
-    HISTORY_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
+    AnimationSpeed, NewTabBehavior, SearchEngine, Settings, StartupBehavior, TabBarPosition,
+    DOWNLOADS_PAGE_URL, HISTORY_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
 };
 use crate::theme::{themes_in_family, Color, ThemeFamily, ThemeId, ThemeTokens};
 
@@ -96,6 +96,7 @@ pub struct PasswordsPageData<'a> {
     pub is_private: bool,
     pub chrome_all_importing: bool,
     pub status_message: Option<&'a str>,
+    pub animation_speed: AnimationSpeed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +113,7 @@ pub struct HistoryPageData<'a> {
     pub entries: &'a [HistoryPageEntry],
     pub is_private: bool,
     pub status_message: Option<&'a str>,
+    pub animation_speed: AnimationSpeed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +134,7 @@ pub struct DownloadsPageData<'a> {
     pub entries: &'a [DownloadPageEntry],
     pub is_private: bool,
     pub status_message: Option<&'a str>,
+    pub animation_speed: AnimationSpeed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -166,6 +169,9 @@ pub enum InternalPageMessage {
     },
     SetSidebarExpanded {
         expanded: bool,
+    },
+    SetAnimationSpeed {
+        speed: AnimationSpeed,
     },
     SetDefaultZoomPercent {
         percent: u16,
@@ -524,7 +530,13 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     let theme = data.theme;
     let s = data.settings;
     let mut html = String::with_capacity(28 * 1024);
-    write_page_head(&mut html, "AnvilBrowser — Ayarlar", theme, SETTINGS_CSS);
+    write_page_head(
+        &mut html,
+        "AnvilBrowser — Ayarlar",
+        theme,
+        s.animation_speed.duration_scale(),
+        SETTINGS_CSS,
+    );
 
     let esc_home = escape_html(&s.homepage_url);
     let esc_custom_search = escape_html(s.custom_search_url.as_deref().unwrap_or(""));
@@ -687,7 +699,7 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
 
     // Section 2: Görünüm & 8 D1/D5 Tema
     html.push_str(
-        r#"    <section class="panel" id="gorunum" data-search="gorunum tema d1 d5 swiss editorial sunset glass newsprint blueprint espresso dusk zoom sekme cubugu sol ust kenar oyun flow">
+        r#"    <section class="panel" id="gorunum" data-search="gorunum tema d1 d5 swiss editorial sunset glass newsprint blueprint espresso dusk zoom sekme cubugu sol ust kenar oyun flow animasyon hizi animspeed">
       <h2>Görünüm &amp; Temalar</h2>
 "#,
     );
@@ -755,6 +767,28 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
           <button type="button" class="seg-btn{sb_exp}" data-sidebar="true">Geniş</button>
           <button type="button" class="seg-btn{sb_col}" data-sidebar="false">Dar</button>
         </div>
+      </div>
+      <div class="row">
+        <div class="row-meta"><div class="row-title">Animasyon Hızı</div><div class="row-sub">Arayüz geçişleri, kart hareketleri ve sekme animasyonlarının temposu</div></div>
+        <div class="seg">
+"#,
+    );
+    for speed in AnimationSpeed::ALL {
+        let val = serde_enum_str(&speed);
+        let active = if s.animation_speed == speed {
+            " active"
+        } else {
+            ""
+        };
+        let label = speed.label_tr();
+        let _ = writeln!(
+            html,
+            r#"          <button type="button" class="seg-btn{active}" data-animspeed="{val}">{label}</button>"#
+        );
+    }
+    let _ = write!(
+        html,
+        r#"        </div>
       </div>
       <div class="row">
         <div class="row-meta"><div class="row-title">Varsayılan Yakınlaştırma</div><div class="row-sub">Yeni açılan sekmeler için %80 - %150 arası</div></div>
@@ -1233,6 +1267,7 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
   document.querySelectorAll("[data-theme]").forEach((b)=>b.addEventListener("click",()=>post({type:"set_theme",theme_id:b.getAttribute("data-theme")})));
   document.querySelectorAll("[data-tabpos]").forEach((b)=>b.addEventListener("click",()=>post({type:"set_tab_bar_position",position:b.getAttribute("data-tabpos")})));
   document.querySelectorAll("[data-sidebar]").forEach((b)=>b.addEventListener("click",()=>post({type:"set_sidebar_expanded",expanded:b.getAttribute("data-sidebar")==="true"})));
+  document.querySelectorAll("[data-animspeed]").forEach((b)=>b.addEventListener("click",()=>post({type:"set_animation_speed",speed:b.getAttribute("data-animspeed")})));
   const zr=document.getElementById("zoomRange"),zv=document.getElementById("zoomVal");
   if(zr&&zv){
     zr.addEventListener("input",()=>{zv.textContent=zr.value+"%";});
@@ -1293,7 +1328,13 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
 
 pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
     let mut html = String::with_capacity(20 * 1024);
-    write_page_head(&mut html, "AnvilBrowser — Şifre Kasası", data.theme, INTERNAL_LIST_CSS);
+    write_page_head(
+        &mut html,
+        "AnvilBrowser — Şifre Kasası",
+        data.theme,
+        data.animation_speed.duration_scale(),
+        INTERNAL_LIST_CSS,
+    );
     let priv_banner = if data.is_private {
         r#"<div class="status-banner private-banner">Gizli pencerede kalıcı veri kaydı ve içe aktarma devre dışıdır.</div>"#
     } else {
@@ -1549,7 +1590,13 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
 
 pub fn render_history_html(data: &HistoryPageData<'_>) -> String {
     let mut html = String::with_capacity(18 * 1024);
-    write_page_head(&mut html, "AnvilBrowser — Geçmiş", data.theme, INTERNAL_LIST_CSS);
+    write_page_head(
+        &mut html,
+        "AnvilBrowser — Geçmiş",
+        data.theme,
+        data.animation_speed.duration_scale(),
+        INTERNAL_LIST_CSS,
+    );
     let priv_banner = if data.is_private {
         r#"<div class="status-banner private-banner">Gizli pencerede kalıcı veri kaydı ve içe aktarma devre dışıdır.</div>"#
     } else {
@@ -1667,7 +1714,13 @@ pub fn render_history_html(data: &HistoryPageData<'_>) -> String {
 
 pub fn render_downloads_html(data: &DownloadsPageData<'_>) -> String {
     let mut html = String::with_capacity(18 * 1024);
-    write_page_head(&mut html, "AnvilBrowser — İndirmeler", data.theme, INTERNAL_LIST_CSS);
+    write_page_head(
+        &mut html,
+        "AnvilBrowser — İndirmeler",
+        data.theme,
+        data.animation_speed.duration_scale(),
+        INTERNAL_LIST_CSS,
+    );
     let priv_banner = if data.is_private {
         r#"<div class="status-banner private-banner">Gizli pencerede kalıcı veri kaydı ve içe aktarma devre dışıdır.</div>"#
     } else {
@@ -1818,8 +1871,23 @@ pub fn render_downloads_html(data: &DownloadsPageData<'_>) -> String {
 }
 
 pub fn render_crash_html(theme: &ThemeTokens, crashed_url: &str, reason: &str) -> String {
+    render_crash_html_with_anim(theme, crashed_url, reason, AnimationSpeed::Normal)
+}
+
+pub fn render_crash_html_with_anim(
+    theme: &ThemeTokens,
+    crashed_url: &str,
+    reason: &str,
+    animation_speed: AnimationSpeed,
+) -> String {
     let mut html = String::with_capacity(6 * 1024);
-    write_page_head(&mut html, "AnvilBrowser — Sekme Hata Verdi", theme, CRASH_CSS);
+    write_page_head(
+        &mut html,
+        "AnvilBrowser — Sekme Hata Verdi",
+        theme,
+        animation_speed.duration_scale(),
+        CRASH_CSS,
+    );
     let esc_url = escape_html(crashed_url);
     let esc_reason = escape_html(if reason.trim().is_empty() {
         "Render süreci beklenmedik şekilde sonlandı."
@@ -1871,7 +1939,23 @@ fn write_toggle_row(html: &mut String, key: &str, title: &str, sub: &str, on: bo
     );
 }
 
-fn write_page_head(html: &mut String, title: &str, theme: &ThemeTokens, extra_css: &str) {
+fn write_page_head(
+    html: &mut String,
+    title: &str,
+    theme: &ThemeTokens,
+    anim_scale: f32,
+    extra_css: &str,
+) {
+    let scale = if anim_scale.is_finite() {
+        anim_scale.max(0.0)
+    } else {
+        1.0
+    };
+    let body_cls = if scale <= 0.001 {
+        r#" class="anim-off""#
+    } else {
+        ""
+    };
     let base_backdrop = if theme.is_dark {
         Color::hex(0x000000)
     } else {
@@ -1926,7 +2010,7 @@ fn write_page_head(html: &mut String, title: &str, theme: &ThemeTokens, extra_cs
 <meta http-equiv="Content-Security-Policy" content="{INTERNAL_PAGE_CSP}">
 <title>{esc_title}</title>
 <style>
-:root{{color-scheme:{color_scheme};--bg-base:{bg_base};--surface:{surface};--fg:{fg};--muted:{muted};--border:{border};--input-bg:{input_bg};--hover:{hover};--accent:{accent};--accent-fg:{accent_fg};--accent-soft:{accent_soft};--accent-border:{accent_border};--danger-fg:{danger_fg};--danger-border:{danger_border};--spec-top:{spec_top};--glow-a:{glow_a};--glow-b:{glow_b};--backdrop-op:{backdrop_opacity};--glass-blur:{glass_blur};--spec-shadow:{spec_shadow};--card-r:{card_radius}px;--ctrl-r:{ctrl_r}px;}}
+:root{{color-scheme:{color_scheme};--anim-scale:{scale:.2};--bg-base:{bg_base};--surface:{surface};--fg:{fg};--muted:{muted};--border:{border};--input-bg:{input_bg};--hover:{hover};--accent:{accent};--accent-fg:{accent_fg};--accent-soft:{accent_soft};--accent-border:{accent_border};--danger-fg:{danger_fg};--danger-border:{danger_border};--spec-top:{spec_top};--glow-a:{glow_a};--glow-b:{glow_b};--backdrop-op:{backdrop_opacity};--glass-blur:{glass_blur};--spec-shadow:{spec_shadow};--card-r:{card_radius}px;--ctrl-r:{ctrl_r}px;}}
 *{{box-sizing:border-box;margin:0;padding:0;}}
 ::-webkit-scrollbar{{width:8px;height:8px;}}
 ::-webkit-scrollbar-track{{background:transparent;}}
@@ -1934,6 +2018,8 @@ fn write_page_head(html: &mut String, title: &str, theme: &ThemeTokens, extra_cs
 ::-webkit-scrollbar-thumb:hover{{background:var(--accent-border);border:2px solid transparent;background-clip:content-box;}}
 html{{min-height:100%;background:var(--bg-base);}}
 body{{min-height:100vh;color:var(--fg);font-family:"Segoe UI Variable","Segoe UI",system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;background:transparent;}}
+body.anim-off *,body.anim-off *::before,body.anim-off *::after{{animation-duration:.01ms!important;animation-delay:0ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important;}}
+@keyframes anvilPanelIn{{from{{opacity:0;transform:translateY(12px) scale(.985);}}to{{opacity:1;transform:translateY(0) scale(1);}}}}
 .backdrop{{position:fixed;inset:0;pointer-events:none;z-index:0;opacity:var(--backdrop-op);background:radial-gradient(960px 460px at 50% -140px,var(--glow-a),transparent 72%),radial-gradient(760px 420px at 88% 12%,var(--glow-b),transparent 74%);}}
 button,input,select,textarea{{font:inherit;color:inherit;}}
 .mono{{font-family:"JetBrains Mono","Consolas",monospace;}}
@@ -1944,30 +2030,32 @@ button,input,select,textarea{{font:inherit;color:inherit;}}
 .stack-end{{display:flex;flex-direction:column;align-items:flex-end;gap:4px;}}
 .form-err{{font-size:11.5px;color:var(--danger-fg);}}
 .form-err[hidden]{{display:none;}}
-.btn{{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:7px 13px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--surface);box-shadow:var(--spec-shadow);font-size:12.5px;font-weight:500;cursor:pointer;transition:border-color .15s,background .15s;}}
-.btn:hover:not(:disabled){{border-color:var(--accent-border);background:var(--hover);}}
+.btn{{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:7px 13px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--surface);box-shadow:var(--spec-shadow);font-size:12.5px;font-weight:500;cursor:pointer;transition:border-color calc(150ms * var(--anim-scale)) ease,background calc(150ms * var(--anim-scale)) ease,transform calc(160ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}}
+.btn:hover:not(:disabled){{border-color:var(--accent-border);background:var(--hover);transform:translateY(-1px);}}
+.btn:active:not(:disabled){{transform:scale(.965);}}
 .btn:disabled{{opacity:.55;cursor:not-allowed;}}
 .btn-sm{{padding:4px 9px;font-size:11.5px;}}
 .btn-primary{{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);font-weight:600;}}
 .btn-primary:hover:not(:disabled){{filter:brightness(.94);background:var(--accent);}}
 .btn-danger{{border-color:var(--danger-border);color:var(--danger-fg);background:rgba(239,68,68,.09);}}
 .btn-danger:hover:not(:disabled){{background:rgba(239,68,68,.18);border-color:var(--danger-fg);}}
-.inp,.sel,.textarea{{padding:7px 10px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:12.5px;outline:none;}}
+.inp,.sel,.textarea{{padding:7px 10px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:12.5px;outline:none;transition:border-color calc(150ms * var(--anim-scale)) ease,box-shadow calc(160ms * var(--anim-scale)) ease;}}
 .inp:focus,.sel:focus,.textarea:focus{{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);}}
 .sel{{max-width:380px;cursor:pointer;}}
 .sel:disabled{{opacity:.55;cursor:not-allowed;}}
 .inp-sm{{min-width:140px;}}
 .textarea{{width:100%;resize:vertical;font-family:"JetBrains Mono","Consolas",monospace;font-size:12px;}}
-.panel{{position:relative;z-index:1;border:1px solid var(--border);border-radius:var(--card-r);background:var(--surface);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);box-shadow:var(--spec-shadow);padding:18px;display:flex;flex-direction:column;gap:14px;}}
+.panel{{position:relative;z-index:1;border:1px solid var(--border);border-radius:var(--card-r);background:var(--surface);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);box-shadow:var(--spec-shadow);padding:18px;display:flex;flex-direction:column;gap:14px;animation:anvilPanelIn calc(300ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) backwards;}}
 .pill-badge{{padding:2px 8px;border-radius:999px;background:var(--accent-soft);border:1px solid var(--accent-border);font-size:11px;font-weight:600;}}
 .progress-track{{width:100%;height:6px;border-radius:999px;background:var(--input-bg);overflow:hidden;border:1px solid var(--border);margin-top:6px;}}
-.progress-fill{{height:100%;background:var(--accent);transition:width .2s ease;}}
-.status-banner{{padding:10px 14px;border-radius:var(--ctrl-r);border:1px solid var(--accent-border);background:var(--accent-soft);font-size:12.5px;}}
+.progress-fill{{height:100%;background:var(--accent);transition:width calc(200ms * var(--anim-scale)) ease;}}
+.status-banner{{padding:10px 14px;border-radius:var(--ctrl-r);border:1px solid var(--accent-border);background:var(--accent-soft);font-size:12.5px;animation:anvilPanelIn calc(240ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) backwards;}}
 .empty-msg{{padding:28px;text-align:center;color:var(--muted);font-size:13px;}}
+@media(prefers-reduced-motion:reduce){{*,*::before,*::after{{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important;}}}}
 {extra_css}
 </style>
 </head>
-<body>
+<body{body_cls}>
 <div class="backdrop" aria-hidden="true"></div>
 "#,
         ctrl_r = theme.ctrl_radius.max(0.0),
@@ -1986,6 +2074,12 @@ const SETTINGS_CSS: &str = r#"
 .nav-link-btn{text-align:left;padding:6px 10px;border:none;border-radius:var(--ctrl-r);background:transparent;color:var(--muted);cursor:pointer;font-size:12px;}
 .nav-link-btn:hover{background:var(--hover);color:var(--fg);}
 .content{display:flex;flex-direction:column;gap:18px;min-width:0;}
+.content .panel:nth-child(2){animation-delay:calc(30ms * var(--anim-scale));}
+.content .panel:nth-child(3){animation-delay:calc(60ms * var(--anim-scale));}
+.content .panel:nth-child(4){animation-delay:calc(90ms * var(--anim-scale));}
+.content .panel:nth-child(5){animation-delay:calc(120ms * var(--anim-scale));}
+.content .panel:nth-child(6){animation-delay:calc(150ms * var(--anim-scale));}
+.content .panel:nth-child(7){animation-delay:calc(180ms * var(--anim-scale));}
 .panel h2{font-size:16px;font-weight:600;letter-spacing:-0.015em;padding-bottom:6px;border-bottom:1px solid var(--border);}
 .panel[hidden]{display:none;}
 .row{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;}
@@ -1996,9 +2090,10 @@ const SETTINGS_CSS: &str = r#"
 .theme-group{display:flex;flex-direction:column;gap:8px;}
 .theme-group-title{font-size:11.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted);}
 .theme-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:10px;}
-.theme-card{padding:11px;border-radius:var(--card-r);border:1px solid var(--border);background:var(--input-bg);cursor:pointer;display:flex;flex-direction:column;gap:8px;text-align:left;transition:border-color .15s,background .15s;}
-.theme-card:hover{border-color:var(--accent-border);background:var(--hover);}
-.theme-card.active{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);}
+.theme-card{padding:11px;border-radius:var(--card-r);border:1px solid var(--border);background:var(--input-bg);cursor:pointer;display:flex;flex-direction:column;gap:8px;text-align:left;transition:border-color calc(160ms * var(--anim-scale)) ease,background calc(160ms * var(--anim-scale)) ease,transform calc(200ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1),box-shadow calc(180ms * var(--anim-scale)) ease;}
+.theme-card:hover{border-color:var(--accent-border);background:var(--hover);transform:translateY(-2px);}
+.theme-card:active{transform:scale(.975);}
+.theme-card.active{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);transform:translateY(-1px);}
 .theme-card-top{display:flex;align-items:center;justify-content:space-between;gap:6px;}
 .theme-code{padding:1px 6px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--surface);color:var(--fg);font-family:"JetBrains Mono","Consolas",monospace;font-size:10.5px;font-weight:700;}
 .theme-card.active .theme-code{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);}
@@ -2007,12 +2102,14 @@ const SETTINGS_CSS: &str = r#"
 .swatches span{flex:1;border-radius:calc(var(--ctrl-r) * 0.75);border:1px solid rgba(128,128,128,.25);}
 .theme-name{font-size:12px;font-weight:600;line-height:1.25;}
 .seg{display:inline-flex;border:1px solid var(--border);border-radius:var(--ctrl-r);overflow:hidden;background:var(--input-bg);}
-.seg-btn{padding:6px 12px;border:none;background:transparent;color:var(--muted);cursor:pointer;font-size:12px;font-weight:500;}
+.seg-btn{padding:6px 12px;border:none;background:transparent;color:var(--muted);cursor:pointer;font-size:12px;font-weight:500;transition:background calc(150ms * var(--anim-scale)) ease,color calc(150ms * var(--anim-scale)) ease,transform calc(140ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}
+.seg-btn:hover{color:var(--fg);background:var(--hover);}
+.seg-btn:active{transform:scale(.95);}
 .seg-btn.active{background:var(--accent-soft);color:var(--fg);font-weight:600;}
-.toggle{width:42px;height:24px;border-radius:999px;border:1px solid var(--border);background:var(--input-bg);padding:2px;cursor:pointer;display:flex;align-items:center;transition:background .15s;}
-.toggle.on{background:var(--accent);border-color:var(--accent);justify-content:flex-end;}
-.knob{width:18px;height:18px;border-radius:999px;background:var(--muted);box-shadow:0 1px 3px rgba(0,0,0,.22);transition:background .15s;}
-.toggle.on .knob{background:var(--accent-fg);}
+.toggle{width:42px;height:24px;border-radius:999px;border:1px solid var(--border);background:var(--input-bg);padding:2px;cursor:pointer;display:flex;align-items:center;transition:background calc(180ms * var(--anim-scale)) ease,border-color calc(180ms * var(--anim-scale)) ease;}
+.toggle.on{background:var(--accent);border-color:var(--accent);}
+.knob{width:18px;height:18px;border-radius:999px;background:var(--muted);box-shadow:0 1px 3px rgba(0,0,0,.22);transform:translateX(0);transition:transform calc(210ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1),background calc(160ms * var(--anim-scale)) ease;}
+.toggle.on .knob{transform:translateX(18px);background:var(--accent-fg);}
 .mono-pill{padding:3px 9px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:12px;font-family:"JetBrains Mono","Consolas",monospace;}
 .list{display:flex;flex-direction:column;gap:8px;}
 .list-row{display:flex;align-items:center;gap:8px;padding:8px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);flex-wrap:wrap;}
@@ -2035,7 +2132,8 @@ const INTERNAL_LIST_CSS: &str = r#"
 .form-grid[hidden]{display:none;}
 .span-2{grid-column:span 2;}
 .list{gap:10px;}
-.entry{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px;border-radius:var(--card-r);border:1px solid var(--border);background:var(--input-bg);}
+.entry{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px;border-radius:var(--card-r);border:1px solid var(--border);background:var(--input-bg);transition:border-color calc(150ms * var(--anim-scale)) ease,background calc(150ms * var(--anim-scale)) ease,transform calc(170ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}
+.entry:hover{border-color:var(--accent-border);transform:translateY(-1px);}
 .entry[hidden]{display:none;}
 .entry-link{text-decoration:none;color:inherit;}
 .entry-title{font-size:13.5px;font-weight:600;}
@@ -2266,18 +2364,21 @@ mod tests {
                 is_private: false,
                 chrome_all_importing: false,
                 status_message: Some("Kasa hazır"),
+                animation_speed: AnimationSpeed::Normal,
             };
             let h_data = HistoryPageData {
                 theme,
                 entries: &hist_entries,
                 is_private: false,
                 status_message: None,
+                animation_speed: AnimationSpeed::Normal,
             };
             let d_data = DownloadsPageData {
                 theme,
                 entries: &dl_entries,
                 is_private: false,
                 status_message: None,
+                animation_speed: AnimationSpeed::Normal,
             };
             let settings_html = render_settings_html(&s_data);
             assert!(settings_html.contains("D1 · Swiss Editorial"));
@@ -2345,6 +2446,7 @@ mod tests {
             is_private: false,
             chrome_all_importing: false,
             status_message: Some(xss),
+            animation_speed: AnimationSpeed::Normal,
         });
         assert!(!pw_html.contains("<script>alert("));
         assert!(pw_html.contains("window.__anvilRevealPassword"));
@@ -2374,13 +2476,21 @@ mod tests {
         });
         assert!(light_settings.contains("--danger-fg:#B91C1C;"));
         assert!(light_settings.contains("background:var(--muted);"));
-        assert!(light_settings.contains(".toggle.on .knob{background:var(--accent-fg);}"));
+        assert!(light_settings.contains(".toggle.on .knob{transform:translateX(18px);background:var(--accent-fg);}"));
         assert!(light_settings.contains("border:1px solid transparent;"));
         assert!(light_settings.contains("scrollIntoView"));
         assert!(light_settings.contains("data-startup=\"RestoreSession\""));
         assert!(light_settings.contains("data-newtab=\"AnvilHome\""));
         assert!(light_settings.contains("data-autosleep=\"10\""));
         assert!(light_settings.contains("data-wsgrace=\"45\""));
+        for val in ["off", "fast", "normal", "smooth", "cinematic"] {
+            assert!(
+                light_settings.contains(&format!(r#"data-animspeed="{val}""#)),
+                "missing data-animspeed={val}"
+            );
+        }
+        assert!(light_settings.contains("--anim-scale:1.00;"));
+        assert!(light_settings.contains("anvilPanelIn"));
         assert!(light_settings.contains("neverSleepInput"));
         assert!(light_settings.contains("Gizli pencerede kalıcı veri kaydı"));
         assert!(light_settings.contains("data-ws-del=\"1\" data-armed=\"0\" disabled"));
@@ -2401,6 +2511,7 @@ mod tests {
             }],
             is_private: false,
             status_message: None,
+            animation_speed: AnimationSpeed::Normal,
         });
         assert!(dl_html.contains("window.__anvilUpdateDownloadProgress"));
         assert!(dl_html.contains("data-dl-id=\"9\""));
@@ -2411,7 +2522,10 @@ mod tests {
             entries: &[],
             is_private: false,
             status_message: None,
+            animation_speed: AnimationSpeed::Off,
         });
+        assert!(hist_html.contains("--anim-scale:0.00;"));
+        assert!(hist_html.contains(r#"<body class="anim-off">"#));
         assert!(hist_html.contains("open_new_tab"));
         assert!(hist_html.contains("auxclick"));
         assert!(hist_html.contains("Emin misiniz?"));
@@ -2527,6 +2641,23 @@ mod tests {
                 key: "game_flow_mode".to_string(),
                 value: true
             })
+        );
+        for (raw, expected) in [
+            ("off", AnimationSpeed::Off),
+            ("fast", AnimationSpeed::Fast),
+            ("normal", AnimationSpeed::Normal),
+            ("smooth", AnimationSpeed::Smooth),
+            ("cinematic", AnimationSpeed::Cinematic),
+        ] {
+            let msg = format!(r#"{{"type":"set_animation_speed","speed":"{raw}"}}"#);
+            assert_eq!(
+                parse_internal_message(&msg),
+                Some(InternalPageMessage::SetAnimationSpeed { speed: expected })
+            );
+        }
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_animation_speed","speed":"turbo"}"#),
+            None
         );
         assert_eq!(
             parse_internal_message(r#"{"type":"set_toggle","key":"unknown_flag","value":true}"#),
