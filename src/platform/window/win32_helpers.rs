@@ -875,7 +875,7 @@ pub(super) fn copy_png_file_to_clipboard_dib(hwnd: HWND, path: &str) -> Result<(
     let img = reader
         .decode()
         .map_err(|e| format!("PNG çözümlenemedi: {e}"))?;
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let dib = encode_rgba_as_cf_dib(rgba.width(), rgba.height(), rgba.as_raw())
         .ok_or_else(|| "DIB dönüştürme başarısız oldu.".to_string())?;
 

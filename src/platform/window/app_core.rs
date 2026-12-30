@@ -1882,6 +1882,7 @@ impl BrowserApp {
         self.sync_layout_and_views();
         self.ensure_active_tab_scrolled_into_view();
         self.motion.trigger_tab_switch_pulse();
+        self.ensure_anim_timer();
         self.sync_active_tab_indicator_target(true);
         self.ensure_visible_tabs_mounted();
         self.sync_url_display();
@@ -2022,6 +2023,7 @@ impl BrowserApp {
         self.sync_layout_and_views();
         self.ensure_active_tab_scrolled_into_view();
         self.motion.trigger_tab_switch_pulse();
+        self.ensure_anim_timer();
         self.sync_active_tab_indicator_target(true);
         self.ensure_visible_tabs_mounted();
         self.sync_url_display();
@@ -2053,6 +2055,7 @@ impl BrowserApp {
         self.sync_layout_and_views();
         self.ensure_active_tab_scrolled_into_view();
         self.motion.trigger_tab_switch_pulse();
+        self.ensure_anim_timer();
         self.sync_active_tab_indicator_target(true);
         self.ensure_visible_tabs_mounted();
         self.reset_find_match_count_if_visible();

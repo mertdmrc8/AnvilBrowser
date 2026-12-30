@@ -535,7 +535,7 @@ button,input,select{{font:inherit;color:inherit;}}
 .top-tile.is-removing{{transform:scale(.82)!important;}}
 body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:none;}}
 .card-top{{position:relative;}}
-.card-link{{display:flex;flex-direction:column;align-items:center;text-align:center;gap:7px;padding:14px 10px 12px;text-decoration:none;color:inherit;width:100%;min-width:0;border-radius:var(--card-r);user-select:none;-webkit-user-select:none;}}
+.card-link{{display:flex;flex-direction:column;align-items:center;text-align:center;gap:7px;padding:24px 10px 12px;text-decoration:none;color:inherit;width:100%;min-width:0;border-radius:var(--card-r);user-select:none;-webkit-user-select:none;}}
 .card-link:focus-visible{{outline:none;}}
 .ico-box{{width:40px;height:40px;border-radius:var(--ctrl-r);display:grid;place-items:center;flex:none;overflow:hidden;border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent),var(--input-bg);box-shadow:var(--spec-shadow);transition:transform calc(220ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}}
 .card:hover .ico-box,.top-tile:hover .ico-box{{transform:translateY(-2px) scale(1.08);}}
@@ -544,10 +544,10 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
 .meta{{width:100%;min-width:0;text-align:center;}}
 .title{{font-size:12px;font-weight:600;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:-0.01em;}}
 .domain{{font-size:10.5px;color:var(--muted);max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;}}
-.card-actions{{position:absolute;top:5px;right:5px;display:flex;gap:3px;opacity:0;pointer-events:none;transform:translateY(-3px) scale(.92);transition:opacity calc(150ms * var(--anim-scale)) ease,transform calc(180ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);z-index:2;}}
+.card-actions{{position:absolute;top:4px;right:4px;display:flex;gap:2px;opacity:0;pointer-events:none;transform:translateY(-3px) scale(.92);transition:opacity calc(150ms * var(--anim-scale)) ease,transform calc(180ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);z-index:2;}}
 .card:hover .card-actions,.card:focus-within .card-actions{{opacity:1;pointer-events:auto;transform:translateY(0) scale(1);}}
 .card:has(.edit-box,.move-box) .card-actions{{opacity:0!important;pointer-events:none!important;}}
-.act-btn{{width:22px;height:22px;padding:0;display:grid;place-items:center;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);box-shadow:var(--spec-shadow);color:var(--fg);cursor:pointer;transition:border-color calc(140ms * var(--anim-scale)) ease,background calc(140ms * var(--anim-scale)) ease,color calc(140ms * var(--anim-scale)) ease,transform calc(140ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}}
+.act-btn{{width:20px;height:20px;padding:0;display:grid;place-items:center;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);box-shadow:var(--spec-shadow);color:var(--fg);cursor:pointer;transition:border-color calc(140ms * var(--anim-scale)) ease,background calc(140ms * var(--anim-scale)) ease,color calc(140ms * var(--anim-scale)) ease,transform calc(140ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}}
 .act-btn:hover,.act-btn:focus-visible{{border-color:var(--hover-border);background:var(--accent-soft);outline:none;transform:scale(1.08);}}
 .act-btn[data-act="remove"]:hover,.act-btn[data-act="remove"]:focus-visible{{border-color:var(--danger-fg);color:var(--danger-fg);background:var(--input-bg);}}
 .form-err{{grid-column:1/-1;font-size:11.5px;color:var(--danger-fg);margin-top:2px;}}
@@ -1220,14 +1220,21 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
   const hitBox=(r,x,y)=>x>=r.left&&x<=r.right&&y>=r.top&&y<=r.bottom;
   const onPointerMove=(e)=>{{
     if(!drag||e.pointerId!==drag.pointerId)return;
-    const dx=e.clientX-drag.startX,dy=e.clientY-drag.startY;
+    let dx=e.clientX-drag.startX,dy=e.clientY-drag.startY;
     if(!drag.active){{
       if(Math.hypot(dx,dy)<6)return;
       drag.active=true;
       suppressClickUntil=Date.now()+120;
-      closeOverlays();
       const item=drag.item;
+      const preRect=item.getBoundingClientRect();
+      closeOverlays();
       const rect=item.getBoundingClientRect();
+      if(Math.abs(rect.left-preRect.left)>0.5||Math.abs(rect.top-preRect.top)>0.5){{
+        drag.startX+=rect.left-preRect.left;
+        drag.startY+=rect.top-preRect.top;
+        dx=e.clientX-drag.startX;
+        dy=e.clientY-drag.startY;
+      }}
       drag.rect=rect;
       drag.origParent=item.parentElement;
       drag.origNext=item.nextSibling;

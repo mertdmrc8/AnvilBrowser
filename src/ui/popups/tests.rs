@@ -896,14 +896,14 @@ fn screenshot_preview_popover_hit_tests_anchors_and_renders_all_eight_themes() {
         filename: filename.clone(),
         preview_w: tw,
         preview_h: th,
-        preview_rgba: pixels,
+        preview_rgba: pixels.into(),
     });
     let kind_fallback = PopupKind::ScreenshotPreview(ScreenshotPreviewModel {
         path: "C:\\other.png".to_string(),
         filename: "other.png".to_string(),
         preview_w: 0,
         preview_h: 0,
-        preview_rgba: Vec::new(),
+        preview_rgba: std::sync::Arc::from([]),
     });
 
     // same_slot replaces an open screenshot preview smoothly in place.

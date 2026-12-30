@@ -157,7 +157,7 @@ pub struct ScreenshotPreviewModel {
     pub preview_w: u32,
     pub preview_h: u32,
     /// Premultiplied RGBA8 pixels (empty if decode failed -> fallback camera icon box).
-    pub preview_rgba: Vec<u8>,
+    pub preview_rgba: std::sync::Arc<[u8]>,
 }
 
 pub fn permission_label_tr(perm: &str) -> &'static str {

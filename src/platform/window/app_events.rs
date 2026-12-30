@@ -468,7 +468,7 @@ impl BrowserApp {
                             filename,
                             preview_w,
                             preview_h,
-                            preview_rgba: preview_pixels,
+                            preview_rgba: preview_pixels.into(),
                         });
                         self.last_popover_kind = Some(kind.clone());
                         let data = self.build_popover_data(None, Vec::new(), false, false);

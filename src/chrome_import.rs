@@ -1809,15 +1809,19 @@ pub fn import_from_chrome_selection_in_base(
     match profile_id.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(import_all_from_chrome_profile(&profiles[0])),
         Some(ALL_PROFILES_ID) => {
-            let primary_browser = profiles[0].browser_name;
-            let selected: Vec<&ChromeProfileDir> = profiles
-                .iter()
-                .filter(|p| p.browser_name == primary_browser)
-                .collect();
-            if selected.len() == 1 {
-                return Ok(import_all_from_chrome_profile(selected[0]));
+            if profiles.len() == 1 {
+                return Ok(import_all_from_chrome_profile(&profiles[0]));
             }
-            Ok(import_and_merge_chrome_profiles(primary_browser, &selected))
+            let selected: Vec<&ChromeProfileDir> = profiles.iter().collect();
+            let has_multi_browser = profiles
+                .iter()
+                .any(|p| p.browser_name != profiles[0].browser_name);
+            let label = if has_multi_browser {
+                "Chrome / Edge"
+            } else {
+                profiles[0].browser_name
+            };
+            Ok(import_and_merge_chrome_profiles(label, &selected))
         }
         Some(exact_id) => {
             let profile = profiles
@@ -1911,35 +1915,16 @@ fn import_and_merge_chrome_profiles(
     }
 }
 
-/// Imports Settings (`Preferences`), Bookmarks (`Bookmarks`, falling back to
-/// `Bookmarks.bak`, plus `Account Bookmarks` when present), and Passwords
-/// (`Local State` + both `Login Data` and `Login Data For Account`, including
-/// WAL sidecars) from a detected Chrome/Edge profile directory.
-/// Individual missing/unreadable files record Turkish warnings instead of aborting.
-pub fn import_all_from_chrome_profile(profile: &ChromeProfileDir) -> ChromeAllImportBundle {
-    let mut warnings = Vec::new();
-
-    // 1. Preferences
-    let prefs_path = profile.profile_dir.join("Preferences");
-    let settings = if prefs_path.is_file() {
-        match read_file_bounded_utf8(&prefs_path, MAX_CHROME_JSON_BYTES)
-            .and_then(|raw| parse_chrome_preferences_json(&raw))
-        {
-            Ok(parsed) => Some(parsed),
-            Err(err) => {
-                warnings.push(format!("Ayarlar okunamadı: {err}"));
-                None
-            }
-        }
-    } else {
-        warnings.push("Preferences dosyası bulunamadı.".to_string());
-        None
-    };
-
-    // 2. Bookmarks (Bookmarks, fallback Bookmarks.bak, plus Account Bookmarks)
+/// Reads bookmarks from a Chrome/Edge profile directory (`Bookmarks`, falling back
+/// to `Bookmarks.bak`, plus merging `Account Bookmarks` when present).
+/// Returns `(bookmarks, found_any_bookmark_file, warnings)`.
+pub fn import_bookmarks_from_profile(
+    profile: &ChromeProfileDir,
+) -> (Vec<ImportedBookmark>, bool, Vec<String>) {
     let mut bookmarks = Vec::new();
     let mut seen_urls = std::collections::HashSet::new();
     let mut read_any_bm_file = false;
+    let mut warnings = Vec::new();
 
     let bm_path = profile.profile_dir.join("Bookmarks");
     let bm_bak_path = profile.profile_dir.join("Bookmarks.bak");
@@ -1981,10 +1966,43 @@ pub fn import_all_from_chrome_profile(profile: &ChromeProfileDir) -> ChromeAllIm
                 merge_bookmarks_dedup(&mut bookmarks, items, &mut seen_urls);
             }
             Err(err) => {
-                warnings.push(format!("Hesap yer imleri (Account Bookmarks) okunamadı: {err}"));
+                warnings.push(format!(
+                    "Hesap yer imleri (Account Bookmarks) okunamadı: {err}"
+                ));
             }
         }
     }
+    (bookmarks, read_any_bm_file, warnings)
+}
+
+/// Imports Settings (`Preferences`), Bookmarks (`Bookmarks`, falling back to
+/// `Bookmarks.bak`, plus `Account Bookmarks` when present), and Passwords
+/// (`Local State` + both `Login Data` and `Login Data For Account`, including
+/// WAL sidecars) from a detected Chrome/Edge profile directory.
+/// Individual missing/unreadable files record Turkish warnings instead of aborting.
+pub fn import_all_from_chrome_profile(profile: &ChromeProfileDir) -> ChromeAllImportBundle {
+    let mut warnings = Vec::new();
+
+    // 1. Preferences
+    let prefs_path = profile.profile_dir.join("Preferences");
+    let settings = if prefs_path.is_file() {
+        match read_file_bounded_utf8(&prefs_path, MAX_CHROME_JSON_BYTES)
+            .and_then(|raw| parse_chrome_preferences_json(&raw))
+        {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                warnings.push(format!("Ayarlar okunamadı: {err}"));
+                None
+            }
+        }
+    } else {
+        warnings.push("Preferences dosyası bulunamadı.".to_string());
+        None
+    };
+
+    // 2. Bookmarks (Bookmarks, fallback Bookmarks.bak, plus Account Bookmarks)
+    let (bookmarks, read_any_bm_file, bm_warnings) = import_bookmarks_from_profile(profile);
+    warnings.extend(bm_warnings);
     if !read_any_bm_file {
         warnings.push("Bookmarks dosyası bulunamadı.".to_string());
     }

@@ -738,11 +738,16 @@ pub(super) fn draw_left_rail(
                             accent_bar.w + scale_px(2, dpi).max(2),
                             accent_bar.h + 2,
                         );
+                        let glow_alpha = if is_primary_active {
+                            (0.28 + 0.32 * tab_pulse).clamp(0.0, 1.0)
+                        } else {
+                            0.28
+                        };
                         draw_rounded_rect_clipped(
                             pm,
                             glow_bar,
                             glow_bar.w as f32 * 0.5,
-                            Some(scale_alpha(pal.accent, 0.28)),
+                            Some(scale_alpha(pal.accent, glow_alpha)),
                             None,
                             clip,
                         );
@@ -1109,7 +1114,7 @@ pub(super) fn draw_left_rail(
                         pm,
                         glow_bar,
                         glow_bar.w as f32 * 0.5,
-                        Some(scale_alpha(pal.accent, 0.28)),
+                        Some(scale_alpha(pal.accent, (0.28 + 0.32 * tab_pulse).clamp(0.0, 1.0))),
                         None,
                         clip,
                     );

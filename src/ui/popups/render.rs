@@ -581,7 +581,7 @@ pub(super) fn render_popover_bgra_scrolled_sel_into(
         PopupKind::ScreenshotPreview(model) => Some((
             model.preview_w,
             model.preview_h,
-            model.preview_rgba.as_slice(),
+            model.preview_rgba.as_ref(),
         )),
         _ => None,
     };

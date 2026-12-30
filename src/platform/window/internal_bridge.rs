@@ -735,51 +735,52 @@ impl BrowserApp {
             }
             InternalPageMessage::ImportChromeBookmarksAuto => {
                 if !self.is_private {
-                    if let Some(path) = chrome_import::detect_chrome_bookmarks_file() {
-                        match read_file_bounded_utf8(
-                            &path,
-                            MAX_BOOKMARKS_IMPORT_BYTES,
-                            "Yer imleri dosyası çok büyük (en fazla 20 MB).",
-                        )
-                        .and_then(|raw| chrome_import::parse_chrome_bookmarks_json(&raw))
-                        {
-                            Ok(items) => {
-                                if let Some(ref db) = self.db {
-                                    match db.import_bookmarks(&items, now_ms as i64) {
-                                        Ok((ins, upd)) => {
-                                            self.deferred_ops.push(
-                                                DeferredWinOp::ShowMessageBox {
-                                                    title: "Yer İmi İçe Aktarma".to_string(),
-                                                    text: format!(
-                                                        "Chrome/Edge yer imleri aktarıldı: {ins} yeni, {upd} güncellendi."
-                                                    ),
-                                                    is_error: false,
-                                                },
-                                            );
-                                        }
-                                        Err(err) => {
-                                            self.deferred_ops.push(
-                                                DeferredWinOp::ShowMessageBox {
-                                                    title: "Yer İmi İçe Aktarma Hatası"
-                                                        .to_string(),
-                                                    text: format!("Veritabanı hatası:\n{err}"),
-                                                    is_error: true,
-                                                },
-                                            );
-                                        }
-                                    }
+                    let profiles = chrome_import::detect_all_chrome_profiles();
+                    if let Some(profile) = profiles
+                        .iter()
+                        .find(|p| p.has_bookmarks)
+                        .or_else(|| profiles.first())
+                    {
+                        let (items, found_any, bm_warnings) =
+                            chrome_import::import_bookmarks_from_profile(profile);
+                        if !found_any {
+                            self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                title: "Yer İmi İçe Aktarma".to_string(),
+                                text: "Bilgisayarda otomatik Chrome/Edge yer imleri dosyası bulunamadı. 'HTML İçe Aktar' düğmesini kullanabilirsiniz.".to_string(),
+                                is_error: false,
+                            });
+                        } else if items.is_empty() && !bm_warnings.is_empty() {
+                            self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                title: "Yer İmi İçe Aktarma".to_string(),
+                                text: format!(
+                                    "Chrome/Edge yer imleri okunamadı:\n{}",
+                                    bm_warnings.join("\n")
+                                ),
+                                is_error: false,
+                            });
+                        } else if let Some(ref db) = self.db {
+                            match db.import_bookmarks(&items, now_ms as i64) {
+                                Ok((ins, upd)) => {
+                                    self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                        title: "Yer İmi İçe Aktarma".to_string(),
+                                        text: format!(
+                                            "{} ({}) yer imleri aktarıldı: {ins} yeni, {upd} güncellendi.",
+                                            profile.browser_name, profile.profile_name
+                                        ),
+                                        is_error: false,
+                                    });
                                 }
-                                self.refresh_bookmark_state_cache();
-                                self.refresh_open_home_tabs();
-                                self.invalidate();
+                                Err(err) => {
+                                    self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                        title: "Yer İmi İçe Aktarma Hatası".to_string(),
+                                        text: format!("Veritabanı hatası:\n{err}"),
+                                        is_error: true,
+                                    });
+                                }
                             }
-                            Err(err) => {
-                                self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
-                                    title: "Yer İmi İçe Aktarma".to_string(),
-                                    text: format!("Chrome yer imleri okunamadı:\n{err}"),
-                                    is_error: false,
-                                });
-                            }
+                            self.refresh_bookmark_state_cache();
+                            self.refresh_open_home_tabs();
+                            self.invalidate();
                         }
                     } else {
                         self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
