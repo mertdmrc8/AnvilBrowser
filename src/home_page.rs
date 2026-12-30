@@ -504,8 +504,8 @@ button,input,select{{font:inherit;color:inherit;}}
 .is-dragging-float .card-actions,.is-dragging-float .top-tile-rm{{opacity:0!important;pointer-events:none!important;}}
 .is-removing{{pointer-events:none!important;opacity:0!important;transform:scale(.88)!important;animation:none!important;transition:opacity calc(185ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1),transform calc(185ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1)!important;}}
 .top-tile.is-removing{{transform:scale(.82)!important;}}
-body.anvil-dragging .card:hover,body.anvil-dragging .card:focus-within,body.anvil-dragging .top-tile:hover,body.anvil-dragging .top-tile:focus-within{{transform:none!important;}}
-body.anvil-dragging .card:hover .ico-box,body.anvil-dragging .card:focus-within .ico-box,body.anvil-dragging .top-tile:hover .ico-box,body.anvil-dragging .top-tile:focus-within .ico-box{{transform:none!important;}}
+body.anvil-dragging .card:not(.is-dragging-float):hover,body.anvil-dragging .card:not(.is-dragging-float):focus-within,body.anvil-dragging .top-tile:not(.is-dragging-float):hover,body.anvil-dragging .top-tile:not(.is-dragging-float):focus-within{{transform:none!important;}}
+body.anvil-dragging .card:not(.is-dragging-float):hover .ico-box,body.anvil-dragging .card:not(.is-dragging-float):focus-within .ico-box,body.anvil-dragging .top-tile:not(.is-dragging-float):hover .ico-box,body.anvil-dragging .top-tile:not(.is-dragging-float):focus-within .ico-box{{transform:none!important;}}
 body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragging .card:not(.is-dragging-float):focus-within::before,body.anvil-dragging .card:not(.is-dragging-float):hover::after,body.anvil-dragging .card:not(.is-dragging-float):focus-within::after,body.anvil-dragging .top-tile:not(.is-dragging-float):hover::before,body.anvil-dragging .top-tile:not(.is-dragging-float):focus-within::before,body.anvil-dragging .top-tile:not(.is-dragging-float):hover::after,body.anvil-dragging .top-tile:not(.is-dragging-float):focus-within::after{{transition:none!important;}}
 .card-top{{position:relative;}}
 .card-link{{display:flex;flex-direction:column;align-items:center;text-align:center;gap:7px;padding:24px 10px 12px;text-decoration:none;color:inherit;width:100%;min-width:0;border-radius:var(--card-r);user-select:none;-webkit-user-select:none;}}
@@ -1395,7 +1395,7 @@ fn render_theme_signature_css(theme_id: crate::theme::ThemeId) -> &'static str {
 .theme-swiss-ink .section-title{border-left:3px solid var(--accent);padding-left:9px;letter-spacing:0.02em;text-transform:uppercase;font-size:13px;font-weight:700;}
 .theme-swiss-ink .is-dragging-float{border:2px solid #141413!important;box-shadow:0 12px 24px rgba(20,20,19,0.16)!important;}
 .theme-swiss-ink .is-dragging-float::before{transform:scaleX(1)!important;}
-body.theme-swiss-ink.anvil-dragging .card:hover,body.theme-swiss-ink.anvil-dragging .card:focus-within,body.theme-swiss-ink.anvil-dragging .top-tile:hover,body.theme-swiss-ink.anvil-dragging .top-tile:focus-within{transform:none!important;}
+body.theme-swiss-ink.anvil-dragging .card:not(.is-dragging-float):hover,body.theme-swiss-ink.anvil-dragging .card:not(.is-dragging-float):focus-within,body.theme-swiss-ink.anvil-dragging .top-tile:not(.is-dragging-float):hover,body.theme-swiss-ink.anvil-dragging .top-tile:not(.is-dragging-float):focus-within{transform:none!important;}
 "#,
         ThemeId::SwissNocturne => r#"
 .theme-swiss-nocturne .backdrop{opacity:1;background:radial-gradient(rgba(242,239,233,0.045) 1px,transparent 1px);background-size:18px 18px;}
@@ -1410,7 +1410,7 @@ body.theme-swiss-ink.anvil-dragging .card:hover,body.theme-swiss-ink.anvil-dragg
 .theme-swiss-nocturne .section-title::before{content:"";width:6px;height:6px;background:#FF4500;flex:none;pointer-events:none;}
 .theme-swiss-nocturne .is-dragging-float::before{transform:translate(-1px,-1px) scale(1.35)!important;border-color:#FF4500!important;}
 .theme-swiss-nocturne .is-dragging-float::after{transform:translate(1px,1px) scale(1.35)!important;border-color:#FF4500!important;}
-body.theme-swiss-nocturne.anvil-dragging .card:hover,body.theme-swiss-nocturne.anvil-dragging .card:focus-within,body.theme-swiss-nocturne.anvil-dragging .top-tile:hover,body.theme-swiss-nocturne.anvil-dragging .top-tile:focus-within{transform:none!important;}
+body.theme-swiss-nocturne.anvil-dragging .card:not(.is-dragging-float):hover,body.theme-swiss-nocturne.anvil-dragging .card:not(.is-dragging-float):focus-within,body.theme-swiss-nocturne.anvil-dragging .top-tile:not(.is-dragging-float):hover,body.theme-swiss-nocturne.anvil-dragging .top-tile:not(.is-dragging-float):focus-within{transform:none!important;}
 "#,
         ThemeId::SwissBlueprint => r#"
 .theme-swiss-blueprint .backdrop{opacity:1;background:linear-gradient(rgba(0,71,171,0.045) 1px,transparent 1px),linear-gradient(90deg,rgba(0,71,171,0.045) 1px,transparent 1px),linear-gradient(rgba(0,71,171,0.085) 1px,transparent 1px),linear-gradient(90deg,rgba(0,71,171,0.085) 1px,transparent 1px);background-size:16px 16px,16px 16px,80px 80px,80px 80px;}
@@ -1423,7 +1423,7 @@ body.theme-swiss-nocturne.anvil-dragging .card:hover,body.theme-swiss-nocturne.a
 .theme-swiss-blueprint .drag-placeholder{border:1.5px dashed #0047AB;background:linear-gradient(rgba(0,71,171,0.10) 1px,transparent 1px),linear-gradient(90deg,rgba(0,71,171,0.10) 1px,transparent 1px),#EBF2FC;background-size:12px 12px;}
 .theme-swiss-blueprint .is-dragging-float{border:1.5px solid #0047AB!important;box-shadow:5px 5px 0 rgba(0,71,171,0.20)!important;}
 .theme-swiss-blueprint .is-dragging-float::before{opacity:1!important;inset:2px!important;}
-body.theme-swiss-blueprint.anvil-dragging .card:hover,body.theme-swiss-blueprint.anvil-dragging .card:focus-within,body.theme-swiss-blueprint.anvil-dragging .top-tile:hover,body.theme-swiss-blueprint.anvil-dragging .top-tile:focus-within{transform:none!important;}
+body.theme-swiss-blueprint.anvil-dragging .card:not(.is-dragging-float):hover,body.theme-swiss-blueprint.anvil-dragging .card:not(.is-dragging-float):focus-within,body.theme-swiss-blueprint.anvil-dragging .top-tile:not(.is-dragging-float):hover,body.theme-swiss-blueprint.anvil-dragging .top-tile:not(.is-dragging-float):focus-within{transform:none!important;}
 "#,
         ThemeId::SwissNewsprint => r#"
 .comic-paper .backdrop{opacity:1;background:radial-gradient(rgba(31,26,23,0.085) 1.15px,transparent 1.15px);background-size:11px 11px;}
@@ -1449,7 +1449,7 @@ body.theme-swiss-blueprint.anvil-dragging .card:hover,body.theme-swiss-blueprint
 .comic-paper .empty,.comic-paper .add-form{border:2px solid #1F1A17;border-radius:4px;box-shadow:4px 4px 0 #1F1A17;background:#F6F2EA;}
 .comic-paper .empty-ico{border:2px solid #1F1A17;border-radius:4px;box-shadow:2px 2px 0 #1F1A17;background:#FFFDF7;}
 .comic-paper .field input,.comic-paper .field select,.comic-paper .edit-box input,.comic-paper .edit-box select,.comic-paper .move-box select,.comic-paper .move-box input{border:2px solid #1F1A17;border-radius:3px;background:#FFFDF7;}
-body.comic-paper.anvil-dragging .card:hover,body.comic-paper.anvil-dragging .card:focus-within,body.comic-paper.anvil-dragging .top-tile:hover,body.comic-paper.anvil-dragging .top-tile:focus-within{transform:none!important;box-shadow:4px 4px 0 #1F1A17;background:#F6F2EA;}
+body.comic-paper.anvil-dragging .card:not(.is-dragging-float):hover,body.comic-paper.anvil-dragging .card:not(.is-dragging-float):focus-within,body.comic-paper.anvil-dragging .top-tile:not(.is-dragging-float):hover,body.comic-paper.anvil-dragging .top-tile:not(.is-dragging-float):focus-within{transform:none!important;box-shadow:4px 4px 0 #1F1A17;background:#F6F2EA;}
 "#,
         ThemeId::SunsetGlass => r#"
 .theme-sunset-glass .card-top,.theme-sunset-glass .top-tile-link,.theme-sunset-glass .edit-box,.theme-sunset-glass .move-box{position:relative;z-index:1;}
@@ -1458,7 +1458,7 @@ body.comic-paper.anvil-dragging .card:hover,body.comic-paper.anvil-dragging .car
 .theme-sunset-glass .top-tile:hover,.theme-sunset-glass .top-tile:focus-within,.theme-sunset-glass .card:hover,.theme-sunset-glass .card:focus-within{background:linear-gradient(180deg,rgba(255,224,198,0.08),transparent 60%),rgba(42,20,30,0.88);box-shadow:var(--spec-shadow),0 14px 32px rgba(0,0,0,0.40),0 0 22px rgba(249,115,22,0.22);transform:translateY(-4px);}
 .theme-sunset-glass .top-tile:hover .ico-box,.theme-sunset-glass .card:hover .ico-box{border-color:rgba(249,115,22,0.62);box-shadow:var(--spec-shadow),0 0 14px rgba(249,115,22,0.28);}
 .theme-sunset-glass .is-dragging-float::before{background-position:0% 0!important;opacity:1!important;}
-body.theme-sunset-glass.anvil-dragging .card:hover,body.theme-sunset-glass.anvil-dragging .card:focus-within,body.theme-sunset-glass.anvil-dragging .top-tile:hover,body.theme-sunset-glass.anvil-dragging .top-tile:focus-within{transform:none!important;}
+body.theme-sunset-glass.anvil-dragging .card:not(.is-dragging-float):hover,body.theme-sunset-glass.anvil-dragging .card:not(.is-dragging-float):focus-within,body.theme-sunset-glass.anvil-dragging .top-tile:not(.is-dragging-float):hover,body.theme-sunset-glass.anvil-dragging .top-tile:not(.is-dragging-float):focus-within{transform:none!important;}
 "#,
         ThemeId::DawnApricotGlass => r#"
 .theme-dawn-apricot .card-top,.theme-dawn-apricot .top-tile-link,.theme-dawn-apricot .edit-box,.theme-dawn-apricot .move-box{position:relative;z-index:1;}
@@ -1470,7 +1470,7 @@ body.theme-sunset-glass.anvil-dragging .card:hover,body.theme-sunset-glass.anvil
 .theme-dawn-apricot .card:hover .domain,.theme-dawn-apricot .card:focus-within .domain{color:#5E3F47;}
 .theme-dawn-apricot .top-tile:hover .ico-box,.theme-dawn-apricot .card:hover .ico-box{border-color:rgba(234,88,12,0.45);box-shadow:inset 0 1px 0 #FFFFFF,0 4px 12px rgba(234,88,12,0.16);}
 .theme-dawn-apricot .is-dragging-float::before{background-position:0% 0!important;opacity:1!important;}
-body.theme-dawn-apricot.anvil-dragging .card:hover,body.theme-dawn-apricot.anvil-dragging .card:focus-within,body.theme-dawn-apricot.anvil-dragging .top-tile:hover,body.theme-dawn-apricot.anvil-dragging .top-tile:focus-within{transform:none!important;}
+body.theme-dawn-apricot.anvil-dragging .card:not(.is-dragging-float):hover,body.theme-dawn-apricot.anvil-dragging .card:not(.is-dragging-float):focus-within,body.theme-dawn-apricot.anvil-dragging .top-tile:not(.is-dragging-float):hover,body.theme-dawn-apricot.anvil-dragging .top-tile:not(.is-dragging-float):focus-within{transform:none!important;}
 "#,
         ThemeId::VelvetEspressoGlass => r#"
 .theme-velvet-espresso .card-top,.theme-velvet-espresso .top-tile-link,.theme-velvet-espresso .edit-box,.theme-velvet-espresso .move-box{position:relative;z-index:1;}
@@ -1481,7 +1481,7 @@ body.theme-dawn-apricot.anvil-dragging .card:hover,body.theme-dawn-apricot.anvil
 .theme-velvet-espresso .card:hover .domain,.theme-velvet-espresso .card:focus-within .domain{color:#DCC7B4;}
 .theme-velvet-espresso .top-tile:hover .ico-box,.theme-velvet-espresso .card:hover .ico-box{border-color:rgba(245,158,11,0.68);box-shadow:inset 0 1px 0 rgba(250,243,235,0.30),0 0 14px rgba(245,158,11,0.24);}
 .theme-velvet-espresso .is-dragging-float::before{background-position:0% 0!important;opacity:1!important;}
-body.theme-velvet-espresso.anvil-dragging .card:hover,body.theme-velvet-espresso.anvil-dragging .card:focus-within,body.theme-velvet-espresso.anvil-dragging .top-tile:hover,body.theme-velvet-espresso.anvil-dragging .top-tile:focus-within{transform:none!important;}
+body.theme-velvet-espresso.anvil-dragging .card:not(.is-dragging-float):hover,body.theme-velvet-espresso.anvil-dragging .card:not(.is-dragging-float):focus-within,body.theme-velvet-espresso.anvil-dragging .top-tile:not(.is-dragging-float):hover,body.theme-velvet-espresso.anvil-dragging .top-tile:not(.is-dragging-float):focus-within{transform:none!important;}
 "#,
         ThemeId::DuskSplitGlass => r#"
 .theme-dusk-split .card-top,.theme-dusk-split .top-tile-link,.theme-dusk-split .edit-box,.theme-dusk-split .move-box{position:relative;z-index:1;}
@@ -1490,7 +1490,7 @@ body.theme-velvet-espresso.anvil-dragging .card:hover,body.theme-velvet-espresso
 .theme-dusk-split .top-tile:hover,.theme-dusk-split .top-tile:focus-within,.theme-dusk-split .card:hover,.theme-dusk-split .card:focus-within{background:linear-gradient(180deg,rgba(255,245,240,0.07),transparent 60%),rgba(34,21,44,0.88);box-shadow:var(--spec-shadow),0 14px 32px rgba(0,0,0,0.44),-5px 0 18px rgba(168,85,247,0.22),5px 0 18px rgba(251,146,60,0.22);transform:translateY(-4px);}
 .theme-dusk-split .top-tile:hover .ico-box,.theme-dusk-split .card:hover .ico-box{border-color:rgba(251,146,60,0.62);box-shadow:var(--spec-shadow),-3px 0 10px rgba(168,85,247,0.24),3px 0 10px rgba(251,146,60,0.24);}
 .theme-dusk-split .is-dragging-float::before{background-position:0% 0!important;opacity:1!important;}
-body.theme-dusk-split.anvil-dragging .card:hover,body.theme-dusk-split.anvil-dragging .card:focus-within,body.theme-dusk-split.anvil-dragging .top-tile:hover,body.theme-dusk-split.anvil-dragging .top-tile:focus-within{transform:none!important;}
+body.theme-dusk-split.anvil-dragging .card:not(.is-dragging-float):hover,body.theme-dusk-split.anvil-dragging .card:not(.is-dragging-float):focus-within,body.theme-dusk-split.anvil-dragging .top-tile:not(.is-dragging-float):hover,body.theme-dusk-split.anvil-dragging .top-tile:not(.is-dragging-float):focus-within{transform:none!important;}
 "#,
     }
 }
