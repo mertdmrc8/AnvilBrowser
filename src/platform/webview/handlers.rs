@@ -41,8 +41,9 @@ use crate::session::TabId;
 use super::helpers::{
     deduplicate_download_path, format_popup_title,
     is_allowed_external_protocol, is_allowed_home_message_source, is_certificate_error_status,
-    is_oauth_or_popup_request, is_safe_popup_or_tab_uri,
-    normalize_permission_origin, sanitize_download_filename, update_home_flag_on_nav_starting,
+    is_navigate_to_string_data_url, is_oauth_or_popup_request, is_safe_popup_or_tab_uri,
+    normalize_permission_origin, sanitize_download_filename, unwrap_verified_home_message,
+    update_home_flag_on_nav_starting,
 };
 
 const MAX_FAVICON_BYTES: usize = 1024 * 1024;
@@ -74,7 +75,8 @@ pub(super) fn wire_tab_handlers(
     next_download_id: &Rc<Cell<u64>>,
     pending_scroll_restore: Rc<Cell<Option<f64>>>,
     is_home_page: Rc<Cell<bool>>,
-    pending_home_load: Rc<Cell<bool>>,
+    pending_home_loads: Rc<Cell<u32>>,
+    home_bridge_nonce: Rc<RefCell<Option<String>>>,
 ) -> TabTokens {
     let mut accelerator_token = 0i64;
     {
@@ -167,7 +169,8 @@ pub(super) fn wire_tab_handlers(
     {
         let pending_nav = Rc::clone(&pending_main_nav);
         let is_home_for_nav = Rc::clone(&is_home_page);
-        let pending_home_for_nav = Rc::clone(&pending_home_load);
+        let pending_home_for_nav = Rc::clone(&pending_home_loads);
+        let nonce_for_nav = Rc::clone(&home_bridge_nonce);
         let cert_err_nav = Rc::clone(&cert_error_seen);
         let tx_nav = event_tx.clone();
         let wake_nav = Arc::clone(wake_ui);
@@ -196,10 +199,14 @@ pub(super) fn wire_tab_handlers(
                     );
                     is_home_for_nav.set(next_is_home);
                     pending_home_for_nav.set(next_pending);
+                    if !next_is_home {
+                        *nonce_for_nav.borrow_mut() = None;
+                    }
                     *pending_nav.borrow_mut() = Some(uri);
                 } else {
                     is_home_for_nav.set(false);
-                    pending_home_for_nav.set(false);
+                    pending_home_for_nav.set(0);
+                    *nonce_for_nav.borrow_mut() = None;
                 }
                 cert_err_nav.set(false);
                 let _ = tx_nav.send(WebViewEvent::LoadingChanged(tab_id, true));
@@ -232,9 +239,13 @@ pub(super) fn wire_tab_handlers(
     {
         let tx = event_tx.clone();
         let wake = Arc::clone(wake_ui);
+        let is_home_for_src = Rc::clone(&is_home_page);
         let handler = SourceChangedEventHandler::create(Box::new(move |sender, _| {
             if let Some(wv) = sender {
                 let url = read_webview_source(&wv);
+                if is_home_for_src.get() && is_navigate_to_string_data_url(&url) {
+                    return Ok(());
+                }
                 let _ = tx.send(WebViewEvent::UrlChanged(tab_id, url));
                 wake();
             }
@@ -696,8 +707,10 @@ pub(super) fn wire_tab_handlers(
         let tx = event_tx.clone();
         let wake = Arc::clone(wake_ui);
         let is_home_for_msg = Rc::clone(&is_home_page);
+        let nonce_for_msg = Rc::clone(&home_bridge_nonce);
         let handler = WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
-            // Security guard: accept WebMessage ONLY from NavigateToString anvil://home.
+            // Security guard: accept WebMessage ONLY from NavigateToString internal pages
+            // armed by navigate_to_html AND carrying the matching per-tab random bridge nonce.
             let Some(wv) = sender else {
                 return Ok(());
             };
@@ -717,11 +730,20 @@ pub(super) fn wire_tab_handlers(
             } else {
                 return Ok(());
             }
+            let max_envelope_bytes = MAX_WEB_MESSAGE_BYTES * 2 + 256;
             let mut msg_raw = PWSTR::null();
             if unsafe { args.TryGetWebMessageAsString(&mut msg_raw) }.is_ok() {
-                let json = take_pwstr(msg_raw);
-                if !json.is_empty() && json.len() <= MAX_WEB_MESSAGE_BYTES {
-                    let _ = tx.send(WebViewEvent::WebMessage(tab_id, json));
+                let raw_json = take_pwstr(msg_raw);
+                if raw_json.is_empty() || raw_json.len() > max_envelope_bytes {
+                    return Ok(());
+                }
+                let expected = nonce_for_msg.borrow();
+                let Some(payload) = unwrap_verified_home_message(&raw_json, expected.as_deref())
+                else {
+                    return Ok(());
+                };
+                if !payload.is_empty() && payload.len() <= MAX_WEB_MESSAGE_BYTES {
+                    let _ = tx.send(WebViewEvent::WebMessage(tab_id, payload));
                     wake();
                 }
             }

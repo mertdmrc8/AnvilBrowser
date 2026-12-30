@@ -563,17 +563,120 @@ pub fn is_about_blank_url(url: &str) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case("about:blank#"))
 }
 
+/// Returns `true` for `data:text/html` base64 URLs emitted by WebView2 `NavigateToString`.
+pub(super) fn is_navigate_to_string_data_url(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    const PREFIX_UTF8: &str = "data:text/html;charset=utf-8;base64,";
+    const PREFIX_PLAIN: &str = "data:text/html;base64,";
+    trimmed
+        .get(..PREFIX_UTF8.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX_UTF8))
+        || trimmed
+            .get(..PREFIX_PLAIN.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX_PLAIN))
+}
+
 #[cfg(any(windows, test))]
 pub(super) fn update_home_flag_on_nav_starting(
     uri: &str,
     current_is_home: bool,
-    pending_home_load: bool,
-) -> (bool, bool) {
+    pending_home_loads: u32,
+) -> (bool, u32) {
     if is_about_blank_url(uri) {
-        (current_is_home || pending_home_load, false)
+        (current_is_home || pending_home_loads > 0, pending_home_loads)
+    } else if is_navigate_to_string_data_url(uri) && pending_home_loads > 0 {
+        (true, pending_home_loads - 1)
     } else {
-        (false, false)
+        (false, 0)
     }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn generate_home_bridge_nonce() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let a = RandomState::new().hash_one((seq, 0u8));
+    let b = RandomState::new().hash_one((seq, 1u8));
+    format!("{a:016x}{b:016x}")
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn inject_home_bridge_nonce_script(html: &str, nonce: &str) -> String {
+    let nonce_json = encode_js_string(nonce);
+    let snippet = format!(
+        r#"<script>(function(){{try{{var wv=window.chrome&&window.chrome.webview;if(!wv||typeof wv.postMessage!=="function")return;var send=wv.postMessage.bind(wv);var tok={nonce_json};var wrap=function(m){{var p=typeof m==="string"?m:JSON.stringify(m);return send(JSON.stringify({{__anvil_nonce:tok,__anvil_payload:p}}));}};try{{Object.defineProperty(wv,"postMessage",{{value:wrap,writable:false,configurable:false}});}}catch(_){{wv.postMessage=wrap;}}}}catch(_){{}}}})();</script>"#
+    );
+    let insert_at = find_bridge_script_insert_offset(html);
+    let mut out = String::with_capacity(html.len() + snippet.len());
+    out.push_str(&html[..insert_at]);
+    out.push_str(&snippet);
+    out.push_str(&html[insert_at..]);
+    out
+}
+
+#[cfg(any(windows, test))]
+fn find_bridge_script_insert_offset(html: &str) -> usize {
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
+    while i + 5 <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1..i + 5].eq_ignore_ascii_case(b"head")
+            && bytes
+                .get(i + 5)
+                .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace())
+        {
+            if let Some(gt_rel) = bytes[i + 5..].iter().position(|&b| b == b'>') {
+                return i + 5 + gt_rel + 1;
+            }
+        }
+        i += 1;
+    }
+    if let Some(first) = bytes.first().copied() {
+        if first == b'<' {
+            let trimmed_start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(0);
+            if bytes
+                .get(trimmed_start..trimmed_start + 9)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"<!doctype"))
+            {
+                if let Some(gt_rel) = bytes[trimmed_start..].iter().position(|&b| b == b'>') {
+                    return trimmed_start + gt_rel + 1;
+                }
+            }
+        }
+    }
+    0
+}
+
+#[cfg(any(windows, test))]
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn unwrap_verified_home_message(
+    raw_json: &str,
+    expected_nonce: Option<&str>,
+) -> Option<String> {
+    let expected = expected_nonce.filter(|n| !n.is_empty())?;
+    let parsed: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let obj = parsed.as_object()?;
+    let nonce = obj.get("__anvil_nonce")?.as_str()?;
+    if !constant_time_eq(nonce.as_bytes(), expected.as_bytes()) {
+        return None;
+    }
+    let payload = obj.get("__anvil_payload")?.as_str()?;
+    (!payload.is_empty()).then(|| payload.to_string())
 }
 
 #[cfg(any(windows, test))]

@@ -62,10 +62,10 @@ use crate::ui::layout::Rect;
 
 use super::helpers::{
     build_cosmetic_inject_js, build_early_adblock_doc_created_js, build_find_count_js,
-    build_find_js, build_sleep_probe_js, classify_document_request, map_resource_context,
-    normalize_permission_origin, parse_find_match_count_json, parse_sleep_probe_json,
-    percent_decode_utf8, resize_preview_jpeg, should_abort_sleep_for_dirty_form,
-    should_navigate_on_wake,
+    build_find_js, build_sleep_probe_js, classify_document_request, generate_home_bridge_nonce,
+    inject_home_bridge_nonce_script, map_resource_context, normalize_permission_origin,
+    parse_find_match_count_json, parse_sleep_probe_json, percent_decode_utf8, resize_preview_jpeg,
+    should_abort_sleep_for_dirty_form, should_navigate_on_wake,
 };
 
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -338,7 +338,8 @@ pub(super) struct LiveTab {
     pub(super) doc_created_script_id: Rc<RefCell<Option<String>>>,
     pub(super) doc_created_script_gen: Rc<Cell<u64>>,
     pub(super) is_home_page: Rc<Cell<bool>>,
-    pub(super) pending_home_load: Rc<Cell<bool>>,
+    pub(super) pending_home_loads: Rc<Cell<u32>>,
+    pub(super) home_bridge_nonce: Rc<RefCell<Option<String>>>,
     pub(super) pending_scroll_restore: Rc<Cell<Option<f64>>>,
     pub(super) visible: bool,
     pub(super) active_sleep_op: Arc<AtomicU64>,
@@ -546,7 +547,8 @@ impl WebViewManager {
             let will_navigate = should_navigate_on_wake(&current_url, &url);
             if will_navigate {
                 tab.is_home_page.set(false);
-                tab.pending_home_load.set(false);
+                tab.pending_home_loads.set(0);
+                *tab.home_bridge_nonce.borrow_mut() = None;
                 tab.pending_scroll_restore.set(safe_scroll);
                 navigate_webview(&tab.webview, &url);
             }
@@ -950,7 +952,8 @@ impl WebViewManager {
             tab.active_sleep_op.store(0, Ordering::Release);
             tab.sleep_op = None;
             tab.is_home_page.set(false);
-            tab.pending_home_load.set(false);
+            tab.pending_home_loads.set(0);
+            *tab.home_bridge_nonce.borrow_mut() = None;
             tab.pending_scroll_restore.set(None);
             navigate_webview(&tab.webview, url);
         } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
@@ -970,10 +973,13 @@ impl WebViewManager {
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
             tab.active_sleep_op.store(0, Ordering::Release);
             tab.sleep_op = None;
+            let nonce = generate_home_bridge_nonce();
             tab.is_home_page.set(true);
-            tab.pending_home_load.set(true);
+            tab.pending_home_loads
+                .set(tab.pending_home_loads.get().saturating_add(1));
+            *tab.home_bridge_nonce.borrow_mut() = Some(nonce.clone());
             tab.pending_scroll_restore.set(None);
-            navigate_webview_html(&tab.webview, html);
+            navigate_webview_html(&tab.webview, html, &nonce);
         } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
             if !req.cancelled {
                 if !is_internal_url(&req.url) {
@@ -1723,7 +1729,8 @@ impl WebViewManager {
             (req.scroll_y.is_finite() && req.scroll_y > 0.0).then_some(req.scroll_y);
         let scroll_cell = Rc::new(Cell::new(pending_scroll_restore));
         let is_home_cell = Rc::new(Cell::new(false));
-        let pending_home_cell = Rc::new(Cell::new(false));
+        let pending_home_cell = Rc::new(Cell::new(0u32));
+        let home_nonce_cell = Rc::new(RefCell::new(None::<String>));
         let doc_created_script_id = Rc::new(RefCell::new(None));
         let doc_created_script_gen = Rc::new(Cell::new(0u64));
 
@@ -1764,6 +1771,7 @@ impl WebViewManager {
             Rc::clone(&scroll_cell),
             Rc::clone(&is_home_cell),
             Rc::clone(&pending_home_cell),
+            Rc::clone(&home_nonce_cell),
         );
 
         apply_bounds(&controller, req.bounds);
@@ -1779,7 +1787,8 @@ impl WebViewManager {
                 doc_created_script_id,
                 doc_created_script_gen,
                 is_home_page: is_home_cell,
-                pending_home_load: pending_home_cell,
+                pending_home_loads: pending_home_cell,
+                home_bridge_nonce: home_nonce_cell,
                 pending_scroll_restore: scroll_cell,
                 visible: req.visible,
                 active_sleep_op: Arc::new(AtomicU64::new(0)),
@@ -1791,10 +1800,13 @@ impl WebViewManager {
 
         if let Some(html) = req.pending_html {
             if let Some(tab) = self.tabs.get(&tab_id) {
+                let nonce = generate_home_bridge_nonce();
                 tab.is_home_page.set(true);
-                tab.pending_home_load.set(true);
+                tab.pending_home_loads
+                    .set(tab.pending_home_loads.get().saturating_add(1));
+                *tab.home_bridge_nonce.borrow_mut() = Some(nonce.clone());
                 tab.pending_scroll_restore.set(None);
-                navigate_webview_html(&tab.webview, &html);
+                navigate_webview_html(&tab.webview, &html, &nonce);
             }
         } else if !req.url.is_empty() && !is_internal_url(&req.url) {
             if let Some(tab) = self.tabs.get(&tab_id) {
@@ -2180,8 +2192,9 @@ pub(super) fn navigate_webview(webview: &ICoreWebView2, url: &str) {
     }
 }
 
-pub(super) fn navigate_webview_html(webview: &ICoreWebView2, html: &str) {
-    let wide = HSTRING::from(html);
+pub(super) fn navigate_webview_html(webview: &ICoreWebView2, html: &str, nonce: &str) {
+    let wrapped = inject_home_bridge_nonce_script(html, nonce);
+    let wide = HSTRING::from(wrapped);
     unsafe {
         let _ = webview.NavigateToString(&wide);
     }

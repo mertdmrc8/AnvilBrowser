@@ -276,32 +276,56 @@ fn home_web_message_security_guards_block_external_origins() {
     assert!(!is_http_or_https_url("anvil://home"));
     assert!(!is_http_or_https_url(""));
 
-    // Initial empty/about:blank navigation and NavigateToString's second about:blank
-    // both keep is_home_page = true while consuming pending_home_load.
+    // Initial empty/about:blank navigation and NavigateToString's data:text/html;base64,...
+    // both keep is_home_page = true while consuming pending_home_loads only on data: URL.
+    let nav_str_uri = "data:text/html;charset=utf-8;base64,PCFET0NUWVBFIGh0bWw+";
+    assert!(is_navigate_to_string_data_url(nav_str_uri));
+    assert!(is_navigate_to_string_data_url("DATA:TEXT/HTML;BASE64,PGh0bWw+"));
+    assert!(!is_navigate_to_string_data_url("data:text/html,<script>x</script>"));
+    assert!(!is_navigate_to_string_data_url("https://example.com/"));
+
     assert_eq!(
-        update_home_flag_on_nav_starting("about:blank", true, true),
-        (true, false)
+        update_home_flag_on_nav_starting("about:blank", true, 1),
+        (true, 1)
     );
     assert_eq!(
-        update_home_flag_on_nav_starting("about:blank", true, false),
-        (true, false)
+        update_home_flag_on_nav_starting("about:blank", true, 0),
+        (true, 0)
     );
     assert_eq!(
-        update_home_flag_on_nav_starting("ABOUT:BLANK", false, true),
-        (true, false)
+        update_home_flag_on_nav_starting("ABOUT:BLANK", false, 1),
+        (true, 1)
     );
     assert_eq!(
-        update_home_flag_on_nav_starting("", true, false),
-        (true, false)
+        update_home_flag_on_nav_starting("", true, 0),
+        (true, 0)
+    );
+    assert_eq!(
+        update_home_flag_on_nav_starting(nav_str_uri, true, 1),
+        (true, 0)
+    );
+    // Rapid double navigate_to_html consumes pending_home_loads one at a time.
+    let (h_d1, p_d1) = update_home_flag_on_nav_starting(nav_str_uri, true, 2);
+    assert_eq!((h_d1, p_d1), (true, 1));
+    let (h_d2, p_d2) = update_home_flag_on_nav_starting(nav_str_uri, h_d1, p_d1);
+    assert_eq!((h_d2, p_d2), (true, 0));
+    // Unarmed base64 data: navigation (pending == 0) must reset to false!
+    assert_eq!(
+        update_home_flag_on_nav_starting(nav_str_uri, true, 0),
+        (false, 0)
+    );
+    assert_eq!(
+        update_home_flag_on_nav_starting(nav_str_uri, false, 0),
+        (false, 0)
     );
     // Once on an external page (is_home_page == false), about:blank stays false.
     assert_eq!(
-        update_home_flag_on_nav_starting("about:blank", false, false),
-        (false, false)
+        update_home_flag_on_nav_starting("about:blank", false, 0),
+        (false, 0)
     );
     assert_eq!(
-        update_home_flag_on_nav_starting("", false, false),
-        (false, false)
+        update_home_flag_on_nav_starting("", false, 0),
+        (false, 0)
     );
     for other in [
         "https://example.com/",
@@ -311,31 +335,62 @@ fn home_web_message_security_guards_block_external_origins() {
         "blob:https://example.com/123",
     ] {
         assert_eq!(
-            update_home_flag_on_nav_starting(other, true, true),
-            (false, false),
+            update_home_flag_on_nav_starting(other, true, 1),
+            (false, 0),
             "uri={other}"
         );
         assert_eq!(
-            update_home_flag_on_nav_starting(other, true, false),
-            (false, false),
+            update_home_flag_on_nav_starting(other, true, 0),
+            (false, 0),
             "uri={other}"
         );
         assert_eq!(
-            update_home_flag_on_nav_starting(other, false, false),
-            (false, false),
+            update_home_flag_on_nav_starting(other, false, 0),
+            (false, 0),
             "uri={other}"
         );
     }
-    // Double about:blank during initial home load stays home; navigating to https resets it;
+    // Initial home load stays home; navigating to https resets it;
     // subsequent about:blank stays false.
-    let (h1, p1) = update_home_flag_on_nav_starting("about:blank", true, true);
-    assert_eq!((h1, p1), (true, false));
-    let (h2, p2) = update_home_flag_on_nav_starting("about:blank", h1, p1);
-    assert_eq!((h2, p2), (true, false));
+    let (h1, p1) = update_home_flag_on_nav_starting(nav_str_uri, true, 1);
+    assert_eq!((h1, p1), (true, 0));
+    let (h2, p2) = update_home_flag_on_nav_starting("about:blank#gorunum", h1, p1);
+    assert_eq!((h2, p2), (true, 0));
     let (h3, p3) = update_home_flag_on_nav_starting("https://example.com/", h2, p2);
-    assert_eq!((h3, p3), (false, false));
+    assert_eq!((h3, p3), (false, 0));
     let (h4, p4) = update_home_flag_on_nav_starting("about:blank", h3, p3);
-    assert_eq!((h4, p4), (false, false));
+    assert_eq!((h4, p4), (false, 0));
+
+    // Per-tab random bridge nonce injection and verification.
+    let n1 = generate_home_bridge_nonce();
+    let n2 = generate_home_bridge_nonce();
+    assert_eq!(n1.len(), 32);
+    assert_ne!(n1, n2);
+    let html = "<!DOCTYPE html><html><header>x</header><head><title>T</title></head><body></body></html>";
+    let injected = inject_home_bridge_nonce_script(html, &n1);
+    assert!(injected.starts_with("<!DOCTYPE html>"));
+    assert!(injected.contains("<head><script>"));
+    assert!(injected.contains(&n1));
+    assert!(!injected.contains("<header><script>"));
+    let envelope = serde_json::json!({
+        "__anvil_nonce": n1,
+        "__anvil_payload": r#"{"type":"open_settings"}"#,
+    })
+    .to_string();
+    assert_eq!(
+        unwrap_verified_home_message(&envelope, Some(&n1)),
+        Some(r#"{"type":"open_settings"}"#.to_string())
+    );
+    assert_eq!(unwrap_verified_home_message(&envelope, Some(&n2)), None);
+    assert_eq!(unwrap_verified_home_message(&envelope, None), None);
+    assert_eq!(
+        unwrap_verified_home_message(r#"{"type":"open_settings"}"#, Some(&n1)),
+        None
+    );
+    assert_eq!(
+        unwrap_verified_home_message("not json", Some(&n1)),
+        None
+    );
 }
 
 #[cfg(windows)]
@@ -652,12 +707,12 @@ fn about_blank_fragment_and_bidi_filename_and_find_count_parser() {
 
     assert!(is_allowed_home_message_source(true, "about:blank#gorunum"));
     assert_eq!(
-        update_home_flag_on_nav_starting("about:blank#gorunum", true, false),
-        (true, false)
+        update_home_flag_on_nav_starting("about:blank#gorunum", true, 0),
+        (true, 0)
     );
     assert_eq!(
-        update_home_flag_on_nav_starting("about:blank#gorunum", false, false),
-        (false, false)
+        update_home_flag_on_nav_starting("about:blank#gorunum", false, 0),
+        (false, 0)
     );
 
     // BiDi override/isolate spoofing chars stripped cleanly.
@@ -858,4 +913,480 @@ fn clamp_popup_rect_handles_small_320x240_work_area_without_panicking() {
     };
     let (x, y, w, h) = popups::clamp_popup_rect_for_work_area(small_work, features);
     assert_eq!((x, y, w, h), (0, 0, 320, 240));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires live WebView2 Runtime outside sandbox"]
+fn live_webview2_internal_bridge_home_and_settings() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::sync::{Arc, RwLock};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use webview2_com::ExecuteScriptCompletedHandler;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+        RegisterClassW, TranslateMessage, CW_USEDEFAULT, MSG, PM_REMOVE, WINDOW_EX_STYLE,
+        WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+    use windows_core::{w, HSTRING};
+
+    use crate::adblock_engine::AdblockService;
+    use crate::config::{AppPaths, Settings};
+    use crate::home_page::{self, HomeBookmarkCard, HomeTopSite};
+    use crate::internal_pages::{self, SettingsPageData, UpdateBannerState, WorkspaceSummary};
+    use crate::theme::{theme_by_id, ThemeId};
+    use crate::ui::layout::Rect;
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn pump(mgr: &mut WebViewManager, ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        let mut msg = MSG::default();
+        while Instant::now() < deadline {
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            mgr.poll_internal();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_nav_done(
+        mgr: &mut WebViewManager,
+        rx: &mpsc::Receiver<WebViewEvent>,
+        target_tab: TabId,
+        events: &mut Vec<WebViewEvent>,
+        timeout_ms: u64,
+    ) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut msg = MSG::default();
+        while Instant::now() < deadline {
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            mgr.poll_internal();
+            while let Ok(ev) = rx.try_recv() {
+                eprintln!("[DIAG Event] {:?}", ev);
+                let done = matches!(
+                    ev,
+                    WebViewEvent::NavigationCompleted { tab_id, .. } if tab_id == target_tab
+                );
+                events.push(ev);
+                if done {
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn drain_events(
+        mgr: &mut WebViewManager,
+        rx: &mpsc::Receiver<WebViewEvent>,
+        events: &mut Vec<WebViewEvent>,
+        ms: u64,
+    ) {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        let mut msg = MSG::default();
+        while Instant::now() < deadline {
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            mgr.poll_internal();
+            while let Ok(ev) = rx.try_recv() {
+                eprintln!("[DIAG Event] {:?}", ev);
+                events.push(ev);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn eval_js(mgr: &mut WebViewManager, tab_id: TabId, script: &str) -> String {
+        let result = Rc::new(RefCell::new(None::<String>));
+        let res_cb = Rc::clone(&result);
+        let wv = mgr
+            .tabs
+            .get(&tab_id)
+            .expect("tab must be live")
+            .webview
+            .clone();
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
+            *res_cb.borrow_mut() = Some(format!("hr={hr:?} val={json}"));
+            Ok(())
+        }));
+        let wide = HSTRING::from(script);
+        unsafe {
+            wv.ExecuteScript(&wide, &handler).expect("ExecuteScript");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut msg = MSG::default();
+        while Instant::now() < deadline {
+            if let Some(val) = result.borrow().clone() {
+                return val;
+            }
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            mgr.poll_internal();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        "TIMEOUT".to_string()
+    }
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let hinst = unsafe { GetModuleHandleW(None) }.expect("module handle");
+    let cls_name = w!("AnvilLiveBridgeTestWnd");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinst.into(),
+        lpszClassName: cls_name,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = RegisterClassW(&wc);
+    }
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            cls_name,
+            w!("AnvilLiveBridgeTest"),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1024,
+            768,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+    }
+    .expect("CreateWindowExW");
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "anvil_live_bridge_{}_{nanos}",
+        std::process::id()
+    ));
+    let paths = AppPaths::from_base(temp_dir.clone());
+
+    let (tx, rx) = mpsc::channel();
+    let mut mgr = WebViewManager::new(
+        paths,
+        false,
+        Arc::new(RwLock::new(AdblockService::from_rules_for_test(&[]))),
+        Arc::new(RwLock::new(BTreeSet::new())),
+        Arc::new(AtomicBool::new(true)),
+        tx,
+        Arc::new(|| {}),
+    );
+    mgr.init_environment().expect("init_environment");
+
+    let mut events = Vec::new();
+    let env_deadline = Instant::now() + Duration::from_secs(15);
+    while !mgr.is_ready() && Instant::now() < env_deadline {
+        pump(&mut mgr, 25);
+        while let Ok(ev) = rx.try_recv() {
+            eprintln!("[DIAG Event] {:?}", ev);
+            events.push(ev);
+        }
+    }
+    assert!(mgr.is_ready(), "WebView2 environment failed to initialize");
+
+    // --- TEST 1: anvil://home ---
+    let theme = theme_by_id(ThemeId::LiquidGlass);
+    let bookmarks = vec![HomeBookmarkCard {
+        url: "https://example.com/".to_string(),
+        title: "Example".to_string(),
+        domain: "example.com".to_string(),
+        group_name: "Genel".to_string(),
+        favicon_data_uri: None,
+    }];
+    let top_sites = vec![HomeTopSite {
+        title: "Rust".to_string(),
+        url: "https://www.rust-lang.org/".to_string(),
+        favicon_data_uri: None,
+    }];
+    let home_html = home_page::render_home_html_with_top_sites(
+        theme,
+        "Google",
+        &bookmarks,
+        &["Genel".to_string()],
+        &top_sites,
+        false,
+    );
+
+    mgr.create_or_wake_tab(
+        hwnd.0 as isize,
+        1,
+        crate::config::HOME_PAGE_URL.to_string(),
+        Rect::new(0, 0, 1024, 768),
+        0.0,
+        1.0,
+        true,
+    );
+    mgr.navigate_to_html(1, &home_html);
+    let nav_ok = wait_for_nav_done(&mut mgr, &rx, 1, &mut events, 15_000);
+    eprintln!("[DIAG] home nav_ok={nav_ok}");
+    assert!(nav_ok, "home navigation did not complete");
+
+    let probe = eval_js(
+        &mut mgr,
+        1,
+        r#"(function(){
+            return JSON.stringify({
+                href: location.href,
+                origin: location.origin,
+                hasChrome: typeof window.chrome,
+                hasWebview: typeof (window.chrome && window.chrome.webview),
+                hasPostMessage: typeof (window.chrome && window.chrome.webview && window.chrome.webview.postMessage),
+                hasSettingsBtn: !!document.getElementById('settingsBtn'),
+                hasTopTile: !!document.querySelector('.top-tile'),
+                hasCardLink: !!document.querySelector('.card-link')
+            });
+        })()"#,
+    );
+    eprintln!("[DIAG home probe] {probe}");
+
+    events.clear();
+    let click_home = eval_js(
+        &mut mgr,
+        1,
+        r#"(function(){
+            try {
+                document.getElementById('settingsBtn').click();
+                document.querySelector('.top-tile').click();
+                document.querySelector('.card-link').click();
+                return 'clicked_ok';
+            } catch (e) {
+                return 'err:' + String(e);
+            }
+        })()"#,
+    );
+    eprintln!("[DIAG home click] {click_home}");
+    drain_events(&mut mgr, &rx, &mut events, 1000);
+
+    let home_msgs: Vec<String> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            WebViewEvent::WebMessage(1, s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    eprintln!("[DIAG home web_messages] {:?}", home_msgs);
+
+    // --- TEST 2: anvil://settings ---
+    let settings = Settings::default();
+    let workspaces = vec![WorkspaceSummary {
+        id: 1,
+        name: "Genel".to_string(),
+        badge: "GN".to_string(),
+        tab_count: 1,
+    }];
+    let settings_html = internal_pages::render_settings_html(&SettingsPageData {
+        theme,
+        settings: &settings,
+        workspaces: &workspaces,
+        site_permissions: &[],
+        adblock_refresh_status: None,
+        adblock_refreshing: false,
+        update: UpdateBannerState::default(),
+        is_private: false,
+        status_message: None,
+    });
+    mgr.create_or_wake_tab(
+        hwnd.0 as isize,
+        2,
+        crate::config::SETTINGS_PAGE_URL.to_string(),
+        Rect::new(0, 0, 1024, 768),
+        0.0,
+        1.0,
+        true,
+    );
+    // Trigger rapid double navigate_to_html to verify pending_home_loads counter handles it.
+    mgr.navigate_to_html(2, &settings_html);
+    mgr.navigate_to_html(2, &settings_html);
+    let nav2_ok = wait_for_nav_done(&mut mgr, &rx, 2, &mut events, 15_000);
+    eprintln!("[DIAG] settings nav_ok={nav2_ok}");
+    assert!(nav2_ok, "settings navigation did not complete");
+
+    let probe2 = eval_js(
+        &mut mgr,
+        2,
+        r#"(function(){
+            return JSON.stringify({
+                href: location.href,
+                origin: location.origin,
+                hasThemeBtn: !!document.querySelector('[data-theme="OledCarbon"]'),
+                hasToggleBtn: !!document.querySelector('[data-toggle="show_ram_pill"]')
+            });
+        })()"#,
+    );
+    eprintln!("[DIAG settings probe] {probe2}");
+
+    events.clear();
+    let click_settings = eval_js(
+        &mut mgr,
+        2,
+        r#"(function(){
+            try {
+                document.querySelector('[data-theme="OledCarbon"]').click();
+                document.querySelector('[data-toggle="show_ram_pill"]').click();
+                return 'clicked_ok';
+            } catch (e) {
+                return 'err:' + String(e);
+            }
+        })()"#,
+    );
+    eprintln!("[DIAG settings click] {click_settings}");
+    drain_events(&mut mgr, &rx, &mut events, 1000);
+
+    let settings_msgs: Vec<String> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            WebViewEvent::WebMessage(2, s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    eprintln!("[DIAG settings web_messages] {:?}", settings_msgs);
+
+    // --- TEST 3: Unarmed data: navigation spoof attempt ---
+    mgr.create_or_wake_tab(
+        hwnd.0 as isize,
+        3,
+        "data:text/html,<script>setTimeout(()=>window.chrome.webview.postMessage('{\"type\":\"open_settings\"}'),100)</script>".to_string(),
+        Rect::new(0, 0, 1024, 768),
+        0.0,
+        1.0,
+        true,
+    );
+    events.clear();
+    let nav3_ok = wait_for_nav_done(&mut mgr, &rx, 3, &mut events, 15_000);
+    eprintln!("[DIAG] spoof nav_ok={nav3_ok}");
+    drain_events(&mut mgr, &rx, &mut events, 800);
+    let spoof_msgs: Vec<String> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            WebViewEvent::WebMessage(3, s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    eprintln!("[DIAG spoof web_messages] {:?}", spoof_msgs);
+
+    // --- TEST 4: Base64 data: spoof navigating away from armed internal tab ---
+    // base64("<script>setTimeout(()=>window.chrome.webview.postMessage('{\"type\":\"open_settings\"}'),100)</script>")
+    mgr.navigate(
+        1,
+        "data:text/html;charset=utf-8;base64,PHNjcmlwdD5zZXRUaW1lb3V0KCgpPT53aW5kb3cuY2hyb21lLndlYnZpZXcucG9zdE1lc3NhZ2UoJ3sidHlwZSI6Im9wZW5fc2V0dGluZ3MifScpLDEwMCk8L3NjcmlwdD4=",
+    );
+    events.clear();
+    let nav4_ok = wait_for_nav_done(&mut mgr, &rx, 1, &mut events, 15_000);
+    eprintln!("[DIAG] b64 spoof nav_ok={nav4_ok}");
+    drain_events(&mut mgr, &rx, &mut events, 800);
+    let b64_spoof_msgs: Vec<String> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            WebViewEvent::WebMessage(1, s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    eprintln!("[DIAG b64 spoof web_messages] {:?}", b64_spoof_msgs);
+
+    // --- TEST 5: Simulated renderer race — direct webview.Navigate to base64 data: while armed ---
+    // Even if pending_home_loads > 0, the per-tab random bridge nonce blocks any spoof message.
+    if let Some(tab) = mgr.tabs.get(&2) {
+        tab.is_home_page.set(true);
+        tab.pending_home_loads.set(1);
+        *tab.home_bridge_nonce.borrow_mut() = Some(generate_home_bridge_nonce());
+        let wv = tab.webview.clone();
+        let spoof_uri = HSTRING::from(
+            "data:text/html;charset=utf-8;base64,PHNjcmlwdD5zZXRUaW1lb3V0KCgpPT53aW5kb3cuY2hyb21lLndlYnZpZXcucG9zdE1lc3NhZ2UoJ3sidHlwZSI6Im9wZW5fc2V0dGluZ3MifScpLDEwMCk8L3NjcmlwdD4=",
+        );
+        unsafe {
+            let _ = wv.Navigate(&spoof_uri);
+        }
+    }
+    events.clear();
+    let nav5_ok = wait_for_nav_done(&mut mgr, &rx, 2, &mut events, 15_000);
+    eprintln!("[DIAG] race spoof nav_ok={nav5_ok}");
+    drain_events(&mut mgr, &rx, &mut events, 800);
+    let race_spoof_msgs: Vec<String> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            WebViewEvent::WebMessage(2, s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    eprintln!("[DIAG race spoof web_messages] {:?}", race_spoof_msgs);
+
+    mgr.close_all();
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    assert!(
+        home_msgs.iter().any(|m| m.contains("open_settings")),
+        "expected open_settings from home, got {home_msgs:?}"
+    );
+    assert!(
+        home_msgs.iter().any(|m| m.contains("rust-lang.org")),
+        "expected top-tile navigate from home, got {home_msgs:?}"
+    );
+    assert!(
+        home_msgs.iter().any(|m| m.contains("example.com")),
+        "expected card-link navigate from home, got {home_msgs:?}"
+    );
+    assert!(
+        settings_msgs.iter().any(|m| m.contains("set_theme")),
+        "expected set_theme from settings, got {settings_msgs:?}"
+    );
+    assert!(
+        settings_msgs.iter().any(|m| m.contains("set_toggle")),
+        "expected set_toggle from settings, got {settings_msgs:?}"
+    );
+    assert!(
+        spoof_msgs.is_empty(),
+        "unarmed data: page must NOT deliver WebMessage, got {spoof_msgs:?}"
+    );
+    assert!(
+        b64_spoof_msgs.is_empty(),
+        "base64 data: spoof page must NOT deliver WebMessage, got {b64_spoof_msgs:?}"
+    );
+    assert!(
+        race_spoof_msgs.is_empty(),
+        "race base64 data: spoof page must NOT deliver WebMessage, got {race_spoof_msgs:?}"
+    );
 }
