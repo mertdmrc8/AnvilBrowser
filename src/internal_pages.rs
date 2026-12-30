@@ -6,7 +6,11 @@ use crate::config::{
     AnimationSpeed, NewTabBehavior, SearchEngine, Settings, StartupBehavior, TabBarPosition,
     DOWNLOADS_PAGE_URL, HISTORY_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
 };
-use crate::theme::{themes_in_family, Color, ThemeFamily, ThemeId, ThemeTokens};
+use crate::home_page::{
+    build_page_body_class, color_to_css, escape_html, render_internal_theme_signature_css,
+    theme_base_bg_hex, theme_danger_colors, validate_http_url,
+};
+use crate::theme::{themes_in_family, ThemeFamily, ThemeId, ThemeTokens};
 
 const MAX_INTERNAL_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_FIELD_CHARS: usize = 2048;
@@ -783,10 +787,10 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
         for t in themes_in_family(family) {
             let tid = serde_enum_str(&t.id);
             let active = if s.theme == t.id { " active" } else { "" };
-            let bg = color_css(t.bg);
-            let surf = color_css(t.surface);
-            let acc = color_css(t.accent);
-            let fg = color_css(t.fg);
+            let bg = color_to_css(t.bg);
+            let surf = color_to_css(t.surface);
+            let acc = color_to_css(t.accent);
+            let fg = color_to_css(t.fg);
             let esc_code = escape_html(t.code);
             let esc_name = escape_html(t.name);
             let mode_tag = if t.uses_mica {
@@ -2594,42 +2598,25 @@ fn write_page_head(
     } else {
         1.0
     };
-    let theme_cls = crate::home_page::theme_body_class(theme.id);
-    let mut body_classes = String::from(theme_cls);
-    if scale <= 0.001 {
-        body_classes.push_str(" anim-off");
-    }
-    if game_mode {
-        body_classes.push_str(" game-mode");
-    }
+    let body_classes = build_page_body_class(theme.id, scale <= 0.001, game_mode);
     let body_cls = format!(r#" class="{body_classes}""#);
-    let theme_signature_css = crate::home_page::render_internal_theme_signature_css(theme.id);
-    let base_backdrop = if theme.is_dark {
-        Color::hex(0x000000)
-    } else {
-        Color::hex(0xFFFFFF)
-    };
+    let theme_signature_css = render_internal_theme_signature_css(theme.id);
     let color_scheme = if theme.is_dark { "dark" } else { "light" };
-    let bg_base = theme.bg.opaque_over(base_backdrop).to_hex_rgb();
-    let surface = color_css(theme.surface);
-    let fg = color_css(theme.fg);
-    let muted = color_css(theme.muted_fg);
-    let border = color_css(theme.border);
-    let input_bg = color_css(theme.input_bg);
-    let hover = color_css(theme.hover);
-    let accent = color_css(theme.accent);
-    let accent_fg = color_css(theme.accent_fg());
-    let accent_soft = color_css(theme.accent_soft);
-    let accent_border = color_css(theme.accent_border);
-    let spec_top = color_css(theme.specular_top());
-    let glow_a = color_css(theme.ambient_glow());
-    let glow_b = color_css(theme.secondary_glow());
-    let danger_fg = if theme.is_dark { "#F87171" } else { "#B91C1C" };
-    let danger_border = if theme.is_dark {
-        "rgba(248,113,113,.55)"
-    } else {
-        "rgba(185,28,28,.45)"
-    };
+    let bg_base = theme_base_bg_hex(theme);
+    let surface = color_to_css(theme.surface);
+    let fg = color_to_css(theme.fg);
+    let muted = color_to_css(theme.muted_fg);
+    let border = color_to_css(theme.border);
+    let input_bg = color_to_css(theme.input_bg);
+    let hover = color_to_css(theme.hover);
+    let accent = color_to_css(theme.accent);
+    let accent_fg = color_to_css(theme.accent_fg());
+    let accent_soft = color_to_css(theme.accent_soft);
+    let accent_border = color_to_css(theme.accent_border);
+    let spec_top = color_to_css(theme.specular_top());
+    let glow_a = color_to_css(theme.ambient_glow());
+    let glow_b = color_to_css(theme.secondary_glow());
+    let (danger_fg, danger_border) = theme_danger_colors(theme);
     let private_border = if theme.is_dark {
         "rgba(167,139,250,.55)"
     } else {
@@ -2832,35 +2819,6 @@ fn serde_enum_str<T: serde::Serialize>(val: &T) -> String {
         .to_string()
 }
 
-fn color_css(color: Color) -> String {
-    if color.a == 0xFF {
-        color.to_hex_rgb()
-    } else {
-        format!(
-            "rgba({}, {}, {}, {:.3})",
-            color.r,
-            color.g,
-            color.b,
-            color.a as f32 / 255.0
-        )
-    }
-}
-
-fn escape_html(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 fn clean_short_text(raw: &str, max_chars: usize) -> Option<String> {
     let t = raw.trim();
     if t.is_empty() || t.chars().any(|c| c == '\0' || c.is_control()) {
@@ -2876,21 +2834,6 @@ fn clean_multiline_text(raw: &str, max_chars: usize) -> String {
         .collect::<String>()
         .trim()
         .to_string()
-}
-
-fn validate_http_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().count() > MAX_FIELD_CHARS
-        || trimmed.chars().any(|c| c.is_control())
-    {
-        return None;
-    }
-    let parsed = url::Url::parse(trimmed).ok()?;
-    match parsed.scheme() {
-        "http" | "https" if parsed.host_str().is_some() => Some(trimmed.to_string()),
-        _ => None,
-    }
 }
 
 fn normalize_domain_input(raw: &str) -> Option<String> {

@@ -265,7 +265,7 @@ impl BrowserDb {
         let normalized_title = if title.trim().is_empty() { "" } else { title };
         let url_folded = fold_tr_index(url);
         let title_folded = fold_tr_index(normalized_title);
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO history (url, title, visit_count, last_visited_ms, url_folded, title_folded)
              VALUES (?1, ?2, 1, ?3, ?4, ?5)
              ON CONFLICT(url) DO UPDATE SET
@@ -274,8 +274,8 @@ impl BrowserDb {
                 url_folded = excluded.url_folded,
                 visit_count = history.visit_count + 1,
                 last_visited_ms = excluded.last_visited_ms",
-            params![url, normalized_title, now_ms, url_folded, title_folded],
         )?;
+        stmt.execute(params![url, normalized_title, now_ms, url_folded, title_folded])?;
         Ok(())
     }
 
@@ -289,7 +289,7 @@ impl BrowserDb {
         }
         let needle = fold_tr_index(query.trim());
         if needle.is_empty() {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT id, url, title, visit_count, last_visited_ms
                  FROM history
                  ORDER BY last_visited_ms DESC, visit_count DESC, id DESC
@@ -306,7 +306,7 @@ impl BrowserDb {
             })?;
             return rows.collect();
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, url, title, visit_count, last_visited_ms
              FROM history
              WHERE instr(url_folded, ?1) > 0 OR instr(title_folded, ?1) > 0
@@ -446,7 +446,7 @@ impl BrowserDb {
         let hidden: HashSet<String> = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT domain FROM speed_dial_hidden")?;
+                .prepare_cached("SELECT domain FROM speed_dial_hidden")?;
             let rows = stmt
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -455,14 +455,14 @@ impl BrowserDb {
         let order_map: std::collections::HashMap<String, i64> = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT domain, sort_order FROM speed_dial_order")?;
+                .prepare_cached("SELECT domain, sort_order FROM speed_dial_order")?;
             let rows = stmt
                 .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
             rows.into_iter().collect()
         };
         let scan_limit = limit.saturating_mul(50).clamp(200, 2000);
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, url, title, visit_count, last_visited_ms
              FROM history
              ORDER BY visit_count DESC, last_visited_ms DESC, id DESC
@@ -680,7 +680,7 @@ impl BrowserDb {
     pub fn list_bookmark_groups(&self) -> Result<Vec<String>, rusqlite::Error> {
         let mut stmt = self
             .conn
-            .prepare("SELECT DISTINCT group_name FROM bookmarks")?;
+            .prepare_cached("SELECT DISTINCT group_name FROM bookmarks")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut unique = BTreeSet::new();
         for row in rows {
@@ -706,7 +706,7 @@ impl BrowserDb {
     }
 
     pub fn list_bookmarks(&self) -> Result<Vec<Bookmark>, rusqlite::Error> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, url, title, group_name, created_ms
              FROM bookmarks
              ORDER BY sort_order ASC, created_ms DESC, id DESC",
@@ -724,19 +724,17 @@ impl BrowserDb {
     }
 
     pub fn is_bookmarked(&self, url: &str) -> Result<bool, rusqlite::Error> {
-        self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM bookmarks WHERE url = ?1)",
-            params![url],
-            |row| row.get(0),
-        )
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM bookmarks WHERE url = ?1)")?;
+        stmt.query_row(params![url], |row| row.get(0))
     }
 
     pub fn get_bookmark_group(&self, url: &str) -> Result<Option<String>, rusqlite::Error> {
-        match self.conn.query_row(
-            "SELECT group_name FROM bookmarks WHERE url = ?1",
-            params![url],
-            |row| row.get::<_, String>(0),
-        ) {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT group_name FROM bookmarks WHERE url = ?1")?;
+        match stmt.query_row(params![url], |row| row.get::<_, String>(0)) {
             Ok(group) => Ok(Some(normalize_bookmark_group(&group))),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(err) => Err(err),
@@ -820,14 +818,11 @@ impl BrowserDb {
 
     pub fn get_site_zoom(&self, host: &str) -> Option<f64> {
         let norm = normalize_site_zoom_host(host)?;
-        let raw: f64 = self
+        let mut stmt = self
             .conn
-            .query_row(
-                "SELECT zoom_factor FROM site_zoom WHERE host = ?1",
-                params![norm],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT zoom_factor FROM site_zoom WHERE host = ?1")
             .ok()?;
+        let raw: f64 = stmt.query_row(params![norm], |row| row.get(0)).ok()?;
         raw.is_finite()
             .then(|| raw.clamp(MIN_SITE_ZOOM, MAX_SITE_ZOOM))
     }
@@ -880,7 +875,7 @@ impl BrowserDb {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, url, filename, dest_path, status, created_ms, bytes_received, total_bytes
              FROM downloads
              ORDER BY created_ms DESC, id DESC
@@ -919,14 +914,14 @@ impl BrowserDb {
 
         {
             let mut bm_stmt = if needle.is_empty() {
-                self.conn.prepare(
+                self.conn.prepare_cached(
                     "SELECT url, title
                      FROM bookmarks
                      ORDER BY created_ms DESC, id DESC
                      LIMIT ?1",
                 )?
             } else {
-                self.conn.prepare(
+                self.conn.prepare_cached(
                     "SELECT url, title
                      FROM bookmarks
                      WHERE instr(url_folded, ?1) > 0 OR instr(title_folded, ?1) > 0
@@ -954,14 +949,14 @@ impl BrowserDb {
         if results.len() < limit {
             let fetch_limit = limit.saturating_add(seen.len());
             let mut hist_stmt = if needle.is_empty() {
-                self.conn.prepare(
+                self.conn.prepare_cached(
                     "SELECT url, title
                      FROM history
                      ORDER BY visit_count DESC, last_visited_ms DESC, id DESC
                      LIMIT ?1",
                 )?
             } else {
-                self.conn.prepare(
+                self.conn.prepare_cached(
                     "SELECT url, title
                      FROM history
                      WHERE instr(url_folded, ?1) > 0 OR instr(title_folded, ?1) > 0
@@ -1124,7 +1119,7 @@ impl BrowserDb {
         let Some(host) = passwords::normalize_credential_host(page_url) else {
             return Ok(Vec::new());
         };
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, site_name, url, host, username, password_blob, note, updated_at
              FROM saved_passwords
              WHERE host = ?1
@@ -1145,7 +1140,7 @@ impl BrowserDb {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, site_name, url, host, username, password_blob, note, updated_at
              FROM saved_passwords
              ORDER BY updated_at DESC, id DESC
@@ -1334,7 +1329,7 @@ impl BrowserDb {
     }
 
     pub fn get_password_by_id(&self, id: i64) -> Result<Option<SavedPasswordRecord>, rusqlite::Error> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, site_name, url, host, username, password_blob, note, updated_at
              FROM saved_passwords
              WHERE id = ?1",
@@ -1356,7 +1351,7 @@ impl BrowserDb {
             return Ok(Vec::new());
         }
         let needle = query.trim();
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, site_name, url, host, username, password_blob, note, updated_at
              FROM saved_passwords
              WHERE anvil_contains(site_name, ?1)

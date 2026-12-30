@@ -232,7 +232,7 @@ fn render_hover_preview_card_handles_active_jpeg_and_sleeping_placeholder_across
         domain: "rust-lang.org".to_string(),
         status_label: "Aktif".to_string(),
         is_sleeping: false,
-        preview_path: Some(jpg_path.clone()),
+        preview_path: Some(jpg_path),
     };
     let sleeping_data = HoverPreviewData {
         tab_id: 2,
@@ -710,7 +710,7 @@ fn bookmark_downloads_and_permission_popovers_hit_test_scroll_and_render_wcag_aa
     })));
     assert!(!bm_kind.same_slot(&PopupKind::BookmarkPopover(BookmarkPopoverModel {
         url: "https://other.example/".to_string(),
-        ..bm_model.clone()
+        ..bm_model
     })));
 
     // 2. DownloadsPopover (in_progress, paused, completed existing, completed missing, interrupted + empty)
@@ -764,7 +764,7 @@ fn bookmark_downloads_and_permission_popovers_hit_test_scroll_and_render_wcag_aa
         active_count: 2,
         is_private: false,
     };
-    let dl_kind = PopupKind::DownloadsPopover(dl_model.clone());
+    let dl_kind = PopupKind::DownloadsPopover(dl_model);
     let dl_actions = collect_actions_for(&dl_kind, &data, 1.0);
     assert!(dl_actions.contains(&PopupAction::DownloadPause {
         download_id: Some(10),
@@ -976,7 +976,7 @@ fn screenshot_preview_popover_hit_tests_anchors_and_renders_all_eight_themes() {
 
     let kind_with_img = PopupKind::ScreenshotPreview(ScreenshotPreviewModel {
         path: path.clone(),
-        filename: filename.clone(),
+        filename,
         preview_w: tw,
         preview_h: th,
         preview_rgba: pixels.into(),

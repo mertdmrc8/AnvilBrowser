@@ -993,15 +993,12 @@ impl WebViewManager {
     }
 
     pub fn cancel_downloads_for_tab(&mut self, tab_id: TabId) {
-        let to_cancel: Vec<ActiveDownloadEntry> = {
-            let mut map = self.active_downloads.borrow_mut();
-            let ids: Vec<u64> = map
-                .iter()
-                .filter(|(_, e)| e.tab_id == tab_id)
-                .map(|(&id, _)| id)
-                .collect();
-            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
-        };
+        let to_cancel: Vec<ActiveDownloadEntry> = self
+            .active_downloads
+            .borrow_mut()
+            .extract_if(|_, e| e.tab_id == tab_id)
+            .map(|(_, e)| e)
+            .collect();
         for entry in to_cancel {
             cancel_and_cleanup_download_entry(entry);
         }
@@ -1199,15 +1196,12 @@ impl WebViewManager {
     }
 
     pub(super) fn drain_pending_permissions_for_tab(&self, tab_id: TabId) {
-        let entries: Vec<PendingPermissionEntry> = {
-            let mut map = self.pending_permissions.borrow_mut();
-            let ids: Vec<u64> = map
-                .iter()
-                .filter(|(_, e)| e.tab_id == tab_id)
-                .map(|(&id, _)| id)
-                .collect();
-            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
-        };
+        let entries: Vec<PendingPermissionEntry> = self
+            .pending_permissions
+            .borrow_mut()
+            .extract_if(|_, e| e.tab_id == tab_id)
+            .map(|(_, e)| e)
+            .collect();
         for entry in entries {
             complete_pending_permission(entry, false);
         }
@@ -1728,17 +1722,11 @@ impl WebViewManager {
             self.maybe_finish_sleep(tid);
         }
 
-        let expired_perms: Vec<(u64, PendingPermissionEntry)> = {
-            let mut map = self.pending_permissions.borrow_mut();
-            let ids: Vec<u64> = map
-                .iter()
-                .filter(|(_, e)| e.created_at.elapsed() >= PERMISSION_PROMPT_TIMEOUT)
-                .map(|(&id, _)| id)
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| map.remove(&id).map(|e| (id, e)))
-                .collect()
-        };
+        let expired_perms: Vec<(u64, PendingPermissionEntry)> = self
+            .pending_permissions
+            .borrow_mut()
+            .extract_if(|_, e| e.created_at.elapsed() >= PERMISSION_PROMPT_TIMEOUT)
+            .collect();
         for (req_id, entry) in expired_perms {
             complete_pending_permission(entry, false);
             self.emit_event(WebViewEvent::PermissionExpired(req_id));

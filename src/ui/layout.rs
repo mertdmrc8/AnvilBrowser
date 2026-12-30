@@ -1153,7 +1153,7 @@ fn layout_top_tab_strip(
         win_close_btn: Rect::ZERO,
         tab_list_clip: Rect::ZERO,
         tab_rects: Vec::with_capacity(tab_ids.len()),
-        tab_mute_rects: Vec::new(),
+        tab_mute_rects: Vec::with_capacity(audio_tab_ids.len()),
         new_tab_btn: Rect::ZERO,
         max_tab_scroll: 0,
     };
@@ -1406,7 +1406,9 @@ fn layout_top_mode_toolbar(
 
     // Order: left cluster left-to-right, right cluster right-to-left.
     // Visually left-to-right on right: [workspaces...] [shield] [zoom?] [passwords?] [downloads?] [game?] [split] [ram?] [settings] [menu]
-    let mut slots = vec![
+    let slot_cap = 13 + if options.show_workspaces { workspace_ids.len() } else { 0 };
+    let mut slots = Vec::with_capacity(slot_cap);
+    slots.extend([
         ToolbarSlot {
             kind: ToolbarSlotKind::Back,
             is_left: true,
@@ -1498,7 +1500,7 @@ fn layout_top_mode_toolbar(
             priority: 9,
             active: true,
         },
-    ];
+    ]);
     if options.show_workspaces {
         // Push in reverse visual order because right cluster lays out right-to-left.
         for idx in (0..workspace_ids.len()).rev() {
@@ -1700,7 +1702,7 @@ fn layout_left_rail(
     let mut out = LeftRailItems {
         tab_list_clip: Rect::ZERO,
         tab_rects: Vec::with_capacity(tab_ids.len()),
-        tab_mute_rects: Vec::new(),
+        tab_mute_rects: Vec::with_capacity(audio_tab_ids.len()),
         new_tab_btn: Rect::ZERO,
         workspace_rects: Vec::with_capacity(workspace_ids.len()),
         settings_btn: Rect::ZERO,

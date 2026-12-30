@@ -416,7 +416,7 @@ pub(super) fn wire_tab_handlers(
                         pending_perms.borrow_mut().insert(
                             request_id,
                             PendingPermissionEntry {
-                                args: args.clone(),
+                                args,
                                 deferral,
                                 tab_id,
                                 origin: origin.clone(),
@@ -697,7 +697,7 @@ pub(super) fn wire_tab_handlers(
                     download_id,
                     ActiveDownloadEntry {
                         tab_id,
-                        op: op.clone(),
+                        op,
                         bytes_token: btok,
                         state_token: tok,
                     },
@@ -916,7 +916,7 @@ pub(super) fn wire_tab_handlers(
             let ctx_for_adblock = ctx_popup.clone();
             let bg_for_popup = default_bg_popup.get();
             let (pw_auto_popup, gen_auto_popup) = autofill_popup.get();
-            let initial_uri = uri.clone();
+            let initial_uri = uri;
             let tx_popup = tx.clone();
             let wake_popup = Arc::clone(&wake);
             let weak_q_popup = weak_q.clone();

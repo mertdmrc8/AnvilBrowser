@@ -223,16 +223,14 @@ impl BrowserApp {
                         if tab_id == self.session.focused_tab_id() {
                             self.ensure_anim_timer();
                         }
-                    } else if anim_on {
+                    } else if anim_on && tab_id == self.session.focused_tab_id() {
                         if let Some(lb) = self.tab_loading_progress.get_mut(&tab_id) {
                             if lb.fade_elapsed.is_none() {
                                 lb.progress = 1.0;
                                 lb.fade_elapsed = Some(0.0);
                             }
                         }
-                        if tab_id == self.session.focused_tab_id() {
-                            self.ensure_anim_timer();
-                        }
+                        self.ensure_anim_timer();
                     } else {
                         self.tab_loading_progress.remove(&tab_id);
                     }
@@ -254,16 +252,14 @@ impl BrowserApp {
                             tab.tls_valid = None;
                         }
                     }
-                    if self.popup_animations_enabled() {
+                    if self.popup_animations_enabled() && tab_id == self.session.focused_tab_id() {
                         if let Some(lb) = self.tab_loading_progress.get_mut(&tab_id) {
                             if lb.fade_elapsed.is_none() {
                                 lb.progress = 1.0;
                                 lb.fade_elapsed = Some(0.0);
                             }
                         }
-                        if tab_id == self.session.focused_tab_id() {
-                            self.ensure_anim_timer();
-                        }
+                        self.ensure_anim_timer();
                     } else {
                         self.tab_loading_progress.remove(&tab_id);
                     }
@@ -487,9 +483,9 @@ impl BrowserApp {
                             DownloadTrack {
                                 tab_id,
                                 db_row_id,
-                                filename: filename.clone(),
-                                dest_path: dest_path.clone(),
-                                status: state.clone(),
+                                filename,
+                                dest_path,
+                                status: state,
                                 in_progress: true,
                                 bytes_received: tracked_received,
                                 total_bytes: tracked_total,
@@ -1096,22 +1092,18 @@ impl BrowserApp {
         self.download_rows.clear();
         self.clear_all_pending_permissions();
         let visible = self.session.visible_tab_ids();
-        for ws in self.session.workspaces().iter().map(|w| w.id).collect::<Vec<_>>() {
-            let tab_ids: Vec<TabId> = self
-                .session
-                .workspaces()
-                .iter()
-                .find(|w| w.id == ws)
-                .map(|w| w.tabs.iter().map(|t| t.id).collect())
-                .unwrap_or_default();
-            for tid in tab_ids {
-                if let Some(tab) = self.session.tab_mut(tid) {
-                    tab.active_download = false;
-                    tab.is_loading = false;
-                    if !visible.contains(&tid) && tab.lifecycle == TabLifecycleState::BackgroundLive
-                    {
-                        tab.lifecycle = TabLifecycleState::Sleeping;
-                    }
+        let all_tab_ids: Vec<TabId> = self
+            .session
+            .workspaces()
+            .iter()
+            .flat_map(|w| w.tabs.iter().map(|t| t.id))
+            .collect();
+        for tid in all_tab_ids {
+            if let Some(tab) = self.session.tab_mut(tid) {
+                tab.active_download = false;
+                tab.is_loading = false;
+                if !visible.contains(&tid) && tab.lifecycle == TabLifecycleState::BackgroundLive {
+                    tab.lifecycle = TabLifecycleState::Sleeping;
                 }
             }
         }

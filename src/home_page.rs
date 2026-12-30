@@ -380,13 +380,8 @@ pub fn render_home_html_ex(
     };
     let anim_scale = effective_anim.duration_scale();
     let is_anim_off = effective_anim == AnimationSpeed::Off;
-    let base_backdrop = if theme.is_dark {
-        Color::hex(0x000000)
-    } else {
-        Color::hex(0xFFFFFF)
-    };
     let color_scheme = if theme.is_dark { "dark" } else { "light" };
-    let bg_base = theme.bg.opaque_over(base_backdrop).to_hex_rgb();
+    let bg_base = theme_base_bg_hex(theme);
     let bg_css = color_to_css(theme.bg);
     let surface_css = color_to_css(theme.surface);
     let fg_css = color_to_css(theme.fg);
@@ -402,14 +397,7 @@ pub fn render_home_html_ex(
     let glow_b_css = color_to_css(theme.secondary_glow());
     let hover_css = color_to_css(theme.hover);
     let is_swiss = theme.is_swiss();
-    let theme_class = theme_body_class(theme.id);
-    let mut body_classes = String::from(theme_class);
-    if is_anim_off {
-        body_classes.push_str(" anim-off");
-    }
-    if opts.game_mode {
-        body_classes.push_str(" game-mode");
-    }
+    let body_classes = build_page_body_class(theme.id, is_anim_off, opts.game_mode);
     let body_class = format!(r#" class="{body_classes}""#);
     let theme_signature_css = render_theme_signature_css(theme.id);
     let card_shadow = if is_swiss {
@@ -491,12 +479,7 @@ pub fn render_home_html_ex(
     } else {
         "0 18px 40px rgba(0, 0, 0, 0.34), 0 0 0 1px var(--accent)"
     };
-    let danger_fg = if theme.is_dark { "#F87171" } else { "#B91C1C" };
-    let danger_border = if theme.is_dark {
-        "rgba(248,113,113,.55)"
-    } else {
-        "rgba(185,28,28,.45)"
-    };
+    let (danger_fg, danger_border) = theme_danger_colors(theme);
     let mut html = String::with_capacity(24 * 1024);
     let _ = write!(
         html,
@@ -1908,7 +1891,39 @@ fn take_budgeted_favicon<'a>(uri: Option<&'a str>, budget_left: &mut usize) -> O
     Some(valid)
 }
 
-fn color_to_css(color: Color) -> String {
+pub(crate) fn build_page_body_class(
+    theme_id: crate::theme::ThemeId,
+    anim_off: bool,
+    game_mode: bool,
+) -> String {
+    let mut classes = String::from(theme_body_class(theme_id));
+    if anim_off {
+        classes.push_str(" anim-off");
+    }
+    if game_mode {
+        classes.push_str(" game-mode");
+    }
+    classes
+}
+
+pub(crate) fn theme_base_bg_hex(theme: &ThemeTokens) -> String {
+    let base_backdrop = if theme.is_dark {
+        Color::hex(0x000000)
+    } else {
+        Color::hex(0xFFFFFF)
+    };
+    theme.bg.opaque_over(base_backdrop).to_hex_rgb()
+}
+
+pub(crate) fn theme_danger_colors(theme: &ThemeTokens) -> (&'static str, &'static str) {
+    if theme.is_dark {
+        ("#F87171", "rgba(248,113,113,.55)")
+    } else {
+        ("#B91C1C", "rgba(185,28,28,.45)")
+    }
+}
+
+pub(crate) fn color_to_css(color: Color) -> String {
     if color.a == 0xFF {
         color.to_hex_rgb()
     } else {
@@ -1994,7 +2009,7 @@ fn validate_reorder_urls(ordered_urls: Vec<String>) -> Option<Vec<String>> {
     Some(clean)
 }
 
-fn validate_http_url(raw: &str) -> Option<String> {
+pub(crate) fn validate_http_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().count() > MAX_FIELD_CHARS {
         return None;
@@ -2088,7 +2103,7 @@ fn monogram_color(domain: &str) -> &'static str {
     MONOGRAM_COLORS[hash % MONOGRAM_COLORS.len()]
 }
 
-fn escape_html(input: &str) -> String {
+pub(crate) fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {

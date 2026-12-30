@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::time::Duration;
@@ -413,29 +414,29 @@ impl AdblockService {
         if paused_domains.is_empty() {
             return false;
         }
-        let Some(page_host) = extract_normalized_host(page_url) else {
+        let Some(page_host) = extract_http_host_cow(page_url) else {
             return false;
         };
-        let normalized_page = strip_www_prefix(&page_host);
+        let normalized_page = strip_www_prefix_ascii_ci(&page_host);
 
         paused_domains.iter().any(|entry| {
-            let Some(pattern_host) = normalize_domain_pattern(entry) else {
+            let Some(pattern_host) = normalize_domain_pattern_cow(entry) else {
                 return false;
             };
-            let normalized_pattern = strip_www_prefix(&pattern_host);
-            host_matches_domain(normalized_page, normalized_pattern)
+            let normalized_pattern = strip_www_prefix_ascii_ci(&pattern_host);
+            host_matches_domain_ascii_ci(normalized_page, normalized_pattern)
         })
     }
 
     /// Returns `true` for protected Google Auth and Google Flow endpoints and their subdomains
     /// (`http`, `https`, `ws`, and `wss`) using strict exact or `.`-delimited subdomain boundaries.
     pub fn is_protected_google_endpoint(url: &str) -> bool {
-        let Some(host) = extract_request_host(url) else {
+        let Some(host) = extract_request_host_cow(url) else {
             return false;
         };
         PROTECTED_GOOGLE_DOMAINS
             .iter()
-            .any(|&protected| host_matches_domain(&host, protected))
+            .any(|&protected| host_matches_domain_ascii_ci(&host, protected))
     }
 
     /// Evaluates whether a network request should be blocked, honoring global disable, per-site
@@ -648,9 +649,10 @@ impl AdblockService {
         if !enabled || Self::is_page_paused(page_url, paused_domains) {
             return None;
         }
-        let host = extract_normalized_host(page_url)?;
+        let host = extract_http_host_cow(page_url)?;
         YOUTUBE_VIDEO_HOSTS
-            .contains(&host.as_str())
+            .iter()
+            .any(|&yt| host.eq_ignore_ascii_case(yt))
             .then_some(YOUTUBE_MITIGATION_JS)
     }
 
@@ -1072,6 +1074,13 @@ fn validate_filter_list(body: &str, source_label: &str) -> Result<usize, String>
     Ok(count)
 }
 
+fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 fn validate_online_filter_list(body: &str, source_label: &str) -> Result<usize, String> {
     let trimmed = body.strip_prefix('\u{feff}').unwrap_or(body).trim_start();
     if trimmed.is_empty() {
@@ -1079,17 +1088,16 @@ fn validate_online_filter_list(body: &str, source_label: &str) -> Result<usize, 
     }
     if trimmed.starts_with('<') || trimmed.starts_with('{') || trimmed.starts_with('[') {
         let first_line = trimmed.lines().next().unwrap_or("");
-        if !first_line.trim_start().to_ascii_lowercase().starts_with("[adblock") {
+        if !starts_with_ascii_ci(first_line.trim_start(), "[adblock") {
             return Err(format!(
                 "unexpected non-filter response received from {source_label}"
             ));
         }
     }
-    let has_adblock_header = trimmed.lines().take(20).any(|line| {
-        line.trim_start()
-            .to_ascii_lowercase()
-            .starts_with("[adblock")
-    });
+    let has_adblock_header = trimmed
+        .lines()
+        .take(20)
+        .any(|line| starts_with_ascii_ci(line.trim_start(), "[adblock"));
     if !has_adblock_header {
         return Err(format!(
             "missing [Adblock header in filter list from {source_label}"
@@ -1104,11 +1112,99 @@ fn validate_online_filter_list(body: &str, source_label: &str) -> Result<usize, 
     Ok(count)
 }
 
-fn normalize_resource_type(resource_type: &str) -> String {
-    match resource_type.trim().to_ascii_lowercase().as_str() {
-        "fetch" => "xmlhttprequest".to_string(),
-        other => other.to_string(),
+fn normalize_resource_type(resource_type: &str) -> Cow<'_, str> {
+    let trimmed = resource_type.trim();
+    if trimmed.eq_ignore_ascii_case("fetch") {
+        return Cow::Borrowed("xmlhttprequest");
     }
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
+/// Zero-allocation fast path extracting a pure-ASCII DNS host slice from a standard
+/// `http://`, `https://` (and optionally `ws://`, `wss://`) URL. Falls back (`None`) for
+/// IPv4/IPv6, IDN/non-ASCII, percent-encoding, userinfo, or unusual syntax so the caller
+/// can delegate to full WHATWG [`Url::parse`] + [`Host::parse`].
+fn extract_ascii_host_slice(url_str: &str, allow_ws: bool) -> Option<&str> {
+    let trimmed = url_str.trim();
+    let rest = if starts_with_ascii_ci(trimmed, "https://") {
+        &trimmed[8..]
+    } else if starts_with_ascii_ci(trimmed, "http://") {
+        &trimmed[7..]
+    } else if allow_ws && starts_with_ascii_ci(trimmed, "wss://") {
+        &trimmed[6..]
+    } else if allow_ws && starts_with_ascii_ci(trimmed, "ws://") {
+        &trimmed[5..]
+    } else {
+        return None;
+    };
+    let auth_end = rest
+        .as_bytes()
+        .iter()
+        .position(|&b| matches!(b, b'/' | b'?' | b'#' | b'\\'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty()
+        || !authority.is_ascii()
+        || authority.as_bytes().iter().any(|&b| matches!(b, b'@' | b'%' | b'[' | b']'))
+    {
+        return None;
+    }
+    let host_part = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            h
+        }
+        None => authority,
+    };
+    let host = host_part.trim_end_matches('.');
+    is_fast_ascii_dns_host(host).then_some(host)
+}
+
+fn is_fast_ascii_dns_host(host: &str) -> bool {
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    // Defer numeric-TLD hosts (e.g. IPv4 / shorthand IP) to `url::Host::parse` for exact normalization.
+    let last_label = host.rsplit('.').next().unwrap_or(host);
+    !last_label
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_digit)
+}
+
+fn extract_http_host_cow(url_str: &str) -> Option<Cow<'_, str>> {
+    if let Some(fast) = extract_ascii_host_slice(url_str, false) {
+        return Some(Cow::Borrowed(fast));
+    }
+    extract_normalized_host(url_str).map(Cow::Owned)
+}
+
+fn extract_request_host_cow(url_str: &str) -> Option<Cow<'_, str>> {
+    if let Some(fast) = extract_ascii_host_slice(url_str, true) {
+        return Some(Cow::Borrowed(fast));
+    }
+    extract_request_host(url_str).map(Cow::Owned)
+}
+
+fn normalize_domain_pattern_cow(raw: &str) -> Option<Cow<'_, str>> {
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let candidate = trimmed.strip_prefix("*.").unwrap_or(trimmed);
+    if is_fast_ascii_dns_host(candidate) {
+        return Some(Cow::Borrowed(candidate));
+    }
+    parse_normalized_host(candidate).map(Cow::Owned)
 }
 
 fn extract_normalized_host(url_str: &str) -> Option<String> {
@@ -1148,18 +1244,21 @@ fn parse_normalized_host(candidate: &str) -> Option<String> {
     }
 }
 
-fn strip_www_prefix(host: &str) -> &str {
-    match host.strip_prefix("www.") {
-        Some(rest) if rest.contains('.') => rest,
-        _ => host,
+fn strip_www_prefix_ascii_ci(host: &str) -> &str {
+    if starts_with_ascii_ci(host, "www.") && host[4..].contains('.') {
+        &host[4..]
+    } else {
+        host
     }
 }
 
-fn host_matches_domain(host: &str, domain: &str) -> bool {
-    host == domain
-        || host
-            .strip_suffix(domain)
-            .is_some_and(|prefix| prefix.ends_with('.'))
+fn host_matches_domain_ascii_ci(host: &str, domain: &str) -> bool {
+    let hb = host.as_bytes();
+    let db = domain.as_bytes();
+    hb.eq_ignore_ascii_case(db)
+        || (hb.len() > db.len()
+            && hb[hb.len() - db.len() - 1] == b'.'
+            && hb[hb.len() - db.len()..].eq_ignore_ascii_case(db))
 }
 
 fn is_safe_css_selector(selector: &str) -> bool {
@@ -2096,5 +2195,51 @@ mod tests {
         let big = AdblockService::from_rules_for_test(&many_refs);
         let early = big.generic_cosmetic_css().unwrap();
         assert_eq!(early.lines().count(), MAX_EARLY_GENERIC_SELECTORS);
+    }
+
+    #[test]
+    fn fast_ascii_host_and_resource_type_paths_avoid_allocations_and_keep_idn_parity() {
+        assert!(matches!(
+            extract_request_host_cow("https://ACCOUNTS.GOOGLE.COM:443/o/oauth2/auth"),
+            Some(Cow::Borrowed("ACCOUNTS.GOOGLE.COM"))
+        ));
+        assert!(matches!(
+            extract_http_host_cow("https://WWW.Example.COM./article?x=1"),
+            Some(Cow::Borrowed("WWW.Example.COM"))
+        ));
+        assert!(matches!(
+            normalize_domain_pattern_cow("*.Example.COM."),
+            Some(Cow::Borrowed("Example.COM"))
+        ));
+        assert!(matches!(
+            normalize_resource_type("script"),
+            Cow::Borrowed("script")
+        ));
+        assert!(matches!(
+            normalize_resource_type("FETCH"),
+            Cow::Borrowed("xmlhttprequest")
+        ));
+        assert_eq!(normalize_resource_type("Image").as_ref(), "image");
+
+        // Non-ASCII IDN falls back seamlessly to punycode normalization and matches ASCII punycode.
+        let mut paused = BTreeSet::new();
+        paused.insert("münchen.de".to_string());
+        assert!(AdblockService::is_page_paused(
+            "https://www.xn--mnchen-3ya.de/news",
+            &paused
+        ));
+        assert!(AdblockService::is_page_paused(
+            "https://sub.MÜNCHEN.DE/news",
+            &paused
+        ));
+        assert!(!AdblockService::is_page_paused(
+            "https://evilmünchen.de/news",
+            &paused
+        ));
+
+        // IPv4 & IPv6 still normalize cleanly via fallback.
+        let mut ip_paused = BTreeSet::new();
+        ip_paused.insert("127.0.0.1".to_string());
+        assert!(AdblockService::is_page_paused("http://127.0.0.1:8080/app", &ip_paused));
     }
 }

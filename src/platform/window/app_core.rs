@@ -774,22 +774,17 @@ impl BrowserApp {
             .map(|t| (t.zoom_factor * 100.0).round() as u16)
             .unwrap_or(self.settings.default_zoom_percent);
         let active_dl = self.download_rows.values().any(|d| d.in_progress);
-        let audio_tab_ids: Vec<TabId> = self
-            .session
-            .active_workspace()
-            .tabs
-            .iter()
-            .filter(|t| t.playing_audio || t.muted)
-            .map(|t| t.id)
-            .collect();
-        let pinned_tab_ids: Vec<TabId> = self
-            .session
-            .active_workspace()
-            .tabs
-            .iter()
-            .filter(|t| t.pinned)
-            .map(|t| t.id)
-            .collect();
+        let tabs = &self.session.active_workspace().tabs;
+        let mut audio_tab_ids = Vec::new();
+        let mut pinned_tab_ids = Vec::new();
+        for t in tabs {
+            if t.playing_audio || t.muted {
+                audio_tab_ids.push(t.id);
+            }
+            if t.pinned {
+                pinned_tab_ids.push(t.id);
+            }
+        }
         LayoutOptions {
             tab_bar_position: self.settings.tab_bar_position,
             show_home_button: self.settings.show_home_button,
@@ -914,6 +909,16 @@ impl BrowserApp {
     }
 
     pub(super) fn on_anim_timer(&mut self) {
+        if !self.popup_animations_enabled() {
+            self.motion.snap_all();
+            self.tab_loading_progress
+                .retain(|_, lb| lb.fade_elapsed.is_none());
+            if self.anim_timer_running {
+                self.anim_timer_running = false;
+                self.deferred_ops.push(DeferredWinOp::StopAnimTimer);
+            }
+            return;
+        }
         let now = Instant::now();
         let dt = now
             .saturating_duration_since(self.last_anim_tick)
@@ -948,6 +953,8 @@ impl BrowserApp {
                 if remaining > 0.001 {
                     lb.progress = (lb.progress + remaining * (1.0 - (-1.45 * dt).exp())).min(0.88);
                     load_changed = true;
+                } else if lb.progress < 0.88 {
+                    lb.progress = 0.88;
                 }
             } else {
                 remove_load_entry = true;
