@@ -83,9 +83,9 @@ use super::helpers::{
     build_early_adblock_doc_created_js, build_find_count_js, build_find_js,
     build_force_dark_css_js, build_remove_all_cosmetic_js, build_remove_early_cosmetic_js,
     build_screenshot_preview_rgba, build_sleep_probe_js, classify_document_request,
-    generate_home_bridge_nonce, inject_home_bridge_nonce_script, map_resource_context,
-    normalize_permission_origin, parse_find_match_count_json, parse_sleep_probe_json,
-    percent_decode_utf8, resize_preview_jpeg, sanitize_download_filename,
+    generate_home_bridge_nonce, inject_home_bridge_nonce_script, is_exact_or_subdomain,
+    map_resource_context, normalize_permission_origin, parse_find_match_count_json,
+    parse_sleep_probe_json, percent_decode_utf8, resize_preview_jpeg, sanitize_download_filename,
     should_abort_sleep_for_dirty_form, should_navigate_on_wake, write_screenshot_unique,
 };
 
@@ -1346,32 +1346,34 @@ impl WebViewManager {
         let Ok(cookie_mgr) = (unsafe { wv2.CookieManager() }) else {
             return false;
         };
-        let mut started = false;
-        for scheme in ["https", "http"] {
-            let uri = HSTRING::from(format!("{scheme}://{clean_host}/"));
-            let mgr_cb = cookie_mgr.clone();
-            let handler = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
-                if hr.is_ok() {
-                    if let Some(cookies) = list {
-                        let mut count = 0u32;
-                        if unsafe { cookies.Count(&mut count) }.is_ok() {
-                            for idx in 0..count {
-                                if let Ok(cookie) = unsafe { cookies.GetValueAtIndex(idx) } {
-                                    unsafe {
-                                        let _ = mgr_cb.DeleteCookie(&cookie);
+        // Pass an empty URI so WebView2 returns ALL cookies in the current profile
+        // (preserving normal vs InPrivate isolation AND catching subpath cookies like Path=/app).
+        let uri = HSTRING::new();
+        let mgr_cb = cookie_mgr.clone();
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
+            if hr.is_ok() {
+                if let Some(cookies) = list {
+                    let mut count = 0u32;
+                    if unsafe { cookies.Count(&mut count) }.is_ok() {
+                        for idx in 0..count {
+                            if let Ok(cookie) = unsafe { cookies.GetValueAtIndex(idx) } {
+                                let mut raw_domain = PWSTR::null();
+                                if unsafe { cookie.Domain(&mut raw_domain) }.is_ok() {
+                                    let domain = take_pwstr(raw_domain);
+                                    if cookie_domain_matches_host(&domain, &clean_host) {
+                                        unsafe {
+                                            let _ = mgr_cb.DeleteCookie(&cookie);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-                Ok(())
-            }));
-            if unsafe { cookie_mgr.GetCookies(&uri, &handler) }.is_ok() {
-                started = true;
             }
-        }
-        started
+            Ok(())
+        }));
+        unsafe { cookie_mgr.GetCookies(&uri, &handler) }.is_ok()
     }
 
     pub fn set_preferred_color_scheme(&mut self, is_dark: bool) {
@@ -1384,10 +1386,7 @@ impl WebViewManager {
     pub fn set_force_dark_domains(&mut self, domains: BTreeSet<String>) {
         let normalized: BTreeSet<String> = domains
             .into_iter()
-            .filter_map(|d| {
-                let norm = d.trim().trim_end_matches('.').to_ascii_lowercase();
-                (!norm.is_empty()).then_some(norm)
-            })
+            .filter_map(|d| crate::config::Settings::normalize_domain_key(&d))
             .collect();
         *self
             .adblock_ctx
@@ -1398,6 +1397,9 @@ impl WebViewManager {
 
     pub fn apply_force_dark_to_tab(&self, tab_id: TabId, enable: bool) {
         if let Some(tab) = self.tabs.get(&tab_id) {
+            if enable && tab.is_home_page.get() {
+                return;
+            }
             let js = HSTRING::from(build_force_dark_css_js(enable));
             unsafe {
                 let _ = tab.webview.ExecuteScript(&js, None);
@@ -3074,15 +3076,53 @@ pub(super) fn apply_preferred_color_scheme(webview: &ICoreWebView2, is_dark: boo
 }
 
 fn normalize_cookie_host(host: &str) -> Option<String> {
-    let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let trimmed = host.trim();
     if trimmed.is_empty()
-        || trimmed
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#'))
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return None;
     }
-    Some(trimmed)
+    // Reject explicit ports (including default :443) and unbracketed IPv6 literals.
+    if trimmed.starts_with('[') {
+        if !trimmed.ends_with(']') {
+            return None;
+        }
+    } else if trimmed.contains(':') {
+        return None;
+    }
+    let parsed = url::Url::parse(&format!("https://{trimmed}/")).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+}
+
+fn cookie_domain_matches_host(raw_cookie_domain: &str, target_host: &str) -> bool {
+    let raw_trimmed = raw_cookie_domain.trim();
+    let dom = raw_trimmed
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let clean_host = target_host
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if dom.is_empty() || clean_host.is_empty() {
+        return false;
+    }
+    dom == clean_host
+        || (raw_trimmed.starts_with('.') && is_exact_or_subdomain(&clean_host, &dom))
+        || is_exact_or_subdomain(&dom, &clean_host)
 }
 
 pub(super) fn should_apply_force_dark_for_url(page_url: &str, domains: &BTreeSet<String>) -> bool {
@@ -3098,19 +3138,10 @@ pub(super) fn should_apply_force_dark_for_url(page_url: &str, domains: &BTreeSet
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower.is_empty() {
+    let Some(key) = crate::config::Settings::normalize_domain_key(host) else {
         return false;
-    }
-    if domains.contains(&lower) {
-        return true;
-    }
-    if let Some(stripped) = lower.strip_prefix("www.") {
-        if stripped.contains('.') && domains.contains(stripped) {
-            return true;
-        }
-    }
-    false
+    };
+    domains.contains(&key) || domains.contains(&format!("www.{key}"))
 }
 
 pub(super) fn inject_page_scripts(
@@ -3462,10 +3493,37 @@ mod tests {
             normalize_cookie_host("  Example.COM.  "),
             Some("example.com".to_string())
         );
+        assert_eq!(
+            normalize_cookie_host("[::1]"),
+            Some("[::1]".to_string())
+        );
         assert_eq!(normalize_cookie_host(""), None);
         assert_eq!(normalize_cookie_host("   "), None);
+        assert_eq!(normalize_cookie_host("..."), None);
         assert_eq!(normalize_cookie_host("evil.com/path"), None);
         assert_eq!(normalize_cookie_host("bad host"), None);
+        assert_eq!(normalize_cookie_host("user@example.com"), None);
+        assert_eq!(normalize_cookie_host("user:pass@example.com"), None);
+        assert_eq!(normalize_cookie_host("example.com:8080"), None);
+        assert_eq!(normalize_cookie_host("example.com:443"), None);
+        assert_eq!(normalize_cookie_host("[::1]:443"), None);
+        assert_eq!(normalize_cookie_host("::1"), None);
+        assert_eq!(normalize_cookie_host("example.com?q=1"), None);
+        assert_eq!(normalize_cookie_host("example.com#frag"), None);
+
+        // cookie_domain_matches_host covers exact, leading-dot parent, subdomain, and rejects unrelated hosts.
+        assert!(cookie_domain_matches_host("example.com", "example.com"));
+        assert!(cookie_domain_matches_host(".example.com", "example.com"));
+        assert!(cookie_domain_matches_host(".example.com", "www.example.com"));
+        assert!(cookie_domain_matches_host(".example.com", "app.sub.example.com"));
+        assert!(cookie_domain_matches_host("sub.example.com", "example.com"));
+        assert!(cookie_domain_matches_host(".sub.example.com", "example.com"));
+        assert!(!cookie_domain_matches_host("example.com", "sub.example.com"));
+        assert!(!cookie_domain_matches_host("evil-example.com", "example.com"));
+        assert!(!cookie_domain_matches_host(".evil-example.com", "example.com"));
+        assert!(!cookie_domain_matches_host("other.org", "example.com"));
+        assert!(!cookie_domain_matches_host("", "example.com"));
+        assert!(!cookie_domain_matches_host(".example.com", ""));
 
         let mut domains = BTreeSet::new();
         domains.insert("example.com".to_string());
@@ -3508,7 +3566,7 @@ mod tests {
         assert!(!mgr.clear_cookies_for_host("example.com")); // no live tabs
 
         let mut fd = BTreeSet::new();
-        fd.insert("  DOCS.EXAMPLE.ORG. ".to_string());
+        fd.insert("  WWW.DOCS.EXAMPLE.ORG. ".to_string());
         mgr.set_force_dark_domains(fd);
         let stored = mgr
             .adblock_ctx
@@ -3517,5 +3575,14 @@ mod tests {
             .unwrap()
             .clone();
         assert!(stored.contains("docs.example.org"));
+        assert!(!stored.contains("www.docs.example.org"));
+        assert!(should_apply_force_dark_for_url(
+            "https://docs.example.org/guide",
+            &stored
+        ));
+        assert!(should_apply_force_dark_for_url(
+            "https://www.docs.example.org/guide",
+            &stored
+        ));
     }
 }

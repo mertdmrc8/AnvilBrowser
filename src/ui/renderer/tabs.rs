@@ -16,6 +16,61 @@ pub(super) fn is_split_active(layout: &ChromeLayout) -> bool {
     layout.secondary_webview.is_some_and(|r| !r.is_empty())
 }
 
+/// Resolves the clamped pixel coordinate (`x` for top tabs, `y` for left rail) of the tab drag
+/// insertion bar for `slot`, safely handling off-screen (`Rect::ZERO`) scrolled tabs by falling
+/// back to the adjacent visible tab or clamping to the appropriate start/end edge of `clip`.
+pub(super) fn resolve_drag_insert_pos(
+    tab_rects: &[(crate::session::TabId, Rect, Rect)],
+    slot: usize,
+    clip: Rect,
+    bar_thickness: i32,
+    is_horizontal: bool,
+) -> Option<i32> {
+    if tab_rects.is_empty() || clip.is_empty() {
+        return None;
+    }
+    let start = |r: Rect| if is_horizontal { r.x } else { r.y };
+    let end = |r: Rect| if is_horizontal { r.right() } else { r.bottom() };
+    let clip_start = start(clip);
+    let clip_end = end(clip);
+    let max_pos = (clip_end - bar_thickness).max(clip_start);
+
+    let raw = if let Some((_, r, _)) = tab_rects.get(slot).filter(|(_, r, _)| !r.is_empty()) {
+        start(*r) - bar_thickness / 2 - 1
+    } else if slot > 0 {
+        if let Some((_, prev_r, _)) = tab_rects
+            .get(slot - 1)
+            .filter(|(_, r, _)| !r.is_empty())
+        {
+            end(*prev_r) + 1
+        } else {
+            let first_vis = tab_rects.iter().position(|(_, r, _)| !r.is_empty())?;
+            let last_vis = tab_rects.iter().rposition(|(_, r, _)| !r.is_empty())?;
+            if slot <= first_vis {
+                clip_start
+            } else if slot > last_vis {
+                max_pos
+            } else if let Some((_, r, _)) = tab_rects[..slot]
+                .iter()
+                .rev()
+                .find(|(_, r, _)| !r.is_empty())
+            {
+                end(*r) + 1
+            } else {
+                start(tab_rects[first_vis].1) - bar_thickness / 2 - 1
+            }
+        }
+    } else {
+        let first_vis = tab_rects.iter().position(|(_, r, _)| !r.is_empty())?;
+        if slot <= first_vis {
+            clip_start
+        } else {
+            start(tab_rects[first_vis].1) - bar_thickness / 2 - 1
+        }
+    };
+    Some(raw.clamp(clip_start, max_pos))
+}
+
 
 pub(super) fn draw_top_tab_strip(
     pm: &mut tiny_skia::PixmapMut<'_>,
@@ -619,16 +674,12 @@ pub(super) fn draw_top_tab_strip(
         }
         // Crisp 2px glowing vertical accent insertion bar during tab drag in Top Tab Strip.
         if let Some(slot) = state.drag_insert_slot {
-            if !layout.tab_rects.is_empty() {
-                let bar_w = scale_px(2, dpi).max(2);
+            let bar_w = scale_px(2, dpi).max(2);
+            if let Some(ins_x) =
+                resolve_drag_insert_pos(&layout.tab_rects, slot, clip, bar_w, true)
+            {
                 let pad_y = scale_px(4, dpi);
                 let ins_h = (clip.h - 2 * pad_y).max(6);
-                let raw_x = if slot < layout.tab_rects.len() {
-                    layout.tab_rects[slot].1.x - bar_w / 2 - 1
-                } else {
-                    layout.tab_rects[layout.tab_rects.len() - 1].1.right() + 1
-                };
-                let ins_x = raw_x.clamp(clip.x, (clip.right() - bar_w).max(clip.x));
                 let ins_y = clip.y + pad_y;
                 let glow_rect = Rect::new(ins_x - 1, ins_y - 1, bar_w + 2, ins_h + 2);
                 draw_rounded_rect_clipped(
@@ -1430,16 +1481,12 @@ pub(super) fn draw_left_rail(
 
         // Crisp 2px glowing horizontal accent insertion bar during tab drag in Left Rail.
         if let Some(slot) = state.drag_insert_slot {
-            if !layout.tab_rects.is_empty() {
-                let bar_h = scale_px(2, dpi).max(2);
+            let bar_h = scale_px(2, dpi).max(2);
+            if let Some(ins_y) =
+                resolve_drag_insert_pos(&layout.tab_rects, slot, clip, bar_h, false)
+            {
                 let pad_x = scale_px(4, dpi);
                 let ins_w = (clip.w - 2 * pad_x).max(8);
-                let raw_y = if slot < layout.tab_rects.len() {
-                    layout.tab_rects[slot].1.y - bar_h / 2 - 1
-                } else {
-                    layout.tab_rects[layout.tab_rects.len() - 1].1.bottom() + 1
-                };
-                let ins_y = raw_y.clamp(clip.y, (clip.bottom() - bar_h).max(clip.y));
                 let ins_x = clip.x + pad_x;
                 let glow_rect = Rect::new(ins_x - 1, ins_y - 1, ins_w + 2, bar_h + 2);
                 draw_rounded_rect_clipped(

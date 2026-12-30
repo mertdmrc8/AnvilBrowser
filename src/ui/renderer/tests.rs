@@ -1296,3 +1296,76 @@ fn wave3_tab_drag_insertion_line_and_workspace_drop_ring_render_in_both_layouts(
         assert_ne!(slot_buf, ws_buf);
     }
 }
+
+#[test]
+fn drag_insert_pos_handles_scrolled_offscreen_tabs_and_zoom_pill_respects_default_zoom() {
+    use crate::config::TabBarPosition;
+    use crate::ui::layout::{compute_layout_with_options, LayoutOptions};
+
+    // 1. Scrolled Left Rail: tabs 0..2 and 5..6 are Rect::ZERO (off-screen), tabs 2..5 visible.
+    let vclip = Rect::new(4, 40, 180, 200);
+    let vtabs = vec![
+        (1, Rect::ZERO, Rect::ZERO),
+        (2, Rect::ZERO, Rect::ZERO),
+        (3, Rect::new(4, 40, 180, 34), Rect::ZERO),
+        (4, Rect::new(4, 78, 180, 34), Rect::ZERO),
+        (5, Rect::new(4, 116, 180, 34), Rect::ZERO),
+        (6, Rect::ZERO, Rect::ZERO),
+        (7, Rect::ZERO, Rect::ZERO),
+    ];
+    // Slot 0/1 (scrolled above clip) -> clamps cleanly to clip.y (40).
+    assert_eq!(tabs::resolve_drag_insert_pos(&vtabs, 0, vclip, 2, false), Some(40));
+    assert_eq!(tabs::resolve_drag_insert_pos(&vtabs, 1, vclip, 2, false), Some(40));
+    // Slot 5 (just after visible tab 4) -> sits directly below tab 4 (116+34+1 = 151).
+    assert_eq!(tabs::resolve_drag_insert_pos(&vtabs, 5, vclip, 2, false), Some(151));
+    // Slot 6/7 (scrolled past bottom) -> clamps cleanly to clip.bottom() - bar_h (238), NOT 40!
+    assert_eq!(tabs::resolve_drag_insert_pos(&vtabs, 6, vclip, 2, false), Some(238));
+    assert_eq!(tabs::resolve_drag_insert_pos(&vtabs, 7, vclip, 2, false), Some(238));
+
+    // 2. Scrolled Top Tabs: slot past last visible clamps to clip.right() - bar_w, NOT clip.x.
+    let hclip = Rect::new(10, 4, 300, 30);
+    let htabs = vec![
+        (1, Rect::ZERO, Rect::ZERO),
+        (2, Rect::new(10, 4, 116, 30), Rect::ZERO),
+        (3, Rect::new(130, 4, 116, 30), Rect::ZERO),
+        (4, Rect::ZERO, Rect::ZERO),
+        (5, Rect::ZERO, Rect::ZERO),
+    ];
+    assert_eq!(tabs::resolve_drag_insert_pos(&htabs, 0, hclip, 2, true), Some(10));
+    assert_eq!(tabs::resolve_drag_insert_pos(&htabs, 3, hclip, 2, true), Some(247));
+    assert_eq!(tabs::resolve_drag_insert_pos(&htabs, 4, hclip, 2, true), Some(308));
+    assert_eq!(tabs::resolve_drag_insert_pos(&htabs, 5, hclip, 2, true), Some(308));
+
+    // 3. Zoom pill highlights custom zoom relative to default_zoom_percent (e.g., 100% != 125%).
+    let mut renderer = ChromeRenderer::new();
+    let theme = theme_by_id(ThemeId::SunsetGlass);
+    let layout = compute_layout_with_options(
+        1200,
+        720,
+        1.0,
+        false,
+        false,
+        None,
+        &[1, 2],
+        0,
+        &[1],
+        LayoutOptions {
+            tab_bar_position: TabBarPosition::Left,
+            show_zoom_pill: true,
+            ..LayoutOptions::default()
+        },
+    );
+    let mut default_match = ChromeRenderState::sample(theme, &layout);
+    default_match.zoom_percent = 100;
+    default_match.default_zoom_percent = 100;
+    let buf_same = renderer.render_to_bgra(1200, 720, &default_match).to_vec();
+
+    let mut custom_vs_default = ChromeRenderState::sample(theme, &layout);
+    custom_vs_default.zoom_percent = 100;
+    custom_vs_default.default_zoom_percent = 125;
+    let buf_diff = renderer.render_to_bgra(1200, 720, &custom_vs_default).to_vec();
+    assert_ne!(
+        buf_same, buf_diff,
+        "100% zoom must render accented when default_zoom_percent is 125%"
+    );
+}

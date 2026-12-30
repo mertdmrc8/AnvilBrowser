@@ -729,6 +729,7 @@ impl BrowserDb {
              FROM bookmarks
              ORDER BY CASE WHEN group_name = 'Genel' THEN 0 ELSE 1 END,
                       group_name COLLATE NOCASE ASC,
+                      group_name ASC,
                       sort_order ASC,
                       created_ms ASC,
                       id ASC",
@@ -750,6 +751,28 @@ impl BrowserDb {
             .conn
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM bookmarks WHERE url = ?1)")?;
         stmt.query_row(params![url], |row| row.get(0))
+    }
+
+    pub fn get_bookmark_by_url(&self, url: &str) -> Result<Option<Bookmark>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, url, title, group_name, created_ms
+             FROM bookmarks
+             WHERE url = ?1",
+        )?;
+        match stmt.query_row(params![url], |row| {
+            let group: String = row.get(3)?;
+            Ok(Bookmark {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                title: row.get(2)?,
+                group_name: normalize_bookmark_group(&group),
+                created_ms: row.get(4)?,
+            })
+        }) {
+            Ok(bm) => Ok(Some(bm)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn get_bookmark_group(&self, url: &str) -> Result<Option<String>, rusqlite::Error> {
@@ -3054,5 +3077,48 @@ mod tests {
                 "https://beta2.example/",
             ]
         );
+    }
+
+    #[test]
+    fn list_bookmarks_case_sensitive_tie_breaker_and_get_bookmark_by_url() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        // Interleave case-differing group names ("Alpha" vs "alpha") to verify deterministic
+        // contiguous grouping via `group_name COLLATE NOCASE ASC, group_name ASC`.
+        db.add_bookmark_in_group("https://lower1.example/", "Lower 1", "alpha", 100)
+            .unwrap();
+        db.add_bookmark_in_group("https://upper1.example/", "Upper 1", "Alpha", 200)
+            .unwrap();
+        db.add_bookmark_in_group("https://lower2.example/", "Lower 2", "alpha", 300)
+            .unwrap();
+        db.add_bookmark_in_group("https://upper2.example/", "Upper 2", "Alpha", 400)
+            .unwrap();
+
+        let groups_in_order: Vec<String> = db
+            .list_bookmarks()
+            .unwrap()
+            .into_iter()
+            .map(|b| b.group_name)
+            .collect();
+        assert_eq!(
+            groups_in_order,
+            vec!["Alpha", "Alpha", "alpha", "alpha"],
+            "case-differing groups must be deterministically ordered and never interleaved"
+        );
+
+        // get_bookmark_by_url returns saved custom title & normalized group, or None when absent.
+        assert_eq!(db.get_bookmark_by_url("https://missing.example/").unwrap(), None);
+        db.update_bookmark(
+            "https://upper1.example/",
+            "https://upper1.example/",
+            "Custom Saved Title",
+            "Alpha",
+        )
+        .unwrap();
+        let fetched = db
+            .get_bookmark_by_url("https://upper1.example/")
+            .unwrap()
+            .expect("bookmark must be found");
+        assert_eq!(fetched.title, "Custom Saved Title");
+        assert_eq!(fetched.group_name, "Alpha");
     }
 }

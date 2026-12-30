@@ -103,6 +103,7 @@ impl<'a> ChromeRenderState<'a> {
             is_maximized: false,
             status_text: "",
             zoom_percent: 100,
+            default_zoom_percent: 100,
             active_downloads_count: 0,
             download_progress_pct: None,
             downloads_indeterminate: false,

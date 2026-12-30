@@ -30,7 +30,7 @@ pub fn take_relaunch_requested() -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) use self::win32_helpers::load_app_icon;
+pub(crate) use self::win32_helpers::{ctrl_alt_produces_char, load_app_icon};
 
 #[cfg(windows)]
 pub fn run_browser_window_with_args(

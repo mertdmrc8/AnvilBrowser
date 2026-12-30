@@ -1519,3 +1519,57 @@ fn wave3_nav_history_and_workspace_context_menu_layouts_and_rendering() {
         }
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn popover_edit_input_syncs_st_kind_for_bookmark_and_workspace_actions() {
+    use super::host_procs::sync_popover_edit_input;
+
+    let data = sample_popover_data();
+
+    // 1. BookmarkPopover title edit updates st.kind so clicking Kaydet emits the updated title.
+    let mut bm_kind = PopupKind::BookmarkPopover(BookmarkPopoverModel {
+        url: "https://example.com/docs".to_string(),
+        title: "Original Title".to_string(),
+        domain: "example.com".to_string(),
+        current_group: "Genel".to_string(),
+        groups: vec!["Genel".to_string(), "İş".to_string()],
+        just_added: false,
+        creating_folder: false,
+        new_folder_name: String::new(),
+    });
+    assert_eq!(
+        sync_popover_edit_input(&mut bm_kind, "Edited Bookmark".to_string()),
+        Some(PopupAction::BookmarkEditInput("Edited Bookmark".to_string()))
+    );
+    let actions = collect_actions_for(&bm_kind, &data, 1.0);
+    assert!(actions.contains(&PopupAction::UpdateBookmarkMeta {
+        url: "https://example.com/docs".to_string(),
+        title: "Edited Bookmark".to_string(),
+        group_name: "Genel".to_string(),
+    }));
+
+    // 2. BookmarkPopover new-folder mode updates new_folder_name so Klasör Ekle emits it.
+    if let PopupKind::BookmarkPopover(ref mut m) = bm_kind {
+        m.creating_folder = true;
+    }
+    assert_eq!(
+        sync_popover_edit_input(&mut bm_kind, "Araştırma".to_string()),
+        Some(PopupAction::BookmarkEditInput("Araştırma".to_string()))
+    );
+    let folder_actions = collect_actions_for(&bm_kind, &data, 1.0);
+    assert!(folder_actions.contains(&PopupAction::BookmarkCreateFolder("Araştırma".to_string())));
+
+    // 3. WorkspaceContextMenu rename mode updates name_draft so Kaydet emits the new name.
+    let mut ws_kind = PopupKind::WorkspaceContextMenu {
+        workspace_id: 2,
+        renaming: true,
+        name_draft: "Oyun".to_string(),
+    };
+    assert_eq!(
+        sync_popover_edit_input(&mut ws_kind, "Geliştirme".to_string()),
+        Some(PopupAction::WorkspaceRenameInput("Geliştirme".to_string()))
+    );
+    let ws_actions = collect_actions_for(&ws_kind, &data, 1.0);
+    assert!(ws_actions.contains(&PopupAction::RenameWorkspace(2, "Geliştirme".to_string())));
+}

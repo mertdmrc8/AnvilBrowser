@@ -368,21 +368,33 @@ impl Default for Settings {
 }
 
 impl Settings {
-    fn normalize_domain_key(domain: &str) -> Option<String> {
-        let norm = domain.trim().to_ascii_lowercase();
-        (!norm.is_empty()).then_some(norm)
+    pub(crate) fn normalize_domain_key(domain: &str) -> Option<String> {
+        let trimmed = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let canonical = trimmed
+            .strip_prefix("www.")
+            .filter(|rest| rest.contains('.'))
+            .unwrap_or(&trimmed);
+        (!canonical.is_empty()).then(|| canonical.to_string())
     }
 
     pub fn is_force_dark_domain(&self, domain: &str) -> bool {
-        Self::normalize_domain_key(domain)
-            .is_some_and(|key| self.force_dark_domains.contains(&key))
+        Self::normalize_domain_key(domain).is_some_and(|key| {
+            self.force_dark_domains.contains(&key)
+                || self.force_dark_domains.contains(&format!("www.{key}"))
+        })
     }
 
     pub fn toggle_force_dark_domain(&mut self, domain: &str) -> bool {
         let Some(key) = Self::normalize_domain_key(domain) else {
             return false;
         };
-        if self.force_dark_domains.remove(&key) {
+        let legacy_www = format!("www.{key}");
+        let removed_canon = self.force_dark_domains.remove(&key);
+        let removed_www = self.force_dark_domains.remove(&legacy_www);
+        if removed_canon || removed_www {
             false
         } else {
             self.force_dark_domains.insert(key);
@@ -1303,6 +1315,25 @@ mod tests {
 
         assert!(!s.toggle_force_dark_domain("EXAMPLE.COM"));
         assert!(!s.is_force_dark_domain("example.com"));
+
+        // Toggling on example.com and toggling off from www.example.com works seamlessly.
+        assert!(s.toggle_force_dark_domain("example.com."));
+        assert!(s.is_force_dark_domain("www.example.com"));
+        assert!(s.is_force_dark_domain("WWW.EXAMPLE.COM."));
+        assert!(!s.toggle_force_dark_domain("www.example.com"));
+        assert!(!s.is_force_dark_domain("example.com"));
+        assert!(s.force_dark_domains.is_empty());
+
+        // Legacy persisted "www.example.com" entry is recognized and cleanly cleared on toggle-off.
+        s.force_dark_domains.insert("www.example.com".to_string());
+        assert!(s.is_force_dark_domain("example.com"));
+        assert!(!s.toggle_force_dark_domain("example.com"));
+        assert!(s.force_dark_domains.is_empty());
+
+        // Single-label remainder after "www." ("www.com") is preserved as-is.
+        assert!(s.toggle_force_dark_domain("www.com"));
+        assert!(s.force_dark_domains.contains("www.com"));
+        assert!(!s.toggle_force_dark_domain("www.com"));
 
         // Legacy settings JSON without force_dark_domains defaults to empty.
         let legacy: Settings = serde_json::from_str("{}").unwrap();

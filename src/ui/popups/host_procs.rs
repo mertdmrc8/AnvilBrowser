@@ -328,23 +328,12 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
             if ctrl_id == PALETTE_EDIT_CTRL_ID && notify == EN_CHANGE {
                 let _ = with_state::<PopoverState, _>(hwnd, |st| {
                     if !st.palette_suppress_en_change {
-                        match st.kind {
-                            Some(PopupKind::CommandPalette) => {
-                                let query = read_hwnd_text(st.palette_edit_hwnd);
-                                let _ = st.action_tx.send(PopupAction::CommandPaletteQuery(query));
+                        if let Some(ref mut kind) = st.kind {
+                            let text = read_hwnd_text(st.palette_edit_hwnd);
+                            if let Some(action) = sync_popover_edit_input(kind, text) {
+                                let _ = st.action_tx.send(action);
                                 (st.wake_ui)();
                             }
-                            Some(PopupKind::BookmarkPopover(_)) => {
-                                let text = read_hwnd_text(st.palette_edit_hwnd);
-                                let _ = st.action_tx.send(PopupAction::BookmarkEditInput(text));
-                                (st.wake_ui)();
-                            }
-                            Some(PopupKind::WorkspaceContextMenu { renaming: true, .. }) => {
-                                let text = read_hwnd_text(st.palette_edit_hwnd);
-                                let _ = st.action_tx.send(PopupAction::WorkspaceRenameInput(text));
-                                (st.wake_ui)();
-                            }
-                            _ => {}
                         }
                     }
                 });
@@ -1122,6 +1111,32 @@ pub(super) fn read_hwnd_text(hwnd: HWND) -> String {
         return String::new();
     }
     String::from_utf16_lossy(&buf[..copied as usize])
+}
+
+/// Synchronizes `PopupHost`'s in-memory `PopupKind` with live `EN_CHANGE` text from the native
+/// child `EDIT` control so click hit-tests (`Kaydet`, `Klasör Ekle`, workspace rename) emit the
+/// latest typed value immediately without waiting for a full redraw.
+pub(super) fn sync_popover_edit_input(kind: &mut PopupKind, text: String) -> Option<PopupAction> {
+    match kind {
+        PopupKind::CommandPalette => Some(PopupAction::CommandPaletteQuery(text)),
+        PopupKind::BookmarkPopover(bm) => {
+            if bm.creating_folder {
+                bm.new_folder_name = text.clone();
+            } else {
+                bm.title = text.clone();
+            }
+            Some(PopupAction::BookmarkEditInput(text))
+        }
+        PopupKind::WorkspaceContextMenu {
+            renaming: true,
+            name_draft,
+            ..
+        } => {
+            *name_draft = text.clone();
+            Some(PopupAction::WorkspaceRenameInput(text))
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn color_to_colorref(c: Color) -> COLORREF {

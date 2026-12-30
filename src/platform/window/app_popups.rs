@@ -1519,7 +1519,7 @@ impl BrowserApp {
                     .layout
                     .workspace_rects
                     .iter()
-                    .find(|(id, _)| *id == new_id)
+                    .find(|(id, r)| *id == new_id && !r.is_empty())
                     .map(|(_, r)| *r)
                     .unwrap_or_else(|| {
                         if !self.layout.left_rail.is_empty() {
@@ -1639,6 +1639,7 @@ impl BrowserApp {
                 if let Some(url) = self.session.jump_history(tab_id, target_idx) {
                     self.session_dirty = true;
                     self.pending_nav_dir.remove(&tab_id);
+                    self.history_desynced_tabs.insert(tab_id);
                     let _ = self.apply_site_zoom_if_host_changed(tab_id, &old_url, &url);
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         tab.crashed = false;
@@ -1648,6 +1649,7 @@ impl BrowserApp {
                         }
                     }
                     if let Some(route) = canonical_internal_url(&url) {
+                        self.pending_history_jump.remove(&tab_id);
                         self.loaded_home_tabs.insert(tab_id);
                         self.tab_favicons.remove(&tab_id);
                         if !self.wake_tab_if_sleeping(tab_id) {
@@ -1657,6 +1659,7 @@ impl BrowserApp {
                     } else {
                         self.loaded_home_tabs.remove(&tab_id);
                         self.load_tab_favicon_from_cache(tab_id, &url);
+                        self.pending_history_jump.insert(tab_id, target_idx);
                         if !self.wake_tab_if_sleeping(tab_id) {
                             self.webview.navigate(tab_id, &url);
                         }
@@ -2379,7 +2382,12 @@ impl BrowserApp {
                         }
                         bm.current_group = folder_name.clone();
                         let bm_url = bm.url.clone();
-                        let bm_title = bm.title.clone();
+                        let bm_title = if bm.title.trim().is_empty() {
+                            extract_domain(&bm_url).unwrap_or_else(|| bm_url.clone())
+                        } else {
+                            bm.title.trim().to_string()
+                        };
+                        bm.title = bm_title.clone();
                         bm.creating_folder = false;
                         bm.new_folder_name.clear();
                         let next_kind = PopupKind::BookmarkPopover(bm.clone());
@@ -3108,10 +3116,17 @@ impl BrowserApp {
         if self.db.is_none() {
             return;
         }
-        let (just_added, current_group, mut groups) = {
+        let (just_added, effective_title, current_group, mut groups) = {
             let db = self.db.as_ref().expect("checked is_some above");
-            let (added, grp) = match db.get_bookmark_group(&url).ok().flatten() {
-                Some(group) => (false, group),
+            let (added, saved_title, grp) = match db.get_bookmark_by_url(&url).ok().flatten() {
+                Some(existing) => {
+                    let kept_title = if !existing.title.trim().is_empty() {
+                        existing.title
+                    } else {
+                        title.clone()
+                    };
+                    (false, kept_title, existing.group_name)
+                }
                 None => {
                     let _ = db.add_bookmark_in_group(
                         &url,
@@ -3119,13 +3134,13 @@ impl BrowserApp {
                         DEFAULT_BOOKMARK_GROUP,
                         now_epoch_ms() as i64,
                     );
-                    (true, DEFAULT_BOOKMARK_GROUP.to_string())
+                    (true, title.clone(), DEFAULT_BOOKMARK_GROUP.to_string())
                 }
             };
             let grps = db
                 .list_bookmark_groups()
                 .unwrap_or_else(|_| vec![DEFAULT_BOOKMARK_GROUP.to_string()]);
-            (added, grp, grps)
+            (added, saved_title, grp, grps)
         };
         if just_added {
             self.reload_bookmark_bar_entries();
@@ -3141,7 +3156,7 @@ impl BrowserApp {
         let model = BookmarkPopoverModel {
             domain: extract_domain(&url).unwrap_or_default(),
             url,
-            title,
+            title: effective_title,
             current_group,
             groups,
             just_added,

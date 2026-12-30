@@ -45,9 +45,9 @@ use crate::ui::renderer::{
 use crate::url_input::{extract_domain, resolve_omnibox_with_custom};
 
 use super::actions::{
-    apply_pending_nav_direction, favicon_source_matches_tab,
-    should_intercept_webview_accelerator, shortcut_to_action_with_char, split_pane_for_tab,
-    step_history_if_about_blank_home, BrowserAction,
+    apply_history_url_change, favicon_source_matches_tab, should_intercept_webview_accelerator,
+    shortcut_to_action_with_char, split_pane_for_tab, step_history_if_about_blank_home,
+    BrowserAction,
 };
 
 const TIMER_ID_MAINTENANCE: usize = 1;
@@ -152,10 +152,12 @@ impl BrowserApp {
                 }
                 WebViewEvent::UrlChanged(tab_id, url) => {
                     let pending_dir = self.pending_nav_dir.get(&tab_id).copied();
+                    let pending_jump_idx = self.pending_history_jump.get(&tab_id).copied();
                     let mut changed_url = None;
                     let mut old_url = String::new();
                     let mut rerender_route: Option<&'static str> = None;
                     let mut consume_pending_dir = false;
+                    let mut consume_pending_jump = false;
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         old_url = tab.url.clone();
                         let trimmed = url.trim();
@@ -172,6 +174,7 @@ impl BrowserApp {
                             changed_url = Some(route.to_string());
                             rerender_route = Some(route);
                             consume_pending_dir = true;
+                            consume_pending_jump = true;
                         } else if !is_about_blank_url(trimmed) {
                             let old_base = old_url.split('#').next().unwrap_or(&old_url);
                             let new_base = trimmed.split('#').next().unwrap_or(trimmed);
@@ -179,13 +182,21 @@ impl BrowserApp {
                                 tab.form_dirty = false;
                             }
                             tab.url = trimmed.to_string();
-                            apply_pending_nav_direction(&mut tab.history, trimmed, pending_dir);
+                            apply_history_url_change(
+                                &mut tab.history,
+                                trimmed,
+                                pending_dir,
+                                pending_jump_idx,
+                            );
                             changed_url = Some(trimmed.to_string());
                             consume_pending_dir = true;
                         }
                     }
                     if consume_pending_dir {
                         self.pending_nav_dir.remove(&tab_id);
+                    }
+                    if consume_pending_jump {
+                        self.pending_history_jump.remove(&tab_id);
                     }
                     if let Some(ref u) = changed_url {
                         if u.as_str() != old_url.as_str() {
@@ -258,6 +269,7 @@ impl BrowserApp {
                     error_status: _,
                 } => {
                     self.pending_nav_dir.remove(&tab_id);
+                    self.pending_history_jump.remove(&tab_id);
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         tab.is_loading = false;
                         if !tab
@@ -766,7 +778,20 @@ impl BrowserApp {
             needs_paint = true;
         }
         if !slept_tabs.is_empty() {
+            for &tid in &slept_tabs {
+                self.history_desynced_tabs.remove(&tid);
+                self.pending_history_jump.remove(&tid);
+            }
             self.clear_pending_permissions_for_tabs(&slept_tabs);
+            if matches!(self.last_popover_kind, Some(PopupKind::RamMenu)) {
+                let data = self.build_popover_data(None, Vec::new(), false, false);
+                self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                    only_kind: Some(PopupKind::RamMenu),
+                    data,
+                    theme_id: self.settings.theme,
+                    dpi_scale: self.dpi_scale,
+                });
+            }
         }
         if !dl_dom_pushes.is_empty() {
             let any_complete = dl_dom_pushes.values().any(|(pct, _, _)| *pct == Some(100));
@@ -1203,6 +1228,8 @@ impl BrowserApp {
         self.loaded_home_tabs.clear();
         self.tab_loading_progress.clear();
         self.pending_nav_dir.clear();
+        self.history_desynced_tabs.clear();
+        self.pending_history_jump.clear();
         self.profile_permissions_synced = false;
         self.sync_layout_and_views();
         self.ensure_visible_tabs_mounted();
@@ -1970,8 +1997,9 @@ impl BrowserApp {
                     .collect();
                 if !item_chips.is_empty() {
                     let gap_half = scale_px(2, self.dpi_scale);
-                    let mut next_target = item_chips[item_chips.len() - 1].0;
-                    let mut next_ins_x = item_chips[item_chips.len() - 1].1.right() + gap_half;
+                    let last = item_chips[item_chips.len() - 1];
+                    let mut next_target = last.0 + 1;
+                    let mut next_ins_x = last.1.right() + gap_half;
                     for &(idx, rect) in &item_chips {
                         let mid = rect.x + rect.w / 2;
                         if x < mid {

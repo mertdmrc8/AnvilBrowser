@@ -1068,17 +1068,43 @@ fn wave2_aggregate_download_progress_bookmark_slots_reorder_and_pinned_tab_guard
         BookmarkBarSlot::Folder { group_name, items } if group_name == "İş" && items.len() == 2
     ));
 
-    // Reorder top-level items cleanly; folder slot index (3) is rejected.
+    // Reorder top-level items cleanly using insertion-gap semantics (0..=top_level_count);
+    // folder slot index beyond top-level count is rejected.
+    // [A(0), B(1), C(2)]:
+    // Drag A before C (insert_before=2) -> [B, A, C]
     assert_eq!(
         compute_bookmark_reorder_urls(&slots, 0, 2),
+        Some(vec![
+            "https://b.example/".to_string(),
+            "https://a.example/".to_string(),
+            "https://c.example/".to_string(),
+        ])
+    );
+    // Drag A after C (insert_before=3) -> [B, C, A]
+    assert_eq!(
+        compute_bookmark_reorder_urls(&slots, 0, 3),
         Some(vec![
             "https://b.example/".to_string(),
             "https://c.example/".to_string(),
             "https://a.example/".to_string(),
         ])
     );
+    // Drag A before B (insert_before=1) -> no-op (None)
+    assert_eq!(compute_bookmark_reorder_urls(&slots, 0, 1), None);
+    // Drag A before A (insert_before=0) -> no-op (None)
     assert_eq!(compute_bookmark_reorder_urls(&slots, 0, 0), None);
-    assert_eq!(compute_bookmark_reorder_urls(&slots, 0, 3), None);
+    // Drag C before A (insert_before=0) -> [C, A, B]
+    assert_eq!(
+        compute_bookmark_reorder_urls(&slots, 2, 0),
+        Some(vec![
+            "https://c.example/".to_string(),
+            "https://a.example/".to_string(),
+            "https://b.example/".to_string(),
+        ])
+    );
+    // Out-of-bounds insertion gap past top-level items (4 > 3) or dragging folder slot (3) -> None
+    assert_eq!(compute_bookmark_reorder_urls(&slots, 0, 4), None);
+    assert_eq!(compute_bookmark_reorder_urls(&slots, 3, 0), None);
 
     // 3. Pinned tabs are excluded from "Close tabs to right" / "Close other tabs" eligibility.
     let mut sess = crate::session::BrowserSession::new_default(1000);
@@ -1103,9 +1129,17 @@ fn wave3_expand_ctrl_enter_url_and_shortcuts() {
     // 1. Ctrl+Enter bare-token expansion.
     assert_eq!(expand_ctrl_enter_url("github"), "https://www.github.com/");
     assert_eq!(expand_ctrl_enter_url("  reddit  "), "https://www.reddit.com/");
+    assert_eq!(expand_ctrl_enter_url("my-site"), "https://www.my-site.com/");
     assert_eq!(expand_ctrl_enter_url("example.org"), "example.org");
     assert_eq!(expand_ctrl_enter_url("https://foo"), "https://foo");
     assert_eq!(expand_ctrl_enter_url("foo/bar"), "foo/bar");
+    assert_eq!(expand_ctrl_enter_url("foo\\bar"), "foo\\bar");
+    assert_eq!(expand_ctrl_enter_url("foo@evil"), "foo@evil");
+    assert_eq!(expand_ctrl_enter_url("foo?x"), "foo?x");
+    assert_eq!(expand_ctrl_enter_url("foo#frag"), "foo#frag");
+    assert_eq!(expand_ctrl_enter_url("-foo"), "-foo");
+    assert_eq!(expand_ctrl_enter_url("foo-"), "foo-");
+    assert_eq!(expand_ctrl_enter_url("foo\x07bar"), "foo\x07bar");
     assert_eq!(expand_ctrl_enter_url("rust lang"), "rust lang");
     assert_eq!(expand_ctrl_enter_url("   "), "");
 
@@ -1116,15 +1150,24 @@ fn wave3_expand_ctrl_enter_url_and_shortcuts() {
     );
     assert_eq!(shortcut_to_action(VK_DELETE, true, false, false), None);
 
-    // 3. Ctrl+Alt+1..9 -> SwitchWorkspace(0..=8), Ctrl+Alt+Left/Right -> Prev/NextWorkspace.
+    // 3. Ctrl+Alt+1..9 and AltGr-safe Ctrl+Shift+Alt+1..9 -> SwitchWorkspace(0..=8),
+    // Ctrl+Alt+Left/Right -> Prev/NextWorkspace.
     for digit in 0..9u16 {
         assert_eq!(
             shortcut_to_action(VK_1 + digit, true, false, true),
             Some(BrowserAction::SwitchWorkspace(digit as usize))
         );
+        assert_eq!(
+            shortcut_to_action(VK_1 + digit, true, true, true),
+            Some(BrowserAction::SwitchWorkspace(digit as usize))
+        );
         // AltGr chords must NEVER fire workspace switching.
         assert_eq!(
             shortcut_to_action_with_char(VK_1 + digit, true, false, true, true, None),
+            None
+        );
+        assert_eq!(
+            shortcut_to_action_with_char(VK_1 + digit, true, true, true, true, None),
             None
         );
     }
@@ -1256,7 +1299,96 @@ fn wave3_resolve_dropped_path_to_url_validates_local_files_url_shortcuts_and_rej
     std::fs::write(&no_section, b"URL=https://example.com/\r\n").unwrap();
     assert_eq!(resolve_dropped_path_to_url(&no_section), None);
 
+    // UTF-8 BOM `.url` file resolves cleanly.
+    let utf8_bom_url = dir.join("utf8_bom.url");
+    let mut utf8_bytes = vec![0xEF, 0xBB, 0xBF];
+    utf8_bytes.extend_from_slice(b"[InternetShortcut]\r\nURL=https://bom.example/utf8\r\n");
+    std::fs::write(&utf8_bom_url, &utf8_bytes).unwrap();
+    assert_eq!(
+        resolve_dropped_path_to_url(&utf8_bom_url).as_deref(),
+        Some("https://bom.example/utf8")
+    );
+
+    // UTF-16LE BOM `.url` file resolves cleanly.
+    let utf16_bom_url = dir.join("utf16_bom.url");
+    let mut utf16_bytes = vec![0xFF, 0xFE];
+    for unit in "[InternetShortcut]\r\nURL=https://bom.example/utf16\r\n".encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    std::fs::write(&utf16_bom_url, &utf16_bytes).unwrap();
+    assert_eq!(
+        resolve_dropped_path_to_url(&utf16_bom_url).as_deref(),
+        Some("https://bom.example/utf16")
+    );
+
+    // Directory masquerading with `.url` extension is rejected by regular-file check.
+    let dir_url = dir.join("fake.url");
+    std::fs::create_dir_all(&dir_url).unwrap();
+    assert_eq!(resolve_dropped_path_to_url(&dir_url), None);
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jump_history_redirect_preserves_forward_and_back_navigation() {
+    // A -> B -> C, jump to B (index 1), B redirects to B2 -> forward C preserved, then Back -> A.
+    let mut hist = NavHistory::new("https://a.example/");
+    hist.push_url("https://b.example/");
+    hist.push_url("https://c.example/");
+    assert_eq!(hist.index, 2);
+
+    assert_eq!(hist.jump_to(1), Some("https://b.example/"));
+    assert_eq!(hist.index, 1);
+
+    // Initial UrlChanged for jumped URL updates slot 1 in place.
+    apply_history_url_change(&mut hist, "https://b.example/", None, Some(1));
+    assert_eq!(hist.index, 1);
+    assert_eq!(hist.entries.len(), 3);
+    assert!(hist.can_go_forward());
+
+    // Server redirect during the jump updates slot 1 in place without truncating C!
+    apply_history_url_change(&mut hist, "https://b.example/redirected", None, Some(1));
+    assert_eq!(hist.index, 1);
+    assert_eq!(hist.entries.len(), 3);
+    assert_eq!(hist.current(), "https://b.example/redirected");
+    assert!(hist.can_go_forward());
+    assert_eq!(hist.entries[2], "https://c.example/");
+
+    // Now step Back (desynced path sets pending_jump_idx = 0) -> lands on A, Forward still has B2 & C.
+    assert_eq!(hist.go_back(), Some("https://a.example/"));
+    assert_eq!(hist.index, 0);
+    apply_history_url_change(&mut hist, "https://a.example/", None, Some(0));
+    assert_eq!(hist.index, 0);
+    assert_eq!(hist.entries.len(), 3);
+    assert_eq!(hist.current(), "https://a.example/");
+    assert_eq!(hist.go_forward(), Some("https://b.example/redirected"));
+    assert_eq!(hist.go_forward(), Some("https://c.example/"));
+}
+
+#[test]
+fn popover_escape_passthrough_and_paused_indeterminate_download_anim_guards() {
+    // Popover targets receive VK_ESCAPE directly; non-popover or other actions do not.
+    assert!(should_let_popover_handle_key(BrowserAction::Escape, true));
+    assert!(!should_let_popover_handle_key(BrowserAction::Escape, false));
+    assert!(!should_let_popover_handle_key(BrowserAction::NewTab, true));
+
+    // Paused indeterminate downloads must stop TIMER_ID_ANIM.
+    #[cfg(windows)]
+    {
+        use super::app_core::compute_indeterminate_download_anim;
+        assert!(!compute_indeterminate_download_anim(&[]));
+        assert!(compute_indeterminate_download_anim(&[(true, "in_progress", 512, None)]));
+        assert!(!compute_indeterminate_download_anim(&[(true, "paused", 512, None)]));
+        assert!(!compute_indeterminate_download_anim(&[(true, "in_progress", 50, Some(100))]));
+        assert!(!compute_indeterminate_download_anim(&[
+            (true, "paused", 50, Some(100)),
+            (true, "in_progress", 512, None),
+        ]));
+
+        // Non-character navigation keys never produce a Ctrl+Alt character under any layout.
+        assert!(!super::win32_helpers::ctrl_alt_produces_char(u32::from(VK_LEFT)));
+        assert!(!super::win32_helpers::ctrl_alt_produces_char(u32::from(VK_RIGHT)));
+    }
 }
 
 #[cfg(windows)]

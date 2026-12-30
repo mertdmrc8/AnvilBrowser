@@ -107,7 +107,12 @@ pub(super) fn wire_tab_handlers(
             let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
             let alt_gr = unsafe { GetKeyState(VK_RMENU.0 as i32) } < 0
                 && unsafe { GetKeyState(VK_LCONTROL.0 as i32) } < 0;
-            if alt_gr {
+            if alt_gr
+                || (ctrl
+                    && alt
+                    && !shift
+                    && crate::platform::window::ctrl_alt_produces_char(vk_raw))
+            {
                 return Ok(());
             }
             let mapped_char = if ctrl && !alt {

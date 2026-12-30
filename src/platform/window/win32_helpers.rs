@@ -369,6 +369,37 @@ pub(crate) fn load_app_icon(hinst: HINSTANCE, cx: i32, cy: i32) -> HICON {
     .unwrap_or_default()
 }
 
+/// Returns `true` when pressing `Ctrl+Alt+<vk>` on the current thread's keyboard layout
+/// translates to a printable character or dead key (e.g., Turkish Q/F `LCtrl+LAlt+1..9`
+/// producing `>`, `£`, `#`, `$`, `½`, `{`, `[`, `]`, `}`).
+///
+/// Uses `ToUnicodeEx` with flag `0x4` (`MENU_DONOTCHANGE_KEYSTATE`) so dead-key state is
+/// never mutated.
+pub(crate) fn ctrl_alt_produces_char(vk: u32) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MapVirtualKeyExW, ToUnicodeEx, MAPVK_VK_TO_VSC, VK_CONTROL, VK_MENU,
+    };
+
+    const DO_NOT_CHANGE_KEYSTATE: u32 = 0x4;
+    let hkl = unsafe { GetKeyboardLayout(0) };
+    let scan_code = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, Some(hkl)) };
+    let mut key_state = [0u8; 256];
+    key_state[VK_CONTROL.0 as usize] = 0x80;
+    key_state[VK_MENU.0 as usize] = 0x80;
+    let mut buf = [0u16; 8];
+    let res = unsafe {
+        ToUnicodeEx(
+            vk,
+            scan_code,
+            &key_state,
+            &mut buf,
+            DO_NOT_CHANGE_KEYSTATE,
+            Some(hkl),
+        )
+    };
+    res != 0
+}
+
 
 pub(super) fn read_window_text(hwnd: HWND) -> String {
     let len = unsafe { GetWindowTextLengthW(hwnd) };

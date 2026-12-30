@@ -219,6 +219,13 @@ pub fn shortcut_to_action_with_char(
         };
     }
 
+    if ctrl && shift && alt {
+        return match vk {
+            VK_1..=VK_9 => Some(BrowserAction::SwitchWorkspace((vk - VK_1) as usize)),
+            _ => None,
+        };
+    }
+
     if ctrl && alt && !shift {
         return match vk {
             VK_G => Some(BrowserAction::ToggleGameFlowMode),
@@ -265,12 +272,15 @@ pub fn shortcut_to_action_with_char(
 }
 
 /// Expands a bare single-label token on `Ctrl+Enter` into `https://www.<token>.com/`.
-/// Leaves strings that already contain `.`, `:`, `/`, or whitespace unchanged for normal resolution.
+/// Leaves strings that contain URL/host delimiters, whitespace, control characters,
+/// or leading/trailing `-` unchanged for normal omnibox resolution.
 pub fn expand_ctrl_enter_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if !trimmed.is_empty()
-        && !trimmed.contains(['.', ':', '/'])
-        && !trimmed.chars().any(char::is_whitespace)
+        && !trimmed.starts_with('-')
+        && !trimmed.ends_with('-')
+        && !trimmed.contains(['.', ':', '/', '\\', '?', '#', '@'])
+        && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         format!("https://www.{trimmed}.com/")
     } else {
@@ -346,6 +356,34 @@ fn nav_urls_equivalent(a: &str, b: &str) -> bool {
         (Ok(ua), Ok(ub)) => ua == ub,
         _ => false,
     }
+}
+
+/// Returns `true` when the main Win32 message loop should let the active popover window
+/// (or its child edit control) handle the key directly instead of intercepting it globally.
+pub(crate) fn should_let_popover_handle_key(
+    action: BrowserAction,
+    is_popover_target: bool,
+) -> bool {
+    action == BrowserAction::Escape && is_popover_target
+}
+
+/// Updates `history` for a `UrlChanged` notification, preserving in-place index and forward
+/// history when a programmatic `JumpTabHistory` (or desynced Back/Forward) navigation is active
+/// (including redirects), or stepping Back/Forward on native WebView2 history navigation.
+pub(crate) fn apply_history_url_change(
+    history: &mut NavHistory,
+    new_url: &str,
+    pending_dir: Option<i8>,
+    pending_jump_idx: Option<usize>,
+) {
+    if let Some(idx) = pending_jump_idx {
+        if let Some(slot) = history.entries.get_mut(idx) {
+            *slot = new_url.to_string();
+            history.index = idx;
+            return;
+        }
+    }
+    apply_pending_nav_direction(history, new_url, pending_dir);
 }
 
 /// Updates `history` for a `UrlChanged` notification, stepping Back/Forward instead of

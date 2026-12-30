@@ -193,12 +193,36 @@ pub(crate) fn compute_aggregate_download_progress(
     (active_count, pct, indeterminate)
 }
 
-/// Reorders top-level `BookmarkBarSlot::Item` slots from `from_idx` to `to_idx` and returns
-/// the resulting ordered URLs for `db.reorder_bookmarks_in_group`, or `None` if no move occurs.
+/// Returns `true` when at least one actively running (`status == "in_progress"`) download has
+/// unknown total size AND no aggregate determinate percentage is available across active rows.
+/// Paused indeterminate downloads return `false` so `TIMER_ID_ANIM` stops cleanly.
+pub(crate) fn compute_indeterminate_download_anim(
+    rows: &[(bool, &str, u64, Option<u64>)],
+) -> bool {
+    let running_pairs: Vec<(u64, Option<u64>)> = rows
+        .iter()
+        .filter(|&&(in_prog, status, _, _)| in_prog && status == "in_progress")
+        .map(|&(_, _, recv, tot)| (recv, tot))
+        .collect();
+    if running_pairs.is_empty() {
+        return false;
+    }
+    let all_active_pairs: Vec<(u64, Option<u64>)> = rows
+        .iter()
+        .filter(|&&(in_prog, _, _, _)| in_prog)
+        .map(|&(_, _, recv, tot)| (recv, tot))
+        .collect();
+    let (_, aggregate_pct, _) = compute_aggregate_download_progress(&all_active_pairs);
+    aggregate_pct.is_none() && compute_aggregate_download_progress(&running_pairs).2
+}
+
+/// Reorders top-level `BookmarkBarSlot::Item` slots by moving `from_item_idx` to the insertion
+/// gap `insert_before` (`0..=top_level_item_count`) and returns the resulting ordered URLs for
+/// `db.reorder_bookmarks_in_group`, or `None` if no move occurs.
 pub(crate) fn compute_bookmark_reorder_urls(
     slots: &[BookmarkBarSlot],
-    from_idx: usize,
-    to_idx: usize,
+    from_item_idx: usize,
+    insert_before: usize,
 ) -> Option<Vec<String>> {
     let mut urls: Vec<String> = slots
         .iter()
@@ -208,10 +232,18 @@ pub(crate) fn compute_bookmark_reorder_urls(
             BookmarkBarSlot::Folder { .. } => None,
         })
         .collect();
-    if from_idx >= urls.len() || to_idx >= urls.len() || from_idx == to_idx {
+    if from_item_idx >= urls.len() || insert_before > urls.len() {
         return None;
     }
-    let moved = urls.remove(from_idx);
+    let to_idx = if from_item_idx < insert_before {
+        insert_before - 1
+    } else {
+        insert_before
+    };
+    if from_item_idx == to_idx {
+        return None;
+    }
+    let moved = urls.remove(from_item_idx);
     urls.insert(to_idx, moved);
     Some(urls)
 }
@@ -538,6 +570,8 @@ pub(crate) struct BrowserApp {
     pub(super) ram_mb: u64,
     pub(super) ram_breakdown: RamBreakdown,
     pub(super) pending_nav_dir: HashMap<TabId, i8>,
+    pub(super) history_desynced_tabs: HashSet<TabId>,
+    pub(super) pending_history_jump: HashMap<TabId, usize>,
     pub(super) download_rows: HashMap<u64, DownloadTrack>,
     pub(super) downloads_completed_until: Option<Instant>,
     pub(super) downloads_anim_phase: f32,
@@ -747,6 +781,7 @@ impl BrowserApp {
                 && session
                     .tab(session.focused_tab_id())
                     .is_some_and(|t| Self::is_bookmarkable_url(&t.url)),
+            is_private,
             show_bookmarks_bar: settings.show_bookmarks_bar && !is_private,
             ..LayoutOptions::default()
         };
@@ -881,6 +916,8 @@ impl BrowserApp {
             ram_mb: 0,
             ram_breakdown: RamBreakdown::default(),
             pending_nav_dir: HashMap::new(),
+            history_desynced_tabs: HashSet::new(),
+            pending_history_jump: HashMap::new(),
             download_rows: HashMap::new(),
             downloads_completed_until: None,
             downloads_anim_phase: 0.0,
@@ -968,6 +1005,7 @@ impl BrowserApp {
             show_game_mode_btn: self.settings.game_flow_mode,
             show_bookmark_star: self.focused_shows_bookmark_star(),
             url_security_pill_width_logical,
+            is_private: self.is_private,
             show_bookmarks_bar,
             bookmark_bar_widths_logical,
             audio_tab_ids,
@@ -1026,13 +1064,12 @@ impl BrowserApp {
     }
 
     pub(super) fn has_indeterminate_downloads(&self) -> bool {
-        let pairs: Vec<(u64, Option<u64>)> = self
+        let rows: Vec<(bool, &str, u64, Option<u64>)> = self
             .download_rows
             .values()
-            .filter(|d| d.in_progress)
-            .map(|d| (d.bytes_received, d.total_bytes))
+            .map(|d| (d.in_progress, d.status.as_str(), d.bytes_received, d.total_bytes))
             .collect();
-        compute_aggregate_download_progress(&pairs).2
+        compute_indeterminate_download_anim(&rows)
     }
 
     pub(super) fn is_downloads_animating(&self) -> bool {
@@ -1471,6 +1508,7 @@ impl BrowserApp {
         }
         self.session_dirty = true;
         self.pending_nav_dir.remove(&tab_id);
+        self.pending_history_jump.remove(&tab_id);
         let internal_route = canonical_internal_url(trimmed);
         let title = if let Some(route) = internal_route {
             Self::internal_page_title(route).to_string()
@@ -2268,8 +2306,9 @@ impl BrowserApp {
             .filter(|dl| dl.in_progress)
             .map(|dl| (dl.bytes_received, dl.total_bytes))
             .collect();
-        let (active_downloads_count, download_progress_pct, downloads_indeterminate) =
+        let (active_downloads_count, download_progress_pct, _) =
             compute_aggregate_download_progress(&active_dl_pairs);
+        let downloads_indeterminate = self.has_indeterminate_downloads();
         let downloads_completed_dot = self
             .downloads_completed_until
             .is_some_and(|until| Instant::now() < until);
@@ -2346,6 +2385,7 @@ impl BrowserApp {
             is_maximized,
             status_text,
             zoom_percent,
+            default_zoom_percent: self.settings.default_zoom_percent,
             active_downloads_count,
             download_progress_pct,
             downloads_indeterminate,
@@ -2865,6 +2905,8 @@ impl BrowserApp {
         self.sleep.cancel_grace(tab_id);
         self.webview.close_tab(tab_id);
         self.pending_nav_dir.remove(&tab_id);
+        self.history_desynced_tabs.remove(&tab_id);
+        self.pending_history_jump.remove(&tab_id);
         self.loaded_home_tabs.remove(&tab_id);
         self.tab_favicons.remove(&tab_id);
         self.crashed_tab_info.remove(&tab_id);
@@ -3180,6 +3222,8 @@ impl BrowserApp {
                 self.tab_loading_progress.remove(&tid);
                 self.last_preview_capture.remove(&tid);
                 self.pending_nav_dir.remove(&tid);
+                self.history_desynced_tabs.remove(&tid);
+                self.pending_history_jump.remove(&tid);
                 self.download_rows.retain(|_, track| track.tab_id != tid);
                 if let Some(path) = preview_path {
                     let _ = std::fs::remove_file(path);
@@ -3329,6 +3373,7 @@ impl BrowserApp {
         let _ = self.apply_site_zoom_if_host_changed(tab_id, &old_url, route);
         self.session_dirty = true;
         self.pending_nav_dir.remove(&tab_id);
+        self.pending_history_jump.remove(&tab_id);
         self.loaded_home_tabs.insert(tab_id);
         self.tab_favicons.remove(&tab_id);
         if !self.wake_tab_if_sleeping(tab_id) {
@@ -3345,6 +3390,13 @@ impl BrowserApp {
 
     pub(super) fn go_back(&mut self) {
         let tab_id = self.session.focused_tab_id();
+        if !self
+            .session
+            .tab(tab_id)
+            .is_some_and(|t| t.history.can_go_back())
+        {
+            return;
+        }
         if self.navigate_history_home(tab_id, -1) {
             return;
         }
@@ -3352,8 +3404,10 @@ impl BrowserApp {
             .session
             .tab(tab_id)
             .is_some_and(|t| is_internal_url(&t.url));
-        if !currently_internal && self.webview.go_back(tab_id) {
+        let desynced = self.history_desynced_tabs.contains(&tab_id);
+        if !currently_internal && !desynced && self.webview.go_back(tab_id) {
             self.session_dirty = true;
+            self.pending_history_jump.remove(&tab_id);
             self.pending_nav_dir.insert(tab_id, -1);
             return;
         }
@@ -3364,17 +3418,21 @@ impl BrowserApp {
             .unwrap_or_default();
         let fallback = self.session.tab_mut(tab_id).and_then(|t| {
             let prev = t.history.go_back()?.to_string();
+            let new_idx = t.history.index;
             t.url = prev.clone();
+            t.crashed = false;
+            t.form_dirty = false;
             if let Some(route) = canonical_internal_url(&prev) {
                 t.title = Self::internal_page_title(route).to_string();
             }
-            Some(prev)
+            Some((prev, new_idx))
         });
-        if let Some(url) = fallback {
+        if let Some((url, new_idx)) = fallback {
             self.session_dirty = true;
             let _ = self.apply_site_zoom_if_host_changed(tab_id, &old_url, &url);
             self.pending_nav_dir.remove(&tab_id);
             if let Some(route) = canonical_internal_url(&url) {
+                self.pending_history_jump.remove(&tab_id);
                 self.loaded_home_tabs.insert(tab_id);
                 self.tab_favicons.remove(&tab_id);
                 if !self.wake_tab_if_sleeping(tab_id) {
@@ -3384,10 +3442,12 @@ impl BrowserApp {
             } else {
                 self.loaded_home_tabs.remove(&tab_id);
                 self.load_tab_favicon_from_cache(tab_id, &url);
+                self.pending_history_jump.insert(tab_id, new_idx);
                 if !self.wake_tab_if_sleeping(tab_id) {
                     self.webview.navigate(tab_id, &url);
                 }
             }
+            self.reset_find_match_count_if_visible();
             self.sync_url_display();
             self.refresh_password_match_cache();
             self.refresh_bookmark_star_state();
@@ -3398,6 +3458,13 @@ impl BrowserApp {
 
     pub(super) fn go_forward(&mut self) {
         let tab_id = self.session.focused_tab_id();
+        if !self
+            .session
+            .tab(tab_id)
+            .is_some_and(|t| t.history.can_go_forward())
+        {
+            return;
+        }
         if self.navigate_history_home(tab_id, 1) {
             return;
         }
@@ -3405,8 +3472,10 @@ impl BrowserApp {
             .session
             .tab(tab_id)
             .is_some_and(|t| is_internal_url(&t.url));
-        if !currently_internal && self.webview.go_forward(tab_id) {
+        let desynced = self.history_desynced_tabs.contains(&tab_id);
+        if !currently_internal && !desynced && self.webview.go_forward(tab_id) {
             self.session_dirty = true;
+            self.pending_history_jump.remove(&tab_id);
             self.pending_nav_dir.insert(tab_id, 1);
             return;
         }
@@ -3417,17 +3486,21 @@ impl BrowserApp {
             .unwrap_or_default();
         let fallback = self.session.tab_mut(tab_id).and_then(|t| {
             let next = t.history.go_forward()?.to_string();
+            let new_idx = t.history.index;
             t.url = next.clone();
+            t.crashed = false;
+            t.form_dirty = false;
             if let Some(route) = canonical_internal_url(&next) {
                 t.title = Self::internal_page_title(route).to_string();
             }
-            Some(next)
+            Some((next, new_idx))
         });
-        if let Some(url) = fallback {
+        if let Some((url, new_idx)) = fallback {
             self.session_dirty = true;
             let _ = self.apply_site_zoom_if_host_changed(tab_id, &old_url, &url);
             self.pending_nav_dir.remove(&tab_id);
             if let Some(route) = canonical_internal_url(&url) {
+                self.pending_history_jump.remove(&tab_id);
                 self.loaded_home_tabs.insert(tab_id);
                 self.tab_favicons.remove(&tab_id);
                 if !self.wake_tab_if_sleeping(tab_id) {
@@ -3437,10 +3510,12 @@ impl BrowserApp {
             } else {
                 self.loaded_home_tabs.remove(&tab_id);
                 self.load_tab_favicon_from_cache(tab_id, &url);
+                self.pending_history_jump.insert(tab_id, new_idx);
                 if !self.wake_tab_if_sleeping(tab_id) {
                     self.webview.navigate(tab_id, &url);
                 }
             }
+            self.reset_find_match_count_if_visible();
             self.sync_url_display();
             self.refresh_password_match_cache();
             self.refresh_bookmark_star_state();

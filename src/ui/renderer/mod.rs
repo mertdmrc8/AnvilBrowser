@@ -95,6 +95,7 @@ pub struct ChromeRenderState<'a> {
     pub is_maximized: bool,
     pub status_text: &'a str,
     pub zoom_percent: u16,
+    pub default_zoom_percent: u16,
     pub active_downloads_count: usize,
     pub download_progress_pct: Option<u8>,
     pub downloads_indeterminate: bool,
@@ -1617,7 +1618,9 @@ fn draw_bookmarks_bar(
         let bar_w = scale_px(2, dpi).max(2);
         let pad_y = scale_px(3, dpi);
         let ins_h = (bar.h - 2 * pad_y - 1).max(4);
-        let clamped_x = ins_x.clamp(bar.x + scale_px(4, dpi), bar.right() - scale_px(4, dpi) - bar_w);
+        let min_x = bar.x + scale_px(2, dpi);
+        let max_x = (bar.right() - scale_px(2, dpi) - bar_w).max(min_x);
+        let clamped_x = (ins_x - bar_w / 2).clamp(min_x, max_x);
         let ins_rect = Rect::new(clamped_x, bar.y + pad_y, bar_w, ins_h);
         draw_rounded_rect(pm, ins_rect, bar_w as f32 * 0.5, Some(theme.accent), None);
     }
@@ -1665,7 +1668,7 @@ fn draw_zoom_pill(
     let rect = state.layout.zoom_btn;
     let theme = state.theme;
     let hovered = state.hovered_target == HitTarget::ZoomPill;
-    let is_custom = state.zoom_percent != 100;
+    let is_custom = state.zoom_percent != state.default_zoom_percent;
     let hover_a = state.motion.hover_alpha.clamp(0.0, 1.0);
     let fill = if is_custom {
         pal.accent_soft_eff

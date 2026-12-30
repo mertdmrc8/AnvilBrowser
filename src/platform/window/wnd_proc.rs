@@ -72,7 +72,8 @@ use crate::ui::popups::{
 use crate::updater::{self};
 
 use super::actions::{
-    compute_restored_window_rect, shortcut_to_action_with_char, BrowserAction,
+    compute_restored_window_rect, should_let_popover_handle_key, shortcut_to_action_with_char,
+    BrowserAction,
 };
 
 const WM_PRINTCLIENT: u32 = 0x0318;
@@ -170,12 +171,31 @@ pub(crate) fn resolve_dropped_path_to_url(path: &Path) -> Option<String> {
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("url"))
     {
+        // Reject symlinks, directories, pipes, and devices so a local `.url` symlink
+        // cannot redirect reads to UNC/SMB shares or special files.
+        let is_regular = std::fs::symlink_metadata(path)
+            .ok()
+            .is_some_and(|m| m.file_type().is_file());
+        if !is_regular {
+            return None;
+        }
         let file = std::fs::File::open(path).ok()?;
         let mut buf = Vec::new();
         file.take(MAX_URL_SHORTCUT_BYTES)
             .read_to_end(&mut buf)
             .ok()?;
-        let text = String::from_utf8_lossy(&buf);
+        let decoded = if buf.starts_with(&[0xFF, 0xFE]) {
+            let units: Vec<u16> = buf[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        let text = decoded.strip_prefix('\u{FEFF}').unwrap_or(&decoded);
         let mut in_shortcut_section = false;
         for line in text.lines() {
             let trimmed = line.trim();
@@ -659,20 +679,23 @@ pub(super) fn try_handle_shortcut(msg: &MSG, main_hwnd: HWND) -> bool {
         return false;
     }
     let target = msg.hwnd;
+    let (is_popover_target, is_find_target) = with_ctx(main_hwnd, |ctx| {
+        let raw = target.0 as isize;
+        let popover_raw = ctx.popup_host.popover_hwnd_raw();
+        let find_raw = ctx.popup_host.find_hwnd_raw();
+        let in_popover = popover_raw != 0
+            && (raw == popover_raw
+                || unsafe { IsChild(HWND(popover_raw as *mut _), target).as_bool() });
+        let in_find = find_raw != 0
+            && (raw == find_raw
+                || unsafe { IsChild(HWND(find_raw as *mut _), target).as_bool() });
+        (in_popover, in_find)
+    })
+    .unwrap_or((false, false));
     let is_owned_target = target == main_hwnd
         || unsafe { IsChild(main_hwnd, target).as_bool() }
-        || with_ctx(main_hwnd, |ctx| {
-            let raw = target.0 as isize;
-            let popover_raw = ctx.popup_host.popover_hwnd_raw();
-            let find_raw = ctx.popup_host.find_hwnd_raw();
-            (popover_raw != 0
-                && (raw == popover_raw
-                    || unsafe { IsChild(HWND(popover_raw as *mut _), target).as_bool() }))
-                || (find_raw != 0
-                    && (raw == find_raw
-                        || unsafe { IsChild(HWND(find_raw as *mut _), target).as_bool() }))
-        })
-        .unwrap_or(false);
+        || is_popover_target
+        || is_find_target;
     if !is_owned_target {
         return false;
     }
@@ -682,10 +705,10 @@ pub(super) fn try_handle_shortcut(msg: &MSG, main_hwnd: HWND) -> bool {
     let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
     let alt_gr = unsafe { GetKeyState(VK_RMENU.0 as i32) } < 0
         && unsafe { GetKeyState(VK_LCONTROL.0 as i32) } < 0;
-    if alt_gr {
+    let vk = msg.wParam.0 as u16;
+    if alt_gr || (ctrl && alt && !shift && ctrl_alt_produces_char(u32::from(vk))) {
         return false;
     }
-    let vk = msg.wParam.0 as u16;
     let mapped_char = if ctrl && !alt {
         let ch_bits = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_CHAR) };
         if ch_bits == 0 || (ch_bits & 0x8000_0000) != 0 {
@@ -701,6 +724,10 @@ pub(super) fn try_handle_shortcut(msg: &MSG, main_hwnd: HWND) -> bool {
     else {
         return false;
     };
+
+    if should_let_popover_handle_key(action, is_popover_target) {
+        return false;
+    }
 
     if action == BrowserAction::Escape {
         let consume = with_ctx(main_hwnd, |ctx| {

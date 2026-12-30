@@ -83,6 +83,7 @@ pub struct LayoutOptions {
     pub show_game_mode_btn: bool,
     pub show_bookmark_star: bool,
     pub url_security_pill_width_logical: i32,
+    pub is_private: bool,
     pub show_bookmarks_bar: bool,
     pub bookmark_bar_widths_logical: Vec<i32>,
     pub audio_tab_ids: Vec<TabId>,
@@ -103,6 +104,7 @@ impl Default for LayoutOptions {
             show_game_mode_btn: false,
             show_bookmark_star: false,
             url_security_pill_width_logical: 0,
+            is_private: false,
             show_bookmarks_bar: false,
             bookmark_bar_widths_logical: Vec::new(),
             audio_tab_ids: Vec::new(),
@@ -283,36 +285,46 @@ fn layout_bookmarks_bar(
 }
 
 /// Computes the clickable site-info / security pill rectangle inside the left end of `url_box`
-/// covering the padlock / `LockWarn` icon and optional `"Güvenli değil"` / `"Güvensiz"` badge.
+/// covering the padlock / `LockWarn` icon and optional `"Güvenli değil"` / `"Güvensiz"` badge,
+/// accounting for the private-mode `"Gizli"` badge so the hit threshold matches `draw_url_box`.
 pub fn compute_url_security_btn(
     url_box: Rect,
     dpi_scale: f32,
     warn_pill_logical_w: i32,
     url_bookmark_btn: Rect,
+    is_private: bool,
 ) -> Rect {
     if url_box.is_empty() || url_box.w < scale_px(40, dpi_scale) {
         return Rect::ZERO;
     }
     let left_pad = scale_px(4, dpi_scale);
+    let pad_x = scale_px(9, dpi_scale);
     let btn_h = scale_px(22, dpi_scale).min((url_box.h - scale_px(4, dpi_scale)).max(1));
     let x = url_box.x + left_pad;
     let y = url_box.y + (url_box.h - btn_h) / 2;
     let base_w = scale_px(22, dpi_scale);
-    let right_cap = if !url_bookmark_btn.is_empty() {
-        url_bookmark_btn.x - scale_px(4, dpi_scale)
-    } else {
-        url_box.right() - left_pad
-    };
-    let max_w = (right_cap - x).max(0);
+    let mut right_limit = url_box.right() - pad_x;
+    if is_private && url_box.w >= scale_px(170, dpi_scale) {
+        right_limit -= scale_px(42, dpi_scale) + scale_px(6, dpi_scale);
+    } else if is_private && url_box.w >= scale_px(90, dpi_scale) {
+        right_limit -= scale_px(22, dpi_scale) + scale_px(6, dpi_scale);
+    }
+    if !url_bookmark_btn.is_empty() {
+        right_limit = right_limit.min(url_bookmark_btn.x - scale_px(4, dpi_scale));
+    }
+    let max_w = (right_limit - x).max(0);
     if max_w <= 0 || btn_h <= 0 {
         return Rect::ZERO;
     }
-    let want_pill = warn_pill_logical_w > 0 && url_box.w >= scale_px(180, dpi_scale);
+    let min_box_w = if warn_pill_logical_w >= 76 { 190 } else { 180 };
+    let want_pill = warn_pill_logical_w > 0 && url_box.w >= scale_px(min_box_w, dpi_scale);
     let desired_w = if want_pill {
-        // Covers pad_x(9) - left_pad(4) + icon(13) + gap(7) + pill_w + trailing(3)
-        let with_pill = scale_px(28 + warn_pill_logical_w, dpi_scale);
-        if with_pill + scale_px(32, dpi_scale) <= max_w {
-            with_pill
+        let icon_sz = scale_px(13, dpi_scale).max(1);
+        let text_x = url_box.x + pad_x + icon_sz + scale_px(7, dpi_scale);
+        let badge_w = scale_px(warn_pill_logical_w, dpi_scale);
+        if text_x + badge_w + scale_px(32, dpi_scale) < right_limit {
+            // Covers pad_x(9) - left_pad(4) + icon(13) + gap(7) + pill_w + trailing(3)
+            scale_px(28 + warn_pill_logical_w, dpi_scale)
         } else {
             base_w
         }
@@ -499,6 +511,7 @@ pub fn compute_layout_with_options(
             dpi_scale,
             options.url_security_pill_width_logical,
             url_bookmark_btn,
+            options.is_private,
         );
 
         return ChromeLayout {
@@ -619,6 +632,7 @@ pub fn compute_layout_with_options(
         dpi_scale,
         options.url_security_pill_width_logical,
         url_bookmark_btn,
+        options.is_private,
     );
 
     ChromeLayout {
@@ -3908,5 +3922,20 @@ mod tests {
             assert_eq!(ov.bookmark_bar_overflow_idx, Some(ov.bookmark_bar_items.len()));
             assert!(bookmark_folder_chip_logical_width("Geliştirme") >= 64);
         }
+
+        // Private mode reserves 48px for the "Gizli" badge, matching draw_url_box's pill threshold.
+        let tight_url_box = Rect::new(100, 5, 195, 26);
+        let normal_sec = compute_url_security_btn(tight_url_box, 1.0, 76, Rect::ZERO, false);
+        let private_sec = compute_url_security_btn(tight_url_box, 1.0, 76, Rect::ZERO, true);
+        // Normal (195px): text_x(129) + 76 + 32 = 237 < right_limit(286) -> expanded pill (104px).
+        assert_eq!(normal_sec.w, 104);
+        // Private (195px): right_limit(286 - 48 = 238), 237 < 238? Wait: 237 < 238 is true for 195;
+        // at 194px: text_x(129) + 76 + 32 = 237 == right_limit(285 - 48 = 237) -> collapses to 22px!
+        let boundary_box = Rect::new(100, 5, 194, 26);
+        let normal_boundary = compute_url_security_btn(boundary_box, 1.0, 76, Rect::ZERO, false);
+        let private_boundary = compute_url_security_btn(boundary_box, 1.0, 76, Rect::ZERO, true);
+        assert_eq!(normal_boundary.w, 104);
+        assert_eq!(private_boundary.w, 22);
+        assert_eq!(private_sec.w, 104);
     }
 }
