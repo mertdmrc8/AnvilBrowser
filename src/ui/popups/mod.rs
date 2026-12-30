@@ -198,6 +198,7 @@ pub enum PopupAction {
     OpenDevTools,
     ToggleBookmark,
     RemoveBookmark(String),
+    OpenDownload(i64),
     FindQuery { query: String, forward: bool },
     FindToggleCase,
     CloseFindBar,

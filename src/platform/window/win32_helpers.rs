@@ -546,44 +546,42 @@ pub(super) fn favicon_cache_path(favicons_dir: &Path, host: &str) -> PathBuf {
     favicons_dir.join(format!("{:016x}.png", fnv1a_64(&norm)))
 }
 
+pub(super) fn read_file_bounded_utf8(
+    path: &Path,
+    max_bytes: u64,
+    too_large_msg: &str,
+) -> Result<String, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| format!("Dosya açılamadı: {e}"))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Dosya okunamadı: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(too_large_msg.to_string());
+    }
+    String::from_utf8(buf).map_err(|_| "Dosya geçerli UTF-8 kodlamasında değil.".to_string())
+}
+
 pub(super) fn load_home_favicon_data_uri(favicons_dir: &Path, host: &str) -> Option<String> {
+    use std::io::Read as _;
     let path = favicon_cache_path(favicons_dir, host);
-    let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_HOME_FAVICON_BYTES as u64 {
+    let file = std::fs::File::open(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 {
         return None;
     }
-    let bytes = std::fs::read(&path).ok()?;
+    let mut bytes = Vec::new();
+    file.take((MAX_FAVICON_CACHE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_FAVICON_CACHE_BYTES {
+        return None;
+    }
     if bytes.len() < 8 || bytes[..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
         return None;
     }
-    Some(format!("data:image/png;base64,{}", encode_base64(&bytes)))
-}
-
-pub(super) fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i < input.len() {
-        let b0 = input[i] as u32;
-        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
-        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        if i + 1 < input.len() {
-            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if i + 2 < input.len() {
-            out.push(TABLE[(n & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        i += 3;
-    }
-    out
+    crate::home_page::downscale_favicon_to_data_uri(&bytes)
 }
 
 pub(super) fn zeroize_bytes(bytes: &mut [u8]) {

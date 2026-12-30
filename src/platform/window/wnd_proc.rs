@@ -49,7 +49,7 @@ use windows_core::{w, HSTRING, PCWSTR};
 
 use crate::chrome_import;
 use crate::config::{
-    atomic_write_bytes, AppPaths, Settings,
+    atomic_write_bytes, AppPaths, Settings, SETTINGS_PAGE_URL,
 };
 use crate::passwords::{self};
 use crate::platform::webview::check_webview2_runtime_version;
@@ -766,16 +766,19 @@ pub(super) fn exec_deferred_ops(
             }
             DeferredWinOp::PickBookmarksAndImport => {
                 if let Some(bm_path) = passwords::pick_bookmarks_file_dialog(hwnd.0 as isize) {
-                    let status_res = std::fs::read_to_string(&bm_path)
-                        .map_err(|e| format!("Dosya okunamadı: {e}"))
-                        .and_then(|raw| {
-                            let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
-                            if trimmed.starts_with('{') {
-                                chrome_import::parse_chrome_bookmarks_json(trimmed)
-                            } else {
-                                Ok(chrome_import::parse_netscape_bookmarks_html(trimmed))
-                            }
-                        });
+                    let status_res = read_file_bounded_utf8(
+                        &bm_path,
+                        MAX_BOOKMARKS_IMPORT_BYTES,
+                        "Yer imleri dosyası çok büyük (en fazla 20 MB).",
+                    )
+                    .and_then(|raw| {
+                        let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
+                        if trimmed.starts_with('{') {
+                            chrome_import::parse_chrome_bookmarks_json(trimmed)
+                        } else {
+                            Ok(chrome_import::parse_netscape_bookmarks_html(trimmed))
+                        }
+                    });
                     let mut msg_box = None;
                     let _ = with_ctx(hwnd, |ctx| {
                         if let Ok(mut app) = ctx.app.try_borrow_mut() {
@@ -946,7 +949,7 @@ pub(super) fn exec_deferred_ops(
             } => {
                 show_message_box(hwnd, &title, &text, is_error);
             }
-            DeferredWinOp::PickDownloadDir => {
+            DeferredWinOp::PickDownloadDir { reopen_drawer } => {
                 if let Some(dir) =
                     passwords::pick_folder_dialog(hwnd.0 as isize, "İndirme Klasörü Seç")
                 {
@@ -957,6 +960,10 @@ pub(super) fn exec_deferred_ops(
                         app.settings.download_dir = Some(dir.to_string_lossy().to_string());
                         app.webview.set_download_dir(Some(dir));
                         app.save_settings_if_normal();
+                        app.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+                        if !reopen_drawer {
+                            return None;
+                        }
                         let anchor = app.settings_anchor_screen_rect();
                         let kind = PopupKind::SettingsDrawer(SettingsCategory::Updates);
                         let data = app.build_popover_data(None, Vec::new(), false, false);

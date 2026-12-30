@@ -999,7 +999,7 @@ pub(super) fn build_popover_regions_with_scroll(
                             regions.push(HitRegion {
                 clip: None,
                                 rect: Rect::new(s(8), y, width - s(16), row_h),
-                                action: None,
+                                action: Some(PopupAction::OpenDownload(dl.id)),
                                 kind: RegionKind::ListRow {
                                     icon: IconId::Download,
                                     title: dl.filename.clone(),

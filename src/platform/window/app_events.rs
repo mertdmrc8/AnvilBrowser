@@ -59,7 +59,9 @@ impl BrowserApp {
         let mut pending_actions: Vec<BrowserAction> = Vec::new();
         let mut new_tabs: Vec<String> = Vec::new();
         let mut home_messages: Vec<(TabId, HomeBridgeMessage)> = Vec::new();
-        let mut internal_messages: Vec<(TabId, InternalPageMessage)> = Vec::new();
+        let mut internal_messages: Vec<(TabId, &'static str, InternalPageMessage)> = Vec::new();
+        let mut dl_dom_pushes: std::collections::HashMap<i64, (Option<u8>, u64, Option<u64>)> =
+            std::collections::HashMap::new();
         let mut refresh_pw_badge = false;
         let now_ms = now_epoch_ms();
 
@@ -274,6 +276,12 @@ impl BrowserApp {
                     if let Some(track) = self.download_rows.get_mut(&download_id) {
                         track.bytes_received = bytes_received.max(0) as u64;
                         track.total_bytes = total_bytes.filter(|&t| t > 0).map(|t| t as u64);
+                        if let Some(db_id) = track.db_row_id {
+                            let pct = track.total_bytes.filter(|&tot| tot > 0).map(|tot| {
+                                ((track.bytes_received.saturating_mul(100)) / tot).min(100) as u8
+                            });
+                            dl_dom_pushes.insert(db_id, (pct, track.bytes_received, track.total_bytes));
+                        }
                     }
                     needs_paint = true;
                 }
@@ -430,7 +438,7 @@ impl BrowserApp {
                     } else if let Some(route) = tab_route {
                         if let Some(msg) = internal_pages::parse_internal_message(&json) {
                             if is_message_allowed_for_route(route, &msg) {
-                                internal_messages.push((tab_id, msg));
+                                internal_messages.push((tab_id, route, msg));
                             }
                         }
                     }
@@ -475,6 +483,47 @@ impl BrowserApp {
             }
         }
 
+        if !dl_dom_pushes.is_empty() {
+            let any_complete = dl_dom_pushes.values().any(|(pct, _, _)| *pct == Some(100));
+            let should_push = self
+                .last_dl_dom_push
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(300))
+                || any_complete;
+            if should_push {
+                let dl_tabs: Vec<TabId> = self
+                    .loaded_home_tabs
+                    .iter()
+                    .copied()
+                    .filter(|&tid| {
+                        self.session.tab(tid).is_some_and(|t| {
+                            t.lifecycle != TabLifecycleState::Sleeping
+                                && canonical_internal_url(&t.url) == Some(DOWNLOADS_PAGE_URL)
+                        })
+                    })
+                    .collect();
+                if !dl_tabs.is_empty() {
+                    let mut js = String::new();
+                    for (db_id, (pct, recv, total)) in dl_dom_pushes {
+                        let pct_js = pct
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "null".to_string());
+                        let tot_js = total
+                            .map(|t| t.to_string())
+                            .unwrap_or_else(|| "0".to_string());
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut js,
+                            format_args!(
+                                "window.__anvilUpdateDownloadProgress&&window.__anvilUpdateDownloadProgress({db_id},{pct_js},{recv},{tot_js});"
+                            ),
+                        );
+                    }
+                    for tid in dl_tabs {
+                        self.webview.execute_script(tid, &js);
+                    }
+                    self.last_dl_dom_push = Some(Instant::now());
+                }
+            }
+        }
         if refresh_pw_badge {
             self.refresh_password_match_cache();
         }
@@ -512,31 +561,58 @@ impl BrowserApp {
                     group_name,
                 } => {
                     if !self.is_private {
-                        if let Some(ref db) = self.db {
-                            let _ = db.add_bookmark_in_group(
-                                &url,
-                                &title,
-                                &group_name,
-                                now_ms as i64,
-                            );
+                        let res = self.db.as_ref().map(|db| {
+                            db.add_bookmark_in_group(&url, &title, &group_name, now_ms as i64)
+                        });
+                        match res {
+                            Some(Ok(())) => self.refresh_open_home_tabs(),
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Yer imi eklenemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
                         }
-                        self.refresh_open_home_tabs();
                     }
                 }
                 HomeBridgeMessage::RemoveBookmark { url } => {
                     if !self.is_private {
-                        if let Some(ref db) = self.db {
-                            let _ = db.remove_bookmark(&url);
+                        let res = self.db.as_ref().map(|db| db.remove_bookmark(&url));
+                        match res {
+                            Some(Ok(_)) => self.refresh_open_home_tabs(),
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Yer imi silinemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
                         }
-                        self.refresh_open_home_tabs();
                     }
                 }
                 HomeBridgeMessage::MoveBookmarkGroup { url, group_name } => {
                     if !self.is_private {
-                        if let Some(ref db) = self.db {
-                            let _ = db.update_bookmark_group(&url, &group_name);
+                        let res = self
+                            .db
+                            .as_ref()
+                            .map(|db| db.update_bookmark_group(&url, &group_name));
+                        match res {
+                            Some(Ok(_)) => self.refresh_open_home_tabs(),
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Yer imi taşınamadı: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
                         }
-                        self.refresh_open_home_tabs();
                     }
                 }
                 HomeBridgeMessage::OpenNewTab { url } => {
@@ -549,23 +625,48 @@ impl BrowserApp {
                     group_name,
                 } => {
                     if !self.is_private {
-                        if let Some(ref db) = self.db {
-                            let _ = db.update_bookmark(
-                                &old_url,
-                                &url,
-                                &title,
-                                &group_name,
-                            );
+                        let res = self
+                            .db
+                            .as_ref()
+                            .map(|db| db.update_bookmark(&old_url, &url, &title, &group_name));
+                        match res {
+                            Some(Ok(true)) => self.refresh_open_home_tabs(),
+                            Some(Ok(false)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    "Güncellenecek yer imi bulunamadı.",
+                                );
+                            }
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Yer imi güncellenemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
                         }
-                        self.refresh_open_home_tabs();
                     }
                 }
                 HomeBridgeMessage::ReorderBookmarks { ordered_urls } => {
                     if !self.is_private {
-                        if let Some(ref db) = self.db {
-                            let _ = db.reorder_bookmarks_in_group(&ordered_urls);
+                        let res = self
+                            .db
+                            .as_ref()
+                            .map(|db| db.reorder_bookmarks_in_group(&ordered_urls));
+                        match res {
+                            Some(Ok(())) => self.refresh_open_home_tabs(),
+                            Some(Err(err)) => {
+                                self.push_home_error(
+                                    tab_id,
+                                    &format!("Sıralama kaydedilemedi: {err}"),
+                                );
+                            }
+                            None => {
+                                self.push_home_error(tab_id, "Veritabanı kullanılamıyor.");
+                            }
                         }
-                        self.refresh_open_home_tabs();
                     }
                 }
                 HomeBridgeMessage::OpenSettings => {
@@ -573,8 +674,8 @@ impl BrowserApp {
                 }
             }
         }
-        for (tab_id, msg) in internal_messages {
-            self.handle_internal_page_message(tab_id, msg, now_ms);
+        for (tab_id, route, msg) in internal_messages {
+            self.handle_internal_page_message(tab_id, route, msg, now_ms);
         }
         if needs_paint {
             self.invalidate();
@@ -646,10 +747,12 @@ impl BrowserApp {
                     for cred in &mut creds {
                         zeroize_string(&mut cred.password);
                     }
+                    self.internal_status_msgs.remove(PASSWORDS_PAGE_URL);
                     self.password_import_status = Some(msg);
                     self.refresh_password_match_cache();
                 }
                 Err(err) => {
+                    self.internal_status_msgs.remove(PASSWORDS_PAGE_URL);
                     self.password_import_status = Some(err);
                 }
             }
@@ -663,7 +766,8 @@ impl BrowserApp {
 
     pub(super) fn on_maintenance_timer(&mut self) {
         let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
-        let wants_ram = !minimized
+        let wants_ram = !self.settings.game_flow_mode
+            && !minimized
             && !self.is_fullscreen()
             && (self.settings.show_ram_pill
                 || matches!(self.last_popover_kind, Some(PopupKind::RamMenu)));
@@ -782,6 +886,7 @@ impl BrowserApp {
                         {
                             if from_idx != to_idx {
                                 self.session.reorder_tab(from_idx, to_idx);
+                                self.session_dirty = true;
                                 self.sync_layout_and_views();
                                 self.sync_active_tab_indicator_target(false);
                                 self.invalidate();
@@ -798,11 +903,13 @@ impl BrowserApp {
         if target != self.hovered_target {
             self.hovered_target = target;
             if target != HitTarget::None && target != HitTarget::DragArea {
-                self.motion.hover_alpha.snap(0.15);
-                self.motion
-                    .hover_alpha
-                    .set_target(1.0, ChromeMotionState::HOVER_DURATION_SECS);
-                self.ensure_anim_timer();
+                if !self.settings.game_flow_mode {
+                    self.motion.hover_alpha.snap(0.15);
+                    self.motion
+                        .hover_alpha
+                        .set_target(1.0, ChromeMotionState::HOVER_DURATION_SECS);
+                    self.ensure_anim_timer();
+                }
             } else {
                 self.motion.hover_alpha.snap(1.0);
             }

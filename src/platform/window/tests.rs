@@ -490,4 +490,94 @@ fn internal_page_message_route_authorization_blocks_cross_route_access() {
     // HOME rejects InternalPageMessage routes.
     assert!(!is_message_allowed_for_route(HOME_PAGE_URL, &toggle_adblock));
     assert!(!is_message_allowed_for_route("https://example.com/", &nav));
+
+    // Wave 3 route authorization for 5 new settings, SearchPasswords, and OpenNewTab.
+    let new_settings_msgs = [
+        InternalPageMessage::SetStartupBehavior {
+            behavior: crate::config::StartupBehavior::OpenHomepage,
+        },
+        InternalPageMessage::SetNewTabBehavior {
+            behavior: crate::config::NewTabBehavior::Blank,
+        },
+        InternalPageMessage::SetAutoSleepMinutes { minutes: 5 },
+        InternalPageMessage::SetWorkspaceGraceSeconds { seconds: 45 },
+        InternalPageMessage::AddNeverSleepDomain {
+            domain: "labs.google".to_string(),
+        },
+        InternalPageMessage::RemoveNeverSleepDomain {
+            domain: "labs.google".to_string(),
+        },
+    ];
+    for msg in &new_settings_msgs {
+        assert!(is_message_allowed_for_route(SETTINGS_PAGE_URL, msg));
+        assert!(!is_message_allowed_for_route(PASSWORDS_PAGE_URL, msg));
+        assert!(!is_message_allowed_for_route(HISTORY_PAGE_URL, msg));
+        assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, msg));
+        assert!(!is_message_allowed_for_route(CRASH_PAGE_URL, msg));
+        assert!(!is_message_allowed_for_route(HOME_PAGE_URL, msg));
+    }
+
+    let search_pw = InternalPageMessage::SearchPasswords {
+        query: "github".to_string(),
+    };
+    assert!(is_message_allowed_for_route(PASSWORDS_PAGE_URL, &search_pw));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &search_pw));
+    assert!(!is_message_allowed_for_route(HISTORY_PAGE_URL, &search_pw));
+    assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &search_pw));
+
+    let open_new = InternalPageMessage::OpenNewTab {
+        url: "https://example.com/".to_string(),
+    };
+    assert!(is_message_allowed_for_route(HISTORY_PAGE_URL, &open_new));
+    assert!(!is_message_allowed_for_route(SETTINGS_PAGE_URL, &open_new));
+    assert!(!is_message_allowed_for_route(PASSWORDS_PAGE_URL, &open_new));
+    assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &open_new));
+}
+
+#[cfg(windows)]
+#[test]
+fn load_home_favicon_data_uri_accepts_large_png_and_downscales() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use super::win32_helpers::{favicon_cache_path, load_home_favicon_data_uri, read_file_bounded_utf8};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "anvil_wave3_fav_test_{}_{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Create a noisy 256x256 PNG that exceeds 32 KB on disk (> 32 KB, < 1 MiB).
+    let mut img = image::RgbaImage::new(256, 256);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let v = x.wrapping_mul(37).wrapping_add(y.wrapping_mul(17)).wrapping_add((x ^ y).wrapping_mul(7));
+        *px = image::Rgba([(v & 0xFF) as u8, ((v >> 3) & 0xFF) as u8, ((v >> 6) & 0xFF) as u8, 255]);
+    }
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+    assert!(png_bytes.len() > 32 * 1024, "expected >32KB PNG, got {}", png_bytes.len());
+
+    let path = favicon_cache_path(&dir, "large.example");
+    std::fs::write(&path, &png_bytes).unwrap();
+    let uri = load_home_favicon_data_uri(&dir, "large.example").expect("should downscale large png");
+    assert!(uri.starts_with("data:image/png;base64,"));
+    assert!(uri.len() < 16 * 1024, "expected compact downscaled data uri, got {}", uri.len());
+
+    // Verify bounded UTF-8 file reader rejects oversized files.
+    let txt_path = dir.join("tiny.txt");
+    std::fs::write(&txt_path, "hello world").unwrap();
+    assert_eq!(
+        read_file_bounded_utf8(&txt_path, 64, "too big").as_deref(),
+        Ok("hello world")
+    );
+    assert_eq!(
+        read_file_bounded_utf8(&txt_path, 5, "too big"),
+        Err("too big".to_string())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

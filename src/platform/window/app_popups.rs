@@ -653,6 +653,7 @@ impl BrowserApp {
         self.update_check_silent = silent;
         self.update_state = UpdateUiState::Checking;
         self.refresh_settings_popover();
+        self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
         updater::check_for_updates_async(self.update_tx.clone(), self.make_update_waker());
     }
 
@@ -692,6 +693,7 @@ impl BrowserApp {
 
     pub(super) fn drain_update_events(&mut self) {
         let mut updated = false;
+        let mut refresh_settings_page = false;
         while let Ok(ev) = self.update_rx.try_recv() {
             match ev {
                 UpdateEvent::UpToDate => {
@@ -700,6 +702,7 @@ impl BrowserApp {
                     self.save_settings_if_normal();
                     self.update_state = UpdateUiState::UpToDate;
                     updated = true;
+                    refresh_settings_page = true;
                 }
                 UpdateEvent::Available(info) => {
                     self.update_check_silent = false;
@@ -707,6 +710,7 @@ impl BrowserApp {
                     self.save_settings_if_normal();
                     self.update_state = UpdateUiState::Available(info);
                     updated = true;
+                    refresh_settings_page = true;
                 }
                 UpdateEvent::Error(err) => {
                     if self.update_check_silent {
@@ -717,6 +721,7 @@ impl BrowserApp {
                     }
                     self.update_check_silent = false;
                     updated = true;
+                    refresh_settings_page = true;
                 }
                 UpdateEvent::DownloadProgress {
                     bytes_received,
@@ -726,10 +731,21 @@ impl BrowserApp {
                         ref mut percent, ..
                     } = self.update_state
                     {
-                        *percent = total_bytes.filter(|&t| t > 0).map(|t| {
+                        let next_pct = total_bytes.filter(|&t| t > 0).map(|t| {
                             ((bytes_received.saturating_mul(100)) / t).min(100) as u8
                         });
-                        updated = true;
+                        if next_pct != *percent {
+                            *percent = next_pct;
+                            updated = true;
+                            if next_pct == Some(100)
+                                || self
+                                    .last_update_dom_push
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+                            {
+                                refresh_settings_page = true;
+                                self.last_update_dom_push = Some(Instant::now());
+                            }
+                        }
                     }
                 }
                 UpdateEvent::DownloadError(err) => {
@@ -737,6 +753,7 @@ impl BrowserApp {
                     let clean: String = err.split_whitespace().collect::<Vec<_>>().join(" ");
                     self.update_state = UpdateUiState::Error(clean);
                     updated = true;
+                    refresh_settings_page = true;
                 }
                 UpdateEvent::InstallerLaunched => {
                     self.updating_shutdown = true;
@@ -750,11 +767,14 @@ impl BrowserApp {
                     self.update_check_silent = false;
                     self.update_state = UpdateUiState::InstalledPortable;
                     updated = true;
+                    refresh_settings_page = true;
                 }
             }
         }
         if updated {
             self.refresh_settings_popover();
+        }
+        if refresh_settings_page {
             self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
         }
     }
@@ -822,6 +842,7 @@ impl BrowserApp {
                     theme_id: self.settings.theme,
                     dpi_scale: self.dpi_scale,
                 });
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::ToggleAdblockGlobal => {
                 self.settings.adblock_enabled = !self.settings.adblock_enabled;
@@ -839,6 +860,7 @@ impl BrowserApp {
                     theme_id: self.settings.theme,
                     dpi_scale: self.dpi_scale,
                 });
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::RefreshAdblockLists => self.start_adblock_refresh_background(),
             PopupAction::CheckForUpdates => self.start_update_check(false),
@@ -936,6 +958,7 @@ impl BrowserApp {
                 let old_visible = self.session.visible_tab_ids();
                 self.capture_visible_previews(&old_visible);
                 if self.session.open_tab_in_split(tab_id, now_ms) {
+                    self.session_dirty = true;
                     let new_visible = self.session.visible_tab_ids();
                     for prev_id in old_visible {
                         if !new_visible.contains(&prev_id) {
@@ -954,6 +977,7 @@ impl BrowserApp {
                 let now_ms = now_epoch_ms();
                 let was_visible = self.session.visible_tab_ids().contains(&tab_id);
                 if self.session.move_tab_to_workspace(tab_id, ws_id, now_ms) {
+                    self.session_dirty = true;
                     self.sleep.schedule_workspace_grace(
                         [tab_id],
                         now_ms,
@@ -1115,6 +1139,7 @@ impl BrowserApp {
                     self.save_settings_if_normal();
                 }
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::SetHomepageToCurrent => {
                 let focused = self.session.focused_tab_id();
@@ -1128,18 +1153,22 @@ impl BrowserApp {
                     }
                 }
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::SetNewTabBehavior(beh) => {
                 self.settings.new_tab_behavior = beh;
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::SetStartupBehavior(beh) => {
                 self.settings.startup_behavior = beh;
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::SetDefaultZoomPercent(pct) => {
+                let prev_factor = self.settings.default_zoom_factor();
                 self.settings.default_zoom_percent = pct.clamp(80, 150);
                 self.save_settings_if_normal();
                 let factor = self.settings.default_zoom_factor();
@@ -1150,12 +1179,22 @@ impl BrowserApp {
                     .flat_map(|w| w.tabs.iter().map(|t| t.id))
                     .collect();
                 for tid in all_ids {
-                    if let Some(tab) = self.session.tab_mut(tid) {
-                        tab.zoom_factor = factor;
+                    let matches_prev_default = self
+                        .session
+                        .tab(tid)
+                        .is_some_and(|tab| (tab.zoom_factor - prev_factor).abs() < 0.005);
+                    if matches_prev_default {
+                        if let Some(tab) = self.session.tab_mut(tid) {
+                            tab.zoom_factor = factor;
+                        }
+                        self.webview.set_zoom(tid, factor);
                     }
-                    self.webview.set_zoom(tid, factor);
                 }
+                self.session_dirty = true;
+                self.sync_layout_and_views();
+                self.invalidate();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::SetTabBarPosition(pos) => {
                 self.settings.tab_bar_position = pos;
@@ -1174,6 +1213,7 @@ impl BrowserApp {
                 self.sync_active_tab_indicator_target(false);
                 self.invalidate();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::SetSidebarExpanded(expanded) => {
                 self.settings.sidebar_expanded = expanded;
@@ -1190,6 +1230,7 @@ impl BrowserApp {
                 self.sync_layout_and_views();
                 self.invalidate();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::ToggleHoverPreview => {
                 self.settings.hover_preview_enabled = !self.settings.hover_preview_enabled;
@@ -1201,6 +1242,7 @@ impl BrowserApp {
                 }
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::ToggleShowHomeButton => {
                 self.settings.show_home_button = !self.settings.show_home_button;
@@ -1208,6 +1250,7 @@ impl BrowserApp {
                 self.sync_layout_and_views();
                 self.invalidate();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::ToggleShowRamPill => {
                 self.settings.show_ram_pill = !self.settings.show_ram_pill;
@@ -1215,6 +1258,7 @@ impl BrowserApp {
                 self.sync_layout_and_views();
                 self.invalidate();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::ToggleShowWorkspaces => {
                 self.settings.show_workspaces = !self.settings.show_workspaces;
@@ -1222,11 +1266,13 @@ impl BrowserApp {
                 self.sync_layout_and_views();
                 self.invalidate();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::SetWorkspaceGraceSeconds(secs) => {
                 self.settings.workspace_grace_seconds = secs;
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::SleepBackgroundTabsNow => {
                 let due = self
@@ -1250,6 +1296,7 @@ impl BrowserApp {
                 );
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::ToggleGeneralAutofill => {
                 self.settings.general_autofill_enabled =
@@ -1260,6 +1307,7 @@ impl BrowserApp {
                 );
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::ImportPasswordsCsv => {
                 self.confirm_clear_passwords_until = None;
@@ -1275,6 +1323,7 @@ impl BrowserApp {
                     }
                     self.refresh_password_match_cache();
                     self.invalidate();
+                    self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
                 }
                 self.refresh_settings_popover();
             }
@@ -1294,8 +1343,10 @@ impl BrowserApp {
                                 }
                             }
                         }
+                        self.internal_status_msgs.remove(PASSWORDS_PAGE_URL);
                         self.refresh_password_match_cache();
                         self.invalidate();
+                        self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
                     } else {
                         self.confirm_clear_passwords_until =
                             Some(Instant::now() + Duration::from_secs(5));
@@ -1363,11 +1414,13 @@ impl BrowserApp {
                 self.save_settings_if_normal();
                 self.invalidate();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::ToggleClearHistoryOnExit => {
                 self.settings.clear_history_on_exit = !self.settings.clear_history_on_exit;
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::ClearHistoryNow => {
                 if !self.is_private {
@@ -1382,6 +1435,7 @@ impl BrowserApp {
                             }
                         }
                     }
+                    self.refresh_open_internal_tabs(Some(HISTORY_PAGE_URL));
                 }
                 self.refresh_settings_popover();
             }
@@ -1414,18 +1468,25 @@ impl BrowserApp {
                 self.refresh_settings_popover();
             }
             PopupAction::PickDownloadDir => {
-                self.deferred_ops.push(DeferredWinOp::PickDownloadDir);
+                let reopen_drawer = matches!(
+                    self.last_popover_kind,
+                    Some(PopupKind::SettingsDrawer(_))
+                );
+                self.deferred_ops
+                    .push(DeferredWinOp::PickDownloadDir { reopen_drawer });
             }
             PopupAction::ResetDownloadDir => {
                 self.settings.download_dir = None;
                 self.webview.set_download_dir(None);
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::ToggleAutoCheckUpdates => {
                 self.settings.auto_check_updates = !self.settings.auto_check_updates;
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::OpenPrivateWindow => {
                 self.last_popover_kind = None;
@@ -1458,6 +1519,11 @@ impl BrowserApp {
                     dpi_scale: self.dpi_scale,
                 });
             }
+            PopupAction::OpenDownload(id) => {
+                self.open_download_entry(id);
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
             PopupAction::FindQuery { query, forward } => {
                 let focused = self.session.focused_tab_id();
                 let cs = with_ctx(self.hwnd, |ctx| ctx.popup_host.find_case_sensitive())
@@ -1478,12 +1544,14 @@ impl BrowserApp {
                 self.settings.auto_sleep_minutes = mins;
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::SetSearchEngine(engine) => {
                 self.settings.search_engine = engine;
                 self.save_settings_if_normal();
                 self.refresh_open_home_tabs();
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::AddNeverSleepDomain(domain) => {
                 if !self.is_private && !domain.is_empty() {
@@ -1491,6 +1559,7 @@ impl BrowserApp {
                     self.save_settings_if_normal();
                 }
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::RemoveNeverSleepDomain(domain) => {
                 if !self.is_private {
@@ -1498,6 +1567,7 @@ impl BrowserApp {
                     self.save_settings_if_normal();
                 }
                 self.refresh_settings_popover();
+                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::Dismiss => {
                 self.last_popover_kind = None;
@@ -1521,7 +1591,11 @@ impl BrowserApp {
     }
 
     pub(crate) fn on_tab_hover_changed(&mut self, tab_id: Option<TabId>, tab_rect: Option<Rect>) {
-        if self.is_fullscreen() || self.popup_open_flag.get() || !self.settings.hover_preview_enabled {
+        if self.is_fullscreen()
+            || self.popup_open_flag.get()
+            || !self.settings.hover_preview_enabled
+            || self.settings.game_flow_mode
+        {
             if matches!(self.pending_hover, Some(PendingHover::TabPreview(..))) {
                 self.pending_hover = None;
                 self.deferred_ops

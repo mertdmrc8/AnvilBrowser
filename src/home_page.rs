@@ -299,7 +299,8 @@ pub fn render_home_html_with_top_sites(
     let groups_json = json_for_script_tag(&effective_groups);
     let esc_engine = escape_html(search_engine_name);
 
-    let mut html = String::with_capacity(14 * 1024);
+    let danger_fg = if theme.is_dark { "#EF4444" } else { "#B91C1C" };
+    let mut html = String::with_capacity(16 * 1024);
     let _ = write!(
         html,
         r#"<!DOCTYPE html>
@@ -310,7 +311,7 @@ pub fn render_home_html_with_top_sites(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none';">
 <title>AnvilBrowser — Anasayfa</title>
 <style>
-:root{{color-scheme:{color_scheme};--bg:{bg_css};--bg-base:{bg_base};--surface:{surface_css};--fg:{fg_css};--muted:{muted_fg_css};--border:{border_css};--input-bg:{input_bg_css};--hover:{hover_css};--accent:{accent_css};--accent-fg:{accent_fg_css};--accent-soft:{accent_soft_css};--accent-border:{accent_border_css};--spec-top:{spec_top_css};--glow-a:{glow_a_css};--glow-b:{glow_b_css};--sheen:{sheen_top};--shadow:{card_shadow};--shadow-hover:{card_shadow_hover};--backdrop-op:{backdrop_opacity};--url-r:{url_radius}px;--ctrl-r:{ctrl_radius}px;}}
+:root{{color-scheme:{color_scheme};--bg:{bg_css};--bg-base:{bg_base};--surface:{surface_css};--fg:{fg_css};--muted:{muted_fg_css};--border:{border_css};--input-bg:{input_bg_css};--hover:{hover_css};--accent:{accent_css};--accent-fg:{accent_fg_css};--accent-soft:{accent_soft_css};--accent-border:{accent_border_css};--danger-fg:{danger_fg};--spec-top:{spec_top_css};--glow-a:{glow_a_css};--glow-b:{glow_b_css};--sheen:{sheen_top};--shadow:{card_shadow};--shadow-hover:{card_shadow_hover};--backdrop-op:{backdrop_opacity};--url-r:{url_radius}px;--ctrl-r:{ctrl_radius}px;}}
 *{{box-sizing:border-box;margin:0;padding:0;}}
 ::-webkit-scrollbar{{width:8px;height:8px;}}
 ::-webkit-scrollbar-track{{background:transparent;}}
@@ -341,7 +342,7 @@ button,input,select{{font:inherit;color:inherit;}}
 .hero{{display:flex;flex-direction:column;align-items:center;gap:12px;padding:40px 0 18px;}}
 .search-form{{width:100%;max-width:640px;position:relative;display:flex;align-items:center;}}
 .search-ico{{position:absolute;left:20px;color:var(--muted);pointer-events:none;display:grid;place-items:center;z-index:2;}}
-.search-input{{width:100%;padding:15px 112px 15px 50px;border-radius:999px;border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--input-bg);backdrop-filter:blur(24px) saturate(160%);-webkit-backdrop-filter:blur(24px) saturate(160%);box-shadow:inset 0 1px 0 var(--spec-top),var(--shadow);color:var(--fg);font-size:15px;outline:none;transition:border-color .18s ease,box-shadow .18s ease;}}
+.search-input{{width:100%;padding:15px 124px 15px 50px;border-radius:999px;border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--input-bg);backdrop-filter:blur(24px) saturate(160%);-webkit-backdrop-filter:blur(24px) saturate(160%);box-shadow:inset 0 1px 0 var(--spec-top),var(--shadow);color:var(--fg);font-size:15px;outline:none;transition:border-color .18s ease,box-shadow .18s ease;}}
 .search-input::placeholder{{color:var(--muted);}}
 .search-input:focus{{border-color:var(--accent);box-shadow:inset 0 1px 0 var(--spec-top),0 0 0 3px var(--accent-soft),var(--shadow-hover);}}
 .engine-chip{{position:absolute;right:12px;padding:4px 10px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--muted);font-size:11.5px;font-weight:500;pointer-events:none;max-width:104px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;z-index:2;}}
@@ -366,6 +367,7 @@ button,input,select{{font:inherit;color:inherit;}}
 .form-actions{{display:flex;gap:6px;}}
 .groups{{display:flex;flex-direction:column;gap:22px;}}
 .group-section[hidden]{{display:none;}}
+.group-section.drag-over{{outline:2px solid var(--accent);outline-offset:4px;border-radius:14px;}}
 .group-section.collapsed .grid{{display:none;}}
 .group-section.collapsed .group-chev{{transform:rotate(-90deg);}}
 .group-hdr{{display:flex;align-items:center;gap:8px;margin-bottom:11px;font-size:13px;font-weight:600;color:var(--fg);cursor:pointer;user-select:none;width:fit-content;padding:2px 6px 2px 2px;border-radius:8px;}}
@@ -378,8 +380,10 @@ button,input,select{{font:inherit;color:inherit;}}
 .card.drag-over{{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft),var(--shadow);}}
 .card:hover,.card:focus-within{{transform:translateY(-2px);border-color:var(--accent-border);background:linear-gradient(180deg,var(--sheen),transparent 62%),var(--hover);box-shadow:inset 0 1px 0 var(--spec-top),var(--shadow-hover);}}
 .card:active{{transform:scale(.99);}}
+.card-top{{position:relative;}}
 .card-link{{display:flex;align-items:center;gap:12px;padding:13px 14px;text-decoration:none;color:inherit;min-width:0;border-radius:14px;transition:padding-right .14s ease;}}
 .card:hover .card-link,.card:focus-within .card-link{{padding-right:134px;}}
+.card:has(.edit-box,.move-box) .card-link{{padding-right:14px;}}
 .ico-box{{width:38px;height:38px;border-radius:10px;display:grid;place-items:center;flex:none;overflow:hidden;border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent),var(--input-bg);box-shadow:inset 0 1px 0 var(--spec-top);}}
 .ico-box img{{width:20px;height:20px;object-fit:contain;display:block;}}
 .mono{{width:100%;height:100%;display:grid;place-items:center;color:#fff;font-size:14px;font-weight:700;}}
@@ -388,11 +392,17 @@ button,input,select{{font:inherit;color:inherit;}}
 .domain{{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;}}
 .card-actions{{position:absolute;top:50%;right:8px;transform:translateY(-50%);display:flex;gap:4px;opacity:0;pointer-events:none;transition:opacity .14s ease;}}
 .card:hover .card-actions,.card:focus-within .card-actions{{opacity:1;pointer-events:auto;}}
+.card:has(.edit-box,.move-box) .card-actions{{opacity:0!important;pointer-events:none!important;}}
 .act-btn{{padding:3px 7px;font-size:10.5px;font-weight:500;border-radius:7px;border:1px solid var(--border);background:var(--input-bg);box-shadow:inset 0 1px 0 var(--spec-top);color:var(--fg);cursor:pointer;transition:border-color .14s ease,background .14s ease;}}
 .act-btn:hover{{border-color:var(--accent-border);background:var(--accent-soft);}}
+.form-err{{grid-column:1/-1;font-size:11.5px;color:var(--danger-fg);margin-top:2px;}}
+.form-err[hidden]{{display:none;}}
+.home-err{{padding:10px 14px;border-radius:10px;border:1px solid var(--danger-fg);background:rgba(239,68,68,.10);color:var(--danger-fg);font-size:12.5px;margin-bottom:14px;}}
+.home-err[hidden]{{display:none;}}
 .move-box,.edit-box{{padding:8px 10px 10px;border-top:1px solid var(--border);display:flex;gap:6px;flex-wrap:wrap;align-items:center;}}
 .edit-box{{flex-direction:column;align-items:stretch;}}
 .edit-box input,.edit-box select,.move-box select,.move-box input{{flex:1;min-width:95px;padding:5px 8px;border-radius:7px;border:1px solid var(--border);background:var(--input-bg);font-size:11.5px;outline:none;}}
+.edit-box input[hidden],.move-box input[hidden]{{display:none;}}
 .edit-row{{display:flex;gap:6px;justify-content:flex-end;}}
 .empty{{border:1px solid var(--border);border-radius:16px;padding:44px 28px;text-align:center;background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--surface);backdrop-filter:blur(20px) saturate(155%);-webkit-backdrop-filter:blur(20px) saturate(155%);box-shadow:inset 0 1px 0 var(--spec-top),var(--shadow);display:flex;flex-direction:column;align-items:center;gap:14px;}}
 .empty-ico{{width:48px;height:48px;border-radius:14px;display:grid;place-items:center;border:1px solid var(--border);background:var(--accent-soft);color:var(--accent);box-shadow:inset 0 1px 0 var(--spec-top);}}
@@ -485,10 +495,11 @@ button,input,select{{font:inherit;color:inherit;}}
       <button type="button" class="btn btn-accent" id="toggleAddBtn">+ Yer İmi Ekle</button>
     </div>
 
+    <div class="home-err" id="homeErr" hidden></div>
     <form class="add-form" id="addForm" hidden>
       <div class="field">
         <label for="bmUrl">URL</label>
-        <input id="bmUrl" type="text" placeholder="https://example.com" required>
+        <input id="bmUrl" type="text" placeholder="https://example.com veya github.com" required>
       </div>
       <div class="field">
         <label for="bmTitle">Başlık</label>
@@ -516,6 +527,7 @@ button,input,select{{font:inherit;color:inherit;}}
         <button type="button" class="btn" id="cancelAddBtn">Vazgeç</button>
         <button type="submit" class="btn btn-accent">Ekle</button>
       </div>
+      <div class="form-err" id="addFormErr" hidden></div>
     </form>
 "#,
     );
@@ -618,6 +630,7 @@ button,input,select{{font:inherit;color:inherit;}}
                 let _ = write!(
                     html,
                     r#"          <div class="card" draggable="true" data-url="{esc_url}" data-title="{esc_title}" data-group="{esc_card_group}">
+            <div class="card-top">
             <a class="card-link" href="{esc_url}" data-nav="{esc_url}">
               <div class="ico-box">"#
                 );
@@ -651,6 +664,7 @@ button,input,select{{font:inherit;color:inherit;}}
               <button type="button" class="act-btn" data-act="move" title="Grup Değiştir">Taşı</button>
               <button type="button" class="act-btn" data-act="remove" title="Sil">Sil</button>
             </div>
+            </div>
           </div>
 "#
                 );
@@ -669,6 +683,25 @@ button,input,select{{font:inherit;color:inherit;}}
 (function(){{
   const GROUPS={groups_json};
   const post=(m)=>{{try{{window.chrome.webview.postMessage(JSON.stringify(m));}}catch(_){{}}}};
+  let homeErrTimer=null;
+  const homeErr=document.getElementById("homeErr");
+  window.__anvilHomeError=(msg)=>{{
+    if(!homeErr)return;
+    homeErr.textContent=msg||"İşlem tamamlanamadı.";
+    homeErr.hidden=false;
+    if(homeErrTimer)clearTimeout(homeErrTimer);
+    homeErrTimer=setTimeout(()=>{{homeErr.hidden=true;}},6000);
+  }};
+  const normalizeUrl=(raw)=>{{
+    let u=(raw||"").trim();
+    if(!u)return null;
+    if(!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(u)&&u.includes(".")&&!/\s/.test(u)){{u="https://"+u;}}
+    try{{
+      const p=new URL(u);
+      if((p.protocol==="http:"||p.protocol==="https:")&&p.hostname)return u;
+    }}catch(_){{}}
+    return null;
+  }};
   const updClock=()=>{{
     const d=new Date(),h=d.getHours();
     const g=document.getElementById("greeting"),c=document.getElementById("clock");
@@ -680,10 +713,11 @@ button,input,select{{font:inherit;color:inherit;}}
   if(sf&&si)sf.addEventListener("submit",(e)=>{{e.preventDefault();const q=si.value.trim();if(q)post({{type:"search",query:q}});}});
   const sb=document.getElementById("settingsBtn");
   if(sb)sb.addEventListener("click",()=>post({{type:"open_settings"}}));
-  const af=document.getElementById("addForm"),gs=document.getElementById("bmGroup"),ng=document.getElementById("bmNewGroup");
-  const openAdd=()=>{{if(!af)return;af.hidden=false;const u=document.getElementById("bmUrl");if(u)u.focus();}};
+  const af=document.getElementById("addForm"),gs=document.getElementById("bmGroup"),ng=document.getElementById("bmNewGroup"),afe=document.getElementById("addFormErr");
+  const openAdd=()=>{{if(!af)return;af.hidden=false;if(afe)afe.hidden=true;const u=document.getElementById("bmUrl");if(u)u.focus();}};
   const closeOverlays=()=>{{
     if(af)af.hidden=true;
+    if(afe)afe.hidden=true;
     document.querySelectorAll(".move-box,.edit-box").forEach((el)=>el.remove());
   }};
   document.addEventListener("keydown",(e)=>{{
@@ -698,14 +732,19 @@ button,input,select{{font:inherit;color:inherit;}}
   const tab=document.getElementById("toggleAddBtn"),eab=document.getElementById("emptyAddBtn"),cab=document.getElementById("cancelAddBtn");
   if(tab)tab.addEventListener("click",()=>{{if(af)af.hidden?openAdd():(af.hidden=true);}});
   if(eab)eab.addEventListener("click",openAdd);
-  if(cab)cab.addEventListener("click",()=>{{if(af)af.hidden=true;}});
+  if(cab)cab.addEventListener("click",()=>{{if(af)af.hidden=true;if(afe)afe.hidden=true;}});
   if(gs&&ng)gs.addEventListener("change",()=>{{const isNew=gs.value==="__new__";ng.hidden=!isNew;if(isNew)ng.focus();}});
   if(af)af.addEventListener("submit",(e)=>{{
     e.preventDefault();
-    const url=(document.getElementById("bmUrl").value||"").trim();
+    const rawUrl=(document.getElementById("bmUrl").value||"").trim();
+    const url=normalizeUrl(rawUrl);
+    if(!url){{
+      if(afe){{afe.textContent="Geçerli bir web adresi girin (örn: github.com veya https://example.com).";afe.hidden=false;}}
+      return;
+    }}
+    if(afe)afe.hidden=true;
     const title=(document.getElementById("bmTitle").value||"").trim();
     const group=gs&&gs.value==="__new__"?(ng.value||"").trim():(gs?gs.value:"Genel");
-    if(!url)return;
     post({{type:"add_bookmark",url,title,group_name:group||"Genel"}});
     af.reset();if(ng)ng.hidden=true;af.hidden=true;
   }});
@@ -765,14 +804,18 @@ button,input,select{{font:inherit;color:inherit;}}
           const no=document.createElement("option");no.value="__new__";no.textContent="+ Yeni grup...";sel.appendChild(no);
           const inp=document.createElement("input");inp.type="text";inp.placeholder="Grup adı";inp.hidden=true;
           sel.addEventListener("change",()=>{{inp.hidden=sel.value!=="__new__";if(!inp.hidden)inp.focus();}});
-          const ok=document.createElement("button");ok.type="button";ok.className="btn btn-sm btn-accent";ok.textContent="Taşı";
-          ok.addEventListener("click",()=>{{
+          const submitMove=()=>{{
             const gn=(sel.value==="__new__"?inp.value:sel.value).trim()||"Genel";
             post({{type:"move_bookmark_group",url,group_name:gn}});
             box.remove();
-          }});
+          }};
+          const onMoveKey=(ev)=>{{if(ev.key==="Enter"){{ev.preventDefault();submitMove();}}else if(ev.key==="Escape"){{ev.preventDefault();box.remove();}}}};
+          sel.addEventListener("keydown",onMoveKey);inp.addEventListener("keydown",onMoveKey);
+          const ok=document.createElement("button");ok.type="button";ok.className="btn btn-sm btn-accent";ok.textContent="Taşı";
+          ok.addEventListener("click",submitMove);
           box.appendChild(sel);box.appendChild(inp);box.appendChild(ok);
           card.appendChild(box);
+          sel.focus();
           return;
         }}
         if(act==="edit"){{
@@ -785,18 +828,27 @@ button,input,select{{font:inherit;color:inherit;}}
           const sel=document.createElement("select");
           const cur=card.getAttribute("data-group")||"Genel";
           GROUPS.forEach((g)=>{{const o=document.createElement("option");o.value=g;o.textContent=g;if(g===cur)o.selected=true;sel.appendChild(o);}});
+          const no=document.createElement("option");no.value="__new__";no.textContent="+ Yeni grup...";sel.appendChild(no);
+          const gInp=document.createElement("input");gInp.type="text";gInp.placeholder="Yeni grup adı";gInp.hidden=true;
+          sel.addEventListener("change",()=>{{gInp.hidden=sel.value!=="__new__";if(!gInp.hidden)gInp.focus();}});
+          const errEl=document.createElement("div");errEl.className="form-err";errEl.hidden=true;
           const row=document.createElement("div");row.className="edit-row";
           const cancel=document.createElement("button");cancel.type="button";cancel.className="btn btn-sm";cancel.textContent="Vazgeç";
           cancel.addEventListener("click",()=>box.remove());
-          const save=document.createElement("button");save.type="button";save.className="btn btn-sm btn-accent";save.textContent="Kaydet";
-          save.addEventListener("click",()=>{{
-            const nu=(uInp.value||"").trim();
-            if(!nu)return;
-            post({{type:"edit_bookmark",old_url:url,url:nu,title:(tInp.value||"").trim(),group_name:sel.value||"Genel"}});
+          const submitEdit=()=>{{
+            const nu=normalizeUrl(uInp.value);
+            if(!nu){{errEl.textContent="Geçerli bir web adresi girin (örn: github.com veya https://example.com).";errEl.hidden=false;return;}}
+            errEl.hidden=true;
+            const gn=(sel.value==="__new__"?gInp.value:sel.value).trim()||"Genel";
+            post({{type:"edit_bookmark",old_url:url,url:nu,title:(tInp.value||"").trim(),group_name:gn}});
             box.remove();
-          }});
+          }};
+          const onEditKey=(ev)=>{{if(ev.key==="Enter"){{ev.preventDefault();submitEdit();}}else if(ev.key==="Escape"){{ev.preventDefault();box.remove();}}}};
+          [uInp,tInp,sel,gInp].forEach((el)=>el.addEventListener("keydown",onEditKey));
+          const save=document.createElement("button");save.type="button";save.className="btn btn-sm btn-accent";save.textContent="Kaydet";
+          save.addEventListener("click",submitEdit);
           row.appendChild(cancel);row.appendChild(save);
-          box.appendChild(uInp);box.appendChild(tInp);box.appendChild(sel);box.appendChild(row);
+          box.appendChild(uInp);box.appendChild(tInp);box.appendChild(sel);box.appendChild(gInp);box.appendChild(errEl);box.appendChild(row);
           card.appendChild(box);
           tInp.focus();
           return;
@@ -823,29 +875,55 @@ button,input,select{{font:inherit;color:inherit;}}
       if(e.dataTransfer){{e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("text/plain",c.getAttribute("data-url")||"");}}
     }});
     gw.addEventListener("dragover",(e)=>{{
-      const target=e.target.closest(".card");
-      if(!dragCard||!target||target===dragCard)return;
-      if(target.parentElement!==dragCard.parentElement)return;
-      e.preventDefault();
-      if(e.dataTransfer)e.dataTransfer.dropEffect="move";
-      target.classList.add("drag-over");
+      if(!dragCard)return;
+      const targetCard=e.target.closest(".card");
+      const targetSec=e.target.closest(".group-section");
+      const srcGroup=dragCard.getAttribute("data-group")||"Genel";
+      if(targetCard&&targetCard!==dragCard&&targetCard.parentElement===dragCard.parentElement){{
+        e.preventDefault();
+        if(e.dataTransfer)e.dataTransfer.dropEffect="move";
+        gw.querySelectorAll(".group-section.drag-over").forEach((el)=>el.classList.remove("drag-over"));
+        targetCard.classList.add("drag-over");
+        return;
+      }}
+      if(targetSec&&(targetSec.getAttribute("data-group")||"Genel")!==srcGroup){{
+        e.preventDefault();
+        if(e.dataTransfer)e.dataTransfer.dropEffect="move";
+        gw.querySelectorAll(".card.drag-over").forEach((el)=>el.classList.remove("drag-over"));
+        targetSec.classList.add("drag-over");
+      }}
     }});
     gw.addEventListener("dragleave",(e)=>{{
-      const target=e.target.closest(".card");
-      if(target)target.classList.remove("drag-over");
+      const targetCard=e.target.closest(".card");
+      if(targetCard&&!targetCard.contains(e.relatedTarget))targetCard.classList.remove("drag-over");
+      const targetSec=e.target.closest(".group-section");
+      if(targetSec&&!targetSec.contains(e.relatedTarget))targetSec.classList.remove("drag-over");
     }});
     gw.addEventListener("drop",(e)=>{{
-      const target=e.target.closest(".card");
-      if(!dragCard||!target||target===dragCard)return;
-      if(target.parentElement!==dragCard.parentElement)return;
-      e.preventDefault();
-      target.classList.remove("drag-over");
-      const grid=target.parentElement;
-      const rect=target.getBoundingClientRect();
-      if(e.clientX<rect.left+rect.width/2)grid.insertBefore(dragCard,target);
-      else grid.insertBefore(dragCard,target.nextSibling);
-      const urls=Array.from(gw.querySelectorAll(".card")).map((el)=>el.getAttribute("data-url")).filter(Boolean);
-      if(urls.length>0)post({{type:"reorder_bookmarks",ordered_urls:urls}});
+      if(!dragCard)return;
+      const targetCard=e.target.closest(".card");
+      const targetSec=e.target.closest(".group-section");
+      const srcGroup=dragCard.getAttribute("data-group")||"Genel";
+      const srcUrl=dragCard.getAttribute("data-url")||"";
+      if(targetCard&&targetCard!==dragCard&&targetCard.parentElement===dragCard.parentElement){{
+        e.preventDefault();
+        targetCard.classList.remove("drag-over");
+        const grid=targetCard.parentElement;
+        const rect=targetCard.getBoundingClientRect();
+        if(e.clientX<rect.left+rect.width/2)grid.insertBefore(dragCard,targetCard);
+        else grid.insertBefore(dragCard,targetCard.nextSibling);
+        const urls=Array.from(gw.querySelectorAll(".card")).map((el)=>el.getAttribute("data-url")).filter(Boolean);
+        if(urls.length>0)post({{type:"reorder_bookmarks",ordered_urls:urls}});
+        return;
+      }}
+      if(targetSec){{
+        const destGroup=targetSec.getAttribute("data-group")||"Genel";
+        if(destGroup!==srcGroup&&srcUrl){{
+          e.preventDefault();
+          targetSec.classList.remove("drag-over");
+          post({{type:"move_bookmark_group",url:srcUrl,group_name:destGroup}});
+        }}
+      }}
     }});
     gw.addEventListener("dragend",()=>{{
       if(dragCard)dragCard.classList.remove("dragging");
@@ -1318,6 +1396,10 @@ mod tests {
         assert!(html.contains("reorder_bookmarks"));
         assert!(html.contains("open_new_tab"));
         assert!(html.contains("padding-right:134px;"));
+        assert!(html.contains("padding:15px 124px 15px 50px;"));
+        assert!(html.contains("class=\"card-top\""));
+        assert!(html.contains(".card:has(.edit-box,.move-box) .card-actions"));
+        assert!(html.contains("__anvilHomeError"));
         assert!(html.contains("group-chev"));
         let card_css = html.split(".card{").nth(1).unwrap_or("");
         assert!(!card_css.split('}').next().unwrap_or("").contains("backdrop-filter"));
