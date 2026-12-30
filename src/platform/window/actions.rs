@@ -14,6 +14,11 @@ pub enum BrowserAction {
     PrevTab,
     /// 0-based tab index (`Ctrl+1` -> `0`, ..., `Ctrl+9` -> `8`).
     JumpToTab(usize),
+    /// 0-based workspace index (`Ctrl+Alt+1` -> `0`, ..., `Ctrl+Alt+9` -> `8`).
+    SwitchWorkspace(usize),
+    PrevWorkspace,
+    NextWorkspace,
+    ClearBrowsingData,
     FocusUrlBar,
     OpenCommandPalette,
     OpenHistory,
@@ -54,6 +59,7 @@ pub(super) const VK_NEXT: u16 = 0x22;
 pub(super) const VK_HOME: u16 = 0x24;
 pub(super) const VK_LEFT: u16 = 0x25;
 pub(super) const VK_RIGHT: u16 = 0x27;
+pub(super) const VK_DELETE: u16 = 0x2E;
 pub(super) const VK_0: u16 = 0x30;
 pub(super) const VK_1: u16 = 0x31;
 pub(super) const VK_9: u16 = 0x39;
@@ -206,6 +212,7 @@ pub fn shortcut_to_action_with_char(
             VK_N => Some(BrowserAction::OpenPrivateWindow),
             VK_R => Some(BrowserAction::HardReload),
             VK_G => Some(BrowserAction::FindPrev),
+            VK_DELETE => Some(BrowserAction::ClearBrowsingData),
             // Allow Ctrl+Shift+= on US/Turkish layouts where '+' sits on the shifted '=' key.
             VK_OEM_PLUS => Some(BrowserAction::ZoomIn),
             _ => None,
@@ -215,6 +222,9 @@ pub fn shortcut_to_action_with_char(
     if ctrl && alt && !shift {
         return match vk {
             VK_G => Some(BrowserAction::ToggleGameFlowMode),
+            VK_1..=VK_9 => Some(BrowserAction::SwitchWorkspace((vk - VK_1) as usize)),
+            VK_LEFT => Some(BrowserAction::PrevWorkspace),
+            VK_RIGHT => Some(BrowserAction::NextWorkspace),
             _ => None,
         };
     }
@@ -252,6 +262,20 @@ pub fn shortcut_to_action_with_char(
     }
 
     None
+}
+
+/// Expands a bare single-label token on `Ctrl+Enter` into `https://www.<token>.com/`.
+/// Leaves strings that already contain `.`, `:`, `/`, or whitespace unchanged for normal resolution.
+pub fn expand_ctrl_enter_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && !trimmed.contains(['.', ':', '/'])
+        && !trimmed.chars().any(char::is_whitespace)
+    {
+        format!("https://www.{trimmed}.com/")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Computes the native child `EDIT` rectangle inset cleanly inside `url_box` so text

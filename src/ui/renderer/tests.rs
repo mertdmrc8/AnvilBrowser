@@ -1251,3 +1251,48 @@ fn wave2_renderer_folders_drag_bar_downloads_shimmer_dot_and_security_hover() {
         assert_ne!(buf_shimmer, buf_dot);
     }
 }
+
+#[test]
+fn wave3_tab_drag_insertion_line_and_workspace_drop_ring_render_in_both_layouts() {
+    use crate::config::TabBarPosition;
+    use crate::ui::layout::{compute_layout_with_options, LayoutOptions};
+
+    let mut renderer = ChromeRenderer::new();
+    let tab_ids = [1u64, 2, 3];
+    let ws_ids = [1u64, 2, 3];
+    let theme = theme_by_id(ThemeId::SunsetGlass);
+
+    for pos in [TabBarPosition::Left, TabBarPosition::Top] {
+        let layout = compute_layout_with_options(
+            1200,
+            720,
+            1.0,
+            true,
+            false,
+            None,
+            &tab_ids,
+            0,
+            &ws_ids,
+            LayoutOptions {
+                tab_bar_position: pos,
+                show_workspaces: true,
+                ..LayoutOptions::default()
+            },
+        );
+        let base_state = ChromeRenderState::sample(theme, &layout);
+        let base_buf = renderer.render_to_bgra(1200, 720, &base_state).to_vec();
+
+        let mut drag_slot_state = ChromeRenderState::sample(theme, &layout);
+        drag_slot_state.dragging_tab_id = Some(1);
+        drag_slot_state.drag_insert_slot = Some(2);
+        let slot_buf = renderer.render_to_bgra(1200, 720, &drag_slot_state).to_vec();
+        assert_ne!(base_buf, slot_buf, "drag insertion bar must visibly render for {pos:?}");
+
+        let mut drag_ws_state = ChromeRenderState::sample(theme, &layout);
+        drag_ws_state.dragging_tab_id = Some(1);
+        drag_ws_state.drag_hover_workspace = Some(2);
+        let ws_buf = renderer.render_to_bgra(1200, 720, &drag_ws_state).to_vec();
+        assert_ne!(base_buf, ws_buf, "workspace drop ring must visibly render for {pos:?}");
+        assert_ne!(slot_buf, ws_buf);
+    }
+}

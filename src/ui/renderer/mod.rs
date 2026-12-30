@@ -63,6 +63,9 @@ pub struct ChromeRenderState<'a> {
     pub workspaces: &'a [Workspace],
     pub active_workspace_id: WorkspaceId,
     pub active_tab_id: TabId,
+    pub dragging_tab_id: Option<TabId>,
+    pub drag_insert_slot: Option<usize>,
+    pub drag_hover_workspace: Option<WorkspaceId>,
     pub tab_favicons: &'a HashMap<TabId, tiny_skia::Pixmap>,
     pub bookmark_bar_entries: &'a [BookmarkBarSlot],
     pub bookmark_drag_source_idx: Option<usize>,
@@ -1157,8 +1160,11 @@ fn draw_top_bar(
                 continue;
             }
             let is_active = ws_id == state.active_workspace_id;
+            let is_drop_target = state.drag_hover_workspace == Some(ws_id);
             let is_hovered = state.hovered_target == HitTarget::Workspace(ws_id);
-            let (fill, border, icon_tint) = if is_active {
+            let (fill, border, icon_tint) = if is_drop_target {
+                (pal.accent_soft_eff, theme.accent, theme.accent)
+            } else if is_active {
                 (pal.accent_soft_eff, pal.accent_border_eff, theme.accent)
             } else if is_hovered {
                 (
@@ -1169,10 +1175,11 @@ fn draw_top_bar(
             } else {
                 (pal.input_bg_eff, pal.border_eff, theme.muted_fg)
             };
-            let (fill_top, fill_bot) = pill_sheen(fill, pal, if is_active { 0.09 } else { 0.05 });
+            let (fill_top, fill_bot) =
+                pill_sheen(fill, pal, if is_active || is_drop_target { 0.09 } else { 0.05 });
             let spec = scale_alpha(
                 pal.specular_top,
-                if is_active {
+                if is_active || is_drop_target {
                     1.0
                 } else if is_hovered {
                     0.45 + (0.78 - 0.45) * hover_a
@@ -1180,7 +1187,28 @@ fn draw_top_bar(
                     0.45
                 },
             );
-            draw_glass_pill(pm, ws_rect, ctrl_r, fill_top, fill_bot, spec, border, 1.0);
+            if is_drop_target {
+                let halo = Rect::new(
+                    ws_rect.x - 1,
+                    ws_rect.y - 1,
+                    ws_rect.w + 2,
+                    ws_rect.h + 2,
+                );
+                draw_rounded_rect_clipped(
+                    pm,
+                    halo,
+                    ctrl_r + 1.0,
+                    None,
+                    Some((scale_alpha(theme.accent, 0.38), (2.2 * dpi).max(2.0))),
+                    top,
+                );
+            }
+            let stroke_w = if is_drop_target {
+                (1.6 * dpi).max(1.5)
+            } else {
+                1.0
+            };
+            draw_glass_pill(pm, ws_rect, ctrl_r, fill_top, fill_bot, spec, border, stroke_w);
             let ws_name = state
                 .workspaces
                 .iter()

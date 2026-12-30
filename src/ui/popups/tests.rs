@@ -1428,3 +1428,94 @@ fn wave2_site_info_zoom_bookmark_folder_context_ram_and_tab_context_popovers() {
         }
     }
 }
+
+#[test]
+fn wave3_nav_history_and_workspace_context_menu_layouts_and_rendering() {
+    let mut data = sample_popover_data();
+    data.workspaces = vec![
+        (1, "Genel".to_string(), "GN".to_string()),
+        (2, "Oyun".to_string(), "OY".to_string()),
+    ];
+
+    // 1. NavHistoryMenu (Back & Forward) hit-tests JumpTabHistory entries and renders cleanly.
+    let nav_back = PopupKind::NavHistoryMenu {
+        forward: false,
+        entries: vec![
+            (2, "https://docs.rs/".to_string()),
+            (1, "https://example.com/".to_string()),
+            (0, "anvil://home".to_string()),
+        ],
+    };
+    let (nw, nh) = popover_preferred_size(&nav_back, &data, 1.0);
+    assert!(nw > 200 && nh > 100);
+    let back_actions = collect_actions_for(&nav_back, &data, 1.0);
+    assert!(back_actions.contains(&PopupAction::JumpTabHistory(2)));
+    assert!(back_actions.contains(&PopupAction::JumpTabHistory(1)));
+    assert!(back_actions.contains(&PopupAction::JumpTabHistory(0)));
+
+    let nav_fwd = PopupKind::NavHistoryMenu {
+        forward: true,
+        entries: vec![(4, "https://rust-lang.org/".to_string())],
+    };
+    let fwd_actions = collect_actions_for(&nav_fwd, &data, 1.0);
+    assert!(fwd_actions.contains(&PopupAction::JumpTabHistory(4)));
+
+    // 2. WorkspaceContextMenu (menu mode): all 4 actions present when >1 workspace.
+    let ws_menu = PopupKind::WorkspaceContextMenu {
+        workspace_id: 2,
+        renaming: false,
+        name_draft: "Oyun".to_string(),
+    };
+    let ws_actions = collect_actions_for(&ws_menu, &data, 1.0);
+    assert!(ws_actions.contains(&PopupAction::SleepWorkspaceInactiveTabs(2)));
+    assert!(ws_actions.contains(&PopupAction::CreateWorkspaceQuick));
+    assert!(ws_actions.contains(&PopupAction::BeginRenameWorkspace(2)));
+    assert!(ws_actions.contains(&PopupAction::DeleteWorkspaceFromMenu(2)));
+
+    // When only 1 workspace exists, DeleteWorkspaceFromMenu must be disabled.
+    let mut single_ws_data = data.clone();
+    single_ws_data.workspaces = vec![(1, "Genel".to_string(), "GN".to_string())];
+    let single_ws_actions = collect_actions_for(
+        &PopupKind::WorkspaceContextMenu {
+            workspace_id: 1,
+            renaming: false,
+            name_draft: "Genel".to_string(),
+        },
+        &single_ws_data,
+        1.0,
+    );
+    assert!(!single_ws_actions.contains(&PopupAction::DeleteWorkspaceFromMenu(1)));
+
+    // 3. WorkspaceContextMenu (inline rename mode): edit rect fits cleanly and Save gates on non-empty.
+    let ws_rename = PopupKind::WorkspaceContextMenu {
+        workspace_id: 2,
+        renaming: true,
+        name_draft: "Tasarım".to_string(),
+    };
+    let (rw, rh) = popover_preferred_size(&ws_rename, &data, 1.0);
+    let er = compute_workspace_rename_edit_rect(rw, 1.0);
+    assert!(er.x > 0 && er.y > 0 && er.right() < rw && er.bottom() < rh);
+    let rename_actions = collect_actions_for(&ws_rename, &data, 1.0);
+    assert!(rename_actions.contains(&PopupAction::Dismiss));
+    assert!(rename_actions.contains(&PopupAction::RenameWorkspace(2, "Tasarım".to_string())));
+
+    let ws_rename_empty = PopupKind::WorkspaceContextMenu {
+        workspace_id: 2,
+        renaming: true,
+        name_draft: "   ".to_string(),
+    };
+    let empty_actions = collect_actions_for(&ws_rename_empty, &data, 1.0);
+    assert!(!empty_actions
+        .iter()
+        .any(|a| matches!(a, PopupAction::RenameWorkspace(..))));
+
+    // 4. Render all Wave 3 popovers across all 8 themes with fully opaque BGRA pixels.
+    for kind in [nav_back, nav_fwd, ws_menu, ws_rename] {
+        let (pw, ph) = popover_preferred_size(&kind, &data, 1.0);
+        for theme in all_themes() {
+            let buf = render_popover_bgra(&kind, &data, theme, 1.0, pw as u32, ph as u32, None);
+            assert_eq!(buf.len(), (pw * ph * 4) as usize);
+            assert!(buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        }
+    }
+}

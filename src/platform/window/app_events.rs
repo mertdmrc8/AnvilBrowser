@@ -36,7 +36,8 @@ use crate::ui::layout::{
 };
 use crate::ui::BookmarkBarSlot;
 use crate::ui::popups::{
-    compute_screenshot_preview_anchor, popover_preferred_size, PopupKind, ScreenshotPreviewModel,
+    compute_screenshot_preview_anchor, popover_preferred_size, PopupAction, PopupKind,
+    ScreenshotPreviewModel,
 };
 use crate::ui::renderer::{
     decode_favicon_pixmap, tab_favicon_slot_px,
@@ -289,6 +290,18 @@ impl BrowserApp {
                     }
                     if tab_id == self.session.focused_tab_id() {
                         self.sync_url_display();
+                    }
+                    if ok {
+                        if let Some((target_tid, section_id)) = self.pending_settings_focus_section {
+                            if target_tid == tab_id
+                                && self.session.tab(tab_id).is_some_and(|t| {
+                                    canonical_internal_url(&t.url) == Some(SETTINGS_PAGE_URL)
+                                })
+                            {
+                                self.pending_settings_focus_section = None;
+                                self.scroll_settings_tab_to_section(tab_id, section_id);
+                            }
+                        }
                     }
                     needs_paint = true;
                 }
@@ -1984,90 +1997,145 @@ impl BrowserApp {
         if let Some(mut drag) = self.tab_drag.take() {
             let threshold = scale_px(TAB_DRAG_THRESHOLD_LOGICAL, self.dpi_scale);
             let is_top = self.layout.is_top_tabs;
-            let moved = if is_top {
-                (x - drag.start_x).abs() > threshold
-            } else {
-                (y - drag.start_y).abs() > threshold
-            };
+            let moved = (x - drag.start_x).abs() > threshold || (y - drag.start_y).abs() > threshold;
+            let mut needs_paint = false;
             if !drag.active && moved {
                 drag.active = true;
+                needs_paint = true;
             }
             if drag.active {
-                // Auto-scroll overflowing tab strip when dragging near start/end edge of `tab_list_clip`.
-                if self.layout.max_tab_scroll > 0 && !self.layout.tab_list_clip.is_empty() {
-                    let clip = self.layout.tab_list_clip;
-                    let step = scale_px(18, self.dpi_scale).max(8);
-                    let scroll_delta = if is_top {
-                        let edge = scale_px(24, self.dpi_scale).min(clip.w / 4).max(8);
-                        if x < clip.x + edge {
-                            -step
-                        } else if x > clip.right() - edge {
-                            step
-                        } else {
-                            0
-                        }
-                    } else {
-                        let edge = scale_px(24, self.dpi_scale).min(clip.h / 4).max(8);
-                        if y < clip.y + edge {
-                            -step
-                        } else if y > clip.bottom() - edge {
-                            step
-                        } else {
-                            0
-                        }
-                    };
-                    if scroll_delta != 0 {
-                        let next_scroll = (self.tab_scroll_offset + scroll_delta)
-                            .clamp(0, self.layout.max_tab_scroll);
-                        if next_scroll != self.tab_scroll_offset {
-                            self.tab_scroll_offset = next_scroll;
-                            self.motion.tab_scroll.snap(next_scroll as f32);
-                            self.sync_layout_and_views();
-                            self.sync_active_tab_indicator_target(false);
-                            self.invalidate();
-                        }
+                let active_ws_id = self.session.active_workspace_id();
+                let next_hover_ws = match hit_test(&self.layout, x, y) {
+                    HitTarget::Workspace(ws_id) if ws_id != active_ws_id => Some(ws_id),
+                    _ => None,
+                };
+                if next_hover_ws.is_some() {
+                    if drag.hover_workspace != next_hover_ws || drag.insert_before_idx.is_some() {
+                        drag.hover_workspace = next_hover_ws;
+                        drag.insert_before_idx = None;
+                        needs_paint = true;
                     }
-                }
-                if let Some(from_idx) = self
-                    .session
-                    .active_workspace()
-                    .tabs
-                    .iter()
-                    .position(|t| t.id == drag.tab_id)
-                {
-                    if let Some((target_id, _, _)) = self
-                        .layout
-                        .tab_rects
-                        .iter()
-                        .find(|(_, r, _)| {
-                            !r.is_empty()
-                                && if is_top {
-                                    x >= r.x && x < r.right()
-                                } else {
-                                    y >= r.y && y < r.bottom()
-                                }
-                        })
-                        .copied()
-                    {
-                        if let Some(to_idx) = self
-                            .session
-                            .active_workspace()
-                            .tabs
-                            .iter()
-                            .position(|t| t.id == target_id)
-                        {
-                            if from_idx != to_idx {
-                                self.session.reorder_tab(from_idx, to_idx);
-                                self.session_dirty = true;
+                } else {
+                    if drag.hover_workspace.take().is_some() {
+                        needs_paint = true;
+                    }
+                    // Auto-scroll overflowing tab strip when dragging near start/end edge of `tab_list_clip`.
+                    if self.layout.max_tab_scroll > 0 && !self.layout.tab_list_clip.is_empty() {
+                        let clip = self.layout.tab_list_clip;
+                        let step = scale_px(18, self.dpi_scale).max(8);
+                        let scroll_delta = if is_top {
+                            let edge = scale_px(24, self.dpi_scale).min(clip.w / 4).max(8);
+                            if x < clip.x + edge {
+                                -step
+                            } else if x > clip.right() - edge {
+                                step
+                            } else {
+                                0
+                            }
+                        } else {
+                            let edge = scale_px(24, self.dpi_scale).min(clip.h / 4).max(8);
+                            if y < clip.y + edge {
+                                -step
+                            } else if y > clip.bottom() - edge {
+                                step
+                            } else {
+                                0
+                            }
+                        };
+                        if scroll_delta != 0 {
+                            let next_scroll = (self.tab_scroll_offset + scroll_delta)
+                                .clamp(0, self.layout.max_tab_scroll);
+                            if next_scroll != self.tab_scroll_offset {
+                                self.tab_scroll_offset = next_scroll;
+                                self.motion.tab_scroll.snap(next_scroll as f32);
                                 self.sync_layout_and_views();
                                 self.sync_active_tab_indicator_target(false);
-                                self.invalidate();
+                                needs_paint = true;
                             }
                         }
+                    }
+
+                    let mut next_insert_slot: Option<usize> = None;
+                    if let Some(from_idx) = self
+                        .session
+                        .active_workspace()
+                        .tabs
+                        .iter()
+                        .position(|t| t.id == drag.tab_id)
+                    {
+                        if let Some((target_id, target_r, _)) = self
+                            .layout
+                            .tab_rects
+                            .iter()
+                            .find(|(_, r, _)| {
+                                !r.is_empty()
+                                    && if is_top {
+                                        x >= r.x && x < r.right()
+                                    } else {
+                                        y >= r.y && y < r.bottom()
+                                    }
+                            })
+                            .copied()
+                        {
+                            if let Some(to_idx) = self
+                                .session
+                                .active_workspace()
+                                .tabs
+                                .iter()
+                                .position(|t| t.id == target_id)
+                            {
+                                if from_idx != to_idx && self.session.reorder_tab(from_idx, to_idx)
+                                {
+                                    self.session_dirty = true;
+                                    self.sync_layout_and_views();
+                                    self.sync_active_tab_indicator_target(false);
+                                    needs_paint = true;
+                                }
+                                let tabs = &self.session.active_workspace().tabs;
+                                let pinned_count = tabs.iter().filter(|t| t.pinned).count();
+                                let drag_pinned = tabs
+                                    .iter()
+                                    .find(|t| t.id == drag.tab_id)
+                                    .is_some_and(|t| t.pinned);
+                                let after_half = if is_top {
+                                    x >= target_r.x + target_r.w / 2
+                                } else {
+                                    y >= target_r.y + target_r.h / 2
+                                };
+                                let raw_slot = if after_half { to_idx + 1 } else { to_idx };
+                                let clamped_slot = if drag_pinned {
+                                    raw_slot.min(pinned_count)
+                                } else {
+                                    raw_slot.clamp(pinned_count, tabs.len())
+                                };
+                                next_insert_slot = Some(clamped_slot);
+                            }
+                        } else if !self.layout.tab_list_clip.is_empty()
+                            && self.layout.tab_list_clip.contains(x, y)
+                        {
+                            let tabs = &self.session.active_workspace().tabs;
+                            let pinned_count = tabs.iter().filter(|t| t.pinned).count();
+                            let drag_pinned = tabs
+                                .iter()
+                                .find(|t| t.id == drag.tab_id)
+                                .is_some_and(|t| t.pinned);
+                            next_insert_slot = Some(if drag_pinned {
+                                pinned_count
+                            } else {
+                                tabs.len()
+                            });
+                        }
+                    }
+                    if drag.insert_before_idx != next_insert_slot {
+                        drag.insert_before_idx = next_insert_slot;
+                        needs_paint = true;
                     }
                 }
             }
             self.tab_drag = Some(drag);
+            if needs_paint {
+                self.invalidate();
+            }
             return;
         }
 
@@ -2244,6 +2312,8 @@ impl BrowserApp {
                     start_x: x,
                     start_y: y,
                     active: false,
+                    hover_workspace: None,
+                    insert_before_idx: None,
                 });
                 unsafe {
                     SetCapture(self.hwnd);
@@ -2404,16 +2474,54 @@ impl BrowserApp {
 
     pub(super) fn on_left_button_up(&mut self, canceled: bool) {
         let was_dragging_split = self.dragging_split;
+        let tdrag_opt = self.tab_drag.take();
         let bdrag_opt = self.bookmark_drag.take();
-        let had_capture = self.dragging_split || self.tab_drag.is_some() || bdrag_opt.is_some();
+        let had_capture = self.dragging_split || tdrag_opt.is_some() || bdrag_opt.is_some();
         self.dragging_split = false;
-        self.tab_drag = None;
         if was_dragging_split {
             self.session_dirty = true;
         }
         if had_capture {
             unsafe {
                 let _ = ReleaseCapture();
+            }
+        }
+        if let Some(drag) = tdrag_opt {
+            if !canceled && drag.active {
+                if let Some(target_ws) = drag.hover_workspace {
+                    let ws_name = self
+                        .session
+                        .workspaces()
+                        .iter()
+                        .find(|w| w.id == target_ws)
+                        .map(|w| w.name.clone())
+                        .unwrap_or_default();
+                    let now_ms = now_epoch_ms();
+                    let was_visible = self.session.visible_tab_ids().contains(&drag.tab_id);
+                    if self.session.move_tab_to_workspace(drag.tab_id, target_ws, now_ms) {
+                        self.session_dirty = true;
+                        self.sleep.schedule_workspace_grace(
+                            [drag.tab_id],
+                            now_ms,
+                            self.settings.workspace_grace_seconds,
+                        );
+                        if was_visible {
+                            self.webview.set_tab_visible(drag.tab_id, false, true);
+                        }
+                        self.sync_layout_and_views();
+                        self.ensure_visible_tabs_mounted();
+                        self.sync_url_display();
+                        self.refresh_password_match_cache();
+                        self.refresh_bookmark_star_state();
+                        self.sync_status_pill();
+                        if !ws_name.is_empty() {
+                            self.show_toast(format!("Sekme '{ws_name}' alanına taşındı"));
+                        }
+                    }
+                }
+            }
+            if drag.active {
+                self.invalidate();
             }
         }
         if let Some(bdrag) = bdrag_opt {
@@ -2462,6 +2570,10 @@ impl BrowserApp {
             }
             HitTarget::Back => self.open_history_target_in_new_tab(-1),
             HitTarget::Forward => self.open_history_target_in_new_tab(1),
+            HitTarget::Reload => {
+                let focused = self.session.focused_tab_id();
+                self.handle_popup_action(PopupAction::DuplicateTab(focused));
+            }
             HitTarget::Home => self.open_new_tab(self.settings.resolved_homepage_url()),
             HitTarget::ZoomPill => self.adjust_zoom(None),
             HitTarget::BookmarkBarItem(idx) => {
@@ -2489,6 +2601,25 @@ impl BrowserApp {
         match hit_test(&self.layout, x, y) {
             HitTarget::Tab(tab_id) | HitTarget::TabClose(tab_id) | HitTarget::TabMute(tab_id) => {
                 self.on_tab_context_menu(tab_id, x, y);
+            }
+            HitTarget::Back | HitTarget::Forward => {
+                let forward = hit_test(&self.layout, x, y) == HitTarget::Forward;
+                let anchor = if forward {
+                    self.layout.forward_btn
+                } else {
+                    self.layout.back_btn
+                };
+                self.on_nav_history_menu(forward, anchor);
+            }
+            HitTarget::Workspace(ws_id) => {
+                let anchor = self
+                    .layout
+                    .workspace_rects
+                    .iter()
+                    .find(|(id, _)| *id == ws_id)
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| Rect::new(x, y, 1, 1));
+                self.on_workspace_context_menu(ws_id, anchor);
             }
             HitTarget::BookmarkBarItem(idx) => {
                 match self.bookmark_bar_entries.get(idx).cloned() {

@@ -10,8 +10,9 @@ pub use self::layout::{
     compute_anchored_popup_rect, compute_bookmark_edit_rect, compute_find_bar_buttons,
     compute_find_bar_controls, compute_find_bar_edit_rect, compute_hover_preview_rect,
     compute_hover_preview_rect_at, compute_palette_edit_rect, compute_screenshot_preview_anchor,
-    compute_status_pill_rect, compute_tooltip_rect, compute_tooltip_rect_dpi, find_bar_size,
-    popover_preferred_size, status_pill_preferred_size, tooltip_preferred_size,
+    compute_status_pill_rect, compute_tooltip_rect, compute_tooltip_rect_dpi,
+    compute_workspace_rename_edit_rect, find_bar_size, popover_preferred_size,
+    status_pill_preferred_size, tooltip_preferred_size,
 };
 pub(crate) use self::layout::hit_test_popover_scrolled;
 pub use self::render::{
@@ -228,6 +229,15 @@ pub enum PopupKind {
     LibraryDrawer(LibraryTab),
     Autocomplete,
     TabContextMenu(TabId),
+    NavHistoryMenu {
+        forward: bool,
+        entries: Vec<(usize, String)>,
+    },
+    WorkspaceContextMenu {
+        workspace_id: WorkspaceId,
+        renaming: bool,
+        name_draft: String,
+    },
     CommandPalette,
     FindBar,
 }
@@ -250,6 +260,14 @@ impl PopupKind {
                 a.request_id == b.request_id
             }
             (PopupKind::ScreenshotPreview(_), PopupKind::ScreenshotPreview(_)) => true,
+            (
+                PopupKind::NavHistoryMenu { forward: a, .. },
+                PopupKind::NavHistoryMenu { forward: b, .. },
+            ) => a == b,
+            (
+                PopupKind::WorkspaceContextMenu { workspace_id: a, .. },
+                PopupKind::WorkspaceContextMenu { workspace_id: b, .. },
+            ) => a == b,
             _ => self == other,
         }
     }
@@ -299,6 +317,18 @@ pub enum PopupAction {
     SleepTabNow(TabId),
     OpenTabInSplit(TabId),
     MoveTabWorkspace(TabId, WorkspaceId),
+    SwitchWorkspace(WorkspaceId),
+    SleepWorkspaceInactiveTabs(WorkspaceId),
+    CreateWorkspaceQuick,
+    BeginRenameWorkspace(WorkspaceId),
+    WorkspaceRenameInput(String),
+    RenameWorkspace(WorkspaceId, String),
+    DeleteWorkspaceFromMenu(WorkspaceId),
+    JumpTabHistory(usize),
+    ToggleSplitView,
+    ToggleSidebar,
+    ToggleGameFlowMode,
+    ClearBrowsingData,
     DuplicateTab(TabId),
     CloseTabsToRight(TabId),
     CloseOtherTabs(TabId),

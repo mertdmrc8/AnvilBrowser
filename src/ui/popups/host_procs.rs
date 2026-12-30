@@ -339,6 +339,11 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                                 let _ = st.action_tx.send(PopupAction::BookmarkEditInput(text));
                                 (st.wake_ui)();
                             }
+                            Some(PopupKind::WorkspaceContextMenu { renaming: true, .. }) => {
+                                let text = read_hwnd_text(st.palette_edit_hwnd);
+                                let _ = st.action_tx.send(PopupAction::WorkspaceRenameInput(text));
+                                (st.wake_ui)();
+                            }
                             _ => {}
                         }
                     }
@@ -944,11 +949,17 @@ pub(super) unsafe extern "system" fn palette_edit_subclass_proc(
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let alt = GetKeyState(VK_MENU.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-            let is_bookmark = with_state::<PopoverState, _>(pop_hwnd, |st| {
-                matches!(st.kind, Some(PopupKind::BookmarkPopover(_)))
+            let is_form_input = with_state::<PopoverState, _>(pop_hwnd, |st| {
+                matches!(
+                    st.kind,
+                    Some(
+                        PopupKind::BookmarkPopover(_)
+                            | PopupKind::WorkspaceContextMenu { renaming: true, .. }
+                    )
+                )
             })
             .unwrap_or(false);
-            if !is_bookmark && (vk == 0x26 || vk == 0x28 || vk == 0x09) {
+            if !is_form_input && (vk == 0x26 || vk == 0x28 || vk == 0x09) {
                 let delta = if vk == 0x26 || (vk == 0x09 && shift) {
                     -1
                 } else {
@@ -977,6 +988,17 @@ pub(super) unsafe extern "system" fn palette_edit_subclass_proc(
                             }
                         };
                         let _ = st.action_tx.send(action);
+                        (st.wake_ui)();
+                    } else if let Some(PopupKind::WorkspaceContextMenu {
+                        workspace_id,
+                        renaming: true,
+                        ..
+                    }) = st.kind
+                    {
+                        let text = read_hwnd_text(hwnd);
+                        let _ = st
+                            .action_tx
+                            .send(PopupAction::RenameWorkspace(workspace_id, text));
                         (st.wake_ui)();
                     } else {
                         trigger_selected_popover_state(st, true);

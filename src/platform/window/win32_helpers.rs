@@ -929,6 +929,53 @@ pub(super) fn shell_reveal_in_explorer(path: &str) -> bool {
     res > 32
 }
 
+pub(super) fn read_clipboard_unicode_text(hwnd: HWND) -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_CLIPBOARD_UNITS: usize = 64 * 1024;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(h_wnd_new_owner: isize) -> i32;
+        fn GetClipboardData(u_format: u32) -> isize;
+        fn CloseClipboard() -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(h_mem: isize) -> *mut u8;
+        fn GlobalUnlock(h_mem: isize) -> i32;
+        fn GlobalSize(h_mem: isize) -> usize;
+    }
+    unsafe {
+        if OpenClipboard(hwnd.0 as isize) == 0 {
+            return None;
+        }
+        let mut out = None;
+        let hdata = GetClipboardData(CF_UNICODETEXT);
+        if hdata != 0 {
+            let bytes = GlobalSize(hdata);
+            let max_units = (bytes / 2).min(MAX_CLIPBOARD_UNITS);
+            let ptr = GlobalLock(hdata);
+            if !ptr.is_null() && max_units > 0 {
+                let mut units = Vec::with_capacity(max_units.min(1024));
+                for i in 0..max_units {
+                    let lo = *ptr.add(i * 2);
+                    let hi = *ptr.add(i * 2 + 1);
+                    let u = u16::from_le_bytes([lo, hi]);
+                    if u == 0 {
+                        break;
+                    }
+                    units.push(u);
+                }
+                let _ = GlobalUnlock(hdata);
+                out = Some(String::from_utf16_lossy(&units));
+            } else if !ptr.is_null() {
+                let _ = GlobalUnlock(hdata);
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
 pub(super) fn copy_text_to_clipboard_plain(hwnd: HWND, text: &str) -> bool {
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
