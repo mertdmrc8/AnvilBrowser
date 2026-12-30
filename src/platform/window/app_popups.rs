@@ -593,8 +593,9 @@ impl BrowserApp {
             let result = fresh.refresh_online_lists(&filters_dir);
             if result.is_ok() {
                 fresh.apply_custom_rules(&custom_rules);
+                let next_arc = Arc::new(fresh);
                 if let Ok(mut guard) = adblock_arc.write() {
-                    *guard = fresh;
+                    *guard = next_arc;
                 }
             }
             let _ = tx.send((result, custom_rules));
@@ -619,11 +620,21 @@ impl BrowserApp {
                 Ok(outcome) => {
                     self.adblock_fail_count = 0;
                     self.adblock_backoff_until = None;
-                    // Only re-compile custom rules on UI thread if the user modified them while
-                    // the background refresh was in flight.
+                    // Only re-compile custom rules if the user modified them while the background
+                    // refresh was in flight; compile off-lock and swap the Arc pointer in ~10ns.
                     if self.settings.custom_adblock_rules != applied_custom_rules {
-                        if let Ok(mut guard) = self.adblock_shared.write() {
-                            guard.apply_custom_rules(&self.settings.custom_adblock_rules);
+                        let current = self
+                            .adblock_shared
+                            .read()
+                            .ok()
+                            .map(|g| Arc::clone(&g));
+                        if let Some(cur) = current {
+                            let updated = Arc::new(
+                                cur.with_custom_rules(&self.settings.custom_adblock_rules),
+                            );
+                            if let Ok(mut guard) = self.adblock_shared.write() {
+                                *guard = updated;
+                            }
                         }
                     }
                     self.settings.last_adblock_update_secs = now_epoch_secs();
@@ -695,7 +706,7 @@ impl BrowserApp {
 
     pub(super) fn restart_browser_after_update(&mut self) {
         self.updating_shutdown = true;
-        self.save_state_if_normal();
+        self.save_state_sync_on_exit();
         super::request_relaunch_on_exit();
         unsafe {
             let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -881,7 +892,7 @@ impl BrowserApp {
                 }
                 UpdateEvent::InstallerLaunched { .. } => {
                     self.updating_shutdown = true;
-                    self.save_state_if_normal();
+                    self.save_state_sync_on_exit();
                     unsafe {
                         let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
@@ -958,8 +969,9 @@ impl BrowserApp {
                     &page_url,
                     &domain,
                 );
+                let next_paused = Arc::new(self.settings.adblock_paused_domains.clone());
                 if let Ok(mut guard) = self.paused_domains_shared.write() {
-                    *guard = self.settings.adblock_paused_domains.clone();
+                    *guard = next_paused;
                 }
                 self.webview.sync_adblock_scripts();
                 self.save_settings_if_normal();
@@ -1586,8 +1598,9 @@ impl BrowserApp {
             }
             PopupAction::RemoveAdblockPausedDomain(domain) => {
                 self.settings.adblock_paused_domains.remove(&domain);
+                let next_paused = Arc::new(self.settings.adblock_paused_domains.clone());
                 if let Ok(mut guard) = self.paused_domains_shared.write() {
-                    *guard = self.settings.adblock_paused_domains.clone();
+                    *guard = next_paused;
                 }
                 self.webview.sync_adblock_scripts();
                 self.save_settings_if_normal();
@@ -2315,8 +2328,9 @@ impl BrowserApp {
             let progress_percent = track.total_bytes.filter(|&tot| tot > 0).map(|tot| {
                 ((track.bytes_received.saturating_mul(100)) / tot).min(100) as u8
             });
-            let file_exists =
-                !track.dest_path.is_empty() && std::path::Path::new(&track.dest_path).exists();
+            let file_exists = !track.dest_path.is_empty()
+                && !is_unc_or_network_path(&track.dest_path)
+                && std::path::Path::new(&track.dest_path).exists();
             items.push(DownloadFlyoutItem {
                 db_id: track.db_row_id,
                 download_id: Some(dl_id),
@@ -2332,8 +2346,9 @@ impl BrowserApp {
 
         if self.is_private {
             for d in &self.private_completed_downloads {
-                let file_exists =
-                    !d.dest_path.is_empty() && std::path::Path::new(&d.dest_path).exists();
+                let file_exists = !d.dest_path.is_empty()
+                    && !is_unc_or_network_path(&d.dest_path)
+                    && std::path::Path::new(&d.dest_path).exists();
                 items.push(DownloadFlyoutItem {
                     db_id: None,
                     download_id: None,
@@ -2351,13 +2366,19 @@ impl BrowserApp {
                 if seen_db_ids.contains(&d.id) {
                     continue;
                 }
-                let file_exists =
-                    !d.dest_path.is_empty() && std::path::Path::new(&d.dest_path).exists();
+                let cached_len = if !d.dest_path.is_empty()
+                    && !is_unc_or_network_path(&d.dest_path)
+                {
+                    self.cached_download_file_size(&d.dest_path)
+                } else {
+                    None
+                };
+                let file_exists = cached_len.is_some();
                 let mut bytes_received = d.bytes_received.max(0) as u64;
                 let mut total_bytes = d.total_bytes.filter(|&t| t > 0).map(|t| t as u64);
-                if bytes_received == 0 && d.status == "completed" && file_exists {
-                    if let Ok(meta) = std::fs::metadata(&d.dest_path) {
-                        bytes_received = meta.len();
+                if bytes_received == 0 && d.status == "completed" {
+                    if let Some(len) = cached_len {
+                        bytes_received = len;
                         if total_bytes.is_none() && bytes_received > 0 {
                             total_bytes = Some(bytes_received);
                         }
@@ -2653,6 +2674,27 @@ impl BrowserApp {
         if !self.url_edit_active {
             return;
         }
+        if text.trim().is_empty() {
+            self.pending_autocomplete_query = None;
+            self.deferred_ops.push(DeferredWinOp::CancelAutocompleteTimer);
+            if matches!(self.last_popover_kind, Some(PopupKind::Autocomplete)) {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            return;
+        }
+        // F8: Debounce SQLite + tab autocomplete queries by 90ms so fast typing stays silky smooth.
+        self.pending_autocomplete_query = Some(text.to_string());
+        self.deferred_ops.push(DeferredWinOp::ArmAutocompleteTimer);
+    }
+
+    pub(crate) fn run_debounced_url_autocomplete(&mut self) {
+        let Some(text) = self.pending_autocomplete_query.take() else {
+            return;
+        };
+        if !self.url_edit_active {
+            return;
+        }
         let trimmed = text.trim();
         if trimmed.is_empty() {
             if matches!(self.last_popover_kind, Some(PopupKind::Autocomplete)) {
@@ -2743,7 +2785,9 @@ impl BrowserApp {
         self.hovered_preview_tab = None;
         self.hovered_tooltip_target = HitTarget::None;
         self.confirm_clear_passwords_until = None;
+        self.pending_autocomplete_query = None;
         self.last_popover_kind = None;
+        self.deferred_ops.push(DeferredWinOp::CancelAutocompleteTimer);
         self.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
         self.deferred_ops.push(DeferredWinOp::HideAllPopups);
     }

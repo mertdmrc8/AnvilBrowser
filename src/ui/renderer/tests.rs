@@ -761,11 +761,15 @@ fn wave3_text_cache_glass_alpha_and_new_chrome_indicators() {
     let theme = theme_by_id(ThemeId::SunsetGlass);
     let mut s = ChromeRenderState::sample(theme, &layout);
     let _ = renderer.render_to_bgra(1440, 800, &s);
-    let misses_after_first = renderer.text.cache_misses;
+    let misses_after_first = renderer.text.borrow().cache_misses;
+    let hits_before_second = renderer.text.borrow().cache_hits;
     let _ = renderer.render_to_bgra(1440, 800, &s);
-    assert!(renderer.text.cache_hits > 0, "expected text cache hits on second frame");
-    assert_eq!(renderer.text.cache_misses, misses_after_first);
-    assert!(renderer.text.cache.len() <= MAX_TEXT_CACHE_ENTRIES);
+    assert!(
+        renderer.text.borrow().cache_hits > hits_before_second,
+        "expected text cache hits on second frame"
+    );
+    assert_eq!(renderer.text.borrow().cache_misses, misses_after_first);
+    assert!(renderer.text.borrow().cache.len() <= MAX_TEXT_CACHE_ENTRIES);
 
     let mut scratch = tiny_skia::Pixmap::new(80, 24).unwrap();
     let tr = Rect::new(0, 0, 80, 24);
@@ -782,7 +786,7 @@ fn wave3_text_cache_glass_alpha_and_new_chrome_indicators() {
             tr,
         );
     }
-    assert!(renderer.text.cache.len() <= MAX_TEXT_CACHE_ENTRIES);
+    assert!(renderer.text.borrow().cache.len() <= MAX_TEXT_CACHE_ENTRIES);
 
     // Real Windows 11 translucent glass alpha on chrome while webview stays opaque (255).
     s.transparent_glass_backdrop = true;
@@ -1012,4 +1016,48 @@ fn wave3b_renderer_caption_restore_split_focus_tls_warn_private_and_pinned() {
         [theme.accent.b, theme.accent.g, theme.accent.r, 255],
         "offscreen gliding indicator must be skipped instead of clamped onto bottom tab"
     );
+}
+
+#[test]
+fn dirty_rect_render_matches_full_frame_pixels_across_chrome_strips() {
+    let tab_ids = [1u64, 2, 3];
+    let ws_ids = [1u64, 2, 3];
+    let layout = compute_layout(1024, 640, 1.0, true, false, None, &tab_ids, 0, &ws_ids);
+
+    for (theme_id, transparent_glass) in [
+        (ThemeId::SunsetGlass, true),
+        (ThemeId::SwissNocturne, false),
+    ] {
+        let theme = theme_by_id(theme_id);
+        let mut full_r = ChromeRenderer::new();
+        let mut dirty_r = ChromeRenderer::new();
+
+        let mut base = ChromeRenderState::sample(theme, &layout);
+        base.transparent_glass_backdrop = transparent_glass;
+        base.shield_count = 5;
+        let _ = dirty_r.render_to_bgra(1024, 640, &base);
+
+        // Update shield count & loading progress and repaint ONLY top_bar via render_dirty_to_bgra.
+        let mut updated = ChromeRenderState::sample(theme, &layout);
+        updated.transparent_glass_backdrop = transparent_glass;
+        updated.shield_count = 99;
+        updated.is_loading = true;
+        updated.loading_progress = 0.65;
+        updated.loading_bar_alpha = 1.0;
+
+        let expected = full_r.render_to_bgra(1024, 640, &updated).to_vec();
+        let partial = dirty_r.render_dirty_to_bgra(1024, 640, &updated, layout.top_bar);
+
+        let tb = layout.top_bar;
+        for y in tb.y..tb.bottom() {
+            let row_start = (y as usize * 1024 + tb.x as usize) * 4;
+            let row_end = row_start + tb.w as usize * 4;
+            assert_eq!(
+                &partial[row_start..row_end],
+                &expected[row_start..row_end],
+                "dirty top_bar row {y} diverged for {:?} (glass={transparent_glass})",
+                theme_id
+            );
+        }
+    }
 }

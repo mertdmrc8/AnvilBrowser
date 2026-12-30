@@ -165,11 +165,15 @@ pub(super) fn wire_tab_handlers(
     }
 
     let pending_main_nav: PendingMainNav = Rc::new(RefCell::new(None));
+    let cached_source_url: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+    let last_injected_url: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let cert_error_seen = Rc::new(Cell::new(false));
 
     let mut nav_starting_token = 0i64;
     {
         let pending_nav = Rc::clone(&pending_main_nav);
+        let cached_src_nav = Rc::clone(&cached_source_url);
+        let last_inj_nav = Rc::clone(&last_injected_url);
         let is_home_for_nav = Rc::clone(&is_home_page);
         let pending_home_for_nav = Rc::clone(&pending_home_loads);
         let nonce_for_nav = Rc::clone(&home_bridge_nonce);
@@ -204,12 +208,14 @@ pub(super) fn wire_tab_handlers(
                     if !next_is_home {
                         *nonce_for_nav.borrow_mut() = None;
                     }
+                    *cached_src_nav.borrow_mut() = uri.clone();
                     *pending_nav.borrow_mut() = Some(uri);
                 } else {
                     is_home_for_nav.set(false);
                     pending_home_for_nav.set(0);
                     *nonce_for_nav.borrow_mut() = None;
                 }
+                *last_inj_nav.borrow_mut() = None;
                 cert_err_nav.set(false);
                 let _ = tx_nav.send(WebViewEvent::LoadingChanged(tab_id, true));
                 wake_nav();
@@ -242,9 +248,11 @@ pub(super) fn wire_tab_handlers(
         let tx = event_tx.clone();
         let wake = Arc::clone(wake_ui);
         let is_home_for_src = Rc::clone(&is_home_page);
+        let cached_src_changed = Rc::clone(&cached_source_url);
         let handler = SourceChangedEventHandler::create(Box::new(move |sender, _| {
             if let Some(wv) = sender {
                 let url = read_webview_source(&wv);
+                *cached_src_changed.borrow_mut() = url.clone();
                 if is_home_for_src.get() && is_navigate_to_string_data_url(&url) {
                     return Ok(());
                 }
@@ -260,10 +268,23 @@ pub(super) fn wire_tab_handlers(
 
     let dom_loaded_token = webview.cast::<ICoreWebView2_2>().ok().map(|wv2| {
         let ctx = adblock_ctx.clone();
+        let cached_src_dom = Rc::clone(&cached_source_url);
+        let last_inj_dom = Rc::clone(&last_injected_url);
         let mut token = 0i64;
         let handler = DOMContentLoadedEventHandler::create(Box::new(move |sender, _| {
             if let Some(wv) = sender {
-                inject_page_scripts(&wv, &ctx);
+                let cached = cached_src_dom.borrow().clone();
+                let page_url = if cached.is_empty() {
+                    read_webview_source(&wv)
+                } else {
+                    cached
+                };
+                if !page_url.is_empty()
+                    && last_inj_dom.borrow().as_deref() != Some(page_url.as_str())
+                {
+                    inject_page_scripts(&wv, &page_url, &ctx);
+                    *last_inj_dom.borrow_mut() = Some(page_url);
+                }
             }
             Ok(())
         }));
@@ -280,6 +301,8 @@ pub(super) fn wire_tab_handlers(
         let ctx = adblock_ctx.clone();
         let scroll_cell = Rc::clone(&pending_scroll_restore);
         let pending_nav = Rc::clone(&pending_main_nav);
+        let cached_src_done = Rc::clone(&cached_source_url);
+        let last_inj_done = Rc::clone(&last_injected_url);
         let cert_err_done = Rc::clone(&cert_error_seen);
         let handler = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
             *pending_nav.borrow_mut() = None;
@@ -293,7 +316,18 @@ pub(super) fn wire_tab_handlers(
                 (false, 0)
             };
             if let Some(wv) = sender {
-                inject_page_scripts(&wv, &ctx);
+                let cached = cached_src_done.borrow().clone();
+                let page_url = if cached.is_empty() {
+                    read_webview_source(&wv)
+                } else {
+                    cached
+                };
+                if !page_url.is_empty()
+                    && last_inj_done.borrow().as_deref() != Some(page_url.as_str())
+                {
+                    inject_page_scripts(&wv, &page_url, &ctx);
+                    *last_inj_done.borrow_mut() = Some(page_url.clone());
+                }
                 if let Some(y) = scroll_cell.take() {
                     if nav_ok && y.is_finite() && y > 0.0 {
                         let js = HSTRING::from(format!("window.scrollTo(0, {y});"));
@@ -314,17 +348,15 @@ pub(super) fn wire_tab_handlers(
                         tab_id,
                         tls_valid: false,
                     });
-                } else if nav_ok && !cert_err_done.get() {
-                    let url = read_webview_source(&wv);
-                    if url
+                } else if nav_ok && !cert_err_done.get()
+                    && page_url
                         .get(..8)
                         .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-                    {
-                        let _ = tx.send(WebViewEvent::SecurityStateChanged {
-                            tab_id,
-                            tls_valid: true,
-                        });
-                    }
+                {
+                    let _ = tx.send(WebViewEvent::SecurityStateChanged {
+                        tab_id,
+                        tls_valid: true,
+                    });
                 }
                 wake();
             }
@@ -734,6 +766,7 @@ pub(super) fn wire_tab_handlers(
         adblock_ctx,
         Some(tab_id),
         Some(pending_main_nav),
+        Some(Rc::clone(&cached_source_url)),
         event_tx,
         wake_ui,
     );
@@ -968,11 +1001,15 @@ pub(super) fn wire_tab_handlers(
                                 unsafe {
                                     let _ = SetWindowTextW(popup_hwnd, &init_title_w);
                                 }
+                                let popup_cached_src: Rc<RefCell<String>> =
+                                    Rc::new(RefCell::new(initial_uri.clone()));
                                 let mut src_tok = 0i64;
+                                let popup_src_for_changed = Rc::clone(&popup_cached_src);
                                 let src_handler = SourceChangedEventHandler::create(Box::new(
                                     move |sender, _| {
                                         if let Some(wv) = sender {
                                             let url = read_webview_source(&wv);
+                                            *popup_src_for_changed.borrow_mut() = url.clone();
                                             let title = read_webview_title(&wv);
                                             let caption =
                                                 HSTRING::from(format_popup_title(&title, &url));
@@ -1014,10 +1051,12 @@ pub(super) fn wire_tab_handlers(
                                     &ctx_for_adblock,
                                     None,
                                     None,
+                                    Some(Rc::clone(&popup_cached_src)),
                                     &tx_popup,
                                     &wake_popup,
                                 );
                                 let mut nav_tok = 0i64;
+                                let popup_src_for_nav = Rc::clone(&popup_cached_src);
                                 let popup_nav_handler =
                                     NavigationStartingEventHandler::create(Box::new(
                                         move |_, nav_args| {
@@ -1038,6 +1077,8 @@ pub(super) fn wire_tab_handlers(
                                                         if ok {
                                                             launch_external_protocol(&u);
                                                         }
+                                                    } else {
+                                                        *popup_src_for_nav.borrow_mut() = u;
                                                     }
                                                 }
                                             }

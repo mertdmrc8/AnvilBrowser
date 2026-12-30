@@ -11,7 +11,9 @@ use self::glass::*;
 use self::tabs::*;
 use self::text::*;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 
@@ -204,7 +206,7 @@ pub struct ChromeRenderer {
     pub(super) pixmap: Option<tiny_skia::Pixmap>,
     pub(super) bgra_buf: Vec<u8>,
     pub(super) icons: IconCache,
-    text: TextPainter,
+    text: Rc<RefCell<TextPainter>>,
 }
 
 impl Default for ChromeRenderer {
@@ -219,11 +221,11 @@ impl ChromeRenderer {
             pixmap: None,
             bgra_buf: Vec::new(),
             icons: IconCache::new(),
-            text: TextPainter::new(),
+            text: TextPainter::shared_ui_thread(),
         }
     }
 
-    /// Renders the browser chrome into a persistent top-down Win32 BGRA (`[B, G, R, A]`) buffer.
+    /// Renders the full browser chrome into a persistent top-down Win32 BGRA (`[B, G, R, A]`) buffer.
     ///
     /// Returns `&[]` safely when `width == 0 || height == 0`.
     pub fn render_to_bgra(
@@ -231,6 +233,24 @@ impl ChromeRenderer {
         width: u32,
         height: u32,
         state: &ChromeRenderState<'_>,
+    ) -> &[u8] {
+        self.render_dirty_to_bgra(
+            width,
+            height,
+            state,
+            Rect::new(0, 0, width as i32, height as i32),
+        )
+    }
+
+    /// Renders only the chrome strips intersecting `dirty_rect` and swizzles only `dirty_rect`
+    /// into the persistent BGRA buffer, skipping the large WebView2-occluded interior when
+    /// `dirty_rect` lies strictly within `top_tab_strip` / `top_bar` / `left_rail`.
+    pub fn render_dirty_to_bgra(
+        &mut self,
+        width: u32,
+        height: u32,
+        state: &ChromeRenderState<'_>,
+        dirty_rect: Rect,
     ) -> &[u8] {
         if width == 0 || height == 0 {
             return &[];
@@ -245,16 +265,26 @@ impl ChromeRenderer {
         let needs_realloc = self
             .pixmap
             .as_ref()
-            .is_none_or(|pm| pm.width() != width || pm.height() != height);
+            .is_none_or(|pm| pm.width() != width || pm.height() != height)
+            || self.bgra_buf.len() != byte_len;
         if needs_realloc {
             let Some(new_pm) = tiny_skia::Pixmap::new(width, height) else {
                 return &[];
             };
             self.pixmap = Some(new_pm);
-        }
-        if self.bgra_buf.len() != byte_len {
             self.bgra_buf.resize(byte_len, 0);
         }
+
+        let full_rect = Rect::new(0, 0, width as i32, height as i32);
+        let eff_dirty = if needs_realloc {
+            full_rect
+        } else {
+            intersect_rect(dirty_rect, full_rect)
+        };
+        if eff_dirty.is_empty() {
+            return &self.bgra_buf;
+        }
+        let full_paint = needs_realloc || eff_dirty == full_rect;
 
         let Some(pixmap) = self.pixmap.as_mut() else {
             return &[];
@@ -282,12 +312,11 @@ impl ChromeRenderer {
         } else {
             0xFF
         };
-
-        if use_transparent_glass {
-            pm.fill(tiny_skia::Color::TRANSPARENT);
+        let clear_raw = if use_transparent_glass {
+            [0, 0, 0, 0]
         } else {
-            pm.fill(to_skia_color(base_bg));
-        }
+            to_premul_rgba(base_bg)
+        };
 
         let surface_eff = theme.surface.opaque_over(base_bg);
         let border_eff = theme.border.opaque_over(surface_eff);
@@ -329,47 +358,88 @@ impl ChromeRenderer {
             accent_fg: theme.accent_fg(),
         };
 
-        draw_canvas_frame(
-            &mut pm,
-            state,
-            &palette,
-            dpi,
-            &mut self.icons,
-            &mut self.text,
-        );
+        let draw_canvas = full_paint
+            || (!layout.canvas_outer.is_empty()
+                && !intersect_rect(eff_dirty, layout.canvas_outer).is_empty());
+        let draw_top_strip = layout.is_top_tabs
+            && !layout.top_tab_strip.is_empty()
+            && (full_paint || !intersect_rect(eff_dirty, layout.top_tab_strip).is_empty());
+        let draw_bar = !layout.top_bar.is_empty()
+            && (full_paint || !intersect_rect(eff_dirty, layout.top_bar).is_empty());
+        let draw_rail = !layout.left_rail.is_empty()
+            && (full_paint || !intersect_rect(eff_dirty, layout.left_rail).is_empty());
 
-        if layout.is_top_tabs && !layout.top_tab_strip.is_empty() {
+        if full_paint {
+            if use_transparent_glass {
+                pm.fill(tiny_skia::Color::TRANSPARENT);
+            } else {
+                pm.fill(to_skia_color(base_bg));
+            }
+        } else {
+            if draw_canvas {
+                clear_rect_raw(&mut pm, layout.canvas_outer, clear_raw);
+            }
+            if draw_top_strip {
+                clear_rect_raw(&mut pm, layout.top_tab_strip, clear_raw);
+            }
+            if draw_bar {
+                clear_rect_raw(&mut pm, layout.top_bar, clear_raw);
+            }
+            if draw_rail {
+                clear_rect_raw(&mut pm, layout.left_rail, clear_raw);
+            }
+        }
+
+        let mut text_guard = self.text.borrow_mut();
+
+        if draw_canvas {
+            draw_canvas_frame(
+                &mut pm,
+                state,
+                &palette,
+                dpi,
+                &mut self.icons,
+                &mut text_guard,
+            );
+        }
+        if draw_top_strip {
             draw_top_tab_strip(
                 &mut pm,
                 state,
                 &palette,
                 dpi,
                 &mut self.icons,
-                &mut self.text,
+                &mut text_guard,
             );
         }
-        if !layout.top_bar.is_empty() {
+        if draw_bar {
             draw_top_bar(
                 &mut pm,
                 state,
                 &palette,
                 dpi,
                 &mut self.icons,
-                &mut self.text,
+                &mut text_guard,
             );
         }
-        if !layout.left_rail.is_empty() {
+        if draw_rail {
             draw_left_rail(
                 &mut pm,
                 state,
                 &palette,
                 dpi,
                 &mut self.icons,
-                &mut self.text,
+                &mut text_guard,
             );
         }
 
-        copy_rgba_to_bgra(pixmap.data(), &mut self.bgra_buf);
+        drop(text_guard);
+
+        if full_paint {
+            copy_rgba_to_bgra(pixmap.data(), &mut self.bgra_buf);
+        } else {
+            copy_rgba_to_bgra_rect(pixmap.data(), &mut self.bgra_buf, width as usize, eff_dirty);
+        }
         &self.bgra_buf
     }
 
@@ -386,8 +456,17 @@ impl ChromeRenderer {
         align: TextAlign,
         clip: Rect,
     ) {
-        self.text
-            .draw_line(pixmap, text, rect, font_size_px, color, monospace, bold, align, clip);
+        self.text.borrow_mut().draw_line(
+            pixmap,
+            text,
+            rect,
+            font_size_px,
+            color,
+            monospace,
+            bold,
+            align,
+            clip,
+        );
     }
 
     pub(crate) fn measure_wrapped_text_height(
@@ -398,8 +477,13 @@ impl ChromeRenderer {
         bold: bool,
         line_height_mult: f32,
     ) -> i32 {
-        self.text
-            .measure_wrapped_height(text, max_width, font_size_px, bold, line_height_mult)
+        self.text.borrow_mut().measure_wrapped_height(
+            text,
+            max_width,
+            font_size_px,
+            bold,
+            line_height_mult,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -415,7 +499,7 @@ impl ChromeRenderer {
         line_height_mult: f32,
         clip: Rect,
     ) {
-        self.text.draw_wrapped(
+        self.text.borrow_mut().draw_wrapped(
             pixmap,
             text,
             rect,

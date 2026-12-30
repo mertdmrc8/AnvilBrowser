@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -425,6 +426,17 @@ impl Settings {
 }
 
 pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    atomic_write_bytes_impl(path, data, true)
+}
+
+/// Atomic temp-file replace WITHOUT `sync_all()` or `MOVEFILE_WRITE_THROUGH`.
+/// Used for disposable cache files (e.g. favicons, preview thumbnails) so physical disk
+/// flushes never stall the UI or worker threads.
+pub(crate) fn atomic_write_bytes_no_sync(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    atomic_write_bytes_impl(path, data, false)
+}
+
+fn atomic_write_bytes_impl(path: &Path, data: &[u8], durable: bool) -> std::io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -448,8 +460,8 @@ pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()
         .unwrap_or("atomic.tmp");
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let tmp_path = write_unique_temp_file(parent, file_stem, nanos, &TEMP_COUNTER, data)?;
-    replace_file_atomically(&tmp_path, path)
+    let tmp_path = write_unique_temp_file(parent, file_stem, nanos, &TEMP_COUNTER, data, durable)?;
+    replace_file_atomically(&tmp_path, path, durable)
 }
 
 fn write_unique_temp_file(
@@ -458,6 +470,7 @@ fn write_unique_temp_file(
     nonce: u128,
     counter: &AtomicU64,
     bytes: &[u8],
+    durable: bool,
 ) -> std::io::Result<PathBuf> {
     let pid = std::process::id();
     let mut last_err = None;
@@ -471,7 +484,12 @@ fn write_unique_temp_file(
             .open(&tmp_path)
         {
             Ok(mut file) => {
-                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                let write_res = if durable {
+                    file.write_all(bytes).and_then(|()| file.sync_all())
+                } else {
+                    file.write_all(bytes)
+                };
+                if let Err(err) = write_res {
                     drop(file);
                     let _ = std::fs::remove_file(&tmp_path);
                     return Err(err);
@@ -494,8 +512,7 @@ fn write_unique_temp_file(
 }
 
 #[cfg(windows)]
-fn replace_file_atomically(tmp_path: &Path, dest_path: &Path) -> std::io::Result<()> {
-    use std::time::Duration;
+fn replace_file_atomically(tmp_path: &Path, dest_path: &Path, durable: bool) -> std::io::Result<()> {
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
     use windows::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -512,7 +529,11 @@ fn replace_file_atomically(tmp_path: &Path, dest_path: &Path) -> std::io::Result
 
     let src = HSTRING::from(tmp_path.as_os_str());
     let dst = HSTRING::from(dest_path.as_os_str());
-    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    let flags = if durable {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVEFILE_REPLACE_EXISTING
+    };
 
     for attempt in 0..5 {
         let res = unsafe { MoveFileExW(&src, &dst, flags) };
@@ -539,7 +560,7 @@ fn replace_file_atomically(tmp_path: &Path, dest_path: &Path) -> std::io::Result
 }
 
 #[cfg(not(windows))]
-fn replace_file_atomically(tmp_path: &Path, dest_path: &Path) -> std::io::Result<()> {
+fn replace_file_atomically(tmp_path: &Path, dest_path: &Path, _durable: bool) -> std::io::Result<()> {
     if dest_path.is_dir() {
         let _ = std::fs::remove_file(tmp_path);
         return Err(std::io::Error::new(
@@ -552,6 +573,126 @@ fn replace_file_atomically(tmp_path: &Path, dest_path: &Path) -> std::io::Result
         return Err(err);
     }
     Ok(())
+}
+
+pub(crate) enum DiskIoOp {
+    SaveSettings(PathBuf, Vec<u8>),
+    SaveSession(PathBuf, Vec<u8>),
+    SaveFavicon {
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
+    RunTask(Box<dyn FnOnce() + Send + 'static>),
+    Flush(mpsc::Sender<()>),
+}
+
+/// Lightweight single-thread coalescing background disk I/O worker for `settings.json`,
+/// `session.json`, disposable favicon cache writes, and off-UI-thread favicon decodes.
+pub(crate) struct DiskIoWorker {
+    tx: Option<mpsc::Sender<DiskIoOp>>,
+}
+
+impl DiskIoWorker {
+    pub(crate) fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<DiskIoOp>();
+        let spawned = std::thread::Builder::new()
+            .name("anvil-disk-io".to_string())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    let mut latest_settings: Option<(PathBuf, Vec<u8>)> = None;
+                    let mut latest_session: Option<(PathBuf, Vec<u8>)> = None;
+                    let mut latest_favicons: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+                    let mut tasks: Vec<Box<dyn FnOnce() + Send + 'static>> = Vec::new();
+                    let mut flush_waiters: Vec<mpsc::Sender<()>> = Vec::new();
+
+                    let mut ingest = |op: DiskIoOp| match op {
+                        DiskIoOp::SaveSettings(p, b) => latest_settings = Some((p, b)),
+                        DiskIoOp::SaveSession(p, b) => latest_session = Some((p, b)),
+                        DiskIoOp::SaveFavicon { path, bytes } => {
+                            latest_favicons.insert(path, bytes);
+                        }
+                        DiskIoOp::RunTask(f) => tasks.push(f),
+                        DiskIoOp::Flush(done) => flush_waiters.push(done),
+                    };
+
+                    ingest(first);
+                    while let Ok(next) = rx.try_recv() {
+                        ingest(next);
+                    }
+
+                    if let Some((path, bytes)) = latest_settings {
+                        let _ = atomic_write_bytes(&path, &bytes);
+                    }
+                    if let Some((path, bytes)) = latest_session {
+                        let _ = atomic_write_bytes(&path, &bytes);
+                    }
+                    for (path, bytes) in latest_favicons {
+                        let _ = atomic_write_bytes_no_sync(&path, &bytes);
+                    }
+                    for task in tasks {
+                        task();
+                    }
+                    for waiter in flush_waiters {
+                        let _ = waiter.send(());
+                    }
+                }
+            });
+        Self {
+            tx: spawned.ok().map(|_| tx),
+        }
+    }
+
+    pub(crate) fn save_settings(&self, path: PathBuf, bytes: Vec<u8>) {
+        if let Some(ref tx) = self.tx {
+            if tx.send(DiskIoOp::SaveSettings(path.clone(), bytes.clone())).is_err() {
+                let _ = atomic_write_bytes(&path, &bytes);
+            }
+        } else {
+            let _ = atomic_write_bytes(&path, &bytes);
+        }
+    }
+
+    pub(crate) fn save_session(&self, path: PathBuf, bytes: Vec<u8>) {
+        if let Some(ref tx) = self.tx {
+            if tx.send(DiskIoOp::SaveSession(path.clone(), bytes.clone())).is_err() {
+                let _ = atomic_write_bytes(&path, &bytes);
+            }
+        } else {
+            let _ = atomic_write_bytes(&path, &bytes);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn save_favicon(&self, path: PathBuf, bytes: Vec<u8>) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(DiskIoOp::SaveFavicon { path, bytes });
+        } else {
+            let _ = atomic_write_bytes_no_sync(&path, &bytes);
+        }
+    }
+
+    pub(crate) fn run_task(&self, task: impl FnOnce() + Send + 'static) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(DiskIoOp::RunTask(Box::new(task)));
+        } else {
+            task();
+        }
+    }
+
+    pub(crate) fn flush_timeout(&self, timeout: Duration) {
+        if let Some(ref tx) = self.tx {
+            let (done_tx, done_rx) = mpsc::channel();
+            if tx.send(DiskIoOp::Flush(done_tx)).is_ok() {
+                let _ = done_rx.recv_timeout(timeout);
+            }
+        }
+    }
+}
+
+impl Drop for DiskIoWorker {
+    fn drop(&mut self) {
+        self.tx.take();
+    }
 }
 
 #[cfg(test)]
@@ -907,7 +1048,7 @@ mod tests {
         }
         let test_counter = AtomicU64::new(0);
         let created =
-            write_unique_temp_file(&dir, "probe", fixed_nonce, &test_counter, b"{}").unwrap();
+            write_unique_temp_file(&dir, "probe", fixed_nonce, &test_counter, b"{}", true).unwrap();
         assert_eq!(
             created,
             dir.join(format!(".probe.{pid}.{fixed_nonce}.2.tmp"))
@@ -994,5 +1135,28 @@ mod tests {
                 "settings wiped for theme={bad_theme}"
             );
         }
+    }
+
+    #[test]
+    fn disk_io_worker_coalesces_writes_and_flushes_cleanly() {
+        let dir = temp_dir("disk_io");
+        let settings_p = dir.join("settings.json");
+        let session_p = dir.join("session.json");
+        let favicon_p = dir.join("fav.png");
+
+        let worker = DiskIoWorker::new();
+        for i in 0..20u32 {
+            worker.save_settings(settings_p.clone(), format!("{{\"n\":{i}}}").into_bytes());
+            worker.save_session(session_p.clone(), format!("{{\"s\":{i}}}").into_bytes());
+            worker.save_favicon(favicon_p.clone(), vec![i as u8; 16]);
+        }
+        worker.flush_timeout(Duration::from_secs(5));
+
+        assert_eq!(std::fs::read_to_string(&settings_p).unwrap(), "{\"n\":19}");
+        assert_eq!(std::fs::read_to_string(&session_p).unwrap(), "{\"s\":19}");
+        assert_eq!(std::fs::read(&favicon_p).unwrap(), vec![19u8; 16]);
+
+        drop(worker);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

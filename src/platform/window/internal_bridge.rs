@@ -1,4 +1,5 @@
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 
 use crate::config::{
@@ -693,8 +694,8 @@ impl BrowserApp {
                                 .and_then(|l| l.total_bytes)
                                 .or_else(|| d.total_bytes.filter(|&t| t > 0).map(|t| t as u64));
                             if bytes_received == 0 && d.status == "completed" {
-                                if let Ok(meta) = std::fs::metadata(&d.dest_path) {
-                                    bytes_received = meta.len();
+                                if let Some(len) = self.cached_download_file_size(&d.dest_path) {
+                                    bytes_received = len;
                                     if total_bytes.is_none() && bytes_received > 0 {
                                         total_bytes = Some(bytes_received);
                                     }
@@ -1064,6 +1065,7 @@ impl BrowserApp {
                         self.crashed_tab_info.remove(&tid);
                         self.tab_status_text.remove(&tid);
                         self.tab_loading_progress.remove(&tid);
+                        self.last_preview_capture.remove(&tid);
                         self.pending_nav_dir.remove(&tid);
                         self.download_rows.retain(|_, track| track.tab_id != tid);
                         if let Some(path) = preview_path {
@@ -1087,8 +1089,13 @@ impl BrowserApp {
             InternalPageMessage::RefreshAdblockLists => self.start_adblock_refresh_background(),
             InternalPageMessage::SetCustomAdblockRules { rules } => {
                 self.settings.custom_adblock_rules = rules.clone();
-                if let Ok(mut guard) = self.adblock_shared.write() {
-                    guard.apply_custom_rules(&rules);
+                // F2: Compile custom rules off-lock and swap the Arc pointer in ~10ns.
+                let current = self.adblock_shared.read().ok().map(|g| Arc::clone(&g));
+                if let Some(cur) = current {
+                    let updated = Arc::new(cur.with_custom_rules(&rules));
+                    if let Ok(mut guard) = self.adblock_shared.write() {
+                        *guard = updated;
+                    }
                 }
                 self.webview.sync_adblock_scripts();
                 self.save_settings_if_normal();

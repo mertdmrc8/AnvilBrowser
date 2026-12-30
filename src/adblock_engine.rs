@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use adblock::engine::Engine;
@@ -262,8 +263,8 @@ pub struct AdblockRefreshOutcome {
 }
 
 pub struct AdblockService {
-    engine: Engine,
-    generic_selectors: HashSet<String>,
+    engine: Arc<Engine>,
+    generic_selectors: Arc<HashSet<String>>,
     custom_engine: Option<Engine>,
     custom_allow_engine: Option<Engine>,
     custom_allow_domains: Vec<String>,
@@ -278,14 +279,30 @@ impl AdblockService {
         let mut engine = Engine::default();
         attach_default_redirect_resources(&mut engine);
         Self {
-            engine,
-            generic_selectors: HashSet::new(),
+            engine: Arc::new(engine),
+            generic_selectors: Arc::new(HashSet::new()),
             custom_engine: None,
             custom_allow_engine: None,
             custom_allow_domains: Vec::new(),
             custom_generic_selectors: HashSet::new(),
             cache_bundled_hash_stale: false,
         }
+    }
+
+    /// Clones the shared base filter engine (`Arc::clone` in O(1)) and compiles new custom rules
+    /// completely off-lock so readers in `WebResourceRequested` never stall while rules update.
+    pub fn with_custom_rules(&self, custom_rules: &[String]) -> Self {
+        let mut next = Self {
+            engine: Arc::clone(&self.engine),
+            generic_selectors: Arc::clone(&self.generic_selectors),
+            custom_engine: None,
+            custom_allow_engine: None,
+            custom_allow_domains: Vec::new(),
+            custom_generic_selectors: HashSet::new(),
+            cache_bundled_hash_stale: self.cache_bundled_hash_stale,
+        };
+        next.apply_custom_rules(custom_rules);
+        next
     }
 
     /// Returns `true` when the loaded online cache was built against an older bundled ruleset
@@ -315,8 +332,8 @@ impl AdblockService {
         {
             attach_default_redirect_resources(&mut engine);
             return Self {
-                engine,
-                generic_selectors,
+                engine: Arc::new(engine),
+                generic_selectors: Arc::new(generic_selectors),
                 custom_engine: None,
                 custom_allow_engine: None,
                 custom_allow_domains: Vec::new(),
@@ -330,8 +347,8 @@ impl AdblockService {
         let encoded = encode_cache(&engine.serialize(), &generic_selectors, 0);
         let _ = atomic_write_bytes(&cache_path, &encoded);
         Self {
-            engine,
-            generic_selectors,
+            engine: Arc::new(engine),
+            generic_selectors: Arc::new(generic_selectors),
             custom_engine: None,
             custom_allow_engine: None,
             custom_allow_domains: Vec::new(),
@@ -397,8 +414,8 @@ impl AdblockService {
         let engine = build_engine(&[joined.as_str()], true);
         let generic_selectors = compute_generic_selectors(&engine);
         Self {
-            engine,
-            generic_selectors,
+            engine: Arc::new(engine),
+            generic_selectors: Arc::new(generic_selectors),
             custom_engine: None,
             custom_allow_engine: None,
             custom_allow_domains: Vec::new(),
@@ -784,8 +801,8 @@ impl AdblockService {
         atomic_write_bytes(&cache_path, &encoded)
             .map_err(|err| format!("failed to persist filter cache: {err}"))?;
 
-        self.engine = new_engine;
-        self.generic_selectors = new_generic;
+        self.engine = Arc::new(new_engine);
+        self.generic_selectors = Arc::new(new_generic);
         self.cache_bundled_hash_stale = false;
         Ok(total_rules)
     }
@@ -2332,6 +2349,63 @@ mod tests {
         assert_eq!(
             extract_allowlist_domain_from_rule("https://example.com/api/beacon"),
             None
+        );
+    }
+
+    #[test]
+    fn with_custom_rules_updates_off_lock_preserving_base_engine() {
+        let base = AdblockService::from_rules_for_test(&["||base-ad.example^"]);
+        let updated = base.with_custom_rules(&[
+            "||custom-ad.example^".to_string(),
+            "@@||base-ad.example^".to_string(),
+        ]);
+        let paused = BTreeSet::new();
+
+        // Original snapshot remains unchanged.
+        assert!(
+            base.check_request(
+                "https://base-ad.example/script.js",
+                "https://news.example/",
+                "script",
+                &paused,
+                true,
+            )
+            .blocked
+        );
+        assert!(
+            !base
+                .check_request(
+                    "https://custom-ad.example/ad.js",
+                    "https://news.example/",
+                    "script",
+                    &paused,
+                    true,
+                )
+                .blocked
+        );
+
+        // New snapshot applies both custom block & custom allow over shared base engine.
+        assert!(
+            !updated
+                .check_request(
+                    "https://base-ad.example/script.js",
+                    "https://news.example/",
+                    "script",
+                    &paused,
+                    true,
+                )
+                .blocked
+        );
+        assert!(
+            updated
+                .check_request(
+                    "https://custom-ad.example/ad.js",
+                    "https://news.example/",
+                    "script",
+                    &paused,
+                    true,
+                )
+                .blocked
         );
     }
 }

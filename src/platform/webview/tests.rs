@@ -62,6 +62,10 @@ fn resize_preview_jpeg_downscales_and_rejects_corrupt_bytes() {
         .expect("decode small JPEG");
     assert_eq!((small_decoded.width(), small_decoded.height()), (120, 80));
 
+    // Also verifies JPEG input (CapturePreview JPEG format) decodes & downscales cleanly.
+    let reencoded = resize_preview_jpeg(&jpeg).expect("valid JPEG should resize cleanly");
+    assert!(reencoded.starts_with(&[0xFF, 0xD8, 0xFF]));
+
     assert!(resize_preview_jpeg(b"").is_err());
     assert!(resize_preview_jpeg(b"not a png at all").is_err());
 }
@@ -407,8 +411,8 @@ fn webview_manager_sleep_uninitialized_tab_emits_tab_slept() {
     let mut mgr = WebViewManager::new(
         AppPaths::from_base(std::env::temp_dir().join("anvil_wv_unit")),
         false,
-        Arc::new(RwLock::new(AdblockService::from_rules_for_test(&[]))),
-        Arc::new(RwLock::new(std::collections::BTreeSet::new())),
+        Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
+        Arc::new(RwLock::new(Arc::new(std::collections::BTreeSet::new()))),
         Arc::new(AtomicBool::new(true)),
         tx,
         Arc::new(|| {}),
@@ -808,8 +812,8 @@ fn wave1_private_webview_manager_uses_isolated_temp_dir_and_cleans_up() {
     let mgr_normal = WebViewManager::new(
         paths.clone(),
         false,
-        Arc::new(RwLock::new(AdblockService::from_rules_for_test(&[]))),
-        Arc::new(RwLock::new(std::collections::BTreeSet::new())),
+        Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
+        Arc::new(RwLock::new(Arc::new(std::collections::BTreeSet::new()))),
         Arc::new(AtomicBool::new(true)),
         tx1,
         Arc::new(|| {}),
@@ -820,8 +824,8 @@ fn wave1_private_webview_manager_uses_isolated_temp_dir_and_cleans_up() {
     let mut mgr_private = WebViewManager::new(
         paths,
         true,
-        Arc::new(RwLock::new(AdblockService::from_rules_for_test(&[]))),
-        Arc::new(RwLock::new(std::collections::BTreeSet::new())),
+        Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
+        Arc::new(RwLock::new(Arc::new(std::collections::BTreeSet::new()))),
         Arc::new(AtomicBool::new(true)),
         tx2,
         Arc::new(|| {}),
@@ -970,8 +974,8 @@ fn browser_process_exited_clears_pending_creating_and_emits_event_and_missing_sc
     let mut mgr = WebViewManager::new(
         AppPaths::from_base(std::env::temp_dir().join("anvil_wv_exit_test")),
         false,
-        Arc::new(RwLock::new(AdblockService::from_rules_for_test(&[]))),
-        Arc::new(RwLock::new(BTreeSet::new())),
+        Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
+        Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
         Arc::new(AtomicBool::new(true)),
         tx,
         Arc::new(|| {}),
@@ -1289,8 +1293,8 @@ fn live_webview2_internal_bridge_home_and_settings() {
     let mut mgr = WebViewManager::new(
         paths,
         false,
-        Arc::new(RwLock::new(AdblockService::from_rules_for_test(&[]))),
-        Arc::new(RwLock::new(BTreeSet::new())),
+        Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
+        Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
         Arc::new(AtomicBool::new(true)),
         tx,
         Arc::new(|| {}),

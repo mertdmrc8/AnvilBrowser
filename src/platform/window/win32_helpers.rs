@@ -1,6 +1,7 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI8, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,11 +9,12 @@ use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, POINT, RECT, S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, EnumFontFamiliesExW, GetDC,
-    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ReleaseDC, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_MODERN, FF_SWISS, FIXED_PITCH,
-    FW_NORMAL, HGDIOBJ, LOGFONTW, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
-    TEXTMETRICW,
+    ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC,
+    DeleteObject, EnumFontFamiliesExW, GetDC, GetMonitorInfoW, InvalidateRect, MonitorFromWindow,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, FF_MODERN, FF_SWISS,
+    FIXED_PITCH, FW_NORMAL, HBITMAP, HDC, HGDIOBJ, LOGFONTW, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TEXTMETRICW,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -55,6 +57,31 @@ impl Drop for ComGuard {
     }
 }
 
+pub(super) struct EditScratchDib {
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u8,
+    w: i32,
+    h: i32,
+}
+
+impl Drop for EditScratchDib {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_invalid() {
+                let _ = SelectObject(self.mem_dc, self.old_obj);
+            }
+            if !self.hbmp.is_invalid() {
+                let _ = DeleteObject(self.hbmp.into());
+            }
+            if !self.mem_dc.is_invalid() {
+                let _ = DeleteDC(self.mem_dc);
+            }
+        }
+    }
+}
+
 /// GDI resources for the native URL `EDIT` control, stored outside `RefCell<BrowserApp>`
 /// so `WM_CTLCOLOREDIT` always succeeds safely even during re-entrant `ShowWindow`/`SetFocus`.
 pub(super) struct EditStyle {
@@ -62,6 +89,7 @@ pub(super) struct EditStyle {
     pub(super) font: Cell<isize>,
     pub(super) bg_color: Cell<u32>,
     pub(super) fg_color: Cell<u32>,
+    scratch: RefCell<Option<EditScratchDib>>,
 }
 
 impl EditStyle {
@@ -71,6 +99,85 @@ impl EditStyle {
             font: Cell::new(0),
             bg_color: Cell::new(0),
             fg_color: Cell::new(0x00FF_FFFF),
+            scratch: RefCell::new(None),
+        }
+    }
+
+    /// Borrows (or allocates/resizes on dimension change) a persistent 32-bit top-down scratch
+    /// DIB + memory DC for transparent-glass `url_edit` painting, eliminating per-keystroke
+    /// `CreateCompatibleDC` / `CreateDIBSection` / `DeleteObject` / `DeleteDC` churn.
+    pub(super) fn with_scratch_dib(
+        &self,
+        hdc: HDC,
+        w: i32,
+        h: i32,
+        f: impl FnOnce(HDC, *mut u8),
+    ) -> bool {
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        let Ok(mut slot) = self.scratch.try_borrow_mut() else {
+            return false;
+        };
+        let needs_new = slot
+            .as_ref()
+            .is_none_or(|d| d.w != w || d.h != h || d.mem_dc.is_invalid() || d.bits.is_null());
+        if needs_new {
+            *slot = None;
+            let mem_dc = unsafe { CreateCompatibleDC(Some(hdc)) };
+            if mem_dc.is_invalid() {
+                return false;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let hbmp = match unsafe {
+                CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            } {
+                Ok(h) if !h.is_invalid() && !bits.is_null() => h,
+                Ok(h) => {
+                    if !h.is_invalid() {
+                        unsafe {
+                            let _ = DeleteObject(h.into());
+                        }
+                    }
+                    unsafe {
+                        let _ = DeleteDC(mem_dc);
+                    }
+                    return false;
+                }
+                Err(_) => {
+                    unsafe {
+                        let _ = DeleteDC(mem_dc);
+                    }
+                    return false;
+                }
+            };
+            let old_obj = unsafe { SelectObject(mem_dc, hbmp.into()) };
+            *slot = Some(EditScratchDib {
+                mem_dc,
+                hbmp,
+                old_obj,
+                bits: bits as *mut u8,
+                w,
+                h,
+            });
+        }
+        if let Some(ref dib) = *slot {
+            f(dib.mem_dc, dib.bits);
+            true
+        } else {
+            false
         }
     }
 
@@ -153,6 +260,29 @@ impl EditStyle {
                     let _ = SendMessageW(url_edit, WM_SETFONT, Some(WPARAM(0)), Some(LPARAM(0)));
                 }
             }
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(old_font as *mut _));
+            }
+        }
+        let old_brush = self.brush.replace(0);
+        if old_brush != 0 {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(old_brush as *mut _));
+            }
+        }
+        if let Ok(mut slot) = self.scratch.try_borrow_mut() {
+            *slot = None;
+        }
+    }
+}
+
+impl Drop for EditStyle {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.scratch.try_borrow_mut() {
+            *slot = None;
+        }
+        let old_font = self.font.replace(0);
+        if old_font != 0 {
             unsafe {
                 let _ = DeleteObject(HGDIOBJ(old_font as *mut _));
             }
@@ -363,7 +493,37 @@ pub(super) fn delete_prev_word_in_edit(hwnd: HWND) {
     }
 }
 
-pub(super) fn adjust_maximized_rect_for_autohide_taskbar(rc: &mut RECT) {
+/// Cached autohide taskbar edge: `-1` = uncached, `0..=3` = ABE edge, `4` = not autohidden.
+static AUTOHIDE_TASKBAR_CACHE: AtomicI8 = AtomicI8::new(-1);
+
+pub(super) fn invalidate_autohide_taskbar_cache() {
+    AUTOHIDE_TASKBAR_CACHE.store(-1, Ordering::Release);
+}
+
+pub(super) fn adjust_maximized_rect_for_autohide_taskbar(work: &mut RECT, monitor: RECT) {
+    // Fast path: when the taskbar is docked (not autohidden), `rcWork` is already smaller than
+    // `rcMonitor`, so return immediately with ZERO cross-process `SHAppBarMessage` IPCs.
+    if *work != monitor {
+        return;
+    }
+
+    let apply_edge = |rc: &mut RECT, edge: i8| match edge {
+        0 => rc.left = rc.left.saturating_add(1),
+        1 => rc.top = rc.top.saturating_add(1),
+        2 => rc.right = rc.right.saturating_sub(1),
+        3 => rc.bottom = rc.bottom.saturating_sub(1),
+        _ => {}
+    };
+
+    let cached = AUTOHIDE_TASKBAR_CACHE.load(Ordering::Acquire);
+    if cached == 4 {
+        return;
+    }
+    if (0..=3).contains(&cached) {
+        apply_edge(work, cached);
+        return;
+    }
+
     const ABM_GETSTATE: u32 = 0x0000_0004;
     const ABM_GETTASKBARPOS: u32 = 0x0000_0005;
     const ABS_AUTOHIDE: usize = 0x1;
@@ -391,19 +551,21 @@ pub(super) fn adjust_maximized_rect_for_autohide_taskbar(rc: &mut RECT) {
     };
     let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
     if (state & ABS_AUTOHIDE) == 0 {
+        AUTOHIDE_TASKBAR_CACHE.store(4, Ordering::Release);
         return;
     }
     let ok = unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &mut abd) };
-    if ok != 0 {
-        match abd.u_edge {
-            0 => rc.left = rc.left.saturating_add(1),
-            1 => rc.top = rc.top.saturating_add(1),
-            2 => rc.right = rc.right.saturating_sub(1),
-            _ => rc.bottom = rc.bottom.saturating_sub(1),
-        }
+    let edge: i8 = if ok != 0 && abd.u_edge <= 3 {
+        abd.u_edge as i8
     } else {
-        rc.bottom = rc.bottom.saturating_sub(1);
-    }
+        3
+    };
+    AUTOHIDE_TASKBAR_CACHE.store(edge, Ordering::Release);
+    apply_edge(work, edge);
+}
+
+pub(super) fn is_unc_or_network_path(path: &str) -> bool {
+    path.starts_with(r"\\") || path.starts_with("//")
 }
 
 pub(super) fn shell_open_path(path: &str) -> bool {
@@ -813,22 +975,27 @@ pub(super) fn clear_clipboard_if_matches_sha256(hwnd: HWND, expected_sha256: &st
     }
 }
 
-pub(super) fn monitor_work_rect(hwnd: HWND) -> RECT {
+pub(super) fn monitor_work_and_full_rects(hwnd: HWND) -> (RECT, RECT) {
     let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
     if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
-        mi.rcWork
+        (mi.rcWork, mi.rcMonitor)
     } else {
-        RECT {
+        let fallback = RECT {
             left: 0,
             top: 0,
             right: 1280,
             bottom: 800,
-        }
+        };
+        (fallback, fallback)
     }
+}
+
+pub(super) fn monitor_work_rect(hwnd: HWND) -> RECT {
+    monitor_work_and_full_rects(hwnd).0
 }
 
 pub(super) fn monitor_full_rect(hwnd: HWND) -> RECT {

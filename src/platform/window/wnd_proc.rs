@@ -10,11 +10,9 @@ use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
-    GdiFlush, GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, ScreenToClient,
-    SelectObject,
-    SetBkColor, SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, BitBlt, EndPaint, GdiFlush, GetMonitorInfoW, InvalidateRect, MonitorFromRect,
+    MonitorFromWindow, ScreenToClient, SetBkColor, SetTextColor, UpdateWindow, HDC, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -72,6 +70,8 @@ use super::actions::{
 };
 
 const WM_PRINTCLIENT: u32 = 0x0318;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_DISPLAYCHANGE: u32 = 0x007E;
 const PRF_ERASEBKGND: usize = 0x0008;
 const PRF_CLIENT: usize = 0x0004;
 const MK_LBUTTON: usize = 0x0001;
@@ -1146,6 +1146,25 @@ pub(super) fn exec_deferred_ops(
             DeferredWinOp::CancelToastTimer => unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_ID_TOAST_HIDE);
             },
+            DeferredWinOp::ArmAutocompleteTimer => unsafe {
+                SetTimer(
+                    Some(hwnd),
+                    TIMER_ID_URL_AUTOCOMPLETE,
+                    URL_AUTOCOMPLETE_DEBOUNCE_MS,
+                    None,
+                );
+            },
+            DeferredWinOp::CancelAutocompleteTimer => unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_URL_AUTOCOMPLETE);
+            },
+            DeferredWinOp::ArmShieldThrottleTimer => unsafe {
+                SetTimer(
+                    Some(hwnd),
+                    TIMER_ID_SHIELD_THROTTLE,
+                    SHIELD_THROTTLE_MS,
+                    None,
+                );
+            },
             DeferredWinOp::ConfirmCloseTab(tab_id) => {
                 let (theme, dpi, anims) = dialog_context(hwnd);
                 let confirmed = show_tracked_modal_dialog(
@@ -1355,13 +1374,17 @@ unsafe extern "system" fn main_wnd_proc(
             }
         }
         WM_NCPAINT => LRESULT(0),
+        WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
+            invalidate_autohide_taskbar_cache();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_NCCALCSIZE => {
             if wparam.0 != 0 {
                 let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
                 let is_fs = with_ctx(hwnd, |ctx| ctx.fullscreen_flag.get()).unwrap_or(false);
                 if !is_fs && IsZoomed(hwnd).as_bool() {
-                    let mut rc = monitor_work_rect(hwnd);
-                    adjust_maximized_rect_for_autohide_taskbar(&mut rc);
+                    let (mut rc, monitor) = monitor_work_and_full_rects(hwnd);
+                    adjust_maximized_rect_for_autohide_taskbar(&mut rc, monitor);
                     params.rgrc[0] = rc;
                 }
             }
@@ -1381,7 +1404,7 @@ unsafe extern "system" fn main_wnd_proc(
                 };
                 if GetMonitorInfoW(mon, &mut mi).as_bool() {
                     let mut work = mi.rcWork;
-                    adjust_maximized_rect_for_autohide_taskbar(&mut work);
+                    adjust_maximized_rect_for_autohide_taskbar(&mut work, mi.rcMonitor);
                     info.ptMaxPosition.x = work.left - mi.rcMonitor.left;
                     info.ptMaxPosition.y = work.top - mi.rcMonitor.top;
                     info.ptMaxSize.x = (work.right - work.left).max(1);
@@ -1464,6 +1487,7 @@ unsafe extern "system" fn main_wnd_proc(
                             }
                         }
                         if app.hovered_target != HitTarget::WinMax {
+                            let prev = app.hovered_target;
                             app.hovered_target = HitTarget::WinMax;
                             if app.popup_animations_enabled() {
                                 app.motion.hover_alpha.snap(0.15);
@@ -1474,7 +1498,8 @@ unsafe extern "system" fn main_wnd_proc(
                             } else {
                                 app.motion.hover_alpha.snap(1.0);
                             }
-                            app.invalidate();
+                            app.invalidate_for_hit_target(prev);
+                            app.invalidate_for_hit_target(HitTarget::WinMax);
                         }
                         app.take_deferred_ops()
                     } else {
@@ -1489,7 +1514,7 @@ unsafe extern "system" fn main_wnd_proc(
                         if app.hovered_target == HitTarget::WinMax {
                             app.hovered_target = HitTarget::None;
                             app.motion.hover_alpha.snap(1.0);
-                            app.invalidate();
+                            app.invalidate_for_hit_target(HitTarget::WinMax);
                         }
                     }
                 });
@@ -1610,7 +1635,7 @@ unsafe extern "system" fn main_wnd_proc(
             let hdc = BeginPaint(hwnd, &mut ps);
             let _ = with_ctx(hwnd, |ctx| {
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                    app.paint(hdc);
+                    app.paint(hdc, ps.rcPaint);
                 }
             });
             let _ = EndPaint(hwnd, &ps);
@@ -1856,6 +1881,7 @@ unsafe extern "system" fn main_wnd_proc(
                 let shutting_down = ctx.shutting_down.get();
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
                     if shutting_down {
+                        app.webview_wake_pending.store(false, Ordering::Release);
                         app.webview.poll_internal();
                         return Vec::new();
                     }
@@ -2102,6 +2128,27 @@ unsafe extern "system" fn main_wnd_proc(
                 }) {
                     run_deferred_ops(hwnd, ops);
                 }
+            } else if wparam.0 == TIMER_ID_URL_AUTOCOMPLETE {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_URL_AUTOCOMPLETE);
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        app.run_debounced_url_autocomplete();
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
+                    }
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
+            } else if wparam.0 == TIMER_ID_SHIELD_THROTTLE {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_SHIELD_THROTTLE);
+                let _ = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        app.shield_paint_pending = false;
+                        app.last_shield_paint = Some(std::time::Instant::now());
+                        app.invalidate_rect(app.layout.shield_btn);
+                    }
+                });
             }
             LRESULT(0)
         }
@@ -2266,7 +2313,7 @@ unsafe extern "system" fn main_wnd_proc(
                             app.clear_disk_caches_best_effort();
                             app.webview.clear_browsing_data(false, false, true);
                         }
-                        app.save_state_if_normal();
+                        app.save_state_sync_on_exit();
                         app.shutdown_resources();
                     }
                 });
@@ -2384,7 +2431,7 @@ unsafe extern "system" fn main_wnd_proc(
             }
             if let Some(ops) = with_ctx(hwnd, |ctx| {
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                    app.save_state_if_normal();
+                    app.save_state_sync_on_exit();
                     app.shutdown_resources();
                     app.deferred_ops.push(DeferredWinOp::DestroyMainWindow);
                     app.take_deferred_ops()
@@ -2446,53 +2493,28 @@ unsafe extern "system" fn url_edit_subclass_proc(
             }
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            let mem_dc = CreateCompatibleDC(Some(hdc));
-            let mut painted = false;
-            if !mem_dc.is_invalid() {
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w,
-                        biHeight: -h,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-                if let Ok(hbmp) =
-                    CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-                {
-                    if !hbmp.is_invalid() && !bits.is_null() {
-                        let old_obj = SelectObject(mem_dc, hbmp.into());
-                        let _ = DefSubclassProc(
-                            hwnd,
-                            WM_PRINTCLIENT,
-                            WPARAM(mem_dc.0 as usize),
-                            LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize),
-                        );
-                        let _ = GdiFlush();
-                        if let Some(byte_len) = (w as usize)
-                            .checked_mul(h as usize)
-                            .and_then(|px| px.checked_mul(4))
-                        {
-                            let buf = std::slice::from_raw_parts_mut(bits as *mut u8, byte_len);
-                            for px in buf.as_chunks_mut::<4>().0 {
-                                px[3] = 0xFF;
-                            }
+            let painted = with_ctx(main_hwnd, |ctx| {
+                ctx.edit_style.with_scratch_dib(hdc, w, h, |mem_dc, bits| {
+                    let _ = DefSubclassProc(
+                        hwnd,
+                        WM_PRINTCLIENT,
+                        WPARAM(mem_dc.0 as usize),
+                        LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize),
+                    );
+                    let _ = GdiFlush();
+                    if let Some(byte_len) = (w as usize)
+                        .checked_mul(h as usize)
+                        .and_then(|px| px.checked_mul(4))
+                    {
+                        let buf = std::slice::from_raw_parts_mut(bits, byte_len);
+                        for px in buf.as_chunks_mut::<4>().0 {
+                            px[3] = 0xFF;
                         }
-                        let _ = BitBlt(hdc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
-                        let _ = SelectObject(mem_dc, old_obj);
-                        let _ = DeleteObject(hbmp.into());
-                        painted = true;
-                    } else if !hbmp.is_invalid() {
-                        let _ = DeleteObject(hbmp.into());
                     }
-                }
-                let _ = DeleteDC(mem_dc);
-            }
+                    let _ = BitBlt(hdc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
+                })
+            })
+            .unwrap_or(false);
             if !painted {
                 let _ = DefSubclassProc(
                     hwnd,

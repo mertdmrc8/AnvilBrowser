@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::adblock_engine::AdblockService;
 use crate::config::{
-    canonical_internal_url, is_internal_url, AnimationSpeed, AppPaths, Settings,
+    canonical_internal_url, is_internal_url, AnimationSpeed, AppPaths, DiskIoWorker, Settings,
     StartupBehavior, TabBarPosition, CRASH_PAGE_URL, DOWNLOADS_PAGE_URL, HISTORY_PAGE_URL,
     HOME_PAGE_URL, SETTINGS_PAGE_URL,
 };
@@ -46,8 +46,8 @@ use crate::storage::{normalize_site_zoom_host, BrowserDb, PreEncryptedCredential
 use crate::theme::{theme_by_id, Color, ThemeId, ThemeTokens};
 use crate::ui::anim::ChromeMotionState;
 use crate::ui::layout::{
-    compute_active_tab_scroll_target, compute_layout_with_options, ChromeLayout, HitTarget,
-    LayoutOptions, Rect,
+    compute_active_tab_scroll_target, compute_layout_with_options, scale_px, ChromeLayout,
+    HitTarget, LayoutOptions, Rect,
 };
 use crate::ui::popups::{
     HoverPreviewData,
@@ -71,11 +71,17 @@ pub(super) const TIMER_ID_HOVER_PREVIEW: usize = 2;
 pub(super) const TIMER_ID_ANIM: usize = 3;
 pub(super) const TIMER_ID_CLIPBOARD_CLEAR: usize = 4;
 pub(super) const TIMER_ID_TOAST_HIDE: usize = 5;
+pub(super) const TIMER_ID_URL_AUTOCOMPLETE: usize = 6;
+pub(super) const TIMER_ID_SHIELD_THROTTLE: usize = 7;
 pub(super) const MAINTENANCE_INTERVAL_MS: u32 = 2000;
 pub(super) const HOVER_PREVIEW_DELAY_MS: u32 = 80;
 pub(super) const ANIM_FRAME_MS: u32 = 16;
 pub(super) const CLIPBOARD_CLEAR_MS: u32 = 30_000;
 pub(super) const TOAST_HIDE_MS: u32 = 4_000;
+pub(super) const URL_AUTOCOMPLETE_DEBOUNCE_MS: u32 = 90;
+pub(super) const SHIELD_THROTTLE_MS: u32 = 200;
+pub(super) const PREVIEW_CAPTURE_COOLDOWN_SECS: u64 = 20;
+pub(super) const MAX_DOWNLOAD_SIZE_CACHE: usize = 512;
 pub(super) const SESSION_AUTOSAVE_SECS: u64 = 30;
 pub(super) const VAULT_UNLOCK_DURATION_SECS: u64 = 300;
 pub(super) const HISTORY_PRUNE_MAX_ROWS: usize = 50_000;
@@ -216,6 +222,12 @@ pub(super) enum AsyncBgJobResult {
     ),
     PasswordsCsvExported(Result<(), String>),
     ScreenshotDibReady(Result<Vec<u8>, String>),
+    FaviconDecoded {
+        tab_id: TabId,
+        expected_url: String,
+        pixmap: Option<tiny_skia::Pixmap>,
+        invalidated_host: Option<String>,
+    },
 }
 
 pub(super) enum VaultGatedAction {
@@ -320,6 +332,9 @@ pub(super) enum DeferredWinOp {
     ArmClipboardClearTimer,
     ArmToastTimer,
     CancelToastTimer,
+    ArmAutocompleteTimer,
+    CancelAutocompleteTimer,
+    ArmShieldThrottleTimer,
     ConfirmCloseTab(TabId),
     OpenDownloadConfirmed {
         path: String,
@@ -353,8 +368,9 @@ pub(crate) struct BrowserApp {
     pub(super) last_session_save: Instant,
     pub(super) db: Option<BrowserDb>,
     pub(super) db_open_error: Option<String>,
+    pub(super) disk_io: DiskIoWorker,
     pub(super) sleep: SleepCoordinator,
-    pub(super) adblock_shared: Arc<RwLock<AdblockService>>,
+    pub(super) adblock_shared: Arc<RwLock<Arc<AdblockService>>>,
     pub(super) adblock_refreshing: bool,
     pub(super) adblock_fail_count: u32,
     pub(super) adblock_backoff_until: Option<Instant>,
@@ -375,14 +391,21 @@ pub(crate) struct BrowserApp {
     pub(super) bg_job_rx: Receiver<AsyncBgJobResult>,
     pub(super) home_favicon_cache:
         RefCell<HashMap<String, (std::time::SystemTime, Option<String>)>>,
+    pub(super) download_size_cache: RefCell<HashMap<String, Option<u64>>>,
+    pub(super) last_preview_capture: HashMap<TabId, (Instant, String)>,
+    pub(super) last_shield_paint: Option<Instant>,
+    pub(super) shield_paint_pending: bool,
+    pub(super) pending_autocomplete_query: Option<String>,
     pub(super) update_state: UpdateUiState,
     pub(super) update_check_silent: bool,
     pub(super) updating_shutdown: bool,
     pub(super) update_tx: mpsc::Sender<UpdateEvent>,
     pub(super) update_rx: Receiver<UpdateEvent>,
     pub(super) update_cancel: Arc<AtomicBool>,
-    pub(super) paused_domains_shared: Arc<RwLock<BTreeSet<String>>>,
+    pub(super) paused_domains_shared: Arc<RwLock<Arc<BTreeSet<String>>>>,
     pub(super) adblock_enabled_shared: Arc<AtomicBool>,
+    pub(super) webview_wake_pending: Arc<AtomicBool>,
+    pub(super) wake_webview_ui: Arc<dyn Fn() + Send + Sync>,
     pub(super) seen_permissions: HashSet<(String, String)>,
     pub(super) webview: WebViewManager,
     pub(super) event_rx: Receiver<WebViewEvent>,
@@ -561,13 +584,17 @@ impl BrowserApp {
             }
         }
 
-        let adblock = Arc::new(RwLock::new(AdblockService::from_cache_with_custom_rules(
-            &paths.filters_dir(),
-            &settings.custom_adblock_rules,
+        let adblock = Arc::new(RwLock::new(Arc::new(
+            AdblockService::from_cache_with_custom_rules(
+                &paths.filters_dir(),
+                &settings.custom_adblock_rules,
+            ),
         )));
-        let paused_domains_shared =
-            Arc::new(RwLock::new(settings.adblock_paused_domains.clone()));
+        let paused_domains_shared = Arc::new(RwLock::new(Arc::new(
+            settings.adblock_paused_domains.clone(),
+        )));
         let adblock_enabled_shared = Arc::new(AtomicBool::new(settings.adblock_enabled));
+        let webview_wake_pending = Arc::new(AtomicBool::new(false));
         let (adblock_refresh_tx, adblock_refresh_rx) = mpsc::channel();
         let (csv_import_tx, csv_import_rx) = mpsc::channel();
         let (chrome_all_import_tx, chrome_all_import_rx) = mpsc::channel();
@@ -577,8 +604,9 @@ impl BrowserApp {
         let (event_tx, event_rx) = mpsc::channel();
         let raw_hwnd = hwnd.0 as isize;
         let alive_cb = Arc::clone(&window_alive);
+        let wake_pending_cb = Arc::clone(&webview_wake_pending);
         let wake_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if alive_cb.load(Ordering::Acquire) {
+            if alive_cb.load(Ordering::Acquire) && !wake_pending_cb.swap(true, Ordering::AcqRel) {
                 unsafe {
                     let _ = PostMessageW(
                         Some(HWND(raw_hwnd as *mut _)),
@@ -610,7 +638,7 @@ impl BrowserApp {
             Arc::clone(&paused_domains_shared),
             Arc::clone(&adblock_enabled_shared),
             event_tx,
-            wake_ui,
+            Arc::clone(&wake_ui),
         );
 
         let tab_ids: Vec<TabId> = session.active_workspace().tabs.iter().map(|t| t.id).collect();
@@ -659,6 +687,7 @@ impl BrowserApp {
             last_session_save: Instant::now(),
             db,
             db_open_error,
+            disk_io: DiskIoWorker::new(),
             sleep: SleepCoordinator::new(),
             adblock_shared: adblock,
             adblock_refreshing: false,
@@ -678,6 +707,11 @@ impl BrowserApp {
             bg_job_tx,
             bg_job_rx,
             home_favicon_cache: RefCell::new(HashMap::new()),
+            download_size_cache: RefCell::new(HashMap::new()),
+            last_preview_capture: HashMap::new(),
+            last_shield_paint: None,
+            shield_paint_pending: false,
+            pending_autocomplete_query: None,
             update_state: UpdateUiState::Idle,
             update_check_silent: false,
             updating_shutdown: false,
@@ -686,6 +720,8 @@ impl BrowserApp {
             update_cancel: Arc::new(AtomicBool::new(false)),
             paused_domains_shared,
             adblock_enabled_shared,
+            webview_wake_pending,
+            wake_webview_ui: wake_ui,
             seen_permissions: HashSet::new(),
             webview,
             event_rx,
@@ -931,11 +967,15 @@ impl BrowserApp {
         if step.scroll_changed {
             self.tab_scroll_offset = self.motion.tab_scroll.value().round() as i32;
         }
-        if step.layout_changed {
+        if step.sidebar_changed {
             self.sync_layout_and_views();
             if step.scroll_changed {
                 self.sync_active_tab_indicator_target(false);
             }
+        } else if step.scroll_changed {
+            // F7: Recompute chrome tab strip layout ONLY during tab scroll without touching WebView2.
+            self.recompute_chrome_layout_only();
+            self.sync_active_tab_indicator_target(false);
         }
 
         let mut load_changed = false;
@@ -966,8 +1006,33 @@ impl BrowserApp {
             self.tab_loading_progress.remove(&focused_id);
         }
 
-        if step.changed || step.layout_changed || load_changed {
+        if step.sidebar_changed {
             self.invalidate();
+        } else if step.changed || load_changed {
+            if !step.changed && load_changed {
+                // F1: Only loading progress animated -> invalidate ONLY the bottom loading strip of top_bar.
+                let tb = self.layout.top_bar;
+                if !tb.is_empty() {
+                    let bar_h = scale_px(2, self.dpi_scale).max(2);
+                    let glow_h = (bar_h + scale_px(2, self.dpi_scale)).min(tb.h);
+                    self.invalidate_rect(Rect::new(tb.x, tb.bottom() - glow_h, tb.w, glow_h));
+                }
+            } else {
+                let tab_strip = if self.layout.is_top_tabs {
+                    self.layout.top_tab_strip
+                } else {
+                    self.layout.left_rail
+                };
+                if step.scroll_changed || step.tab_changed || step.pulse_changed {
+                    self.invalidate_rect(tab_strip);
+                }
+                if step.url_changed || load_changed {
+                    self.invalidate_rect(self.layout.top_bar);
+                }
+                if step.hover_changed {
+                    self.invalidate_for_hit_target(self.hovered_target);
+                }
+            }
         }
         if !self.motion.is_animating() && !self.is_loading_animating() {
             self.anim_timer_running = false;
@@ -1496,7 +1561,7 @@ impl BrowserApp {
         }
     }
 
-    pub(super) fn sync_layout_and_views(&mut self) {
+    pub(super) fn recompute_chrome_layout_only(&mut self) {
         let ws = self.session.active_workspace();
         let tab_ids: Vec<TabId> = ws.tabs.iter().map(|t| t.id).collect();
         let ws_ids: Vec<_> = self.session.workspaces().iter().map(|w| w.id).collect();
@@ -1542,6 +1607,10 @@ impl BrowserApp {
         } else {
             probe
         };
+    }
+
+    pub(super) fn sync_layout_and_views(&mut self) {
+        self.recompute_chrome_layout_only();
 
         self.apply_webview_bounds_for_active_workspace();
         if self.url_edit_active {
@@ -1584,6 +1653,8 @@ impl BrowserApp {
 
     pub(super) fn apply_webview_bounds_for_active_workspace(&mut self) {
         let corner_r = self.viewport_corner_radius_px();
+        self.webview
+            .set_defer_corner_rgn(self.motion.sidebar_progress.is_active());
         self.webview.set_viewport_corner_radius(corner_r);
         let ws = self.session.active_workspace();
         if let Some(split) = ws.split {
@@ -1691,18 +1762,31 @@ impl BrowserApp {
     }
 
     pub(super) fn capture_visible_previews(&mut self, tab_ids: &[TabId]) {
-        if self.is_private {
+        if self.is_private
+            || !self.settings.hover_preview_enabled
+            || self.settings.game_flow_mode
+        {
             return;
         }
+        let now = Instant::now();
+        let cooldown = std::time::Duration::from_secs(PREVIEW_CAPTURE_COOLDOWN_SECS);
         for &tab_id in tab_ids {
-            if self
+            let Some(tab_url) = self
                 .session
                 .tab(tab_id)
-                .is_some_and(|t| t.lifecycle != TabLifecycleState::Sleeping)
-            {
-                if let Some(out) = self.preview_path_for(tab_id) {
-                    self.webview.capture_preview_only(tab_id, out);
+                .filter(|t| t.lifecycle != TabLifecycleState::Sleeping)
+                .map(|t| t.url.clone())
+            else {
+                continue;
+            };
+            if let Some((last_ts, last_url)) = self.last_preview_capture.get(&tab_id) {
+                if *last_url == tab_url && now.saturating_duration_since(*last_ts) < cooldown {
+                    continue;
                 }
+            }
+            if let Some(out) = self.preview_path_for(tab_id) {
+                self.last_preview_capture.insert(tab_id, (now, tab_url));
+                self.webview.capture_preview_only(tab_id, out);
             }
         }
     }
@@ -1739,12 +1823,98 @@ impl BrowserApp {
         }
     }
 
-    pub(super) fn paint(&mut self, hdc: HDC) {
+    pub(super) fn invalidate_rect(&self, rect: Rect) {
+        if rect.is_empty() {
+            return;
+        }
+        let rc = RECT {
+            left: rect.x,
+            top: rect.y,
+            right: rect.right(),
+            bottom: rect.bottom(),
+        };
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), Some(&rc), false);
+        }
+    }
+
+    pub(super) fn invalidate_for_hit_target(&self, target: HitTarget) {
+        match target {
+            HitTarget::Tab(_)
+            | HitTarget::TabClose(_)
+            | HitTarget::TabMute(_)
+            | HitTarget::NewTab => {
+                let strip = if self.layout.is_top_tabs {
+                    self.layout.top_tab_strip
+                } else {
+                    self.layout.left_rail
+                };
+                self.invalidate_rect(strip);
+            }
+            HitTarget::Workspace(_) | HitTarget::Settings => {
+                if self.layout.is_top_tabs {
+                    self.invalidate_rect(self.layout.top_bar);
+                } else {
+                    self.invalidate_rect(self.layout.left_rail);
+                }
+            }
+            HitTarget::WinMin | HitTarget::WinMax | HitTarget::WinClose => {
+                if self.layout.is_top_tabs {
+                    self.invalidate_rect(self.layout.top_tab_strip);
+                } else {
+                    self.invalidate_rect(self.layout.top_bar);
+                }
+            }
+            HitTarget::SplitDivider => {
+                if let Some(div) = self.layout.split_divider {
+                    self.invalidate_rect(div);
+                }
+            }
+            HitTarget::SplitHeaderLeft | HitTarget::SplitCloseLeft | HitTarget::SplitSwap => {
+                self.invalidate_rect(self.layout.split_left_header);
+            }
+            HitTarget::SplitHeaderRight | HitTarget::SplitCloseRight => {
+                self.invalidate_rect(self.layout.split_right_header);
+            }
+            HitTarget::None | HitTarget::DragArea => {}
+            _ => {
+                self.invalidate_rect(self.layout.top_bar);
+            }
+        }
+    }
+
+    pub(super) fn cached_download_file_size(&self, path: &str) -> Option<u64> {
+        if path.is_empty() || is_unc_or_network_path(path) {
+            return None;
+        }
+        if let Some(&cached) = self.download_size_cache.borrow().get(path) {
+            return cached;
+        }
+        let size = std::fs::metadata(path).ok().map(|m| m.len());
+        let mut cache = self.download_size_cache.borrow_mut();
+        if cache.len() >= MAX_DOWNLOAD_SIZE_CACHE {
+            cache.clear();
+        }
+        cache.insert(path.to_string(), size);
+        size
+    }
+
+    pub(super) fn paint(&mut self, hdc: HDC, rc_paint: RECT) {
         let w = self.client_w.max(0) as u32;
         let h = self.client_h.max(0) as u32;
         if w == 0 || h == 0 {
             return;
         }
+
+        let x1 = rc_paint.left.clamp(0, w as i32);
+        let y1 = rc_paint.top.clamp(0, h as i32);
+        let x2 = rc_paint.right.clamp(0, w as i32);
+        let y2 = rc_paint.bottom.clamp(0, h as i32);
+        let dirty = if x2 > x1 && y2 > y1 {
+            Rect::new(x1, y1, x2 - x1, y2 - y1)
+        } else {
+            Rect::new(0, 0, w as i32, h as i32)
+        };
 
         let focused_id = self.session.focused_tab_id();
         let focused_tab = self.session.tab(focused_id);
@@ -1892,7 +2062,7 @@ impl BrowserApp {
             transparent_glass_backdrop,
         };
 
-        let bgra = self.renderer.render_to_bgra(w, h, &state);
+        let bgra = self.renderer.render_dirty_to_bgra(w, h, &state, dirty);
         let Some(expected) = (w as usize)
             .checked_mul(h as usize)
             .and_then(|px| px.checked_mul(4))
@@ -1903,11 +2073,20 @@ impl BrowserApp {
             return;
         }
 
+        let row_bytes = (w as usize) * 4;
+        let start_byte = (dirty.y as usize) * row_bytes;
+        let sub_bytes = (dirty.h as usize) * row_bytes;
+        if start_byte + sub_bytes > bgra.len() {
+            return;
+        }
+
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: w as i32,
-                biHeight: -(h as i32), // Top-down DIB matches renderer BGRA buffer.
+                // Top-down sub-DIB of height `dirty.h` starting at row `dirty.y` avoids
+                // bottom-up vs top-down `ySrc` ambiguity while blitting ONLY `dirty`.
+                biHeight: -dirty.h,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -1919,15 +2098,15 @@ impl BrowserApp {
         unsafe {
             StretchDIBits(
                 hdc,
+                dirty.x,
+                dirty.y,
+                dirty.w,
+                dirty.h,
+                dirty.x,
                 0,
-                0,
-                w as i32,
-                h as i32,
-                0,
-                0,
-                w as i32,
-                h as i32,
-                Some(bgra.as_ptr() as *const _),
+                dirty.w,
+                dirty.h,
+                Some(bgra.as_ptr().add(start_byte) as *const _),
                 &bmi,
                 DIB_RGB_COLORS,
                 SRCCOPY,
@@ -1972,12 +2151,33 @@ impl BrowserApp {
 
     pub(super) fn save_settings_if_normal(&self) {
         if !self.is_private {
-            let _ = self.settings.save(&self.paths.settings_file());
+            if let Ok(json) = serde_json::to_string_pretty(&self.settings) {
+                self.disk_io
+                    .save_settings(self.paths.settings_file(), json.into_bytes());
+            }
         }
     }
 
     pub(super) fn save_state_if_normal(&mut self) {
         if !self.is_private {
+            self.capture_window_geometry();
+            if let Ok(json) = serde_json::to_string_pretty(&self.settings) {
+                self.disk_io
+                    .save_settings(self.paths.settings_file(), json.into_bytes());
+            }
+            if let Ok(json) = serde_json::to_string_pretty(&self.session) {
+                self.disk_io
+                    .save_session(self.paths.session_file(), json.into_bytes());
+            }
+            self.session_dirty = false;
+            self.last_session_save = Instant::now();
+        }
+    }
+
+    pub(super) fn save_state_sync_on_exit(&mut self) {
+        if !self.is_private {
+            self.disk_io
+                .flush_timeout(std::time::Duration::from_millis(500));
             self.capture_window_geometry();
             let _ = self.settings.save(&self.paths.settings_file());
             let _ = self.session.save(&self.paths.session_file());
@@ -2198,6 +2398,8 @@ impl BrowserApp {
             return;
         }
         self.url_edit_active = false;
+        self.pending_autocomplete_query = None;
+        self.deferred_ops.push(DeferredWinOp::CancelAutocompleteTimer);
         self.motion
             .url_focus_alpha
             .set_target(0.0, ChromeMotionState::URL_FOCUS_DURATION_SECS);
@@ -2214,7 +2416,7 @@ impl BrowserApp {
         if !self.popup_open_flag.get() && self.active_permission_request.is_none() {
             self.show_next_permission_popover();
         }
-        self.invalidate();
+        self.invalidate_rect(self.layout.top_bar);
     }
 
     pub(super) fn submit_url_edit_with_text(&mut self, pending_text: Option<String>) {
@@ -2234,6 +2436,8 @@ impl BrowserApp {
             return;
         }
         self.url_edit_active = false;
+        self.pending_autocomplete_query = None;
+        self.deferred_ops.push(DeferredWinOp::CancelAutocompleteTimer);
         self.motion
             .url_focus_alpha
             .set_target(0.0, ChromeMotionState::URL_FOCUS_DURATION_SECS);
@@ -2352,6 +2556,7 @@ impl BrowserApp {
         self.crashed_tab_info.remove(&tab_id);
         self.tab_status_text.remove(&tab_id);
         self.tab_loading_progress.remove(&tab_id);
+        self.last_preview_capture.remove(&tab_id);
         let mut interrupted_any = false;
         for track in self.download_rows.values() {
             if track.tab_id == tab_id && track.in_progress {

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::theme::Color;
 
-pub const MAX_ICON_CACHE_ENTRIES: usize = 512;
+pub const MAX_ICON_CACHE_ENTRIES: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconId {
@@ -114,8 +114,14 @@ impl IconId {
     }
 }
 
+/// Color-independent rasterized alpha coverage mask for a single `(IconId, size_px)` pair.
+pub struct IconMask {
+    pub size: u32,
+    pub alpha: Vec<u8>,
+}
+
 pub struct IconCache {
-    cache: HashMap<(IconId, u32, Color), tiny_skia::Pixmap>,
+    masks: HashMap<(IconId, u32), IconMask>,
 }
 
 impl Default for IconCache {
@@ -127,46 +133,74 @@ impl Default for IconCache {
 impl IconCache {
     pub fn new() -> Self {
         Self {
-            cache: HashMap::new(),
+            masks: HashMap::new(),
         }
     }
 
     pub fn len(&self) -> usize {
-        self.cache.len()
+        self.masks.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.cache.is_empty()
+        self.masks.is_empty()
     }
 
-    /// Returns a cached premultiplied-RGBA pixmap for `(id, clamped size_px, tint)`.
+    /// Returns a cached color-independent alpha coverage mask for `(id, clamped size_px)`.
     ///
-    /// `size_px` is clamped to `1..=256`. When the cache reaches [`MAX_ICON_CACHE_ENTRIES`],
-    /// it clears before inserting so repeated theme or DPI switches cannot leak memory.
+    /// Rasterizes the SVG once in white (`#FFFFFF`) via `resvg` and retains only the alpha
+    /// coverage bytes so hover/theme tint animations never re-parse SVG XML or thrash the cache.
+    pub fn get_mask(&mut self, id: IconId, size_px: u32) -> Option<&IconMask> {
+        let size = size_px.clamp(1, 256);
+        let key = (id, size);
+        if !self.masks.contains_key(&key) {
+            if self.masks.len() >= MAX_ICON_CACHE_ENTRIES {
+                self.masks.clear();
+            }
+            let mask = rasterize_svg_icon_mask(id.svg_source(), size)?;
+            self.masks.insert(key, mask);
+        }
+        self.masks.get(&key)
+    }
+
+    /// Returns a premultiplied-RGBA pixmap tinted with `tint`, synthesized directly from the
+    /// cached color-independent alpha mask without re-parsing SVG XML.
     pub fn get_pixmap(
         &mut self,
         id: IconId,
         size_px: u32,
         tint: Color,
-    ) -> Option<&tiny_skia::Pixmap> {
-        let size = size_px.clamp(1, 256);
-        let key = (id, size, tint);
-        if !self.cache.contains_key(&key) {
-            if self.cache.len() >= MAX_ICON_CACHE_ENTRIES {
-                self.cache.clear();
+    ) -> Option<tiny_skia::Pixmap> {
+        let mask = self.get_mask(id, size_px)?;
+        let mut pixmap = tiny_skia::Pixmap::new(mask.size, mask.size)?;
+        let tint_a = tint.a as u32;
+        if tint_a > 0 {
+            for (&cov, dst) in mask
+                .alpha
+                .iter()
+                .zip(pixmap.data_mut().as_chunks_mut::<4>().0.iter_mut())
+            {
+                if cov == 0 {
+                    continue;
+                }
+                let sa = (cov as u32 * tint_a + 127) / 255;
+                if sa == 0 {
+                    continue;
+                }
+                dst[0] = ((tint.r as u32 * sa + 127) / 255) as u8;
+                dst[1] = ((tint.g as u32 * sa + 127) / 255) as u8;
+                dst[2] = ((tint.b as u32 * sa + 127) / 255) as u8;
+                dst[3] = sa as u8;
             }
-            let pixmap = rasterize_svg_icon(id.svg_source(), size, tint)?;
-            self.cache.insert(key, pixmap);
         }
-        self.cache.get(&key)
+        Some(pixmap)
     }
 }
 
-fn rasterize_svg_icon(svg_src: &str, size: u32, tint: Color) -> Option<tiny_skia::Pixmap> {
-    let tinted_svg = svg_src.replace("currentColor", &tint.to_hex_rgb());
+fn rasterize_svg_icon_mask(svg_src: &str, size: u32) -> Option<IconMask> {
+    let white_svg = svg_src.replace("currentColor", "#FFFFFF");
     let opt = resvg::usvg::Options::default();
     let resolvers = resvg::usvg::Resolvers::default();
-    let tree = resvg::usvg::Tree::from_str(&tinted_svg, &opt, &resolvers).ok()?;
+    let tree = resvg::usvg::Tree::from_str(&white_svg, &opt, &resolvers).ok()?;
 
     let svg_size = tree.size();
     let svg_w = svg_size.width();
@@ -184,17 +218,15 @@ fn rasterize_svg_icon(svg_src: &str, size: u32, tint: Color) -> Option<tiny_skia
 
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-    if tint.a < 0xFF {
-        let alpha = tint.a as u32;
-        for px in pixmap.data_mut().as_chunks_mut::<4>().0 {
-            px[0] = ((px[0] as u32 * alpha + 127) / 255) as u8;
-            px[1] = ((px[1] as u32 * alpha + 127) / 255) as u8;
-            px[2] = ((px[2] as u32 * alpha + 127) / 255) as u8;
-            px[3] = ((px[3] as u32 * alpha + 127) / 255) as u8;
-        }
-    }
+    let alpha: Vec<u8> = pixmap
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| px[3])
+        .collect();
 
-    Some(pixmap)
+    Some(IconMask { size, alpha })
 }
 
 #[cfg(test)]
@@ -278,10 +310,21 @@ mod tests {
         let pm_huge = cache.get_pixmap(IconId::Plus, 9999, emerald).unwrap();
         assert_eq!((pm_huge.width(), pm_huge.height()), (256, 256));
 
-        // Cache cap eviction check (> 512 unique keys).
+        // Color-independent alpha-mask cache must not grow across arbitrary tint variations.
+        let len_before_tints = cache.len();
         for i in 0..(MAX_ICON_CACHE_ENTRIES + 40) {
             let tint = Color::rgba((i & 0xFF) as u8, ((i >> 8) & 0xFF) as u8, 0x80, 0xFF);
             let _ = cache.get_pixmap(IconId::Globe, 16, tint);
+        }
+        assert_eq!(
+            cache.len(),
+            len_before_tints,
+            "tint variations must reuse cached (IconId, size) alpha mask without growing cache"
+        );
+
+        // Cache cap eviction check across > MAX_ICON_CACHE_ENTRIES distinct sizes.
+        for sz in 1..=(MAX_ICON_CACHE_ENTRIES as u32 + 32) {
+            let _ = cache.get_mask(IconId::Globe, sz);
         }
         assert!(
             cache.len() <= MAX_ICON_CACHE_ENTRIES,

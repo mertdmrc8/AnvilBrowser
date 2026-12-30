@@ -17,8 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::adblock_engine::AdblockService;
 use crate::config::{
-    atomic_write_bytes, canonical_internal_url, is_internal_url, AnimationSpeed, CRASH_PAGE_URL,
-    DOWNLOADS_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
+    atomic_write_bytes_no_sync, canonical_internal_url, is_internal_url, AnimationSpeed,
+    CRASH_PAGE_URL, DOWNLOADS_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
 };
 use crate::home_page::{self, HomeBridgeMessage};
 use crate::internal_pages::{
@@ -56,6 +56,8 @@ use super::win32_helpers::*;
 
 impl BrowserApp {
     pub(super) fn drain_webview_events(&mut self) {
+        // Clear coalesced wake flag BEFORE draining so any event arriving concurrently re-arms it.
+        self.webview_wake_pending.store(false, Ordering::Release);
         self.webview.poll_internal();
         self.drain_bg_jobs();
         let mut needs_paint = false;
@@ -412,7 +414,17 @@ impl BrowserApp {
                         tab.blocked_count = tab.blocked_count.saturating_add(1);
                     }
                     if tab_id == self.session.focused_tab_id() {
-                        needs_paint = true;
+                        let can_paint_now = self.last_shield_paint.is_none_or(|t| {
+                            t.elapsed() >= Duration::from_millis(u64::from(SHIELD_THROTTLE_MS))
+                        });
+                        if can_paint_now {
+                            self.last_shield_paint = Some(Instant::now());
+                            self.shield_paint_pending = false;
+                            self.invalidate_rect(self.layout.shield_btn);
+                        } else if !self.shield_paint_pending {
+                            self.shield_paint_pending = true;
+                            self.deferred_ops.push(DeferredWinOp::ArmShieldThrottleTimer);
+                        }
                     }
                 }
                 WebViewEvent::OpenNewTab(url) => {
@@ -431,9 +443,12 @@ impl BrowserApp {
                     let mut db_row_id = prev_track.and_then(|t| t.db_row_id);
                     let mut tracked_received = prev_track.map(|p| p.bytes_received).unwrap_or(0);
                     let mut tracked_total = prev_track.and_then(|p| p.total_bytes);
-                    if state == "completed" {
+                    if state == "completed" && !is_unc_or_network_path(&dest_path) {
                         if let Ok(meta) = std::fs::metadata(&dest_path) {
                             let file_len = meta.len();
+                            self.download_size_cache
+                                .borrow_mut()
+                                .insert(dest_path.clone(), Some(file_len));
                             if file_len > 0 && (tracked_received == 0 || tracked_received < file_len) {
                                 tracked_received = file_len;
                             }
@@ -587,23 +602,35 @@ impl BrowserApp {
                                 && favicon_source_matches_tab(&source_url, &url)
                             {
                                 let icon_px = tab_favicon_slot_px(self.dpi_scale);
-                                if let Some(pm) = decode_favicon_pixmap(&png_bytes, icon_px) {
-                                    self.tab_favicons.insert(tab_id, pm);
-                                    needs_paint = true;
-                                }
-                                if !self.is_private {
-                                    if let Some(host) = extract_domain(&url) {
+                                let save_target = if !self.is_private {
+                                    extract_domain(&url).map(|host| {
                                         let path = favicon_cache_path(
                                             &self.paths.favicons_dir(),
                                             &host,
                                         );
-                                        if atomic_write_bytes(&path, &png_bytes).is_ok() {
-                                            self.home_favicon_cache
-                                                .borrow_mut()
-                                                .remove(&host.to_ascii_lowercase());
-                                        }
-                                    }
-                                }
+                                        (host.to_ascii_lowercase(), path)
+                                    })
+                                } else {
+                                    None
+                                };
+                                let tx = self.bg_job_tx.clone();
+                                let wake = Arc::clone(&self.wake_webview_ui);
+                                self.disk_io.run_task(move || {
+                                    let pixmap = decode_favicon_pixmap(&png_bytes, icon_px);
+                                    let invalidated_host =
+                                        save_target.and_then(|(host_lower, path)| {
+                                            atomic_write_bytes_no_sync(&path, &png_bytes)
+                                                .ok()
+                                                .map(|()| host_lower)
+                                        });
+                                    let _ = tx.send(AsyncBgJobResult::FaviconDecoded {
+                                        tab_id,
+                                        expected_url: url,
+                                        pixmap,
+                                        invalidated_host,
+                                    });
+                                    wake();
+                                });
                             }
                         }
                     }
@@ -1407,6 +1434,31 @@ impl BrowserApp {
                     };
                     self.show_toast(msg);
                 }
+                AsyncBgJobResult::FaviconDecoded {
+                    tab_id,
+                    expected_url,
+                    pixmap,
+                    invalidated_host,
+                } => {
+                    if let Some(host_lower) = invalidated_host {
+                        self.home_favicon_cache.borrow_mut().remove(&host_lower);
+                    }
+                    if let Some(pm) = pixmap {
+                        let still_matches = self
+                            .session
+                            .tab(tab_id)
+                            .is_some_and(|t| t.url == expected_url);
+                        if still_matches {
+                            self.tab_favicons.insert(tab_id, pm);
+                            let strip = if self.layout.is_top_tabs {
+                                self.layout.top_tab_strip
+                            } else {
+                                self.layout.left_rail
+                            };
+                            self.invalidate_rect(strip);
+                        }
+                    }
+                }
             }
         }
 
@@ -1897,6 +1949,7 @@ impl BrowserApp {
 
         let target = hit_test(&self.layout, x, y);
         if target != self.hovered_target {
+            let prev_target = self.hovered_target;
             self.hovered_target = target;
             if target != HitTarget::None && target != HitTarget::DragArea {
                 if !self.settings.game_flow_mode
@@ -1911,7 +1964,8 @@ impl BrowserApp {
             } else {
                 self.motion.hover_alpha.snap(1.0);
             }
-            self.invalidate();
+            self.invalidate_for_hit_target(prev_target);
+            self.invalidate_for_hit_target(target);
         }
 
         let next_hover_tab = match target {
@@ -1964,11 +2018,10 @@ impl BrowserApp {
 
     pub(super) fn on_mouse_leave(&mut self) {
         self.tracking_mouse_leave = false;
-        let mut dirty = false;
-        if self.hovered_target != HitTarget::None {
+        let prev_target = self.hovered_target;
+        if prev_target != HitTarget::None {
             self.hovered_target = HitTarget::None;
             self.motion.hover_alpha.snap(1.0);
-            dirty = true;
         }
         if self.hovered_preview_tab.take().is_some() {
             self.on_tab_hover_changed(None, None);
@@ -1977,8 +2030,8 @@ impl BrowserApp {
             self.hovered_tooltip_target = HitTarget::None;
             self.on_tooltip_hover_changed(HitTarget::None);
         }
-        if dirty {
-            self.invalidate();
+        if prev_target != HitTarget::None {
+            self.invalidate_for_hit_target(prev_target);
         }
     }
 
@@ -2292,6 +2345,8 @@ impl BrowserApp {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_ANIM);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_CLIPBOARD_CLEAR);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_TOAST_HIDE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_URL_AUTOCOMPLETE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_SHIELD_THROTTLE);
         }
         if let Some(ref db) = self.db {
             db.checkpoint_and_optimize();

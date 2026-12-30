@@ -32,14 +32,23 @@ pub fn map_resource_context(ctx: i32) -> &'static str {
     }
 }
 
-/// Decodes PNG bytes, downscales preserving aspect ratio to fit within `240x140`
+/// Decodes JPEG or PNG preview bytes, downscales preserving aspect ratio to fit within `240x140`
 /// using the fast `Triangle` filter, and encodes an RGB8 JPEG (quality ~72, <= 40 KB target).
-pub fn resize_preview_jpeg(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    if png_bytes.is_empty() {
-        return Err("empty PNG preview buffer".to_string());
+pub fn resize_preview_jpeg(image_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if image_bytes.is_empty() {
+        return Err("empty preview buffer".to_string());
     }
-    let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
-        .map_err(|err| format!("failed to decode preview PNG: {err}"))?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(image_bytes))
+        .with_guessed_format()
+        .map_err(|err| format!("failed to guess preview format: {err}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SCREENSHOT_DECODE_DIM);
+    limits.max_image_height = Some(MAX_SCREENSHOT_DECODE_DIM);
+    limits.max_alloc = Some(MAX_SCREENSHOT_DECODE_ALLOC);
+    reader.limits(limits);
+    let img = reader
+        .decode()
+        .map_err(|err| format!("failed to decode preview image: {err}"))?;
     if img.width() == 0 || img.height() == 0 {
         return Err("preview image has zero dimensions".to_string());
     }
