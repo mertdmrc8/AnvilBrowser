@@ -24,6 +24,18 @@ const MAX_CHROME_JSON_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_LOGIN_DATA_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_URL_CHARS: usize = 2048;
 
+pub const ALL_PROFILES_ID: &str = "__all__";
+const BOOKMARK_MARKER_FILES: [&str; 3] = ["Bookmarks", "Bookmarks.bak", "Account Bookmarks"];
+const PASSWORD_MARKER_FILES: [&str; 2] = ["Login Data", "Login Data For Account"];
+const PROFILE_MARKER_FILES: [&str; 6] = [
+    "Preferences",
+    "Bookmarks",
+    "Bookmarks.bak",
+    "Account Bookmarks",
+    "Login Data",
+    "Login Data For Account",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedBookmark {
     pub url: String,
@@ -33,10 +45,42 @@ pub struct ImportedBookmark {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChromeProfileDir {
+    pub id: String,
     pub browser_name: &'static str,
+    pub dir_name: String,
     pub user_data_dir: PathBuf,
     pub profile_dir: PathBuf,
     pub profile_name: String,
+    pub has_bookmarks: bool,
+    pub has_passwords: bool,
+    pub has_preferences: bool,
+}
+
+impl ChromeProfileDir {
+    /// Formats a user-facing label showing browser, friendly name, folder name,
+    /// and detected bookmark/password presence.
+    pub fn display_label(&self) -> String {
+        let base = if self.profile_name != self.dir_name {
+            format!("{} — {} ({})", self.browser_name, self.profile_name, self.dir_name)
+        } else {
+            format!("{} — {}", self.browser_name, self.dir_name)
+        };
+        let mut parts = Vec::new();
+        if self.has_bookmarks {
+            parts.push("Yer İmleri");
+        }
+        if self.has_passwords {
+            parts.push("Şifreler");
+        }
+        if parts.is_empty() && self.has_preferences {
+            parts.push("Ayarlar");
+        }
+        if parts.is_empty() {
+            base
+        } else {
+            format!("{base} · {}", parts.join(", "))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -62,14 +106,18 @@ pub struct ChromePasswordImportOutcome {
     pub warning: Option<String>,
 }
 
+fn zeroize_imported_credential(cred: &mut ImportedCredential) {
+    // SAFETY: Overwrites bytes with valid ASCII 0x00, keeping UTF-8 validity intact.
+    unsafe {
+        passwords::zeroize_bytes(cred.password.as_bytes_mut());
+    }
+    cred.password.clear();
+}
+
 impl ChromePasswordImportOutcome {
     pub fn zeroize_secrets(&mut self) {
         for cred in &mut self.credentials {
-            // SAFETY: Overwrites bytes with valid ASCII 0x00, keeping UTF-8 validity intact.
-            unsafe {
-                passwords::zeroize_bytes(cred.password.as_bytes_mut());
-            }
-            cred.password.clear();
+            zeroize_imported_credential(cred);
         }
     }
 }
@@ -125,6 +173,46 @@ struct TempFileGuard(PathBuf);
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(sqlite_sidecar_path(&self.0, "-wal"));
+        let _ = std::fs::remove_file(sqlite_sidecar_path(&self.0, "-shm"));
+    }
+}
+
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+struct ZeroizingCredSet(std::collections::HashSet<(String, String, String)>);
+
+impl ZeroizingCredSet {
+    fn new() -> Self {
+        Self(std::collections::HashSet::new())
+    }
+
+    fn insert(&mut self, host: String, username: String, password: String) -> bool {
+        let entry = (host, username, password);
+        if self.0.contains(&entry) {
+            let (_, _, mut pw) = entry;
+            // SAFETY: Overwrites bytes with valid ASCII 0x00, keeping UTF-8 validity intact.
+            unsafe {
+                passwords::zeroize_bytes(pw.as_bytes_mut());
+            }
+            return false;
+        }
+        self.0.insert(entry)
+    }
+}
+
+impl Drop for ZeroizingCredSet {
+    fn drop(&mut self) {
+        for (_, _, mut pw) in self.0.drain() {
+            // SAFETY: Overwrites bytes with valid ASCII 0x00, keeping UTF-8 validity intact.
+            unsafe {
+                passwords::zeroize_bytes(pw.as_bytes_mut());
+            }
+        }
     }
 }
 
@@ -243,8 +331,9 @@ pub fn parse_netscape_bookmarks_html(html: &str) -> Vec<ImportedBookmark> {
     out
 }
 
-/// Parses Chrome / Edge native `Bookmarks` JSON (`roots.bookmark_bar`, `roots.other`,
-/// `roots.synced`) recursively into flat [`ImportedBookmark`] entries.
+/// Parses Chrome / Edge native `Bookmarks` JSON (including Chrome 130+ Google Account
+/// roots `account_bookmark_bar`, `account_other`, `account_synced`, and any other root
+/// objects) recursively into deduplicated flat [`ImportedBookmark`] entries.
 pub fn parse_chrome_bookmarks_json(json: &str) -> Result<Vec<ImportedBookmark>, String> {
     let stripped = json.strip_prefix('\u{feff}').unwrap_or(json);
     let root: Value = serde_json::from_str(stripped)
@@ -253,10 +342,33 @@ pub fn parse_chrome_bookmarks_json(json: &str) -> Result<Vec<ImportedBookmark>, 
         return Err("Bookmarks JSON dosyasında 'roots' alanı bulunamadı.".to_string());
     };
 
+    const KNOWN_ROOTS: [&str; 6] = [
+        "bookmark_bar",
+        "other",
+        "synced",
+        "account_bookmark_bar",
+        "account_other",
+        "account_synced",
+    ];
+
     let mut out = Vec::new();
-    for key in ["bookmark_bar", "other", "synced"] {
+    let mut seen_urls = std::collections::HashSet::new();
+    for key in KNOWN_ROOTS {
         if let Some(branch) = roots.get(key) {
-            walk_chrome_bookmark_node(branch, None, 0, &mut out);
+            walk_chrome_bookmark_node(branch, None, 0, &mut out, &mut seen_urls);
+        }
+        if out.len() >= MAX_IMPORTED_BOOKMARKS {
+            return Ok(out);
+        }
+    }
+    let mut extra_keys: Vec<&String> = roots
+        .keys()
+        .filter(|k| !KNOWN_ROOTS.contains(&k.as_str()))
+        .collect();
+    extra_keys.sort();
+    for key in extra_keys {
+        if let Some(branch) = roots.get(key) {
+            walk_chrome_bookmark_node(branch, None, 0, &mut out, &mut seen_urls);
         }
         if out.len() >= MAX_IMPORTED_BOOKMARKS {
             break;
@@ -270,6 +382,7 @@ fn walk_chrome_bookmark_node(
     current_group: Option<&str>,
     depth: usize,
     out: &mut Vec<ImportedBookmark>,
+    seen_urls: &mut std::collections::HashSet<String>,
 ) {
     if depth > MAX_JSON_DEPTH || out.len() >= MAX_IMPORTED_BOOKMARKS {
         return;
@@ -284,6 +397,9 @@ fn walk_chrome_bookmark_node(
                 return;
             };
             if !is_http_or_https(raw_url) {
+                return;
+            }
+            if !seen_urls.insert(raw_url.to_string()) {
                 return;
             }
             let raw_title = obj
@@ -318,7 +434,7 @@ fn walk_chrome_bookmark_node(
             };
             if let Some(children) = obj.get("children").and_then(Value::as_array) {
                 for child in children {
-                    walk_chrome_bookmark_node(child, next_group, depth + 1, out);
+                    walk_chrome_bookmark_node(child, next_group, depth + 1, out, seen_urls);
                     if out.len() >= MAX_IMPORTED_BOOKMARKS {
                         break;
                     }
@@ -328,7 +444,7 @@ fn walk_chrome_bookmark_node(
         _ => {
             if let Some(children) = obj.get("children").and_then(Value::as_array) {
                 for child in children {
-                    walk_chrome_bookmark_node(child, current_group, depth + 1, out);
+                    walk_chrome_bookmark_node(child, current_group, depth + 1, out, seen_urls);
                     if out.len() >= MAX_IMPORTED_BOOKMARKS {
                         break;
                     }
@@ -339,33 +455,64 @@ fn walk_chrome_bookmark_node(
 }
 
 /// Scans standard Chrome and Edge profile directories under `%LOCALAPPDATA%`
-/// (`Default`, `Profile 1`, ..., any `Profile *`) and returns the profile with
-/// the most recently modified file among `Preferences`, `Bookmarks`, and `Login Data`.
-/// Prefers Google Chrome over Microsoft Edge if any valid Chrome profile exists.
+/// (`Default`, `Profile 1`, ..., any `Profile *`) and returns all discovered
+/// profiles sorted by data richness (Bookmarks + Passwords + Chrome preference)
+/// then newest file modification time.
+pub fn detect_all_chrome_profiles() -> Vec<ChromeProfileDir> {
+    let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) else {
+        return Vec::new();
+    };
+    detect_all_chrome_profiles_in_base(&PathBuf::from(base))
+}
+
+pub fn detect_all_chrome_profiles_in_base(local_app_data: &Path) -> Vec<ChromeProfileDir> {
+    let mut found: Vec<(u8, Option<SystemTime>, ChromeProfileDir)> = Vec::new();
+    for (browser_name, user_data_dir) in [
+        (
+            "Chrome",
+            local_app_data.join("Google").join("Chrome").join("User Data"),
+        ),
+        (
+            "Edge",
+            local_app_data.join("Microsoft").join("Edge").join("User Data"),
+        ),
+    ] {
+        collect_profiles_in_user_data(browser_name, &user_data_dir, &mut found);
+    }
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| compare_system_time_desc(a.1, b.1))
+            .then_with(|| a.2.browser_name.cmp(b.2.browser_name))
+            .then_with(|| a.2.dir_name.cmp(&b.2.dir_name))
+    });
+    found.into_iter().map(|(_, _, profile)| profile).collect()
+}
+
+/// Returns the highest-scored detected Chrome or Edge profile under `%LOCALAPPDATA%`.
 pub fn detect_chrome_profile() -> Option<ChromeProfileDir> {
     let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
     detect_chrome_profile_in_base(&PathBuf::from(base))
 }
 
 pub fn detect_chrome_profile_in_base(local_app_data: &Path) -> Option<ChromeProfileDir> {
-    let chrome_ud = local_app_data.join("Google").join("Chrome").join("User Data");
-    if let Some(found) = detect_profile_in_user_data("Chrome", &chrome_ud) {
-        return Some(found);
-    }
-    let edge_ud = local_app_data.join("Microsoft").join("Edge").join("User Data");
-    detect_profile_in_user_data("Edge", &edge_ud)
+    detect_all_chrome_profiles_in_base(local_app_data)
+        .into_iter()
+        .next()
 }
 
-fn detect_profile_in_user_data(
+fn collect_profiles_in_user_data(
     browser_name: &'static str,
     user_data_dir: &Path,
-) -> Option<ChromeProfileDir> {
-    let entries = std::fs::read_dir(user_data_dir).ok()?;
-    let mut best: Option<(Option<SystemTime>, PathBuf, String)> = None;
+    out: &mut Vec<(u8, Option<SystemTime>, ChromeProfileDir)>,
+) {
+    let Ok(entries) = std::fs::read_dir(user_data_dir) else {
+        return;
+    };
+    let name_cache = read_chrome_profile_name_cache(user_data_dir);
     for entry in entries.flatten() {
         let file_name = entry.file_name();
-        let name = file_name.to_string_lossy().to_string();
-        if !is_chromium_profile_dir_name(&name) {
+        let dir_name = file_name.to_string_lossy().to_string();
+        if !is_chromium_profile_dir_name(&dir_name) {
             continue;
         }
         let profile_dir = entry.path();
@@ -374,7 +521,7 @@ fn detect_profile_in_user_data(
         }
         let mut has_any = false;
         let mut newest: Option<SystemTime> = None;
-        for marker in ["Preferences", "Bookmarks", "Login Data"] {
+        for marker in PROFILE_MARKER_FILES {
             let p = profile_dir.join(marker);
             if p.is_file() {
                 has_any = true;
@@ -387,23 +534,44 @@ fn detect_profile_in_user_data(
         if !has_any {
             continue;
         }
-        let replace = match &best {
-            None => true,
-            Some((best_mtime, _, _)) => is_newer_time(newest, *best_mtime),
-        };
-        if replace {
-            best = Some((newest, profile_dir, name));
-        }
+        let has_bookmarks = BOOKMARK_MARKER_FILES
+            .iter()
+            .any(|name| is_non_empty_file(&profile_dir.join(name)));
+        let has_passwords = PASSWORD_MARKER_FILES
+            .iter()
+            .any(|name| is_non_empty_file(&profile_dir.join(name)));
+        let has_preferences = is_non_empty_file(&profile_dir.join("Preferences"));
+
+        let score = u8::from(has_bookmarks) * 4
+            + u8::from(has_passwords) * 4
+            + u8::from(has_preferences)
+            + u8::from(browser_name == "Chrome") * 2;
+
+        let profile_name = lookup_profile_display_name(&name_cache, &dir_name)
+            .unwrap_or_else(|| dir_name.clone());
+
+        out.push((
+            score,
+            newest,
+            ChromeProfileDir {
+                id: format!("{browser_name}|{dir_name}"),
+                browser_name,
+                dir_name,
+                user_data_dir: user_data_dir.to_path_buf(),
+                profile_dir,
+                profile_name,
+                has_bookmarks,
+                has_passwords,
+                has_preferences,
+            },
+        ));
     }
-    let (_, profile_dir, dir_name) = best?;
-    let profile_name = read_chrome_profile_display_name(user_data_dir, &dir_name)
-        .unwrap_or(dir_name);
-    Some(ChromeProfileDir {
-        browser_name,
-        user_data_dir: user_data_dir.to_path_buf(),
-        profile_dir,
-        profile_name,
-    })
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .ok()
+        .is_some_and(|m| m.is_file() && m.len() > 0)
 }
 
 fn is_chromium_profile_dir_name(name: &str) -> bool {
@@ -421,26 +589,58 @@ fn is_newer_time(candidate: Option<SystemTime>, current: Option<SystemTime>) -> 
     }
 }
 
-fn read_chrome_profile_display_name(user_data_dir: &Path, dir_name: &str) -> Option<String> {
-    let raw = read_file_bounded_utf8(&user_data_dir.join("Local State"), MAX_CHROME_JSON_BYTES)
-        .ok()?;
+fn compare_system_time_desc(a: Option<SystemTime>, b: Option<SystemTime>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(ta), Some(tb)) => tb.cmp(&ta),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn read_chrome_profile_name_cache(user_data_dir: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Ok(raw) = read_file_bounded_utf8(&user_data_dir.join("Local State"), MAX_CHROME_JSON_BYTES)
+    else {
+        return map;
+    };
     let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let root: Value = serde_json::from_str(stripped).ok()?;
-    let cache = root
+    let Ok(root) = serde_json::from_str::<Value>(stripped) else {
+        return map;
+    };
+    let Some(cache) = root
         .get("profile")
         .and_then(|p| p.get("info_cache"))
-        .and_then(Value::as_object)?;
-    let info = cache.get(dir_name).or_else(|| {
+        .and_then(Value::as_object)
+    else {
+        return map;
+    };
+    for (dir_key, info) in cache {
+        let name = info
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                info.get("user_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(n) = name {
+            map.insert(dir_key.clone(), n.to_string());
+        }
+    }
+    map
+}
+
+fn lookup_profile_display_name(cache: &BTreeMap<String, String>, dir_name: &str) -> Option<String> {
+    cache.get(dir_name).cloned().or_else(|| {
         cache
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(dir_name))
-            .map(|(_, v)| v)
-    })?;
-    info.get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+            .map(|(_, v)| v.clone())
+    })
 }
 
 /// Parses Chrome / Edge `Preferences` JSON into AnvilBrowser settings, site zoom
@@ -1365,11 +1565,21 @@ pub fn read_chrome_login_data_sqlite(
     db_path: &Path,
     master_key: Option<&[u8]>,
 ) -> Result<ChromePasswordImportOutcome, String> {
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|err| format!("Login Data veritabanı açılamadı: {err}"))?;
+    read_chrome_login_data_sqlite_with_mode(db_path, master_key, false)
+}
+
+fn read_chrome_login_data_sqlite_with_mode(
+    db_path: &Path,
+    master_key: Option<&[u8]>,
+    allow_wal_replay: bool,
+) -> Result<ChromePasswordImportOutcome, String> {
+    let flags = if allow_wal_replay {
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    };
+    let conn = Connection::open_with_flags(db_path, flags)
+        .map_err(|err| format!("Login Data veritabanı açılamadı: {err}"))?;
 
     let primary_sql = "SELECT origin_url, action_url, username_value, password_value, signon_realm FROM logins WHERE blacklisted_by_user = 0 LIMIT ?1";
     let fallback_sql = "SELECT origin_url, action_url, username_value, password_value, signon_realm FROM logins LIMIT ?1";
@@ -1490,8 +1700,221 @@ pub fn read_chrome_login_data_sqlite(
     Ok(outcome)
 }
 
-/// Imports Settings (`Preferences`), Bookmarks (`Bookmarks`), and Passwords
-/// (`Local State` + `Login Data`) from a detected Chrome/Edge profile directory.
+fn read_login_db_via_shared_copy(
+    src: &Path,
+    master_key: Option<&[u8]>,
+) -> Result<ChromePasswordImportOutcome, String> {
+    let tmp_path = unique_temp_login_data_path();
+    let _tmp_guard = TempFileGuard(tmp_path.clone());
+    win_crypto::copy_file_shared_read(src, &tmp_path, MAX_LOGIN_DATA_BYTES)?;
+
+    let src_wal_path = sqlite_sidecar_path(src, "-wal");
+    let mut has_wal = false;
+    if src_wal_path.is_file() {
+        let tmp_wal_path = sqlite_sidecar_path(&tmp_path, "-wal");
+        // Gracefully ignore WAL copy failure (Chrome may checkpoint/remove it mid-read).
+        if win_crypto::copy_file_shared_read(&src_wal_path, &tmp_wal_path, MAX_LOGIN_DATA_BYTES)
+            .is_ok()
+        {
+            has_wal = true;
+        } else {
+            let _ = std::fs::remove_file(&tmp_wal_path);
+        }
+    }
+    read_chrome_login_data_sqlite_with_mode(&tmp_path, master_key, has_wal)
+}
+
+fn merge_bookmarks_dedup(
+    dst: &mut Vec<ImportedBookmark>,
+    incoming: Vec<ImportedBookmark>,
+    seen_urls: &mut std::collections::HashSet<String>,
+) {
+    for item in incoming {
+        if dst.len() >= MAX_IMPORTED_BOOKMARKS {
+            break;
+        }
+        if seen_urls.insert(item.url.clone()) {
+            dst.push(item);
+        }
+    }
+}
+
+fn merge_password_outcomes(
+    dst: &mut ChromePasswordImportOutcome,
+    mut src: ChromePasswordImportOutcome,
+    seen_creds: &mut ZeroizingCredSet,
+) {
+    dst.v20_protected_count = dst
+        .v20_protected_count
+        .saturating_add(src.v20_protected_count);
+    dst.failed_count = dst.failed_count.saturating_add(src.failed_count);
+    for mut cred in src.credentials.drain(..) {
+        if dst.credentials.len() >= MAX_IMPORTED_PASSWORDS {
+            zeroize_imported_credential(&mut cred);
+            continue;
+        }
+        if seen_creds.insert(
+            cred.host.clone(),
+            cred.username.clone(),
+            cred.password.clone(),
+        ) {
+            dst.credentials.push(cred);
+        } else {
+            zeroize_imported_credential(&mut cred);
+        }
+    }
+}
+
+fn v20_warning_message(count: usize) -> String {
+    format!(
+        "{count} şifre Chrome'un App-Bound (v20) koruması nedeniyle doğrudan okunamadı. Chrome'da chrome://password-manager/settings sayfasından CSV dışa aktarıp 'Şifre CSV'si İçe Aktar' düğmesiyle aktarabilirsiniz."
+    )
+}
+
+fn failed_password_warning_message(count: usize) -> String {
+    format!(
+        "{count} şifre kaydı çözülemedi (farklı kullanıcı oturumu veya desteklenmeyen şifreleme biçimi)."
+    )
+}
+
+fn format_bundle_profile_name(profile: &ChromeProfileDir) -> String {
+    if profile.profile_name != profile.dir_name {
+        format!("{} ({})", profile.profile_name, profile.dir_name)
+    } else {
+        profile.dir_name.clone()
+    }
+}
+
+/// Imports Settings, Bookmarks, and Passwords according to a validated UI selection:
+/// `None` / `Some("")` picks the richest profile, `Some("__all__")` merges all profiles
+/// from the primary detected browser, and any other string must exactly match a
+/// discovered profile's `id` (arbitrary filesystem paths are never accepted).
+pub fn import_from_chrome_selection(
+    profile_id: Option<&str>,
+) -> Result<ChromeAllImportBundle, String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "LOCALAPPDATA ortam değişkeni bulunamadı.".to_string())?;
+    import_from_chrome_selection_in_base(&PathBuf::from(base), profile_id)
+}
+
+pub fn import_from_chrome_selection_in_base(
+    local_app_data: &Path,
+    profile_id: Option<&str>,
+) -> Result<ChromeAllImportBundle, String> {
+    let profiles = detect_all_chrome_profiles_in_base(local_app_data);
+    if profiles.is_empty() {
+        return Err("Bilgisayarda otomatik Chrome veya Edge profili bulunamadı.".to_string());
+    }
+    match profile_id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(import_all_from_chrome_profile(&profiles[0])),
+        Some(ALL_PROFILES_ID) => {
+            let primary_browser = profiles[0].browser_name;
+            let selected: Vec<&ChromeProfileDir> = profiles
+                .iter()
+                .filter(|p| p.browser_name == primary_browser)
+                .collect();
+            if selected.len() == 1 {
+                return Ok(import_all_from_chrome_profile(selected[0]));
+            }
+            Ok(import_and_merge_chrome_profiles(primary_browser, &selected))
+        }
+        Some(exact_id) => {
+            let profile = profiles
+                .iter()
+                .find(|p| p.id == exact_id)
+                .ok_or_else(|| "Seçilen Chrome/Edge profili bulunamadı.".to_string())?;
+            Ok(import_all_from_chrome_profile(profile))
+        }
+    }
+}
+
+fn import_and_merge_chrome_profiles(
+    browser_name: &'static str,
+    profiles: &[&ChromeProfileDir],
+) -> ChromeAllImportBundle {
+    let mut merged_settings: Option<ImportedChromeSettings> = None;
+    let mut merged_bookmarks = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    let mut merged_passwords = ChromePasswordImportOutcome::default();
+    let mut seen_creds = ZeroizingCredSet::new();
+    let mut warnings = Vec::new();
+    let mut any_bm_found = false;
+    let mut any_pw_found = false;
+
+    for profile in profiles {
+        if BOOKMARK_MARKER_FILES
+            .iter()
+            .any(|name| is_non_empty_file(&profile.profile_dir.join(name)))
+        {
+            any_bm_found = true;
+        }
+        if PASSWORD_MARKER_FILES
+            .iter()
+            .any(|name| is_non_empty_file(&profile.profile_dir.join(name)))
+        {
+            any_pw_found = true;
+        }
+        let mut bundle = import_all_from_chrome_profile(profile);
+        if merged_settings.is_none() {
+            merged_settings = bundle.settings.take();
+        }
+        if !bundle.bookmarks.is_empty() {
+            merge_bookmarks_dedup(
+                &mut merged_bookmarks,
+                std::mem::take(&mut bundle.bookmarks),
+                &mut seen_urls,
+            );
+        }
+        merge_password_outcomes(
+            &mut merged_passwords,
+            std::mem::take(&mut bundle.passwords),
+            &mut seen_creds,
+        );
+        for w in bundle.warnings.drain(..) {
+            if w == "Bookmarks dosyası bulunamadı."
+                || w == "Login Data dosyası bulunamadı."
+                || w == "Preferences dosyası bulunamadı."
+                || w.contains("App-Bound (v20)")
+                || w.contains("çözülemedi (farklı kullanıcı oturumu")
+            {
+                continue;
+            }
+            warnings.push(format!("[{}] {w}", profile.dir_name));
+        }
+    }
+
+    if !any_bm_found {
+        warnings.push("Bookmarks dosyası bulunamadı.".to_string());
+    }
+    if !any_pw_found {
+        warnings.push("Login Data dosyası bulunamadı.".to_string());
+    }
+    if merged_passwords.v20_protected_count > 0 {
+        let w = v20_warning_message(merged_passwords.v20_protected_count);
+        merged_passwords.warning = Some(w.clone());
+        warnings.push(w);
+    }
+    if merged_passwords.failed_count > 0 {
+        warnings.push(failed_password_warning_message(
+            merged_passwords.failed_count,
+        ));
+    }
+
+    ChromeAllImportBundle {
+        browser_name,
+        profile_name: format!("Tüm Profiller ({} profil)", profiles.len()),
+        settings: merged_settings,
+        bookmarks: merged_bookmarks,
+        passwords: merged_passwords,
+        warnings,
+    }
+}
+
+/// Imports Settings (`Preferences`), Bookmarks (`Bookmarks`, falling back to
+/// `Bookmarks.bak`, plus `Account Bookmarks` when present), and Passwords
+/// (`Local State` + both `Login Data` and `Login Data For Account`, including
+/// WAL sidecars) from a detected Chrome/Edge profile directory.
 /// Individual missing/unreadable files record Turkish warnings instead of aborting.
 pub fn import_all_from_chrome_profile(profile: &ChromeProfileDir) -> ChromeAllImportBundle {
     let mut warnings = Vec::new();
@@ -1513,26 +1936,72 @@ pub fn import_all_from_chrome_profile(profile: &ChromeProfileDir) -> ChromeAllIm
         None
     };
 
-    // 2. Bookmarks
+    // 2. Bookmarks (Bookmarks, fallback Bookmarks.bak, plus Account Bookmarks)
+    let mut bookmarks = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    let mut read_any_bm_file = false;
+
     let bm_path = profile.profile_dir.join("Bookmarks");
-    let bookmarks = if bm_path.is_file() {
+    let bm_bak_path = profile.profile_dir.join("Bookmarks.bak");
+    let mut loaded_primary_bm = false;
+    if is_non_empty_file(&bm_path) {
+        read_any_bm_file = true;
         match read_file_bounded_utf8(&bm_path, MAX_CHROME_JSON_BYTES)
             .and_then(|raw| parse_chrome_bookmarks_json(&raw))
         {
-            Ok(items) => items,
+            Ok(items) => {
+                merge_bookmarks_dedup(&mut bookmarks, items, &mut seen_urls);
+                loaded_primary_bm = true;
+            }
             Err(err) => {
                 warnings.push(format!("Yer imleri okunamadı: {err}"));
-                Vec::new()
             }
         }
-    } else {
+    }
+    if !loaded_primary_bm && is_non_empty_file(&bm_bak_path) {
+        read_any_bm_file = true;
+        match read_file_bounded_utf8(&bm_bak_path, MAX_CHROME_JSON_BYTES)
+            .and_then(|raw| parse_chrome_bookmarks_json(&raw))
+        {
+            Ok(items) => {
+                merge_bookmarks_dedup(&mut bookmarks, items, &mut seen_urls);
+            }
+            Err(err) => {
+                warnings.push(format!("Yer imleri (Bookmarks.bak) okunamadı: {err}"));
+            }
+        }
+    }
+    let account_bm_path = profile.profile_dir.join("Account Bookmarks");
+    if is_non_empty_file(&account_bm_path) {
+        read_any_bm_file = true;
+        match read_file_bounded_utf8(&account_bm_path, MAX_CHROME_JSON_BYTES)
+            .and_then(|raw| parse_chrome_bookmarks_json(&raw))
+        {
+            Ok(items) => {
+                merge_bookmarks_dedup(&mut bookmarks, items, &mut seen_urls);
+            }
+            Err(err) => {
+                warnings.push(format!("Hesap yer imleri (Account Bookmarks) okunamadı: {err}"));
+            }
+        }
+    }
+    if !read_any_bm_file {
         warnings.push("Bookmarks dosyası bulunamadı.".to_string());
-        Vec::new()
-    };
+    }
 
-    // 3. Passwords (Local State master key + shared-read copy of Login Data)
-    let login_data_path = profile.profile_dir.join("Login Data");
-    let passwords = if login_data_path.is_file() {
+    // 3. Passwords (Local State master key + Login Data & Login Data For Account + WAL sidecar)
+    let existing_login_dbs: Vec<(&str, PathBuf)> = PASSWORD_MARKER_FILES
+        .iter()
+        .filter_map(|name| {
+            let p = profile.profile_dir.join(name);
+            is_non_empty_file(&p).then_some((*name, p))
+        })
+        .collect();
+
+    let mut passwords = ChromePasswordImportOutcome::default();
+    if existing_login_dbs.is_empty() {
+        warnings.push("Login Data dosyası bulunamadı.".to_string());
+    } else {
         let local_state_path = profile.user_data_dir.join("Local State");
         let master_key: Option<ZeroizingVec> = if local_state_path.is_file() {
             match read_file_bounded_utf8(&local_state_path, MAX_CHROME_JSON_BYTES)
@@ -1548,38 +2017,41 @@ pub fn import_all_from_chrome_profile(profile: &ChromeProfileDir) -> ChromeAllIm
                 }
             }
         } else {
-            warnings.push("Local State dosyası bulunamadı; yalnızca eski DPAPI şifreleri denenebilir.".to_string());
+            warnings.push(
+                "Local State dosyası bulunamadı; yalnızca eski DPAPI şifreleri denenebilir."
+                    .to_string(),
+            );
             None
         };
 
-        let tmp_path = unique_temp_login_data_path();
-        let _tmp_guard = TempFileGuard(tmp_path.clone());
-        match win_crypto::copy_file_shared_read(&login_data_path, &tmp_path, MAX_LOGIN_DATA_BYTES)
-            .and_then(|()| {
-                read_chrome_login_data_sqlite(
-                    &tmp_path,
-                    master_key.as_ref().map(ZeroizingVec::as_slice),
-                )
-            }) {
-            Ok(outcome) => {
-                if let Some(ref w) = outcome.warning {
-                    warnings.push(w.clone());
+        let mut seen_creds = ZeroizingCredSet::new();
+        for (db_label, db_path) in existing_login_dbs {
+            match read_login_db_via_shared_copy(
+                &db_path,
+                master_key.as_ref().map(ZeroizingVec::as_slice),
+            ) {
+                Ok(outcome) => {
+                    merge_password_outcomes(&mut passwords, outcome, &mut seen_creds);
                 }
-                outcome
-            }
-            Err(err) => {
-                warnings.push(format!("Şifreler okunamadı: {err}"));
-                ChromePasswordImportOutcome::default()
+                Err(err) => {
+                    warnings.push(format!("Şifreler ({db_label}) okunamadı: {err}"));
+                }
             }
         }
-    } else {
-        warnings.push("Login Data dosyası bulunamadı.".to_string());
-        ChromePasswordImportOutcome::default()
-    };
+
+        if passwords.v20_protected_count > 0 {
+            let w = v20_warning_message(passwords.v20_protected_count);
+            passwords.warning = Some(w.clone());
+            warnings.push(w);
+        }
+        if passwords.failed_count > 0 {
+            warnings.push(failed_password_warning_message(passwords.failed_count));
+        }
+    }
 
     ChromeAllImportBundle {
         browser_name: profile.browser_name,
-        profile_name: profile.profile_name.clone(),
+        profile_name: format_bundle_profile_name(profile),
         settings,
         bookmarks,
         passwords,
@@ -2186,7 +2658,7 @@ mod tests {
         .unwrap();
         std::fs::write(chrome_def.join("Preferences"), "{}").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(chrome_p2.join("Login Data"), "").unwrap();
+        std::fs::write(chrome_p2.join("Login Data"), "SQLite format 3\0").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         // Edge is newer, yet Chrome MUST win whenever a valid Chrome profile exists.
         std::fs::write(edge_def.join("Preferences"), "{}").unwrap();
@@ -2194,7 +2666,10 @@ mod tests {
         let detected = detect_chrome_profile_in_base(&root).expect("should detect Chrome");
         assert_eq!(detected.browser_name, "Chrome");
         assert_eq!(detected.profile_dir, chrome_p2);
+        assert_eq!(detected.dir_name, "Profile 2");
         assert_eq!(detected.profile_name, "İş Profili");
+        assert!(detected.has_passwords);
+        assert!(!detected.has_bookmarks);
 
         // Removing Chrome falls back cleanly to Edge.
         std::fs::remove_dir_all(&chrome_ud).unwrap();
@@ -2202,6 +2677,310 @@ mod tests {
         assert_eq!(edge_detected.browser_name, "Edge");
         assert_eq!(edge_detected.profile_dir, edge_def);
         assert_eq!(edge_detected.profile_name, "Default");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_all_chrome_profiles_prefers_rich_profile_with_bookmarks_over_newer_empty_profile() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "anvil_chrome_rich_score_{}_{nanos}",
+            std::process::id()
+        ));
+        let chrome_ud = root.join("Google").join("Chrome").join("User Data");
+        let rich = chrome_ud.join("Default");
+        let empty_newer = chrome_ud.join("Profile 1");
+        std::fs::create_dir_all(&rich).unwrap();
+        std::fs::create_dir_all(&empty_newer).unwrap();
+        std::fs::write(
+            chrome_ud.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"name":"Mert"},"Profile 1":{"name":"Boş Profil"}}}}"#,
+        )
+        .unwrap();
+
+        std::fs::write(rich.join("Bookmarks"), r#"{"roots":{}}"#).unwrap();
+        std::fs::write(rich.join("Login Data For Account"), "SQLite format 3\0").unwrap();
+        std::fs::write(rich.join("Preferences"), "{}").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        // Secondary profile has a newer Preferences file, yet NO bookmarks or passwords.
+        std::fs::write(empty_newer.join("Preferences"), "{}").unwrap();
+
+        let profiles = detect_all_chrome_profiles_in_base(&root);
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].id, "Chrome|Default");
+        assert_eq!(profiles[0].profile_name, "Mert");
+        assert!(profiles[0].has_bookmarks);
+        assert!(profiles[0].has_passwords);
+        assert!(profiles[0].has_preferences);
+        assert_eq!(profiles[1].id, "Chrome|Profile 1");
+        assert!(!profiles[1].has_bookmarks);
+        assert!(!profiles[1].has_passwords);
+
+        let label = profiles[0].display_label();
+        assert!(label.contains("Chrome — Mert (Default)"));
+        assert!(label.contains("Yer İmleri"));
+        assert!(label.contains("Şifreler"));
+
+        assert_eq!(
+            detect_chrome_profile_in_base(&root).unwrap().id,
+            "Chrome|Default"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_chrome_bookmarks_json_reads_account_bookmark_roots_and_dedups() {
+        let json = r#"{
+            "roots": {
+                "bookmark_bar": {
+                    "type": "folder",
+                    "name": "Bookmarks bar",
+                    "children": [
+                        { "type": "url", "name": "Shared", "url": "https://shared.example/" }
+                    ]
+                },
+                "account_bookmark_bar": {
+                    "type": "folder",
+                    "name": "Bookmarks bar",
+                    "children": [
+                        { "type": "url", "name": "Shared Dup", "url": "https://shared.example/" },
+                        { "type": "url", "name": "Account Bar Site", "url": "https://account-bar.example/" },
+                        {
+                            "type": "folder",
+                            "name": "İşler",
+                            "children": [
+                                { "type": "url", "name": "Panel", "url": "https://panel.example/" }
+                            ]
+                        }
+                    ]
+                },
+                "account_other": {
+                    "type": "folder",
+                    "name": "Other bookmarks",
+                    "children": [
+                        { "type": "url", "name": "Account Other", "url": "https://account-other.example/" }
+                    ]
+                },
+                "account_synced": {
+                    "type": "folder",
+                    "name": "Mobile bookmarks",
+                    "children": [
+                        { "type": "url", "name": "Account Synced", "url": "https://account-synced.example/" }
+                    ]
+                },
+                "custom_root": {
+                    "type": "folder",
+                    "name": "Extra Root",
+                    "children": [
+                        { "type": "url", "name": "Custom", "url": "https://custom.example/" }
+                    ]
+                },
+                "sync_metadata": "ignored-string-value"
+            }
+        }"#;
+
+        let items = parse_chrome_bookmarks_json(json).expect("JSON with account roots should parse");
+        assert_eq!(items.len(), 6);
+        assert_eq!(items[0].url, "https://shared.example/");
+        assert_eq!(items[0].title, "Shared");
+        assert_eq!(items[1].url, "https://account-bar.example/");
+        assert_eq!(items[1].group_name, "Genel");
+        assert_eq!(items[2].url, "https://panel.example/");
+        assert_eq!(items[2].group_name, "İşler");
+        assert_eq!(items[3].url, "https://account-other.example/");
+        assert_eq!(items[4].url, "https://account-synced.example/");
+        assert_eq!(items[5].url, "https://custom.example/");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn import_all_reads_login_data_for_account_and_wal_and_bookmarks_bak() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "anvil_chrome_wal_bak_{}_{nanos}",
+            std::process::id()
+        ));
+        let chrome_ud = root.join("Google").join("Chrome").join("User Data");
+        let prof_dir = chrome_ud.join("Default");
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        std::fs::write(
+            chrome_ud.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"name":"Mert"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(prof_dir.join("Preferences"), "{}").unwrap();
+        // No `Bookmarks` file; fall back to `Bookmarks.bak` + merge `Account Bookmarks`.
+        std::fs::write(
+            prof_dir.join("Bookmarks.bak"),
+            r#"{"roots":{"account_bookmark_bar":{"type":"folder","name":"Bar","children":[{"type":"url","name":"Bak Site","url":"https://bak.example/"}]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            prof_dir.join("Account Bookmarks"),
+            r#"{"roots":{"bookmark_bar":{"type":"folder","name":"Bar","children":[{"type":"url","name":"Acct Site","url":"https://acct.example/"},{"type":"url","name":"Bak Dup","url":"https://bak.example/"}]}}}"#,
+        )
+        .unwrap();
+
+        let v20_blob = b"v20\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c".to_vec();
+        // Keep a live WAL-mode writer connection open so recent rows live in `-wal`!
+        let account_db_path = prof_dir.join("Login Data For Account");
+        let wal_conn = Connection::open(&account_db_path).unwrap();
+        wal_conn
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE logins (
+                     origin_url TEXT NOT NULL,
+                     action_url TEXT NOT NULL,
+                     username_value TEXT,
+                     password_value BLOB,
+                     signon_realm TEXT NOT NULL,
+                     blacklisted_by_user INTEGER NOT NULL DEFAULT 0
+                 );",
+            )
+            .unwrap();
+        wal_conn
+            .execute(
+                "INSERT INTO logins (origin_url, action_url, username_value, password_value, signon_realm, blacklisted_by_user)
+                 VALUES (?1, '', ?2, ?3, ?1, 0)",
+                rusqlite::params!["https://wal.example/login", "mert@example.com", v20_blob],
+            )
+            .unwrap();
+        // Also insert a malformed v10 row (no Local State key) so failed_count > 0 is reported.
+        let bad_v10 = b"v10\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b".to_vec();
+        wal_conn
+            .execute(
+                "INSERT INTO logins (origin_url, action_url, username_value, password_value, signon_realm, blacklisted_by_user)
+                 VALUES (?1, '', ?2, ?3, ?1, 0)",
+                rusqlite::params!["https://fail.example/login", "user@example.com", bad_v10],
+            )
+            .unwrap();
+
+        let wal_sidecar = sqlite_sidecar_path(&account_db_path, "-wal");
+        assert!(wal_sidecar.is_file(), "expected live -wal sidecar file");
+
+        let bundle = import_from_chrome_selection_in_base(&root, Some("Chrome|Default"))
+            .expect("should import Chrome|Default");
+        assert_eq!(bundle.browser_name, "Chrome");
+        assert_eq!(bundle.profile_name, "Mert (Default)");
+        assert_eq!(bundle.bookmarks.len(), 2);
+        assert_eq!(bundle.bookmarks[0].url, "https://bak.example/");
+        assert_eq!(bundle.bookmarks[1].url, "https://acct.example/");
+        assert_eq!(bundle.passwords.v20_protected_count, 1);
+        assert_eq!(bundle.passwords.failed_count, 1);
+        assert!(bundle
+            .warnings
+            .iter()
+            .any(|w| w.contains("App-Bound (v20)") && w.contains("Şifre CSV'si İçe Aktar")));
+        assert!(bundle
+            .warnings
+            .iter()
+            .any(|w| w.contains("1 şifre kaydı çözülemedi")));
+        assert!(!bundle
+            .warnings
+            .iter()
+            .any(|w| w.contains("Bookmarks dosyası bulunamadı")));
+
+        // Path traversal / unknown ID must be rejected.
+        assert!(import_from_chrome_selection_in_base(&root, Some("Chrome|../../etc")).is_err());
+
+        drop(wal_conn);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn import_all_profiles_merges_bookmarks_and_passwords_across_profiles() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "anvil_chrome_merge_all_{}_{nanos}",
+            std::process::id()
+        ));
+        let chrome_ud = root.join("Google").join("Chrome").join("User Data");
+        let p_def = chrome_ud.join("Default");
+        let p_one = chrome_ud.join("Profile 1");
+        std::fs::create_dir_all(&p_def).unwrap();
+        std::fs::create_dir_all(&p_one).unwrap();
+        std::fs::write(
+            chrome_ud.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"name":"Kişisel"},"Profile 1":{"name":"İş"}}}}"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            p_def.join("Preferences"),
+            r#"{"homepage":"https://home.example/","homepage_is_newtabpage":false}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            p_def.join("Bookmarks"),
+            r#"{"roots":{"bookmark_bar":{"type":"folder","name":"Bar","children":[{"type":"url","name":"One","url":"https://one.example/"},{"type":"url","name":"Shared","url":"https://shared.example/"}]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            p_one.join("Bookmarks"),
+            r#"{"roots":{"account_bookmark_bar":{"type":"folder","name":"Bar","children":[{"type":"url","name":"Shared Dup","url":"https://shared.example/"},{"type":"url","name":"Two","url":"https://two.example/"}]}}}"#,
+        )
+        .unwrap();
+
+        let v20_blob = b"v20\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c".to_vec();
+        for (dir, host) in [(&p_def, "https://a.example/"), (&p_one, "https://b.example/")] {
+            let db = dir.join("Login Data");
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE logins (
+                    origin_url TEXT NOT NULL,
+                    action_url TEXT NOT NULL,
+                    username_value TEXT,
+                    password_value BLOB,
+                    signon_realm TEXT NOT NULL,
+                    blacklisted_by_user INTEGER NOT NULL DEFAULT 0
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO logins (origin_url, action_url, username_value, password_value, signon_realm, blacklisted_by_user)
+                 VALUES (?1, '', 'u', ?2, ?1, 0)",
+                rusqlite::params![host, v20_blob],
+            )
+            .unwrap();
+        }
+
+        let bundle = import_from_chrome_selection_in_base(&root, Some(ALL_PROFILES_ID))
+            .expect("should merge all Chrome profiles");
+        assert_eq!(bundle.browser_name, "Chrome");
+        assert_eq!(bundle.profile_name, "Tüm Profiller (2 profil)");
+        assert_eq!(
+            bundle
+                .settings
+                .as_ref()
+                .and_then(|s| s.homepage_url.as_deref()),
+            Some("https://home.example/")
+        );
+        assert_eq!(bundle.bookmarks.len(), 3);
+        assert_eq!(bundle.bookmarks[0].url, "https://one.example/");
+        assert_eq!(bundle.bookmarks[1].url, "https://shared.example/");
+        assert_eq!(bundle.bookmarks[2].url, "https://two.example/");
+        assert_eq!(bundle.passwords.v20_protected_count, 2);
+        assert_eq!(
+            bundle
+                .warnings
+                .iter()
+                .filter(|w| w.contains("App-Bound (v20)"))
+                .count(),
+            1
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

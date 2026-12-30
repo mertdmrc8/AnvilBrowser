@@ -54,6 +54,12 @@ pub struct UpdateBannerState {
     pub busy: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChromeProfileOption {
+    pub id: String,
+    pub label: String,
+}
+
 pub struct SettingsPageData<'a> {
     pub theme: &'a ThemeTokens,
     pub settings: &'a Settings,
@@ -64,6 +70,7 @@ pub struct SettingsPageData<'a> {
     pub update: UpdateBannerState,
     pub is_private: bool,
     pub chrome_all_importing: bool,
+    pub chrome_profiles: &'a [ChromeProfileOption],
     pub status_message: Option<&'a str>,
 }
 
@@ -200,7 +207,10 @@ pub enum InternalPageMessage {
         origin: String,
         permission: String,
     },
-    ImportChromeAll,
+    ImportChromeAll {
+        #[serde(default)]
+        profile_id: Option<String>,
+    },
     ImportChromeBookmarksAuto,
     ImportChromeBookmarksHtml,
     ExportBookmarksHtml,
@@ -378,6 +388,28 @@ pub fn parse_internal_message(raw_json: &str) -> Option<InternalPageMessage> {
             let origin = clean_short_text(&origin, 512)?;
             let permission = clean_short_text(&permission, 64)?;
             Some(InternalPageMessage::ResetSitePermission { origin, permission })
+        }
+        InternalPageMessage::ImportChromeAll { profile_id } => {
+            let cleaned = match profile_id {
+                None => None,
+                Some(raw) => {
+                    let t = raw.trim();
+                    if t.is_empty() {
+                        None
+                    } else if t.chars().count() > 128
+                        || t.chars()
+                            .any(|c| c == '\0' || c.is_control() || matches!(c, '/' | '\\'))
+                        || t.contains("..")
+                    {
+                        return None;
+                    } else {
+                        Some(t.to_string())
+                    }
+                }
+            };
+            Some(InternalPageMessage::ImportChromeAll {
+                profile_id: cleaned,
+            })
         }
         InternalPageMessage::AddPassword {
             site_name,
@@ -950,13 +982,42 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     } else {
         "Chrome'dan Hepsini Aktar"
     };
+    let mut profile_select_html = String::new();
+    if data.chrome_profiles.is_empty() {
+        profile_select_html.push_str(
+            r#"<select id="chromeProfileSelect" class="sel" disabled><option value="">Profil bulunamadı (HTML / CSV kullanın)</option></select>"#,
+        );
+    } else {
+        let _ = write!(
+            profile_select_html,
+            r#"<select id="chromeProfileSelect" class="sel"{import_all_dis}>"#
+        );
+        for (idx, opt) in data.chrome_profiles.iter().enumerate() {
+            let sel = if idx == 0 { " selected" } else { "" };
+            let _ = write!(
+                profile_select_html,
+                r#"<option value="{}"{sel}>{}</option>"#,
+                escape_html(&opt.id),
+                escape_html(&opt.label),
+            );
+        }
+        if data.chrome_profiles.len() > 1 {
+            profile_select_html.push_str(
+                r#"<option value="__all__">Tüm Profiller (Hepsini Birleştir)</option>"#,
+            );
+        }
+        profile_select_html.push_str("</select>");
+    }
     let _ = write!(
         html,
-        r#"    <section class="panel" id="veri" data-search="chrome yer imleri ice disari aktar import export sifreler ayarlar tek tik">
+        r#"    <section class="panel" id="veri" data-search="chrome yer imleri ice disari aktar import export sifreler ayarlar tek tik profil">
       <h2>Chrome İçe / Dışa Aktar</h2>
       <div class="row">
-        <div class="row-meta"><div class="row-title">Tek Tıkla Tüm Verileri Aktar</div><div class="row-sub">Ayarlar, yer imleri ve şifreleri tek tıkla Chrome profilinizden aktarın</div></div>
-        <button type="button" class="btn btn-primary" id="importChromeAllBtn"{import_all_dis}>{import_all_lbl}</button>
+        <div class="row-meta"><div class="row-title">Tek Tıkla Tüm Verileri Aktar</div><div class="row-sub">Ayarlar, yer imleri ve şifreleri seçili Chrome/Edge profilinden aktarın</div></div>
+        <div class="row-inline">
+          {profile_select_html}
+          <button type="button" class="btn btn-primary" id="importChromeAllBtn"{import_all_dis}>{import_all_lbl}</button>
+        </div>
       </div>
       <div class="row">
         <div class="row-meta"><div class="row-title">Yer İmleri</div><div class="row-sub">Chrome profilinden otomatik aktarın veya HTML dosyası kullanın</div></div>
@@ -968,7 +1029,10 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
       </div>
       <div class="row">
         <div class="row-meta"><div class="row-title">Şifre Kasası</div><div class="row-sub">Kayıtlı şifrelerinizi yönetin veya Google/Chrome CSV aktarın</div></div>
-        <button type="button" class="btn" data-nav="{PASSWORDS_PAGE_URL}">Şifre Kasasını Aç</button>
+        <div class="row-inline">
+          <button type="button" class="btn" id="importPasswordsCsvSettingsBtn"{priv_dis}>Şifre CSV'si İçe Aktar</button>
+          <button type="button" class="btn" data-nav="{PASSWORDS_PAGE_URL}">Şifre Kasasını Aç</button>
+        </div>
       </div>
     </section>
 "#
@@ -1207,7 +1271,9 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
   document.querySelectorAll("[data-unpause-domain]").forEach((b)=>b.addEventListener("click",()=>post({type:"remove_adblock_paused_domain",domain:b.getAttribute("data-unpause-domain")})));
   document.querySelectorAll("[data-reset-origin]").forEach((b)=>b.addEventListener("click",()=>post({type:"reset_site_permission",origin:b.getAttribute("data-reset-origin"),permission:b.getAttribute("data-reset-perm")})));
   const bind=(id,msg)=>{const el=document.getElementById(id);if(el)el.addEventListener("click",()=>post(msg));};
-  bind("importChromeAllBtn",{type:"import_chrome_all"});
+  const ica=document.getElementById("importChromeAllBtn"),cps=document.getElementById("chromeProfileSelect");
+  if(ica)ica.addEventListener("click",()=>post({type:"import_chrome_all",profile_id:(cps&&cps.value)?cps.value:null}));
+  bind("importPasswordsCsvSettingsBtn",{type:"import_passwords_csv"});
   bind("importChromeAutoBtn",{type:"import_chrome_bookmarks_auto"});
   bind("importChromeHtmlBtn",{type:"import_chrome_bookmarks_html"});
   bind("exportBookmarksBtn",{type:"export_bookmarks_html"});
@@ -1886,8 +1952,10 @@ button,input,select,textarea{{font:inherit;color:inherit;}}
 .btn-primary:hover:not(:disabled){{filter:brightness(.94);background:var(--accent);}}
 .btn-danger{{border-color:var(--danger-border);color:var(--danger-fg);background:rgba(239,68,68,.09);}}
 .btn-danger:hover:not(:disabled){{background:rgba(239,68,68,.18);border-color:var(--danger-fg);}}
-.inp,.textarea{{padding:7px 10px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:12.5px;outline:none;}}
-.inp:focus,.textarea:focus{{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);}}
+.inp,.sel,.textarea{{padding:7px 10px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:12.5px;outline:none;}}
+.inp:focus,.sel:focus,.textarea:focus{{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);}}
+.sel{{max-width:380px;cursor:pointer;}}
+.sel:disabled{{opacity:.55;cursor:not-allowed;}}
 .inp-sm{{min-width:140px;}}
 .textarea{{width:100%;resize:vertical;font-family:"JetBrains Mono","Consolas",monospace;font-size:12px;}}
 .panel{{position:relative;z-index:1;border:1px solid var(--border);border-radius:var(--card-r);background:var(--surface);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);box-shadow:var(--spec-shadow);padding:18px;display:flex;flex-direction:column;gap:14px;}}
@@ -2187,6 +2255,7 @@ mod tests {
                 },
                 is_private: false,
                 chrome_all_importing: false,
+                chrome_profiles: &[],
                 status_message: None,
             };
             let p_data = PasswordsPageData {
@@ -2300,6 +2369,7 @@ mod tests {
             update: UpdateBannerState::default(),
             is_private: true,
             chrome_all_importing: false,
+            chrome_profiles: &[],
             status_message: None,
         });
         assert!(light_settings.contains("--danger-fg:#B91C1C;"));
@@ -2486,5 +2556,78 @@ mod tests {
             parse_internal_message(r#"{"type":"reload_tab"}"#),
             Some(InternalPageMessage::ReloadTab)
         );
+        // Verify ImportChromeAll profile_id parsing & path traversal rejection.
+        assert_eq!(
+            parse_internal_message(r#"{"type":"import_chrome_all"}"#),
+            Some(InternalPageMessage::ImportChromeAll { profile_id: None })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"import_chrome_all","profile_id":null}"#),
+            Some(InternalPageMessage::ImportChromeAll { profile_id: None })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"import_chrome_all","profile_id":"  "}"#),
+            Some(InternalPageMessage::ImportChromeAll { profile_id: None })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"import_chrome_all","profile_id":"Chrome|Profile 1"}"#),
+            Some(InternalPageMessage::ImportChromeAll {
+                profile_id: Some("Chrome|Profile 1".to_string())
+            })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"import_chrome_all","profile_id":"__all__"}"#),
+            Some(InternalPageMessage::ImportChromeAll {
+                profile_id: Some("__all__".to_string())
+            })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"import_chrome_all","profile_id":"../../etc/passwd"}"#),
+            None
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"import_chrome_all","profile_id":"Chrome\\Default"}"#),
+            None
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"import_chrome_all","profile_id":"Chrome/Default"}"#),
+            None
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"import_chrome_all","profile_id":"bad\nctrl"}"#),
+            None
+        );
+        let too_long = format!(r#"{{"type":"import_chrome_all","profile_id":"{}"}}"#, "a".repeat(129));
+        assert_eq!(parse_internal_message(&too_long), None);
+
+        // Verify profile selector & direct CSV button rendering in settings HTML.
+        let profile_opts = [
+            ChromeProfileOption {
+                id: "Chrome|Default".to_string(),
+                label: "Chrome — Mert (Default) · Yer İmleri, Şifreler".to_string(),
+            },
+            ChromeProfileOption {
+                id: "Chrome|Profile 1".to_string(),
+                label: "Chrome — İş (Profile 1) · Ayarlar".to_string(),
+            },
+        ];
+        let multi_settings = render_settings_html(&SettingsPageData {
+            theme: theme_by_id(ThemeId::SunsetGlass),
+            settings: &Settings::default(),
+            workspaces: &[],
+            site_permissions: &[],
+            adblock_refresh_status: None,
+            adblock_refreshing: false,
+            update: UpdateBannerState::default(),
+            is_private: false,
+            chrome_all_importing: false,
+            chrome_profiles: &profile_opts,
+            status_message: None,
+        });
+        assert!(multi_settings.contains(r#"id="chromeProfileSelect""#));
+        assert!(multi_settings.contains(r#"value="Chrome|Default" selected"#));
+        assert!(multi_settings.contains(r#"value="__all__">Tüm Profiller (Hepsini Birleştir)"#));
+        assert!(multi_settings.contains(r#"id="importPasswordsCsvSettingsBtn""#));
+        assert!(multi_settings.contains("Şifre CSV'si İçe Aktar"));
     }
 }

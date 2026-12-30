@@ -2,7 +2,7 @@
 ; Varsayılan kurulum yeri: C:\Program Files\AnvilBrowser (kullanıcı değiştirebilir veya kullanıcı bazlı kurabilir)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.6.0"
+  #define MyAppVersion "0.6.1"
 #endif
 
 #define MyAppName "AnvilBrowser"

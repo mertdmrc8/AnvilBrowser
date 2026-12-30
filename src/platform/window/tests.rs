@@ -549,13 +549,20 @@ fn internal_page_message_route_authorization_blocks_cross_route_access() {
     assert!(!is_message_allowed_for_route(PASSWORDS_PAGE_URL, &open_new));
     assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &open_new));
 
-    let import_all = InternalPageMessage::ImportChromeAll;
+    let import_all = InternalPageMessage::ImportChromeAll { profile_id: None };
     assert!(is_message_allowed_for_route(SETTINGS_PAGE_URL, &import_all));
     assert!(is_message_allowed_for_route(PASSWORDS_PAGE_URL, &import_all));
     assert!(!is_message_allowed_for_route(HISTORY_PAGE_URL, &import_all));
     assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &import_all));
     assert!(!is_message_allowed_for_route(CRASH_PAGE_URL, &import_all));
     assert!(!is_message_allowed_for_route(HOME_PAGE_URL, &import_all));
+
+    let import_csv = InternalPageMessage::ImportPasswordsCsv;
+    assert!(is_message_allowed_for_route(SETTINGS_PAGE_URL, &import_csv));
+    assert!(is_message_allowed_for_route(PASSWORDS_PAGE_URL, &import_csv));
+    assert!(!is_message_allowed_for_route(HISTORY_PAGE_URL, &import_csv));
+    assert!(!is_message_allowed_for_route(DOWNLOADS_PAGE_URL, &import_csv));
+    assert!(!is_message_allowed_for_route(HOME_PAGE_URL, &import_csv));
 }
 
 #[cfg(windows)]

@@ -2,7 +2,7 @@
   <img src="assets/brand/anvilbrowser_banner.png" alt="AnvilBrowser Banner" width="100%" />
 </p>
 
-# AnvilBrowser v0.6.0
+# AnvilBrowser v0.6.1
 
 **Anvil Forge** ekosisteminin **Windows** için **Rust + Win32 + WebView2** ile geliştirilen, düşük bellek tüketimli, **Windows 11 Mica** cam efektli, dikey veya klasik üst sekmeli ve yerleşik reklam engelleyicili masaüstü web tarayıcısı.
 
@@ -19,7 +19,7 @@
 - **Sol Kenar veya Klasik Üst Sekmeler:** Ayarlar'dan tek tıkla minimal sol dikey sekme rayı veya klasik Chrome tarzı üst yatay sekme şeridi arasında geçiş; gerçek site favicon'ları, çalışma alanı ipuçları ve yan yana bölünmüş görünüm (`Ctrl+Shift+S`).
 - **Gruplanmış Yer İmi Kartlı Anasayfa (`anvil://home`) & URL Yıldızı:** Aktif temayla tam uyumlu buzlu cam anasayfa, kategori grupları, kart ekleme/taşıma/silme, üst çubuk Anasayfa düğmesi ve adres çubuğu içindeki tıklanabilir **Yer İmi Yıldızı** (`Ctrl+D`) ile hızlı klasör seçme popover'ı.
 - **Canlı İndirmeler Açılır Paneli & Site İzin İstemi:** Üst çubuktaki İndirmeler simgesine tıklandığında açılan canlı ilerleme/duraklatma/iptal flyout paneli (gizli moddaki aktif indirmeler dahil) ve kamera, mikrofon, konum, bildirim gibi istekler için engelleyici olmayan uygulama içi **Site İzin İstemi**.
-- **Tek Tıkla Chrome İçe Aktarma & DPAPI Kasa:** Ayarlar (`anvil://settings`), Şifre Kasası (`anvil://passwords`), Ayarlar Çekmecesi ve `Ctrl+K` Komut Paleti üzerinden tek tıkla Chrome/Edge profilinden **ayarlar** (`Preferences`), **yer imleri** (`Bookmarks`) ve **şifreleri** (`Login Data`, standart Windows DPAPI + CNG `bcrypt.dll` AES-256-GCM; Chrome 127+ `v20` App-Bound korumalı kayıtları atlayıp dürüstçe raporlar ve CSV içe aktarmaya yönlendirir) aktarır. Şifreleri **Windows DPAPI** ile şifreleyerek saklar ve eşleşen sitelerde adres çubuğu yanındaki anahtar menüsünden tek tıkla otomatik doldurma/kopyalama sunar.
+- **Tek Tıkla Chrome İçe Aktarma & DPAPI Kasa:** Ayarlar (`anvil://settings`), Şifre Kasası (`anvil://passwords`), Ayarlar Çekmecesi ve `Ctrl+K` Komut Paleti üzerinden çoklu **Chrome/Edge profil seçici** (tek profil veya **Tüm Profilleri Birleştir**) ile **ayarlar** (`Preferences`), **yer imleri** (`Bookmarks`, `Bookmarks.bak` yedeği, `Account Bookmarks` ve Chrome 130+ `account_bookmark_bar` / `account_other` / `account_synced` hesap kökleri) ve **şifreleri** (hem `Login Data` hem **`Login Data For Account`**, canlı SQLite `-wal` sidecar desteğiyle, standart Windows DPAPI + CNG `bcrypt.dll` AES-256-GCM; Chrome 127+ `v20` App-Bound korumalı kayıtları atlayıp dürüstçe raporlar ve Ayarlar içindeki doğrudan **Şifre CSV'si İçe Aktar** düğmesine yönlendirir) aktarır. Şifreleri **Windows DPAPI** ile şifreleyerek saklar ve eşleşen sitelerde adres çubuğu yanındaki anahtar menüsünden tek tıkla otomatik doldurma/kopyalama sunar.
 - **Oyun / Akış Odak Modu (`Ctrl+Alt+G`), Ekran Görüntüsü & Alan Adı Bazlı Yakınlaştırma:** Dikkati dağıtan tarayıcı öğelerini azaltıp arka plan yükünü hafifleten tek tuş odak modu, `Ctrl+Shift+X` ile anında PNG ekran görüntüsü alma ve her alan adı için ayrı yakınlaştırma düzeyini hatırlama.
 - **Otomatik Sekme Uyutma (Memory Saver):** Pasif arka plan sekmelerini belirlenen süre sonunda otomatik uyutur; ses çalan, sabitlenen, aktif indirmesi olan, kaydedilmemiş form verisi (`form_dirty`) bulunan veya "Asla Uyutma" listesindeki alan adlarını korur.
 - **Yerleşik Kalkan & Reklam Engelleyici:** `adblock` motoruyla site bazlı ve genel engelleme kontrolü, arka planda çevrimiçi filtre listesi güncelleme; Google Auth & Flow uyumluluğu.

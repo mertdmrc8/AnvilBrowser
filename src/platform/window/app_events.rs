@@ -980,7 +980,7 @@ impl BrowserApp {
         }
     }
 
-    pub(super) fn start_chrome_all_import_background(&mut self) {
+    pub(super) fn start_chrome_all_import_background(&mut self, profile_id: Option<String>) {
         if self.is_private {
             let msg = "Gizli pencerede içe aktarma devre dışıdır.".to_string();
             self.internal_status_msgs.insert(SETTINGS_PAGE_URL, msg.clone());
@@ -1012,15 +1012,7 @@ impl BrowserApp {
             .name("anvil-chrome-import".to_string())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    match crate::chrome_import::detect_chrome_profile() {
-                        Some(profile) => {
-                            Ok(crate::chrome_import::import_all_from_chrome_profile(&profile))
-                        }
-                        None => Err(
-                            "Bilgisayarda otomatik Chrome veya Edge profili bulunamadı."
-                                .to_string(),
-                        ),
-                    }
+                    crate::chrome_import::import_from_chrome_selection(profile_id.as_deref())
                 }))
                 .unwrap_or_else(|_| {
                     Err("Chrome içe aktarma sırasında beklenmeyen bir hata oluştu.".to_string())
@@ -1136,7 +1128,7 @@ impl BrowserApp {
                     self.refresh_password_match_cache();
 
                     let mut lines = vec![
-                        format!("{browser_name} ({profile_name}) profilinden aktarım tamamlandı:"),
+                        format!("{browser_name} — {profile_name} profilinden aktarım tamamlandı:"),
                         if zooms_applied > 0 {
                             format!("• Ayarlar: {settings_applied} ayar, {zooms_applied} site yakınlaştırması")
                         } else {
@@ -1145,14 +1137,14 @@ impl BrowserApp {
                         format!("• Yer imleri: {bm_inserted} yeni, {bm_updated} güncellendi"),
                         format!("• Şifreler: {pw_inserted} yeni, {pw_updated} güncellendi"),
                     ];
-                    if failed_pw > 0 {
+                    if failed_pw > 0 && !notes.iter().any(|n| n.contains("çözülemedi")) {
                         lines.push(format!("• Çözülemeyen şifre satırı: {failed_pw}"));
                     }
                     if v20_count > 0 {
                         let already_explained = notes.iter().any(|n| n.contains("v20"));
                         if !already_explained {
                             lines.push(format!(
-                                "• Not: {v20_count} şifre Chrome App-Bound (v20) korumalıdır. chrome://password-manager/settings üzerinden CSV dışa aktarıp 'CSV İçe Aktar' ile aktarabilirsiniz."
+                                "• Not: {v20_count} şifre Chrome'un App-Bound (v20) koruması nedeniyle doğrudan okunamadı. Chrome'da chrome://password-manager/settings sayfasından CSV dışa aktarıp 'Şifre CSV'si İçe Aktar' düğmesiyle aktarabilirsiniz."
                             ));
                         }
                     }
@@ -1161,9 +1153,9 @@ impl BrowserApp {
                     }
                     let summary = lines.join("\n");
                     let short_summary = format!(
-                        "{browser_name} ({profile_name}): {settings_applied} ayar, {bm_inserted}+{bm_updated} yer imi, {pw_inserted}+{pw_updated} şifre aktarıldı{}.",
+                        "{browser_name} — {profile_name}: {settings_applied} ayar, {bm_inserted}+{bm_updated} yer imi, {pw_inserted}+{pw_updated} şifre aktarıldı{}.",
                         if v20_count > 0 {
-                            format!(" ({v20_count} şifre v20 korumalı — CSV İçe Aktar önerilir)")
+                            format!(" ({v20_count} şifre v20 korumalı — 'Şifre CSV'si İçe Aktar' önerilir)")
                         } else {
                             String::new()
                         }

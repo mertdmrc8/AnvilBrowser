@@ -1312,6 +1312,7 @@ fn live_webview2_internal_bridge_home_and_settings() {
         update: UpdateBannerState::default(),
         is_private: false,
         chrome_all_importing: false,
+        chrome_profiles: &[],
         status_message: None,
     });
     mgr.create_or_wake_tab(

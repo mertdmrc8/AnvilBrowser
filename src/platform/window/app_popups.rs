@@ -1372,7 +1372,7 @@ impl BrowserApp {
             }
             PopupAction::ImportChromeAll => {
                 self.confirm_clear_passwords_until = None;
-                self.start_chrome_all_import_background();
+                self.start_chrome_all_import_background(None);
             }
             PopupAction::ImportPasswordsCsv => {
                 self.confirm_clear_passwords_until = None;

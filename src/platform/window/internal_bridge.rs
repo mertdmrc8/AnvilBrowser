@@ -8,8 +8,8 @@ use crate::config::{
 };
 use crate::home_page::{self, HomeBookmarkCard, HomeTopSite};
 use crate::internal_pages::{
-    self, DownloadPageEntry, DownloadsPageData, HistoryPageData, HistoryPageEntry,
-    InternalPageMessage, PasswordPageEntry, PasswordsPageData, SettingsPageData,
+    self, ChromeProfileOption, DownloadPageEntry, DownloadsPageData, HistoryPageData,
+    HistoryPageEntry, InternalPageMessage, PasswordPageEntry, PasswordsPageData, SettingsPageData,
     SitePermissionEntry, UpdateBannerState, WorkspaceSummary,
 };
 use crate::passwords::{self};
@@ -54,10 +54,11 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::SetCustomAdblockRules { .. }
                 | InternalPageMessage::RemoveAdblockPausedDomain { .. }
                 | InternalPageMessage::ResetSitePermission { .. }
-                | InternalPageMessage::ImportChromeAll
+                | InternalPageMessage::ImportChromeAll { .. }
                 | InternalPageMessage::ImportChromeBookmarksAuto
                 | InternalPageMessage::ImportChromeBookmarksHtml
                 | InternalPageMessage::ExportBookmarksHtml
+                | InternalPageMessage::ImportPasswordsCsv
                 | InternalPageMessage::PickDownloadDir
                 | InternalPageMessage::ResetDownloadDir
                 | InternalPageMessage::CheckForUpdates
@@ -73,7 +74,7 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::RevealPassword { .. }
                 | InternalPageMessage::CopyPassword { .. }
                 | InternalPageMessage::DeletePassword { .. }
-                | InternalPageMessage::ImportChromeAll
+                | InternalPageMessage::ImportChromeAll { .. }
                 | InternalPageMessage::ImportPasswordsCsv
                 | InternalPageMessage::ExportPasswordsCsv
                 | InternalPageMessage::ClearAllPasswords
@@ -278,6 +279,17 @@ impl BrowserApp {
                     }
                     _ => (None, None),
                 };
+                let chrome_profiles: Vec<ChromeProfileOption> = if self.is_private {
+                    Vec::new()
+                } else {
+                    chrome_import::detect_all_chrome_profiles()
+                        .into_iter()
+                        .map(|p| ChromeProfileOption {
+                            label: p.display_label(),
+                            id: p.id,
+                        })
+                        .collect()
+                };
                 let data = SettingsPageData {
                     theme,
                     settings: &self.settings,
@@ -294,6 +306,7 @@ impl BrowserApp {
                     },
                     is_private: self.is_private,
                     chrome_all_importing: self.chrome_all_importing,
+                    chrome_profiles: &chrome_profiles,
                     status_message: status,
                 };
                 internal_pages::render_settings_html(&data)
@@ -704,8 +717,8 @@ impl BrowserApp {
                 self.save_settings_if_normal();
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
-            InternalPageMessage::ImportChromeAll => {
-                self.start_chrome_all_import_background();
+            InternalPageMessage::ImportChromeAll { profile_id } => {
+                self.start_chrome_all_import_background(profile_id);
             }
             InternalPageMessage::ImportChromeBookmarksAuto => {
                 if !self.is_private {
