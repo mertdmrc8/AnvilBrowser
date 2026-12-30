@@ -11,6 +11,8 @@ const MAX_PREVIEW_WIDTH: u32 = 240;
 const MAX_PREVIEW_HEIGHT: u32 = 140;
 const MAX_PREVIEW_BYTES: usize = 40 * 1024;
 const DEFAULT_JPEG_QUALITY: u8 = 72;
+const MAX_SCREENSHOT_DECODE_DIM: u32 = 8192;
+const MAX_SCREENSHOT_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
 const MAX_DOWNLOAD_FILENAME_CHARS: usize = 180;
 const MAX_DOWNLOAD_EXT_CHARS: usize = 40;
 
@@ -66,6 +68,56 @@ pub fn resize_preview_jpeg(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
     }
 
     Err("failed to encode preview JPEG".to_string())
+}
+
+/// Decodes PNG bytes with bounded dimensions/allocation, downscales preserving aspect ratio
+/// to fit within `max_w x max_h`, and returns premultiplied RGBA8 pixels ready for `tiny-skia`.
+pub fn build_screenshot_preview_rgba(
+    png_bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if png_bytes.is_empty() || max_w == 0 || max_h == 0 {
+        return None;
+    }
+    let mut reader = image::ImageReader::with_format(
+        std::io::Cursor::new(png_bytes),
+        ImageFormat::Png,
+    );
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SCREENSHOT_DECODE_DIM);
+    limits.max_image_height = Some(MAX_SCREENSHOT_DECODE_DIM);
+    limits.max_alloc = Some(MAX_SCREENSHOT_DECODE_ALLOC);
+    reader.limits(limits);
+
+    let img = reader.decode().ok()?;
+    if img.width() == 0 || img.height() == 0 {
+        return None;
+    }
+    let resized = if img.width() > max_w || img.height() > max_h {
+        img.resize(max_w, max_h, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    let mut out = rgba.into_raw();
+    for px in out.as_chunks_mut::<4>().0 {
+        let a = px[3] as u16;
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else {
+            px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
+            px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
+            px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
+        }
+    }
+    Some((w, h, out))
 }
 
 pub(super) fn encode_js_string(value: &str) -> String {

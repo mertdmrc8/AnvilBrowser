@@ -1007,6 +1007,55 @@ pub(super) fn exec_deferred_ops(
                 }
                 let _ = shell_open_path(&path);
             }
+            DeferredWinOp::OpenScreenshotFile(path) => {
+                let ok = is_screenshot_png_path(&path) && shell_open_path(&path);
+                if !ok {
+                    let next_ops = with_ctx(hwnd, |ctx| {
+                        if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                            app.show_toast("Ekran görüntüsü açılamadı.");
+                            app.take_deferred_ops()
+                        } else {
+                            Vec::new()
+                        }
+                    });
+                    if let Some(nops) = next_ops {
+                        exec_deferred_ops(hwnd, url_edit, popup_host, nops);
+                    }
+                }
+            }
+            DeferredWinOp::RevealScreenshotFile(path) => {
+                let ok = is_screenshot_png_path(&path) && shell_reveal_in_explorer(&path);
+                if !ok {
+                    let next_ops = with_ctx(hwnd, |ctx| {
+                        if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                            app.show_toast("Ekran görüntüsü klasörü açılamadı.");
+                            app.take_deferred_ops()
+                        } else {
+                            Vec::new()
+                        }
+                    });
+                    if let Some(nops) = next_ops {
+                        exec_deferred_ops(hwnd, url_edit, popup_host, nops);
+                    }
+                }
+            }
+            DeferredWinOp::CopyScreenshotImage(path) => {
+                let msg = match copy_png_file_to_clipboard_dib(hwnd, &path) {
+                    Ok(()) => "Ekran görüntüsü panoya kopyalandı.".to_string(),
+                    Err(err) => format!("Pano hatası: {err}"),
+                };
+                let next_ops = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        app.show_toast(msg);
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
+                    }
+                });
+                if let Some(nops) = next_ops {
+                    exec_deferred_ops(hwnd, url_edit, popup_host, nops);
+                }
+            }
             DeferredWinOp::ShowMessageBox {
                 title,
                 text,

@@ -974,9 +974,42 @@ fn browser_process_exited_clears_pending_creating_and_emits_event_and_missing_sc
             tab_id: 999,
             ok: false,
             error: Some(_),
+            preview_rgba: None,
             ..
         }
     ));
+}
+
+#[test]
+fn build_screenshot_preview_rgba_decodes_resizes_premultiplies_and_rejects_corrupt_input() {
+    // Large 1120x800 PNG (7:5) fits within 560x320 -> exact 448x320 preserving aspect ratio.
+    let large_png = make_synthetic_png(1120, 800);
+    let (w, h, rgba) = build_screenshot_preview_rgba(&large_png, 560, 320)
+        .expect("large PNG should produce preview RGBA");
+    assert_eq!((w, h), (448, 320));
+    assert_eq!(rgba.len(), (w * h * 4) as usize);
+
+    // Small 200x100 PNG with semi-transparent pixel is kept unscaled and premultiplied.
+    let mut small = RgbaImage::from_pixel(200, 100, Rgba([200, 100, 50, 128]));
+    small.put_pixel(0, 0, Rgba([255, 80, 40, 0]));
+    let mut small_png = Vec::new();
+    small
+        .write_to(&mut Cursor::new(&mut small_png), ImageFormat::Png)
+        .expect("encode small PNG");
+    let (sw, sh, srgba) = build_screenshot_preview_rgba(&small_png, 560, 320)
+        .expect("small PNG should decode");
+    assert_eq!((sw, sh), (200, 100));
+    assert_eq!(srgba.len(), (200 * 100 * 4) as usize);
+    // Fully transparent pixel zeroes RGB under premultiplication.
+    assert_eq!(&srgba[0..4], &[0, 0, 0, 0]);
+    // Semi-transparent pixel premultiplies RGB by 128/255.
+    assert_eq!(&srgba[4..8], &[100, 50, 25, 128]);
+
+    // Corrupt, empty, and zero-bound inputs return None cleanly.
+    assert!(build_screenshot_preview_rgba(b"", 560, 320).is_none());
+    assert!(build_screenshot_preview_rgba(b"not a png", 560, 320).is_none());
+    assert!(build_screenshot_preview_rgba(&small_png, 0, 320).is_none());
+    assert!(build_screenshot_preview_rgba(&small_png, 560, 0).is_none());
 }
 
 #[cfg(windows)]

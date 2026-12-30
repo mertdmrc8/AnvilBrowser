@@ -1572,6 +1572,24 @@ impl BrowserApp {
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.take_screenshot();
             }
+            PopupAction::OpenScreenshot(path) => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.deferred_ops
+                    .push(DeferredWinOp::OpenScreenshotFile(path));
+            }
+            PopupAction::RevealScreenshot(path) => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.deferred_ops
+                    .push(DeferredWinOp::RevealScreenshotFile(path));
+            }
+            PopupAction::CopyScreenshotImage(path) => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.deferred_ops
+                    .push(DeferredWinOp::CopyScreenshotImage(path));
+            }
             PopupAction::ToggleBookmark => {
                 self.open_bookmark_popover_for_focused();
             }

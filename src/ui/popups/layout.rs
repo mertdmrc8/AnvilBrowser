@@ -292,6 +292,26 @@ pub fn compute_anchored_popup_rect(
     Rect::new(x, y, w, h)
 }
 
+/// Computes an anchor rect inside `viewport_rect` so `compute_anchored_popup_rect` positions
+/// the screenshot preview card cleanly in the bottom-right corner with DPI-scaled margin.
+pub fn compute_screenshot_preview_anchor(
+    viewport_rect: Rect,
+    popup_w: i32,
+    popup_h: i32,
+    dpi_scale: f32,
+) -> Rect {
+    let dpi = safe_dpi(dpi_scale);
+    let margin = scale_px(16, dpi);
+    let anchor_x = (viewport_rect.right() - margin - popup_w).max(viewport_rect.x);
+    let target_y = (viewport_rect.bottom() - margin - popup_h).max(viewport_rect.y);
+    Rect::new(
+        anchor_x,
+        target_y - ANCHOR_GAP_LOGICAL - 1,
+        popup_w.max(1),
+        1,
+    )
+}
+
 pub fn find_bar_size(dpi_scale: f32) -> (i32, i32) {
     let dpi = safe_dpi(dpi_scale);
     (scale_px(396, dpi), scale_px(40, dpi))
@@ -384,6 +404,7 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
             let h = 12 + 24 + 10 + 52 + 8 + priv_extra + btns_h + 12;
             (s(320), s(h))
         }
+        PopupKind::ScreenshotPreview(_) => (s(312), s(286)),
         PopupKind::LibraryDrawer(_) => (s(364), s(418)),
         PopupKind::Autocomplete => {
             let count = data.autocomplete_items.len().min(MAX_AUTOCOMPLETE_ITEMS);
@@ -1458,6 +1479,111 @@ pub(super) fn build_popover_regions_with_scroll(
                 }),
                 kind: RegionKind::PillButton {
                     label: "Reddet".to_string(),
+                    active: false,
+                    primary: false,
+                    disabled: false,
+                },
+            });
+        }
+
+        PopupKind::ScreenshotPreview(model) => {
+            let mut y = s(12);
+            let icon_sz = s(18);
+            let close_sz = s(24);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y + s(3), icon_sz, icon_sz),
+                action: None,
+                kind: RegionKind::IconButton {
+                    icon: IconId::Camera,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(
+                    pad + icon_sz + s(6),
+                    y,
+                    (inner_w - icon_sz - close_sz - s(12)).max(40),
+                    s(24),
+                ),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: "Ekran Görüntüsü".to_string(),
+                    font_logical: 13,
+                    bold: true,
+                    mono: false,
+                    muted: false,
+                    align: TextAlign::Left,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + inner_w - close_sz, y, close_sz, close_sz),
+                action: Some(PopupAction::Dismiss),
+                kind: RegionKind::IconButton {
+                    icon: IconId::Close,
+                },
+            });
+            y += s(24) + s(10);
+
+            let thumb_h = s(162);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, thumb_h),
+                action: Some(PopupAction::OpenScreenshot(model.path.clone())),
+                kind: RegionKind::ImagePreview,
+            });
+            y += thumb_h + s(8);
+
+            let display_name = if model.filename.trim().is_empty() {
+                "ekran-goruntusu.png".to_string()
+            } else {
+                model.filename.clone()
+            };
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, s(18)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: display_name,
+                    font_logical: 10,
+                    bold: false,
+                    mono: true,
+                    muted: true,
+                    align: TextAlign::Left,
+                },
+            });
+            y += s(18) + s(10);
+
+            let btn_h = s(30);
+            let btn_gap = s(6);
+            let btn_w = (inner_w - 2 * btn_gap) / 3;
+            let last_w = inner_w - 2 * (btn_w + btn_gap);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, btn_w, btn_h),
+                action: Some(PopupAction::OpenScreenshot(model.path.clone())),
+                kind: RegionKind::PrimaryPill {
+                    label: "Aç".to_string(),
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + btn_w + btn_gap, y, btn_w, btn_h),
+                action: Some(PopupAction::CopyScreenshotImage(model.path.clone())),
+                kind: RegionKind::PillButton {
+                    label: "Kopyala".to_string(),
+                    active: false,
+                    primary: false,
+                    disabled: false,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + 2 * (btn_w + btn_gap), y, last_w, btn_h),
+                action: Some(PopupAction::RevealScreenshot(model.path.clone())),
+                kind: RegionKind::PillButton {
+                    label: "Klasör".to_string(),
                     active: false,
                     primary: false,
                     disabled: false,

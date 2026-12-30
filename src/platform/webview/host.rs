@@ -69,14 +69,16 @@ use crate::ui::layout::Rect;
 
 use super::helpers::{
     build_cosmetic_inject_js, build_early_adblock_doc_created_js, build_find_count_js,
-    build_find_js, build_sleep_probe_js, classify_document_request, generate_home_bridge_nonce,
-    inject_home_bridge_nonce_script, map_resource_context, normalize_permission_origin,
-    parse_find_match_count_json, parse_sleep_probe_json, percent_decode_utf8, resize_preview_jpeg,
-    sanitize_download_filename, should_abort_sleep_for_dirty_form, should_navigate_on_wake,
-    write_screenshot_unique,
+    build_find_js, build_screenshot_preview_rgba, build_sleep_probe_js, classify_document_request,
+    generate_home_bridge_nonce, inject_home_bridge_nonce_script, map_resource_context,
+    normalize_permission_origin, parse_find_match_count_json, parse_sleep_probe_json,
+    percent_decode_utf8, resize_preview_jpeg, sanitize_download_filename,
+    should_abort_sleep_for_dirty_form, should_navigate_on_wake, write_screenshot_unique,
 };
 
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
+const SCREENSHOT_PREVIEW_MAX_W: u32 = 560;
+const SCREENSHOT_PREVIEW_MAX_H: u32 = 320;
 use super::{PermissionDecision, WebViewEvent};
 
 use super::handlers::wire_tab_handlers;
@@ -692,6 +694,7 @@ impl WebViewManager {
                 path: fallback_path,
                 ok: false,
                 error: Some("Aktif sekme içeriği henüz hazır değil.".to_string()),
+                preview_rgba: None,
             });
             return;
         };
@@ -701,6 +704,7 @@ impl WebViewManager {
                 path: fallback_path,
                 ok: false,
                 error: Some("Ekran görüntüsü belleği oluşturulamadı.".to_string()),
+                preview_rgba: None,
             });
             return;
         };
@@ -726,11 +730,17 @@ impl WebViewManager {
                         .spawn(move || {
                             match write_screenshot_unique(&dir_w, &filename_w, &png_bytes) {
                                 Ok(saved_path) => {
+                                    let preview_rgba = build_screenshot_preview_rgba(
+                                        &png_bytes,
+                                        SCREENSHOT_PREVIEW_MAX_W,
+                                        SCREENSHOT_PREVIEW_MAX_H,
+                                    );
                                     let _ = tx_w.send(WebViewEvent::ScreenshotCaptured {
                                         tab_id,
                                         path: saved_path.to_string_lossy().to_string(),
                                         ok: true,
                                         error: None,
+                                        preview_rgba,
                                     });
                                 }
                                 Err(err) => {
@@ -739,6 +749,7 @@ impl WebViewManager {
                                         path: fallback_w,
                                         ok: false,
                                         error: Some(err),
+                                        preview_rgba: None,
                                     });
                                 }
                             }
@@ -750,6 +761,7 @@ impl WebViewManager {
                             path: cb_path.clone(),
                             ok: false,
                             error: Some(format!("Kayıt iş parçacığı başlatılamadı: {err}")),
+                            preview_rgba: None,
                         });
                         wake();
                     }
@@ -760,6 +772,7 @@ impl WebViewManager {
                         path: cb_path.clone(),
                         ok: false,
                         error: Some("Ekran görüntüsü boş döndü.".to_string()),
+                        preview_rgba: None,
                     });
                     wake();
                 }
@@ -769,6 +782,7 @@ impl WebViewManager {
                         path: cb_path.clone(),
                         ok: false,
                         error: Some(err),
+                        preview_rgba: None,
                     });
                     wake();
                 }
@@ -788,6 +802,7 @@ impl WebViewManager {
                 path: fallback_path,
                 ok: false,
                 error: Some(format!("Ekran görüntüsü başlatılamadı: {err}")),
+                preview_rgba: None,
             });
         }
     }

@@ -34,7 +34,9 @@ use crate::ui::layout::{
     hit_test, scale_px, split_ratio_from_x,
     HitTarget, Rect, TAB_ROW_HEIGHT_LOGICAL,
 };
-use crate::ui::popups::PopupKind;
+use crate::ui::popups::{
+    compute_screenshot_preview_anchor, popover_preferred_size, PopupKind, ScreenshotPreviewModel,
+};
 use crate::ui::renderer::{
     decode_favicon_pixmap, tab_favicon_slot_px,
 };
@@ -451,13 +453,53 @@ impl BrowserApp {
                     path,
                     ok,
                     error,
+                    preview_rgba,
                 } => {
                     if ok {
-                        let name = std::path::Path::new(&path)
+                        let filename = std::path::Path::new(&path)
                             .file_name()
                             .and_then(|n| n.to_str())
-                            .unwrap_or("ekran-goruntusu.png");
-                        self.show_toast(format!("Ekran görüntüsü kaydedildi: {name}"));
+                            .unwrap_or("ekran-goruntusu.png")
+                            .to_string();
+                        let (preview_w, preview_h, preview_pixels) =
+                            preview_rgba.unwrap_or((0, 0, Vec::new()));
+                        let kind = PopupKind::ScreenshotPreview(ScreenshotPreviewModel {
+                            path,
+                            filename,
+                            preview_w,
+                            preview_h,
+                            preview_rgba: preview_pixels,
+                        });
+                        self.last_popover_kind = Some(kind.clone());
+                        let data = self.build_popover_data(None, Vec::new(), false, false);
+                        let (pref_w, pref_h) = popover_preferred_size(&kind, &data, self.dpi_scale);
+                        let vp = match self.session.active_workspace().split {
+                            Some(split) if split.focused == SplitPane::Right => {
+                                self.layout
+                                    .secondary_webview
+                                    .unwrap_or(self.layout.primary_webview)
+                            }
+                            _ => self.layout.primary_webview,
+                        };
+                        let target_vp = if !vp.is_empty() {
+                            vp
+                        } else {
+                            Rect::new(0, 0, self.client_w, self.client_h)
+                        };
+                        let anchor_client = compute_screenshot_preview_anchor(
+                            target_vp,
+                            pref_w,
+                            pref_h,
+                            self.dpi_scale,
+                        );
+                        let screen_rect = client_rect_to_screen(self.hwnd, anchor_client);
+                        self.deferred_ops.push(DeferredWinOp::ShowPopover {
+                            kind,
+                            screen_rect,
+                            data,
+                            theme_id: self.settings.theme,
+                            dpi_scale: self.dpi_scale,
+                        });
                     } else {
                         let msg = error
                             .unwrap_or_else(|| "Ekran görüntüsü alınamadı.".to_string());

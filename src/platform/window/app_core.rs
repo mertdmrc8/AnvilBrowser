@@ -280,6 +280,9 @@ pub(super) enum DeferredWinOp {
         path: String,
         warn_dangerous: bool,
     },
+    OpenScreenshotFile(String),
+    RevealScreenshotFile(String),
+    CopyScreenshotImage(String),
     ShowMessageBox {
         title: String,
         text: String,

@@ -880,3 +880,54 @@ fn close_confirm_prompt_warns_on_multiple_tabs_and_active_downloads_and_skips_up
     // Auto-updater shutdown never blocks on confirmation.
     assert!(build_close_confirm_prompt(12, true, true, true).is_none());
 }
+
+#[cfg(windows)]
+#[test]
+fn encode_rgba_as_cf_dib_emits_valid_bottom_up_32bit_header_and_pixels() {
+    use super::win32_helpers::{encode_rgba_as_cf_dib, is_screenshot_png_path};
+
+    // 2x2 straight RGBA:
+    // top row:    (red,   green)
+    // bottom row: (blue,  amber@alpha=128)
+    let rgba = [
+        255, 0, 0, 255, 0, 255, 0, 255, // row 0 (top)
+        0, 0, 255, 255, 240, 120, 30, 128, // row 1 (bottom)
+    ];
+    let dib = encode_rgba_as_cf_dib(2, 2, &rgba).expect("valid 2x2 DIB");
+    assert_eq!(dib.len(), 40 + 2 * 2 * 4);
+    assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40); // biSize
+    assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2); // biWidth
+    assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2); // biHeight (bottom-up)
+    assert_eq!(u16::from_le_bytes(dib[12..14].try_into().unwrap()), 1); // biPlanes
+    assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32); // biBitCount
+    assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0); // BI_RGB
+    assert_eq!(u32::from_le_bytes(dib[20..24].try_into().unwrap()), 16); // biSizeImage
+
+    // DIB row 0 = source bottom row in BGRA order.
+    assert_eq!(&dib[40..44], &[255, 0, 0, 255]); // blue
+    assert_eq!(&dib[44..48], &[30, 120, 240, 128]); // amber
+    // DIB row 1 = source top row in BGRA order.
+    assert_eq!(&dib[48..52], &[0, 0, 255, 255]); // red
+    assert_eq!(&dib[52..56], &[0, 255, 0, 255]); // green
+
+    // Invalid dimensions or mismatched lengths rejected cleanly.
+    assert!(encode_rgba_as_cf_dib(0, 2, &[]).is_none());
+    assert!(encode_rgba_as_cf_dib(2, 0, &[]).is_none());
+    assert!(encode_rgba_as_cf_dib(2, 2, &rgba[..12]).is_none());
+
+    // PNG path guard enforces case-insensitive .png extension AND existing file.
+    let dir = std::env::temp_dir().join(format!(
+        "anvil_ss_guard_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let png_path = dir.join("shot.PNG");
+    let exe_path = dir.join("bad.exe");
+    std::fs::write(&png_path, b"stub").unwrap();
+    std::fs::write(&exe_path, b"stub").unwrap();
+    assert!(is_screenshot_png_path(&png_path.to_string_lossy()));
+    assert!(!is_screenshot_png_path(&exe_path.to_string_lossy()));
+    assert!(!is_screenshot_png_path(&dir.join("missing.png").to_string_lossy()));
+    assert!(!is_screenshot_png_path(""));
+    let _ = std::fs::remove_dir_all(&dir);
+}
