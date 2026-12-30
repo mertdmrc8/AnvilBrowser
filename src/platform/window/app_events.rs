@@ -57,7 +57,7 @@ use super::win32_helpers::*;
 impl BrowserApp {
     pub(super) fn drain_webview_events(&mut self) {
         // Clear coalesced wake flag BEFORE draining so any event arriving concurrently re-arms it.
-        self.webview_wake_pending.store(false, Ordering::Release);
+        self.webview_wake_pending.store(false, Ordering::SeqCst);
         self.webview.poll_internal();
         self.drain_bg_jobs();
         let mut needs_paint = false;
@@ -133,7 +133,7 @@ impl BrowserApp {
                             self.session.focus_split_pane(pane);
                             self.sync_url_display();
                             self.refresh_password_match_cache();
-                            self.refresh_bookmark_state_cache();
+                            self.refresh_bookmark_star_state();
                             self.sync_layout_and_views();
                             self.sync_status_pill();
                             needs_paint = true;
@@ -657,7 +657,7 @@ impl BrowserApp {
                                                 .map(|()| host_lower)
                                         });
                                     let _ = tx.send(AsyncBgJobResult::FaviconDecoded {
-                                        tab_id,
+                                        tab_id: Some(tab_id),
                                         expected_url: url,
                                         pixmap,
                                         invalidated_host,
@@ -781,7 +781,7 @@ impl BrowserApp {
         }
         if refresh_pw_badge {
             self.refresh_password_match_cache();
-            self.refresh_bookmark_state_cache();
+            self.refresh_bookmark_star_state();
             if self.focused_shows_bookmark_star() != !self.layout.url_bookmark_btn.is_empty() {
                 self.sync_layout_and_views();
             }
@@ -850,7 +850,7 @@ impl BrowserApp {
                         });
                         match res {
                             Some(Ok(())) => {
-                                self.refresh_bookmark_state_cache();
+                                self.reload_bookmark_bar_entries();
                                 self.refresh_open_home_tabs();
                                 needs_paint = true;
                             }
@@ -871,7 +871,7 @@ impl BrowserApp {
                         let res = self.db.as_ref().map(|db| db.remove_bookmark(&url));
                         match res {
                             Some(Ok(_)) => {
-                                self.refresh_bookmark_state_cache();
+                                self.reload_bookmark_bar_entries();
                                 self.refresh_other_home_tabs(tab_id);
                                 needs_paint = true;
                             }
@@ -899,7 +899,7 @@ impl BrowserApp {
                             .map(|db| db.update_bookmark_group(&url, &group_name));
                         match res {
                             Some(Ok(_)) => {
-                                self.refresh_bookmark_state_cache();
+                                self.reload_bookmark_bar_entries();
                                 if no_reload {
                                     self.refresh_other_home_tabs(tab_id);
                                 } else {
@@ -935,7 +935,7 @@ impl BrowserApp {
                             .map(|db| db.update_bookmark(&old_url, &url, &title, &group_name));
                         match res {
                             Some(Ok(true)) => {
-                                self.refresh_bookmark_state_cache();
+                                self.reload_bookmark_bar_entries();
                                 self.refresh_open_home_tabs();
                                 needs_paint = true;
                             }
@@ -965,7 +965,7 @@ impl BrowserApp {
                             .map(|db| db.reorder_bookmarks_in_group(&ordered_urls));
                         match res {
                             Some(Ok(())) => {
-                                self.refresh_bookmark_state_cache();
+                                self.reload_bookmark_bar_entries();
                                 self.refresh_other_home_tabs(tab_id);
                                 needs_paint = true;
                             }
@@ -989,7 +989,7 @@ impl BrowserApp {
                             .map(|db| db.rename_bookmark_group(&old_name, &new_name));
                         match res {
                             Some(Ok(_)) => {
-                                self.refresh_bookmark_state_cache();
+                                self.reload_bookmark_bar_entries();
                                 self.refresh_open_home_tabs();
                                 needs_paint = true;
                             }
@@ -1010,7 +1010,7 @@ impl BrowserApp {
                         let res = self.db.as_ref().map(|db| db.delete_bookmark_group(&name));
                         match res {
                             Some(Ok(_)) => {
-                                self.refresh_bookmark_state_cache();
+                                self.reload_bookmark_bar_entries();
                                 self.refresh_open_home_tabs();
                                 needs_paint = true;
                             }
@@ -1338,7 +1338,7 @@ impl BrowserApp {
                                 }
                             }
                         }
-                        self.refresh_bookmark_state_cache();
+                        self.reload_bookmark_bar_entries();
                         refresh_home = true;
                         needs_paint = true;
                     }
@@ -1378,7 +1378,7 @@ impl BrowserApp {
                                             });
                                         }
                                     }
-                                    self.refresh_bookmark_state_cache();
+                                    self.reload_bookmark_bar_entries();
                                     refresh_home = true;
                                     needs_paint = true;
                                 }
@@ -1478,24 +1478,25 @@ impl BrowserApp {
                     invalidated_host,
                 } => {
                     if let Some(ref host_lower) = invalidated_host {
-                        self.home_favicon_cache.borrow_mut().remove(host_lower);
-                    }
-                    if let Some(pm) = pixmap {
-                        if let Some(host_lower) = invalidated_host {
-                            if self.settings.show_bookmarks_bar {
-                                if self.domain_favicons.len() >= 128
-                                    && !self.domain_favicons.contains_key(&host_lower)
-                                {
-                                    self.domain_favicons.clear();
-                                }
-                                self.domain_favicons.insert(host_lower, pm.clone());
-                                if !self.layout.bookmarks_bar.is_empty() {
-                                    self.invalidate_rect(self.layout.bookmarks_bar);
-                                }
-                            } else {
-                                self.domain_favicons.remove(&host_lower);
-                            }
+                        if tab_id.is_some() {
+                            self.home_favicon_cache.borrow_mut().remove(host_lower);
                         }
+                        if self.settings.show_bookmarks_bar && !self.is_private {
+                            if self.domain_favicons.len() >= 128
+                                && !self.domain_favicons.contains_key(host_lower)
+                            {
+                                self.domain_favicons.clear();
+                            }
+                            self.domain_favicons
+                                .insert(host_lower.clone(), pixmap.clone());
+                            if pixmap.is_some() && !self.layout.bookmarks_bar.is_empty() {
+                                self.invalidate_rect(self.layout.bookmarks_bar);
+                            }
+                        } else {
+                            self.domain_favicons.remove(host_lower);
+                        }
+                    }
+                    if let (Some(tab_id), Some(pm)) = (tab_id, pixmap) {
                         let still_matches = self
                             .session
                             .tab(tab_id)
@@ -1745,7 +1746,7 @@ impl BrowserApp {
                     let browser_name = bundle.browser_name;
                     let profile_name = bundle.profile_name;
 
-                    self.refresh_bookmark_state_cache();
+                    self.reload_bookmark_bar_entries();
                     self.refresh_password_match_cache();
 
                     let mut lines = vec![
@@ -2212,7 +2213,7 @@ impl BrowserApp {
                     self.session.focus_split_pane(pane);
                     self.sync_url_display();
                     self.refresh_password_match_cache();
-                    self.refresh_bookmark_state_cache();
+                    self.refresh_bookmark_star_state();
                     self.sync_layout_and_views();
                     self.sync_active_tab_indicator_target(true);
                     self.sync_status_pill();
@@ -2240,7 +2241,7 @@ impl BrowserApp {
                     self.sync_layout_and_views();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
-                    self.refresh_bookmark_state_cache();
+                    self.refresh_bookmark_star_state();
                     self.sync_status_pill();
                     self.invalidate();
                 }
@@ -2251,13 +2252,17 @@ impl BrowserApp {
                     self.sync_layout_and_views();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
-                    self.refresh_bookmark_state_cache();
+                    self.refresh_bookmark_star_state();
                     self.sync_status_pill();
                     self.invalidate();
                 }
             }
             HitTarget::BookmarkBarItem(idx) => {
-                if let Some(url) = self.bookmark_bar_entries.get(idx).map(|b| b.url.clone()) {
+                if let Some(url) = self
+                    .bookmark_bar_entries
+                    .get(idx)
+                    .and_then(|b| home_page::validate_http_url(&b.url))
+                {
                     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                     if ctrl {
                         self.open_new_tab(url);
@@ -2323,7 +2328,11 @@ impl BrowserApp {
             HitTarget::Forward => self.open_history_target_in_new_tab(1),
             HitTarget::Home => self.open_new_tab(self.settings.resolved_homepage_url()),
             HitTarget::BookmarkBarItem(idx) => {
-                if let Some(url) = self.bookmark_bar_entries.get(idx).map(|b| b.url.clone()) {
+                if let Some(url) = self
+                    .bookmark_bar_entries
+                    .get(idx)
+                    .and_then(|b| home_page::validate_http_url(&b.url))
+                {
                     self.open_new_tab(url);
                 }
             }

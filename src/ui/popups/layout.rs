@@ -153,14 +153,18 @@ pub fn compute_hover_preview_rect(
 
 pub fn tooltip_preferred_size(text: &str, dpi_scale: f32) -> (i32, i32) {
     let dpi = safe_dpi(dpi_scale);
-    if let Some((line1, line2)) = text.split_once('\n') {
+    if let Some((line1, line2)) = text
+        .split_once('\n')
+        .filter(|(_, l2)| !l2.trim().is_empty())
+    {
         let c1 = line1.trim().chars().count().clamp(1, 72) as f32;
         let c2 = line2.trim().chars().count().clamp(1, 84) as f32;
         let max_c = c1.max(c2 * 0.92);
         let w = ((max_c * 6.4 + 22.0) * dpi).round() as i32;
         return (w.clamp(scale_px(96, dpi), scale_px(360, dpi)), scale_px(44, dpi));
     }
-    let char_count = text.chars().count().clamp(1, 72) as f32;
+    let single = text.split_once('\n').map_or(text, |(l1, _)| l1).trim();
+    let char_count = single.chars().count().clamp(1, 72) as f32;
     let w = ((char_count * 6.4 + 20.0) * dpi).round() as i32;
     (w.clamp(scale_px(56, dpi), scale_px(320, dpi)), scale_px(28, dpi))
 }
@@ -379,7 +383,7 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
         PopupKind::ShieldMenu => (s(276), s(212)),
         PopupKind::RamMenu => (s(272), s(188)),
         PopupKind::MainMenu => {
-            let rows = if data.is_private { 9 } else { 11 };
+            let rows = if data.is_private { 9 } else { 12 };
             (s(264), s(16 + rows * 32 + 27))
         }
         PopupKind::SettingsDrawer(_) => (s(SETTINGS_W_LOGICAL), s(SETTINGS_H_LOGICAL)),
@@ -695,14 +699,16 @@ pub(super) fn build_popover_regions_with_scroll(
                 "",
                 PopupAction::OpenLibrary(LibraryTab::Bookmarks),
             );
-            push_row(
-                &mut regions,
-                &mut y,
-                IconId::Star,
-                "Yer İmleri Çubuğu",
-                "Ctrl+Shift+B",
-                PopupAction::ToggleShowBookmarksBar,
-            );
+            if !data.is_private {
+                push_row(
+                    &mut regions,
+                    &mut y,
+                    IconId::Star,
+                    "Yer İmleri Çubuğu",
+                    "Ctrl+Shift+B",
+                    PopupAction::ToggleShowBookmarksBar,
+                );
+            }
             push_row(
                 &mut regions,
                 &mut y,
@@ -747,6 +753,19 @@ pub(super) fn build_popover_regions_with_scroll(
                     PopupAction::ToggleBookmark,
                 );
             }
+            let pin_menu_label = if data.focused_tab_pinned {
+                "Sabitlemeyi Kaldır"
+            } else {
+                "Sekmeyi Sabitle"
+            };
+            push_row(
+                &mut regions,
+                &mut y,
+                IconId::Pin,
+                pin_menu_label,
+                "Alt+P",
+                PopupAction::TogglePinTab(data.focused_tab_id),
+            );
             push_row(
                 &mut regions,
                 &mut y,
@@ -2042,7 +2061,7 @@ pub(super) fn build_popover_regions_with_scroll(
             );
 
             let pin_label = if data.target_tab_pinned {
-                "Korumayı Kaldır"
+                "Sabitlemeyi Kaldır"
             } else {
                 "Sabitle"
             };
@@ -2051,7 +2070,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 &mut y,
                 IconId::Pin,
                 pin_label,
-                "",
+                "Alt+P",
                 Some(PopupAction::TogglePinTab(tid)),
                 false,
             );

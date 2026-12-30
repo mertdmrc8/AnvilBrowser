@@ -1062,8 +1062,10 @@ impl BrowserApp {
                     }
                     "show_home_button" => self.settings.show_home_button = value,
                     "show_bookmarks_bar" => {
-                        self.settings.show_bookmarks_bar = value;
-                        self.refresh_bookmark_state_cache();
+                        if !self.is_private {
+                            self.settings.show_bookmarks_bar = value;
+                            self.reload_bookmark_bar_entries();
+                        }
                     }
                     "show_ram_pill" => self.settings.show_ram_pill = value,
                     "show_workspaces" => self.settings.show_workspaces = value,
@@ -1171,12 +1173,12 @@ impl BrowserApp {
                         }
                     }
                     self.session_dirty = true;
+                    self.clear_pending_permissions_for_tabs(&deleted_tab_ids);
                     self.sync_after_workspace_change();
                     if interrupted_any {
                         self.refresh_downloads_popover_if_open();
                         self.refresh_open_internal_tabs(Some(DOWNLOADS_PAGE_URL));
                     }
-                    self.clear_pending_permissions_for_tabs(&deleted_tab_ids);
                 }
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }

@@ -197,7 +197,10 @@ pub(super) fn render_tooltip_bgra_into(
         };
         let mut pm = px_buf.as_mut();
         draw_popover_glass_frame(&mut pm, full, 7.0 * dpi, theme, pop_bg, pop_border);
-        if let Some((line1, line2)) = text.split_once('\n') {
+        if let Some((line1, line2)) = text
+            .split_once('\n')
+            .filter(|(_, l2)| !l2.trim().is_empty())
+        {
             let pad_y = scale_px(5, dpi);
             let avail_h = (height as i32 - 2 * pad_y).max(2);
             let top_h = (avail_h * 54 / 100).max(1);
@@ -227,9 +230,10 @@ pub(super) fn render_tooltip_bgra_into(
                 r2,
             );
         } else {
+            let single = text.split_once('\n').map_or(text, |(l1, _)| l1).trim();
             chrome.draw_text_line(
                 &mut pm,
-                text,
+                single,
                 tx,
                 10.5 * dpi,
                 theme.fg,

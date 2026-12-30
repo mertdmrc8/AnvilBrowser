@@ -571,11 +571,12 @@ pub(crate) fn split_domain_and_username(raw_user: &str, raw_domain: &str) -> (St
 #[cfg(windows)]
 mod os_auth {
     use std::ffi::c_void;
+    use std::time::{Duration, Instant};
 
-    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Foundation::{HMODULE, HWND};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage,
+        DispatchMessageW, IsWindow, MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage,
         TranslateMessage, MSG, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
     };
     use windows_core::{s, w};
@@ -601,9 +602,11 @@ mod os_auth {
     const S_OK: i32 = 0;
     const S_FALSE: i32 = 1;
     const RO_INIT_SINGLETHREADED: u32 = 0;
+    const E_NOINTERFACE: i32 = -2147467262_i32; // 0x80004002
     const E_FAIL: i32 = -2147467259_i32; // 0x80004005
     const E_POINTER: i32 = -2147467261_i32; // 0x80004003
     const HRESULT_CANCELLED: i32 = -2147023673_i32; // HRESULT_FROM_WIN32(ERROR_CANCELLED)
+    const HRESULT_TIMEOUT: i32 = -2147023436_i32; // HRESULT_FROM_WIN32(ERROR_TIMEOUT)
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -772,7 +775,7 @@ mod os_auth {
         Unavailable,
     }
 
-    unsafe fn await_async_op_i32(async_op: &ComPtr) -> Result<i32, i32> {
+    unsafe fn await_async_op_i32(async_op: &ComPtr, timeout_ms: Option<u64>) -> Result<i32, i32> {
         let async_info = async_op.query_interface(&IID_IASYNC_INFO)?;
         let info_vtbl = *(async_info.as_ptr() as *const *const *const c_void);
         let get_status: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
@@ -784,6 +787,7 @@ mod os_auth {
         let close: unsafe extern "system" fn(*mut c_void) -> i32 =
             std::mem::transmute(*info_vtbl.add(10));
 
+        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
         let mut status: u32 = 0; // AsyncStatus::Started
         let mut quit_code: Option<i32> = None;
         loop {
@@ -794,6 +798,11 @@ mod os_auth {
             }
             if status != 0 {
                 break;
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                let _ = cancel(async_info.as_ptr());
+                let _ = close(async_info.as_ptr());
+                return Err(HRESULT_TIMEOUT);
             }
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -810,7 +819,12 @@ mod os_auth {
                 PostQuitMessage(code);
                 return Err(HRESULT_CANCELLED);
             }
-            let _ = MsgWaitForMultipleObjects(None, false, 15, QS_ALLINPUT);
+            let wait_ms = deadline
+                .map(|d| d.saturating_duration_since(Instant::now()).as_millis().min(15) as u32)
+                .unwrap_or(15);
+            if wait_ms > 0 {
+                let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
+            }
         }
 
         if status != 1 {
@@ -895,8 +909,9 @@ mod os_auth {
             }
             let avail_op = ComPtr(avail_op_raw);
             // UserConsentVerifierAvailability::Available == 0
-            match await_async_op_i32(&avail_op) {
+            match await_async_op_i32(&avail_op, Some(5_000)) {
                 Ok(0) => {}
+                Err(hr) if hr == HRESULT_CANCELLED => return WinRtConsentOutcome::Denied,
                 _ => return WinRtConsentOutcome::Unavailable,
             }
 
@@ -916,29 +931,42 @@ mod os_auth {
                 return WinRtConsentOutcome::Unavailable;
             }
 
+            let owner_valid =
+                owner_hwnd != 0 && IsWindow(Some(HWND(owner_hwnd as *mut c_void))).as_bool();
             let mut req_op_raw: *mut c_void = std::ptr::null_mut();
-            let mut started = false;
-            if owner_hwnd != 0 {
-                if let Ok(interop) = statics.query_interface(&IID_IUSER_CONSENT_VERIFIER_INTEROP) {
-                    let interop_vtbl = *(interop.as_ptr() as *const *const *const c_void);
-                    let req_for_wnd: unsafe extern "system" fn(
-                        *mut c_void,
-                        isize,
-                        RawHString,
-                        *const Guid,
-                        *mut *mut c_void,
-                    ) -> i32 = std::mem::transmute(*interop_vtbl.add(6));
-                    let hr = req_for_wnd(
-                        interop.as_ptr(),
-                        owner_hwnd,
-                        msg_hstr,
-                        &IID_IASYNC_OP_VERIFICATION_RESULT,
-                        &mut req_op_raw,
-                    );
-                    started = hr >= 0 && !req_op_raw.is_null();
+            let mut fallback_unparented = !owner_valid;
+            if owner_valid {
+                match statics.query_interface(&IID_IUSER_CONSENT_VERIFIER_INTEROP) {
+                    Ok(interop) => {
+                        let interop_vtbl = *(interop.as_ptr() as *const *const *const c_void);
+                        let req_for_wnd: unsafe extern "system" fn(
+                            *mut c_void,
+                            isize,
+                            RawHString,
+                            *const Guid,
+                            *mut *mut c_void,
+                        ) -> i32 = std::mem::transmute(*interop_vtbl.add(6));
+                        let hr = req_for_wnd(
+                            interop.as_ptr(),
+                            owner_hwnd,
+                            msg_hstr,
+                            &IID_IASYNC_OP_VERIFICATION_RESULT,
+                            &mut req_op_raw,
+                        );
+                        if hr == E_NOINTERFACE {
+                            req_op_raw = std::ptr::null_mut();
+                            fallback_unparented = true;
+                        } else if hr < 0 || req_op_raw.is_null() {
+                            return WinRtConsentOutcome::Unavailable;
+                        }
+                    }
+                    Err(hr) if hr == E_NOINTERFACE => {
+                        fallback_unparented = true;
+                    }
+                    Err(_) => return WinRtConsentOutcome::Unavailable,
                 }
             }
-            if !started {
+            if fallback_unparented {
                 let req_async: unsafe extern "system" fn(
                     *mut c_void,
                     RawHString,
@@ -954,7 +982,7 @@ mod os_auth {
             // UserConsentVerificationResult:
             // 0 = Verified, 1 = DeviceNotPresent, 2 = NotConfiguredForUser,
             // 3 = DisabledByPolicy, 4 = DeviceBusy, 5 = RetriesExhausted, 6 = Canceled
-            match await_async_op_i32(&req_op) {
+            match await_async_op_i32(&req_op, None) {
                 Ok(0) => WinRtConsentOutcome::Verified,
                 Ok(1..=3) => WinRtConsentOutcome::Unavailable,
                 Ok(_) | Err(_) => WinRtConsentOutcome::Denied,

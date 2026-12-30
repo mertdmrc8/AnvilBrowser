@@ -454,6 +454,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         SW_SHOW
     };
 
+    let webview_wake_pending = Arc::clone(&app.webview_wake_pending);
     let ctx = Box::new(WindowContext {
         main_hwnd: hwnd,
         url_edit,
@@ -468,6 +469,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         suppress_en_change: Cell::new(false),
         pending_url_submit: RefCell::new(None),
         dpi_scale: Cell::new(dpi_scale),
+        webview_wake_pending,
         app: RefCell::new(app),
     });
     unsafe {
@@ -1033,6 +1035,23 @@ pub(super) fn exec_deferred_ops(
                 }
             }
             DeferredWinOp::VerifyVaultAndRun(action) => {
+                if with_ctx(hwnd, |ctx| ctx.modal_depth.get() > 0).unwrap_or(false) {
+                    let next_ops = with_ctx(hwnd, |ctx| {
+                        if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                            app.notify_vault_auth_failure(
+                                &action,
+                                "Başka bir doğrulama veya iletişim kutusu zaten açık.",
+                            );
+                            app.take_deferred_ops()
+                        } else {
+                            Vec::new()
+                        }
+                    });
+                    if let Some(nops) = next_ops {
+                        exec_deferred_ops(hwnd, url_edit, popup_host, nops);
+                    }
+                    continue;
+                }
                 let (caption, message) = match action {
                     VaultGatedAction::RevealPassword { .. } => (
                         "AnvilBrowser Şifre Kasası",
@@ -1795,7 +1814,7 @@ unsafe extern "system" fn main_wnd_proc(
                     app.edit_style
                         .apply(app.url_edit, app.theme(), new_scale);
                     app.domain_favicons.clear();
-                    app.ensure_bookmark_bar_favicons_cached();
+                    app.queue_bookmark_bar_favicon_decodes();
                     app.load_cached_favicons_for_active_workspace();
                     app.dismiss_popups();
                     app.sync_layout_and_views();
@@ -1934,7 +1953,7 @@ unsafe extern "system" fn main_wnd_proc(
                 let shutting_down = ctx.shutting_down.get();
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
                     if shutting_down {
-                        app.webview_wake_pending.store(false, Ordering::Release);
+                        app.webview_wake_pending.store(false, Ordering::SeqCst);
                         app.webview.poll_internal();
                         return Vec::new();
                     }
@@ -1942,6 +1961,10 @@ unsafe extern "system" fn main_wnd_proc(
                     ctx.fullscreen_flag.set(app.is_fullscreen());
                     app.take_deferred_ops()
                 } else {
+                    if PostMessageW(Some(hwnd), WM_APP_WEBVIEW_WAKE, WPARAM(0), LPARAM(0)).is_err()
+                    {
+                        ctx.webview_wake_pending.store(false, Ordering::SeqCst);
+                    }
                     Vec::new()
                 }
             }) {

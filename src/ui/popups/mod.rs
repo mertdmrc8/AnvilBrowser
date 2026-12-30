@@ -401,6 +401,8 @@ pub struct PopoverData {
     pub live_bg_tab_count: usize,
     pub sleeping_tab_count: usize,
     pub settings: Settings,
+    pub focused_tab_id: TabId,
+    pub focused_tab_pinned: bool,
     pub target_tab_id: Option<TabId>,
     pub target_tab_pinned: bool,
     pub target_tab_bookmarked: bool,

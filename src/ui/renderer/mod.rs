@@ -65,7 +65,7 @@ pub struct ChromeRenderState<'a> {
     pub active_tab_id: TabId,
     pub tab_favicons: &'a HashMap<TabId, tiny_skia::Pixmap>,
     pub bookmark_bar_entries: &'a [Bookmark],
-    pub domain_favicons: &'a HashMap<String, tiny_skia::Pixmap>,
+    pub domain_favicons: &'a HashMap<String, Option<tiny_skia::Pixmap>>,
     pub split_focused_pane: Option<SplitPane>,
     pub url_display: &'a str,
     pub url_edit_active: bool,
@@ -206,8 +206,8 @@ pub(super) fn empty_favicons() -> &'static HashMap<TabId, tiny_skia::Pixmap> {
     EMPTY.get_or_init(HashMap::new)
 }
 
-pub(super) fn empty_domain_favicons() -> &'static HashMap<String, tiny_skia::Pixmap> {
-    static EMPTY: OnceLock<HashMap<String, tiny_skia::Pixmap>> = OnceLock::new();
+pub(super) fn empty_domain_favicons() -> &'static HashMap<String, Option<tiny_skia::Pixmap>> {
+    static EMPTY: OnceLock<HashMap<String, Option<tiny_skia::Pixmap>>> = OnceLock::new();
     EMPTY.get_or_init(HashMap::new)
 }
 
@@ -1382,7 +1382,11 @@ fn draw_bookmarks_bar(
         return;
     }
 
-    let icon_sz = scale_px(14, dpi).max(10) as u32;
+    if bar.h < scale_px(18, dpi) {
+        return;
+    }
+
+    let base_icon_sz = scale_px(14, dpi).max(10);
     let pad_l = scale_px(6, dpi);
     let pad_r = scale_px(6, dpi);
     let ico_gap = scale_px(5, dpi);
@@ -1394,6 +1398,7 @@ fn draw_bookmarks_bar(
         if chip_rect.is_empty() {
             continue;
         }
+        let icon_sz = base_icon_sz.min(chip_rect.h.max(1)) as u32;
         let hovered = state.hovered_target == HitTarget::BookmarkBarItem(idx);
         if hovered {
             if pal.is_glass {
@@ -1423,13 +1428,17 @@ fn draw_bookmarks_bar(
         let iy = chip_rect.y + (chip_rect.h - icon_sz as i32) / 2;
         let domain_opt = extract_domain(&bm.url).map(|d| d.to_ascii_lowercase());
         let fav_pm = domain_opt.as_deref().and_then(|dom| {
-            state.domain_favicons.get(dom).or_else(|| {
-                state.tabs.iter().find_map(|t| {
-                    extract_domain(&t.url)
-                        .filter(|td| td.eq_ignore_ascii_case(dom))
-                        .and_then(|_| state.tab_favicons.get(&t.id))
+            state
+                .domain_favicons
+                .get(dom)
+                .and_then(|opt| opt.as_ref())
+                .or_else(|| {
+                    state.tabs.iter().find_map(|t| {
+                        extract_domain(&t.url)
+                            .filter(|td| td.eq_ignore_ascii_case(dom))
+                            .and_then(|_| state.tab_favicons.get(&t.id))
+                    })
                 })
-            })
         });
 
         let title_str = if !bm.title.trim().is_empty() {
@@ -1445,12 +1454,13 @@ fn draw_bookmarks_bar(
         } else {
             let badge_rect = Rect::new(ix, iy, icon_sz as i32, icon_sz as i32);
             let badge_r = (theme.ctrl_radius * dpi * 0.5).clamp(2.0, 4.0 * dpi);
-            draw_rounded_rect(
+            draw_rounded_rect_clipped(
                 pm,
                 badge_rect,
                 badge_r,
                 Some(pal.input_bg_eff),
                 Some((pal.border_eff, 1.0)),
+                bar,
             );
             let letter = title_str
                 .chars()

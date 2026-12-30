@@ -1897,15 +1897,20 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
             let esc_url = escape_html(&e.url);
             let esc_user = escape_html(&e.username);
             let esc_note = escape_html(&e.note);
+            let display_site = if e.site_name.trim().is_empty() {
+                &esc_host
+            } else {
+                &esc_site
+            };
             let nav_url = password_entry_nav_url(&e.url, &e.host);
             let title_inner = match nav_url.as_deref() {
                 Some(nav) => {
                     let esc_nav = escape_html(nav);
                     format!(
-                        r#"<button type="button" class="pw-site-link" data-pw-open="{esc_nav}" title="{esc_nav}">{esc_site}</button>"#
+                        r#"<button type="button" class="pw-site-link" data-pw-open="{esc_nav}" title="{esc_nav}">{display_site}</button>"#
                     )
                 }
-                None => esc_site.clone(),
+                None => display_site.clone(),
             };
             let open_btn_html = match nav_url.as_deref() {
                 Some(nav) => {
@@ -2056,6 +2061,12 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
     if(prev)clearTimeout(prev);
     revealTimers.set(id,setTimeout(()=>maskPassword(id),15000));
   }};
+  const matchesPwQuery=(haystack,rawQuery)=>{{
+    const q=(rawQuery||"").trim();
+    if(!q)return true;
+    const h=String(haystack||"");
+    return h.toLocaleLowerCase("tr-TR").includes(q.toLocaleLowerCase("tr-TR"))||h.toLowerCase().includes(q.toLowerCase());
+  }};
   window.__anvilRemovePasswordRow=(id,remainingCount)=>{{
     const numId=Number(id);
     const rt=revealTimers.get(numId);if(rt){{clearTimeout(rt);revealTimers.delete(numId);}}
@@ -2064,7 +2075,10 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
     if(!list)return;
     const row=list.querySelector('.entry[data-id="'+String(id)+'"]');
     if(row)row.remove();
+    const prevEmpty=list.querySelector(".empty-msg");
+    if(prevEmpty)prevEmpty.remove();
     const loadedCount=list.querySelectorAll(".entry").length;
+    const visibleCount=list.querySelectorAll(".entry:not([hidden])").length;
     const badge=document.getElementById("pwCountBadge");
     if(badge){{
       if(typeof remainingCount==="number"&&remainingCount>loadedCount){{
@@ -2080,6 +2094,10 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
       const hasQuery=Boolean(srEl&&srEl.value.trim());
       const empty=document.createElement("div");empty.className="empty-msg";
       empty.textContent=(hasQuery&&typeof remainingCount==="number"&&remainingCount>0)?"Eşleşen kayıtlı şifre yok.":"Henüz kayıtlı şifre yok.";
+      list.appendChild(empty);
+    }}else if(visibleCount===0){{
+      const empty=document.createElement("div");empty.className="empty-msg";
+      empty.textContent="Eşleşen kayıtlı şifre yok.";
       list.appendChild(empty);
     }}
   }};
@@ -2109,10 +2127,11 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
       return;
     }}
     const srEl=document.getElementById("pwSearch");
-    const needle=srEl?srEl.value.trim().toLocaleLowerCase("tr-TR"):"";
+    const rawNeedle=srEl?srEl.value.trim():"";
     items.forEach((e)=>{{
       const id=String(e.id);
       const searchStr=(e.site_name||"")+" "+(e.host||"")+" "+(e.username||"");
+      const displaySite=(e.site_name||"").trim()||e.host||"";
       const row=document.createElement("div");row.className="entry";
       row.setAttribute("data-id",id);
       row.setAttribute("data-search",searchStr);
@@ -2120,17 +2139,17 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
       row.setAttribute("data-url",e.url||"");
       row.setAttribute("data-user",e.username||"");
       row.setAttribute("data-note",e.note||"");
-      if(needle&&!searchStr.toLocaleLowerCase("tr-TR").includes(needle))row.hidden=true;
+      if(rawNeedle&&!matchesPwQuery(searchStr,rawNeedle))row.hidden=true;
       const grow=document.createElement("div");grow.className="grow";
       const navUrl=(typeof e.nav_url==="string"&&e.nav_url)?e.nav_url:resolvePasswordNavUrl(e.url,e.host);
       const title=document.createElement("div");title.className="entry-title";
       if(navUrl){{
         const linkBtn=document.createElement("button");linkBtn.type="button";linkBtn.className="pw-site-link";
-        linkBtn.setAttribute("data-pw-open",navUrl);linkBtn.title=navUrl;linkBtn.textContent=e.site_name||"";
+        linkBtn.setAttribute("data-pw-open",navUrl);linkBtn.title=navUrl;linkBtn.textContent=displaySite;
         title.appendChild(linkBtn);
         title.appendChild(document.createTextNode(" "));
       }}else{{
-        title.appendChild(document.createTextNode((e.site_name||"")+" "));
+        title.appendChild(document.createTextNode(displaySite+" "));
       }}
       const hostSpan=document.createElement("span");hostSpan.className="muted";hostSpan.textContent="("+(e.host||"")+")";
       title.appendChild(hostSpan);
@@ -2189,9 +2208,14 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
   }};
   if(sr){{
     sr.addEventListener("input",()=>{{
-      const n=sr.value.trim().toLocaleLowerCase("tr-TR");
+      const rawQ=sr.value.trim();
+      const listEl=document.getElementById("pwList");
+      if(listEl){{
+        const prevEmpty=listEl.querySelector(".empty-msg");
+        if(prevEmpty)prevEmpty.remove();
+      }}
       document.querySelectorAll("#pwList .entry").forEach((el)=>{{
-        el.hidden=Boolean(n)&&!(el.getAttribute("data-search")||"").toLocaleLowerCase("tr-TR").includes(n);
+        el.hidden=Boolean(rawQ)&&!matchesPwQuery(el.getAttribute("data-search")||"",rawQ);
       }});
       if(srTimer)clearTimeout(srTimer);
       srTimer=setTimeout(sendPwSearch,250);

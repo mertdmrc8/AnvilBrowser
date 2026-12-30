@@ -25,6 +25,8 @@ fn sample_popover_data() -> PopoverData {
         live_bg_tab_count: 2,
         sleeping_tab_count: 5,
         settings: Settings::default(),
+        focused_tab_id: 7,
+        focused_tab_pinned: false,
         target_tab_id: Some(7),
         target_tab_pinned: false,
         target_tab_bookmarked: false,
@@ -448,14 +450,17 @@ fn popover_hit_testing_covers_all_six_settings_categories_passwords_and_menus() 
     priv_data.is_private = true;
     let priv_menu = collect_actions_for(&PopupKind::MainMenu, &priv_data, 1.0);
     assert!(!priv_menu.contains(&PopupAction::ToggleBookmark));
+    assert!(!priv_menu.contains(&PopupAction::ToggleShowBookmarksBar));
     assert!(!priv_menu.contains(&PopupAction::Navigate(
         crate::config::PASSWORDS_PAGE_URL.to_string()
     )));
+    assert!(priv_menu.contains(&PopupAction::TogglePinTab(7)));
     assert!(priv_menu.contains(&PopupAction::TakeScreenshot));
     assert!(priv_menu.contains(&PopupAction::OpenSettings));
 
     let normal_menu = collect_actions_for(&PopupKind::MainMenu, &data, 1.0);
     assert!(normal_menu.contains(&PopupAction::ToggleShowBookmarksBar));
+    assert!(normal_menu.contains(&PopupAction::TogglePinTab(7)));
     assert!(normal_menu.contains(&PopupAction::Navigate(
         crate::config::PASSWORDS_PAGE_URL.to_string()
     )));

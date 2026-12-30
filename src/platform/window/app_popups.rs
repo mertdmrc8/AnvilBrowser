@@ -281,6 +281,8 @@ impl BrowserApp {
             live_bg_tab_count,
             sleeping_tab_count,
             settings: self.settings.clone(),
+            focused_tab_id: focused_id,
+            focused_tab_pinned: focused_tab.is_some_and(|t| t.pinned),
             target_tab_id: target_tab,
             target_tab_pinned: target_pinned,
             target_tab_bookmarked: target_bookmarked,
@@ -434,6 +436,12 @@ impl BrowserApp {
         }
 
         let focused = self.session.focused_tab_id();
+        let focused_pinned = self.session.tab(focused).is_some_and(|t| t.pinned);
+        let pin_title = if focused_pinned {
+            "Sekme Sabitlemesini Kaldır"
+        } else {
+            "Sekmeyi Sabitle"
+        };
         let builtins: Vec<(IconId, &str, &str, Option<&str>, PopupAction)> = vec![
             (IconId::Plus, "Yeni Sekme Aç", "anvil://home", Some("Ctrl+T"), PopupAction::Navigate(self.settings.resolved_new_tab_url())),
             (IconId::Settings, "Ayarlar (Tam Sayfa)", "anvil://settings", Some("Ctrl+,"), PopupAction::Navigate(SETTINGS_PAGE_URL.to_string())),
@@ -443,6 +451,7 @@ impl BrowserApp {
             (IconId::Download, "İndirmeler", "anvil://downloads", Some("Ctrl+J"), PopupAction::Navigate(DOWNLOADS_PAGE_URL.to_string())),
             (IconId::Home, "Anasayfa", "anvil://home", Some("Alt+Home"), PopupAction::Navigate(self.settings.resolved_homepage_url())),
             (IconId::Star, "Yer İmleri Çubuğunu Göster / Gizle", "Üst çubuk altında yer imleri şeridi", Some("Ctrl+Shift+B"), PopupAction::ToggleShowBookmarksBar),
+            (IconId::Pin, pin_title, "Sabitlenen sekme uyutulmaz ve başlangıçta korunur", Some("Alt+P"), PopupAction::TogglePinTab(focused)),
             (IconId::Lock, "Yeni Gizli Pencere", "İz bırakmayan oturum", Some("Ctrl+Shift+N"), PopupAction::OpenPrivateWindow),
             (IconId::Reload, "Sayfayı Yenile", "Mevcut sekmeyi yenile", Some("Ctrl+R"), PopupAction::ReloadTab(focused)),
             (IconId::Mute, "Sekme Sesini Aç / Kapat", "Susturmayı değiştir", Some("Alt+M"), PopupAction::ToggleMuteTab(focused)),
@@ -455,7 +464,10 @@ impl BrowserApp {
         for (icon, title, sub, badge, action) in builtins {
             if self.is_private
                 && (title == "Şifre Kasası"
-                    || matches!(action, PopupAction::ImportChromeAll))
+                    || matches!(
+                        action,
+                        PopupAction::ImportChromeAll | PopupAction::ToggleShowBookmarksBar
+                    ))
             {
                 continue;
             }
@@ -707,6 +719,7 @@ impl BrowserApp {
 
     pub(super) fn restart_browser_after_update(&mut self) {
         self.updating_shutdown = true;
+        self.settings.restore_once_after_update = true;
         self.save_state_sync_on_exit();
         super::request_relaunch_on_exit();
         unsafe {
@@ -893,6 +906,7 @@ impl BrowserApp {
                 }
                 UpdateEvent::InstallerLaunched { .. } => {
                     self.updating_shutdown = true;
+                    self.settings.restore_once_after_update = true;
                     self.save_state_sync_on_exit();
                     unsafe {
                         let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -1033,14 +1047,9 @@ impl BrowserApp {
                 });
             }
             PopupAction::TogglePinTab(tab_id) => {
-                self.session.toggle_pin(tab_id);
-                self.session_dirty = true;
-                self.sync_layout_and_views();
-                self.ensure_active_tab_scrolled_into_view();
-                self.sync_active_tab_indicator_target(true);
+                self.toggle_pin_tab(tab_id);
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
-                self.invalidate();
             }
             PopupAction::ToggleMuteTab(tab_id) => {
                 self.toggle_mute_tab(tab_id);
@@ -1166,7 +1175,7 @@ impl BrowserApp {
                     self.ensure_visible_tabs_mounted();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
-                    self.refresh_bookmark_state_cache();
+                    self.refresh_bookmark_star_state();
                 }
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
@@ -1760,7 +1769,7 @@ impl BrowserApp {
                         .map(|db| db.update_bookmark_group(&url, &group_name));
                     match res {
                         Some(Ok(true)) => {
-                            self.refresh_bookmark_state_cache();
+                            self.reload_bookmark_bar_entries();
                             self.refresh_open_home_tabs();
                             self.invalidate();
                             self.show_toast(format!("Yer imi '{group_name}' klasörüne taşındı."));
@@ -1784,7 +1793,7 @@ impl BrowserApp {
                     if let Some(ref db) = self.db {
                         let _ = db.remove_bookmark(&url);
                     }
-                    self.refresh_bookmark_state_cache();
+                    self.reload_bookmark_bar_entries();
                     self.refresh_open_home_tabs();
                     self.invalidate();
                 }
@@ -1801,7 +1810,7 @@ impl BrowserApp {
                     if let Some(ref db) = self.db {
                         let _ = db.remove_bookmark(&url);
                     }
-                    self.refresh_bookmark_state_cache();
+                    self.reload_bookmark_bar_entries();
                     self.refresh_open_home_tabs();
                     self.invalidate();
                 }
@@ -2331,7 +2340,7 @@ impl BrowserApp {
             (added, grp, grps)
         };
         if just_added {
-            self.refresh_bookmark_state_cache();
+            self.reload_bookmark_bar_entries();
             self.refresh_open_home_tabs();
             self.invalidate();
         }

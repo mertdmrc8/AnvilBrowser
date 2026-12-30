@@ -30,6 +30,7 @@ pub enum BrowserAction {
     FindPrev,
     Reload,
     HardReload,
+    TogglePinTab,
     ToggleMuteTab,
     ToggleGameFlowMode,
     ZoomIn,
@@ -225,6 +226,7 @@ pub fn shortcut_to_action_with_char(
             VK_HOME => Some(BrowserAction::GoHome),
             VK_D => Some(BrowserAction::FocusUrlBar),
             VK_S => Some(BrowserAction::ToggleSidebar),
+            VK_P => Some(BrowserAction::TogglePinTab),
             VK_M => Some(BrowserAction::ToggleMuteTab),
             _ => None,
         };

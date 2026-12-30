@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -314,6 +314,8 @@ pub struct Settings {
     pub window_h: Option<i32>,
     #[serde(default)]
     pub window_maximized: bool,
+    #[serde(default)]
+    pub restore_once_after_update: bool,
 }
 
 impl Default for Settings {
@@ -357,6 +359,7 @@ impl Default for Settings {
             window_w: None,
             window_h: None,
             window_maximized: false,
+            restore_once_after_update: false,
         }
     }
 }
@@ -593,11 +596,14 @@ pub(crate) enum DiskIoOp {
 /// `session.json`, disposable favicon cache writes, and off-UI-thread favicon decodes.
 pub(crate) struct DiskIoWorker {
     tx: Option<mpsc::Sender<DiskIoOp>>,
+    abort_queued_saves: Arc<AtomicBool>,
 }
 
 impl DiskIoWorker {
     pub(crate) fn new() -> Self {
         let (tx, rx) = mpsc::channel::<DiskIoOp>();
+        let abort_queued_saves = Arc::new(AtomicBool::new(false));
+        let abort_worker = Arc::clone(&abort_queued_saves);
         let spawned = std::thread::Builder::new()
             .name("anvil-disk-io".to_string())
             .spawn(move || {
@@ -624,10 +630,14 @@ impl DiskIoWorker {
                     }
 
                     if let Some((path, bytes)) = latest_settings {
-                        let _ = atomic_write_bytes(&path, &bytes);
+                        if !abort_worker.load(Ordering::Acquire) {
+                            let _ = atomic_write_bytes(&path, &bytes);
+                        }
                     }
                     if let Some((path, bytes)) = latest_session {
-                        let _ = atomic_write_bytes(&path, &bytes);
+                        if !abort_worker.load(Ordering::Acquire) {
+                            let _ = atomic_write_bytes(&path, &bytes);
+                        }
                     }
                     for (path, bytes) in latest_favicons {
                         let _ = atomic_write_bytes_no_sync(&path, &bytes);
@@ -642,7 +652,12 @@ impl DiskIoWorker {
             });
         Self {
             tx: spawned.ok().map(|_| tx),
+            abort_queued_saves,
         }
+    }
+
+    pub(crate) fn abort_queued_saves(&self) {
+        self.abort_queued_saves.store(true, Ordering::Release);
     }
 
     pub(crate) fn save_settings(&self, path: PathBuf, bytes: Vec<u8>) {
@@ -1162,5 +1177,49 @@ mod tests {
 
         drop(worker);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_io_worker_abort_queued_saves_prevents_stale_exit_overwrite() {
+        let dir = temp_dir("disk_io_abort");
+        let settings_p = dir.join("settings.json");
+        let session_p = dir.join("session.json");
+
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let worker = DiskIoWorker::new();
+        // Hold worker inside a task so queued stale saves stay pending behind it.
+        worker.run_task(move || {
+            let _ = gate_rx.recv_timeout(Duration::from_secs(2));
+        });
+        worker.save_settings(settings_p.clone(), b"{\"stale\":true}".to_vec());
+        worker.save_session(session_p.clone(), b"{\"stale\":true}".to_vec());
+
+        // Simulate exit path: abort queued saves, write final sync state, then release worker.
+        worker.abort_queued_saves();
+        atomic_write_bytes(&settings_p, b"{\"final\":true}").unwrap();
+        atomic_write_bytes(&session_p, b"{\"final\":true}").unwrap();
+        let _ = gate_tx.send(());
+        worker.flush_timeout(Duration::from_secs(5));
+
+        assert_eq!(std::fs::read_to_string(&settings_p).unwrap(), "{\"final\":true}");
+        assert_eq!(std::fs::read_to_string(&session_p).unwrap(), "{\"final\":true}");
+
+        drop(worker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_once_after_update_defaults_false_and_roundtrips() {
+        assert!(!Settings::default().restore_once_after_update);
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.restore_once_after_update);
+
+        let updated = Settings {
+            restore_once_after_update: true,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&updated).unwrap();
+        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.restore_once_after_update);
     }
 }

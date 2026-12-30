@@ -1074,7 +1074,9 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
   const sf=document.getElementById("searchForm"),si=document.getElementById("searchInput"),sw=document.getElementById("searchWrap"),sl=document.getElementById("homeSuggestList");
   let suggestItems=[];
   let suggestIdx=-1;
+  let blurTimer=null;
   const closeSuggest=()=>{{
+    if(blurTimer){{clearTimeout(blurTimer);blurTimer=null;}}
     suggestItems=[];
     suggestIdx=-1;
     if(sl){{sl.hidden=true;sl.textContent="";}}
@@ -1097,14 +1099,17 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
   }};
   const renderSuggest=(rawQuery,showAllWhenEmpty)=>{{
     if(!sl||!si||!Array.isArray(HOME_SUGGESTIONS)||HOME_SUGGESTIONS.length===0){{closeSuggest();return;}}
-    const q=(rawQuery||"").trim().toLocaleLowerCase("tr-TR");
-    if(!q&&!showAllWhenEmpty){{closeSuggest();return;}}
+    const qRaw=(rawQuery||"").trim();
+    const qTr=qRaw.toLocaleLowerCase("tr-TR");
+    const qEn=qRaw.toLowerCase();
+    if(!qRaw&&!showAllWhenEmpty){{closeSuggest();return;}}
+    const matchText=(s)=>{{
+      if(!s)return false;
+      return s.toLocaleLowerCase("tr-TR").includes(qTr)||s.toLowerCase().includes(qEn);
+    }};
     const matched=HOME_SUGGESTIONS.filter((item)=>{{
-      if(!q)return true;
-      const t=(item.title||"").toLocaleLowerCase("tr-TR");
-      const u=(item.url||"").toLocaleLowerCase("tr-TR");
-      const d=(item.domain||"").toLocaleLowerCase("tr-TR");
-      return t.includes(q)||u.includes(q)||d.includes(q);
+      if(!qRaw)return true;
+      return matchText(item.title)||matchText(item.url)||matchText(item.domain);
     }}).slice(0,8);
     if(matched.length===0){{closeSuggest();return;}}
     suggestItems=matched;
@@ -1139,8 +1144,8 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
   }};
   if(si){{
     si.addEventListener("input",()=>renderSuggest(si.value,false));
-    si.addEventListener("focus",()=>{{if(si.value.trim())renderSuggest(si.value,false);}});
-    si.addEventListener("blur",()=>{{setTimeout(closeSuggest,120);}});
+    si.addEventListener("focus",()=>{{if(blurTimer){{clearTimeout(blurTimer);blurTimer=null;}}if(si.value.trim())renderSuggest(si.value,false);}});
+    si.addEventListener("blur",()=>{{if(blurTimer)clearTimeout(blurTimer);blurTimer=setTimeout(closeSuggest,120);}});
     si.addEventListener("keydown",(e)=>{{
       if(e.key==="ArrowDown"){{
         e.preventDefault();
