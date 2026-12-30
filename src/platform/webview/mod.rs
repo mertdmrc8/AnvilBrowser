@@ -40,6 +40,7 @@ pub enum WebViewEvent {
         tab_id: TabId,
         kind: String,
     },
+    BrowserProcessExited,
     StatusTextChanged(TabId, String),
     PermissionSeen {
         tab_id: TabId,
@@ -72,6 +73,12 @@ pub enum WebViewEvent {
         total_bytes: Option<i64>,
     },
     PreviewCaptured(TabId, PathBuf),
+    ScreenshotCaptured {
+        tab_id: TabId,
+        path: String,
+        ok: bool,
+        error: Option<String>,
+    },
     FaviconCaptured {
         tab_id: TabId,
         source_url: String,
@@ -84,6 +91,7 @@ pub enum WebViewEvent {
         total: usize,
     },
     ScrollCaptured(TabId, f64),
+    TabSleepAbortedFormDirty(TabId),
     TabSlept {
         tab_id: TabId,
         preview_path: Option<PathBuf>,

@@ -436,7 +436,11 @@ fn popover_hit_testing_covers_all_six_settings_categories_passwords_and_menus() 
     priv_data.is_private = true;
     let priv_menu = collect_actions_for(&PopupKind::MainMenu, &priv_data, 1.0);
     assert!(!priv_menu.contains(&PopupAction::ToggleBookmark));
+    assert!(priv_menu.contains(&PopupAction::TakeScreenshot));
     assert!(priv_menu.contains(&PopupAction::OpenSettings));
+
+    let normal_menu = collect_actions_for(&PopupKind::MainMenu, &data, 1.0);
+    assert!(normal_menu.contains(&PopupAction::TakeScreenshot));
 
     let priv_perf = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Performance), &priv_data, 1.0);
     assert!(

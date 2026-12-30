@@ -7,6 +7,14 @@ use rusqlite::{params, Connection};
 use crate::passwords::{self, ImportedCredential, SavedPasswordRecord};
 
 pub const DEFAULT_BOOKMARK_GROUP: &str = "Genel";
+pub const MIN_SITE_ZOOM: f64 = 0.25;
+pub const MAX_SITE_ZOOM: f64 = 3.0;
+
+/// Extracts a normalized lowercase host for per-domain zoom persistence,
+/// ignoring internal, blank, `data:`, and `file:` URLs. Preserves loopback ports.
+pub fn normalize_site_zoom_host(raw: &str) -> Option<String> {
+    passwords::normalize_credential_host(raw)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
@@ -139,7 +147,13 @@ impl BrowserDb {
                 UNIQUE(host, username)
             );
             CREATE INDEX IF NOT EXISTS idx_saved_passwords_host
-                ON saved_passwords(host);",
+                ON saved_passwords(host);
+
+            CREATE TABLE IF NOT EXISTS site_zoom (
+                host TEXT PRIMARY KEY,
+                zoom_factor REAL NOT NULL,
+                updated_ms INTEGER NOT NULL
+            );",
         )?;
         ensure_bookmarks_group_column(&conn)?;
         ensure_bookmarks_sort_order_column(&conn)?;
@@ -495,9 +509,58 @@ impl BrowserDb {
 
     pub fn mark_stale_downloads_interrupted(&self) -> Result<usize, rusqlite::Error> {
         self.conn.execute(
-            "UPDATE downloads SET status = 'interrupted' WHERE status IN ('in_progress', 'downloading')",
+            "UPDATE downloads SET status = 'interrupted' WHERE status IN ('in_progress', 'downloading', 'paused')",
             [],
         )
+    }
+
+    pub fn get_site_zoom(&self, host: &str) -> Option<f64> {
+        let norm = normalize_site_zoom_host(host)?;
+        let raw: f64 = self
+            .conn
+            .query_row(
+                "SELECT zoom_factor FROM site_zoom WHERE host = ?1",
+                params![norm],
+                |row| row.get(0),
+            )
+            .ok()?;
+        raw.is_finite()
+            .then(|| raw.clamp(MIN_SITE_ZOOM, MAX_SITE_ZOOM))
+    }
+
+    pub fn set_site_zoom(&self, host: &str, zoom: f64) {
+        if !zoom.is_finite() {
+            return;
+        }
+        let Some(norm) = normalize_site_zoom_host(host) else {
+            return;
+        };
+        let clamped = zoom.clamp(MIN_SITE_ZOOM, MAX_SITE_ZOOM);
+        if (clamped - 1.0).abs() < 0.005 {
+            self.clear_site_zoom(&norm);
+            return;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let _ = self.conn.execute(
+            "INSERT INTO site_zoom (host, zoom_factor, updated_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(host) DO UPDATE SET
+                zoom_factor = excluded.zoom_factor,
+                updated_ms = excluded.updated_ms",
+            params![norm, clamped, now_ms],
+        );
+    }
+
+    pub fn clear_site_zoom(&self, host: &str) {
+        let Some(norm) = normalize_site_zoom_host(host) else {
+            return;
+        };
+        let _ = self
+            .conn
+            .execute("DELETE FROM site_zoom WHERE host = ?1", params![norm]);
     }
 
     pub fn list_downloads(&self, limit: usize) -> Result<Vec<DownloadEntry>, rusqlite::Error> {
@@ -1711,14 +1774,26 @@ mod tests {
         assert_eq!(db.prune_history(1).unwrap(), 1);
         assert_eq!(db.search_history("", 10).unwrap().len(), 1);
 
-        // Downloads details, stale interruption, delete, clear.
+        // Downloads details, stale interruption (including paused), delete, clear.
         let d1 = db
             .record_download("https://e/1.zip", "1.zip", "C:\\1.zip", "in_progress", 100)
+            .unwrap();
+        let d_paused = db
+            .record_download("https://e/p.zip", "p.zip", "C:\\p.zip", "paused", 150)
             .unwrap();
         let d2 = db
             .record_download("https://e/2.zip", "2.zip", "C:\\2.zip", "completed", 200)
             .unwrap();
-        assert_eq!(db.mark_stale_downloads_interrupted().unwrap(), 1);
+        assert_eq!(db.mark_stale_downloads_interrupted().unwrap(), 2);
+        let dlist_after_stale = db.list_downloads(10).unwrap();
+        assert_eq!(
+            dlist_after_stale
+                .iter()
+                .find(|d| d.id == d_paused)
+                .unwrap()
+                .status,
+            "interrupted"
+        );
         db.update_download_details(d1, "1-final.zip", "C:\\1-final.zip", "completed")
             .unwrap();
         let dlist = db.list_downloads(10).unwrap();
@@ -1726,7 +1801,63 @@ mod tests {
         assert_eq!(r1.filename, "1-final.zip");
         assert_eq!(r1.status, "completed");
         assert!(db.delete_download(d2).unwrap());
-        assert_eq!(db.clear_downloads().unwrap(), 1);
+        assert_eq!(db.clear_downloads().unwrap(), 2);
         assert!(db.list_downloads(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn site_zoom_crud_clamping_reset_deletion_and_host_normalization() {
+        assert_eq!(
+            normalize_site_zoom_host("https://WWW.Example.COM/page?a=1"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            normalize_site_zoom_host("http://localhost:3000/app"),
+            Some("localhost:3000".to_string())
+        );
+        assert_eq!(normalize_site_zoom_host("anvil://settings"), None);
+        assert_eq!(normalize_site_zoom_host("about:blank"), None);
+        assert_eq!(normalize_site_zoom_host("data:text/html,hi"), None);
+        assert_eq!(normalize_site_zoom_host("file:///C:/index.html"), None);
+        assert_eq!(normalize_site_zoom_host("   "), None);
+
+        let db = BrowserDb::open_in_memory().unwrap();
+        assert_eq!(db.get_site_zoom("example.com"), None);
+
+        db.set_site_zoom("WWW.Example.COM", 1.25);
+        assert_eq!(db.get_site_zoom("https://example.com/other"), Some(1.25));
+
+        // Clamps out-of-range zoom factors cleanly and ignores NaN/Inf.
+        db.set_site_zoom("example.com", 9.0);
+        assert_eq!(db.get_site_zoom("example.com"), Some(3.0));
+        db.set_site_zoom("example.com", 0.05);
+        assert_eq!(db.get_site_zoom("example.com"), Some(0.25));
+        db.set_site_zoom("example.com", f64::NAN);
+        assert_eq!(db.get_site_zoom("example.com"), Some(0.25));
+
+        // Resetting to ~100% deletes the row instead of storing default 1.0.
+        db.set_site_zoom("example.com", 1.002);
+        assert_eq!(db.get_site_zoom("example.com"), None);
+        let row_count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM site_zoom", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(row_count, 0);
+
+        // Internal/non-HTTP hosts are never persisted.
+        db.set_site_zoom("anvil://home", 1.5);
+        db.set_site_zoom("about:blank", 1.5);
+        let row_count_after: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM site_zoom", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(row_count_after, 0);
+
+        // Loopback ports stay isolated.
+        db.set_site_zoom("http://localhost:3000/", 1.4);
+        assert_eq!(db.get_site_zoom("http://localhost:3000/a"), Some(1.4));
+        assert_eq!(db.get_site_zoom("http://localhost:8080/a"), None);
+        db.clear_site_zoom("http://localhost:3000/");
+        assert_eq!(db.get_site_zoom("http://localhost:3000/a"), None);
     }
 }

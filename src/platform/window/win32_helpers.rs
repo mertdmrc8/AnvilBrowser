@@ -532,6 +532,77 @@ pub(super) fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub(super) fn local_timestamp_ymdhms() -> (u16, u16, u16, u16, u16, u16) {
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    struct SYSTEMTIME {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SYSTEMTIME);
+    }
+    let mut st = SYSTEMTIME {
+        w_year: 0,
+        w_month: 0,
+        w_day_of_week: 0,
+        w_day: 0,
+        w_hour: 0,
+        w_minute: 0,
+        w_second: 0,
+        w_milliseconds: 0,
+    };
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    (
+        st.w_year,
+        st.w_month,
+        st.w_day,
+        st.w_hour,
+        st.w_minute,
+        st.w_second,
+    )
+}
+
+pub(super) fn resolve_default_downloads_dir() -> PathBuf {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+    if let Ok(raw) = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) } {
+        let path_str = if !raw.is_null() {
+            unsafe { raw.to_string() }.ok()
+        } else {
+            None
+        };
+        unsafe {
+            CoTaskMemFree(Some(raw.0 as *const _));
+        }
+        if let Some(p) = path_str.filter(|s| !s.trim().is_empty()) {
+            let pb = PathBuf::from(p);
+            if pb.is_dir() {
+                return pb;
+            }
+        }
+    }
+
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        let dl = PathBuf::from(profile).join("Downloads");
+        if dl.is_dir() {
+            return dl;
+        }
+    }
+
+    std::env::temp_dir()
+}
+
 pub(super) fn fnv1a_64(input: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in input.bytes() {

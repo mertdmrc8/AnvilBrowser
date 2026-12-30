@@ -581,3 +581,112 @@ fn load_home_favicon_data_uri_accepts_large_png_and_downscales() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(windows)]
+#[test]
+fn expanded_dangerous_download_extensions_are_flagged_case_insensitively() {
+    use super::internal_bridge::is_dangerous_download_ext;
+
+    for ext in [
+        "exe", "msi", "bat", "cmd", "ps1", "vbs", "scr", "com", "pif", "lnk", "hta", "js", "jse",
+        "wsf", "wsh", "reg", "jar", "msc", "cpl", "dll", "iso", "vhd", "vhdx", "appx", "msix",
+    ] {
+        assert!(
+            is_dangerous_download_ext(&format!("C:\\Downloads\\file.{ext}")),
+            "expected .{ext} to be dangerous"
+        );
+        assert!(
+            is_dangerous_download_ext(&format!("C:\\Downloads\\FILE.{}", ext.to_ascii_uppercase())),
+            "expected .{} to be dangerous",
+            ext.to_ascii_uppercase()
+        );
+    }
+
+    for safe in ["pdf", "png", "jpg", "txt", "zip", "docx", "mp4", "csv"] {
+        assert!(
+            !is_dangerous_download_ext(&format!("C:\\Downloads\\doc.{safe}")),
+            "expected .{safe} to be safe"
+        );
+    }
+    assert!(!is_dangerous_download_ext("C:\\Downloads\\README"));
+}
+
+#[test]
+fn take_screenshot_shortcut_and_zoom_domain_switch_logic_work() {
+    assert_eq!(
+        shortcut_to_action(VK_X, true, true, false),
+        Some(BrowserAction::TakeScreenshot)
+    );
+    // Ctrl+X remains native cut and AltGr suppresses Ctrl+Shift+X.
+    assert_eq!(shortcut_to_action(VK_X, true, false, false), None);
+    assert_eq!(
+        shortcut_to_action_with_char(VK_X, true, true, false, true, None),
+        None
+    );
+
+    let stored = |host: &str| match host {
+        "zoomed.example" => Some(1.4),
+        "other.example" => Some(0.8),
+        _ => None,
+    };
+
+    // Same-host sub-navigation does NOT overwrite manual zoom.
+    assert_eq!(
+        compute_zoom_on_url_change(
+            "https://www.zoomed.example/a",
+            "https://zoomed.example/b",
+            1.7,
+            1.0,
+            stored
+        ),
+        None
+    );
+
+    // Navigating from a zoomed domain to an unzoomed domain restores default 1.0.
+    assert_eq!(
+        compute_zoom_on_url_change(
+            "https://zoomed.example/a",
+            "https://plain.example/",
+            1.4,
+            1.0,
+            stored
+        ),
+        Some(1.0)
+    );
+
+    // Navigating to a domain with saved zoom applies it.
+    assert_eq!(
+        compute_zoom_on_url_change(
+            "https://plain.example/",
+            "https://other.example/home",
+            1.0,
+            1.0,
+            stored
+        ),
+        Some(0.8)
+    );
+
+    // Navigating from zoomed domain to internal page restores default.
+    assert_eq!(
+        compute_zoom_on_url_change(
+            "https://zoomed.example/",
+            "anvil://settings",
+            1.4,
+            1.0,
+            stored
+        ),
+        Some(1.0)
+    );
+
+    // Already at target zoom -> no redundant update.
+    assert_eq!(
+        compute_zoom_on_url_change(
+            "https://plain.example/",
+            "https://zoomed.example/",
+            1.4,
+            1.0,
+            stored
+        ),
+        None
+    );
+}

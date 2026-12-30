@@ -196,6 +196,7 @@ pub enum PopupAction {
     ToggleAutoCheckUpdates,
     OpenPrivateWindow,
     OpenDevTools,
+    TakeScreenshot,
     ToggleBookmark,
     RemoveBookmark(String),
     OpenDownload(i64),

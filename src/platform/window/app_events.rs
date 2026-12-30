@@ -63,6 +63,7 @@ impl BrowserApp {
         let mut dl_dom_pushes: std::collections::HashMap<i64, (Option<u8>, u64, Option<u64>)> =
             std::collections::HashMap::new();
         let mut refresh_pw_badge = false;
+        let mut browser_exited = false;
         let now_ms = now_epoch_ms();
 
         while let Ok(ev) = self.event_rx.try_recv() {
@@ -121,9 +122,11 @@ impl BrowserApp {
                 WebViewEvent::UrlChanged(tab_id, url) => {
                     let pending_dir = self.pending_nav_dir.get(&tab_id).copied();
                     let mut changed_url = None;
+                    let mut old_url = String::new();
                     let mut rerender_route: Option<&'static str> = None;
                     let mut consume_pending_dir = false;
                     if let Some(tab) = self.session.tab_mut(tab_id) {
+                        old_url = tab.url.clone();
                         let trimmed = url.trim();
                         if step_history_if_about_blank_home(
                             &mut tab.history,
@@ -134,10 +137,16 @@ impl BrowserApp {
                                 .unwrap_or(HOME_PAGE_URL);
                             tab.url = route.to_string();
                             tab.title = Self::internal_page_title(route).to_string();
+                            tab.form_dirty = false;
                             changed_url = Some(route.to_string());
                             rerender_route = Some(route);
                             consume_pending_dir = true;
                         } else if !is_about_blank_url(trimmed) {
+                            let old_base = old_url.split('#').next().unwrap_or(&old_url);
+                            let new_base = trimmed.split('#').next().unwrap_or(trimmed);
+                            if old_base != new_base {
+                                tab.form_dirty = false;
+                            }
                             tab.url = trimmed.to_string();
                             apply_pending_nav_direction(&mut tab.history, trimmed, pending_dir);
                             changed_url = Some(trimmed.to_string());
@@ -146,6 +155,9 @@ impl BrowserApp {
                     }
                     if consume_pending_dir {
                         self.pending_nav_dir.remove(&tab_id);
+                    }
+                    if let Some(ref u) = changed_url {
+                        let _ = self.apply_site_zoom_if_host_changed(tab_id, &old_url, u);
                     }
                     if let Some(route) = rerender_route {
                         self.loaded_home_tabs.insert(tab_id);
@@ -238,10 +250,10 @@ impl BrowserApp {
                         tab.url = CRASH_PAGE_URL.to_string();
                         tab.title = "Sekme Hata Verdi".to_string();
                     }
-                    self.loaded_home_tabs.insert(tab_id);
                     if kind == "browser" {
-                        self.ensure_visible_tabs_mounted();
+                        browser_exited = true;
                     } else {
+                        self.loaded_home_tabs.insert(tab_id);
                         let html = self.render_internal_page(CRASH_PAGE_URL, tab_id);
                         self.webview.navigate_to_html(tab_id, &html);
                     }
@@ -249,6 +261,9 @@ impl BrowserApp {
                         self.sync_url_display();
                     }
                     needs_paint = true;
+                }
+                WebViewEvent::BrowserProcessExited => {
+                    browser_exited = true;
                 }
                 WebViewEvent::StatusTextChanged(tab_id, text) => {
                     if text.trim().is_empty() {
@@ -396,6 +411,24 @@ impl BrowserApp {
                         tab.preview_path = Some(path.to_string_lossy().to_string());
                     }
                 }
+                WebViewEvent::ScreenshotCaptured {
+                    tab_id: _,
+                    path,
+                    ok,
+                    error,
+                } => {
+                    if ok {
+                        let name = std::path::Path::new(&path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("ekran-goruntusu.png");
+                        self.show_toast(format!("Ekran görüntüsü kaydedildi: {name}"));
+                    } else {
+                        let msg = error
+                            .unwrap_or_else(|| "Ekran görüntüsü alınamadı.".to_string());
+                        self.show_toast(msg);
+                    }
+                }
                 WebViewEvent::FaviconCaptured {
                     tab_id,
                     source_url,
@@ -460,6 +493,11 @@ impl BrowserApp {
                         tab.scroll_y = scroll_y;
                     }
                 }
+                WebViewEvent::TabSleepAbortedFormDirty(tab_id) => {
+                    if let Some(tab) = self.session.tab_mut(tab_id) {
+                        tab.form_dirty = true;
+                    }
+                }
                 WebViewEvent::TabSlept {
                     tab_id,
                     preview_path,
@@ -483,6 +521,10 @@ impl BrowserApp {
             }
         }
 
+        if browser_exited {
+            self.handle_browser_process_exited();
+            needs_paint = true;
+        }
         if !dl_dom_pushes.is_empty() {
             let any_complete = dl_dom_pushes.values().any(|(pct, _, _)| *pct == Some(100));
             let should_push = self
@@ -694,6 +736,49 @@ impl BrowserApp {
         self.ram_monitor.request(roots);
     }
 
+    pub(super) fn handle_browser_process_exited(&mut self) {
+        if !self.is_private {
+            if let Some(ref db) = self.db {
+                for track in self.download_rows.values() {
+                    if track.in_progress {
+                        if let Some(row_id) = track.db_row_id {
+                            let _ = db.update_download_status(row_id, "interrupted");
+                        }
+                    }
+                }
+                let _ = db.mark_stale_downloads_interrupted();
+            }
+        }
+        self.download_rows.clear();
+        let visible = self.session.visible_tab_ids();
+        for ws in self.session.workspaces().iter().map(|w| w.id).collect::<Vec<_>>() {
+            let tab_ids: Vec<TabId> = self
+                .session
+                .workspaces()
+                .iter()
+                .find(|w| w.id == ws)
+                .map(|w| w.tabs.iter().map(|t| t.id).collect())
+                .unwrap_or_default();
+            for tid in tab_ids {
+                if let Some(tab) = self.session.tab_mut(tid) {
+                    tab.active_download = false;
+                    tab.is_loading = false;
+                    if !visible.contains(&tid) && tab.lifecycle == TabLifecycleState::BackgroundLive
+                    {
+                        tab.lifecycle = TabLifecycleState::Sleeping;
+                    }
+                }
+            }
+        }
+        self.loaded_home_tabs.clear();
+        self.tab_loading_progress.clear();
+        self.pending_nav_dir.clear();
+        self.sync_layout_and_views();
+        self.ensure_visible_tabs_mounted();
+        self.refresh_open_internal_tabs(Some(DOWNLOADS_PAGE_URL));
+        self.invalidate();
+    }
+
     pub(super) fn drain_ram_updates(&mut self) {
         if let Some(breakdown) = self.ram_monitor.try_recv() {
             if breakdown.total_mb != self.ram_mb {
@@ -782,7 +867,7 @@ impl BrowserApp {
             .evaluate_due_sleeps(&self.session, &self.settings, now_ms);
         for tab_id in due {
             let preview = self.preview_path_for(tab_id);
-            self.webview.prepare_and_sleep_tab(tab_id, preview);
+            self.webview.prepare_and_sleep_tab(tab_id, preview, false);
             dirty = true;
         }
         if !self.is_private
@@ -1230,6 +1315,7 @@ impl BrowserApp {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_HOVER_PREVIEW);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_ANIM);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_CLIPBOARD_CLEAR);
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_TOAST_HIDE);
         }
         self.webview.close_all();
     }

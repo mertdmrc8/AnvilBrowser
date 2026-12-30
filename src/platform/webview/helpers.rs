@@ -366,8 +366,86 @@ pub(super) fn build_find_count_js(query: &str, backwards: bool, case_sensitive: 
     let bw = if backwards { "true" } else { "false" };
     let cs = if case_sensitive { "true" } else { "false" };
     format!(
-        r#"(function(){{try{{if(!document.body)return JSON.stringify({{current:0,total:0}});var q={q_json};var cs={cs};var found=!!(window.find&&window.find(q,cs,{bw},true,false,false,false));var nd=cs?q:q.toLowerCase();var full="";var nodes=[];var tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,{{acceptNode:function(n){{var p=n.parentElement;if(!p)return 2;var t=p.tagName;if(t==="SCRIPT"||t==="STYLE"||t==="NOSCRIPT"||t==="TEMPLATE")return 2;var st=window.getComputedStyle(p);if(st&&(st.display==="none"||st.visibility==="hidden"))return 2;return 1;}}}});var curNode;while((curNode=tw.nextNode())){{var v=curNode.nodeValue||"";if(!v)continue;nodes.push([curNode,full.length]);full+=v;}}var hay=cs?full:full.toLowerCase();var total=0;var pos=0;var selStart=-1;var sel=window.getSelection&&window.getSelection();if(found&&sel&&sel.rangeCount>0){{var sr=sel.getRangeAt(0);for(var i=0;i<nodes.length;i++){{if(nodes[i][0]===sr.startContainer){{selStart=nodes[i][1]+sr.startOffset;break;}}}}}}var cur=0;if(nd.length>0){{while((pos=hay.indexOf(nd,pos))!==-1&&total<10000){{total++;if(selStart>=0&&pos<=selStart)cur=total;pos+=Math.max(1,nd.length);}}if(total>0&&found&&cur===0)cur=1;}}return JSON.stringify({{current:Math.min(cur,total),total:total}});}}catch(_){{return JSON.stringify({{current:0,total:0}});}}}})();"#
+        r#"(function(){{try{{if(!document.body)return JSON.stringify({{current:0,total:0}});var q={q_json};var cs={cs};var found=!!(window.find&&window.find(q,cs,{bw},true,false,false,false));var nd=cs?q:q.toLowerCase();var full="";var nodes=[];var styleCache=new Map();var tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,{{acceptNode:function(n){{var p=n.parentElement;if(!p)return 2;var t=p.tagName;if(t==="SCRIPT"||t==="STYLE"||t==="NOSCRIPT"||t==="TEMPLATE")return 2;var st=styleCache.get(p);if(st===undefined){{st=window.getComputedStyle(p);styleCache.set(p,st);}}if(st&&(st.display==="none"||st.visibility==="hidden"))return 2;return 1;}}}});var curNode;while((curNode=tw.nextNode())){{var v=curNode.nodeValue||"";if(!v)continue;nodes.push([curNode,full.length]);full+=v;}}var hay=cs?full:full.toLowerCase();var total=0;var pos=0;var selStart=-1;var sel=window.getSelection&&window.getSelection();if(found&&sel&&sel.rangeCount>0){{var sr=sel.getRangeAt(0);for(var i=0;i<nodes.length;i++){{if(nodes[i][0]===sr.startContainer){{selStart=nodes[i][1]+sr.startOffset;break;}}}}}}var cur=0;if(nd.length>0){{while((pos=hay.indexOf(nd,pos))!==-1&&total<10000){{total++;if(selStart>=0&&pos<=selStart)cur=total;pos+=Math.max(1,nd.length);}}if(total>0&&found&&cur===0)cur=1;}}return JSON.stringify({{current:Math.min(cur,total),total:total}});}}catch(_){{return JSON.stringify({{current:0,total:0}});}}}})();"#
     )
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn build_sleep_probe_js() -> &'static str {
+    r#"(function(){try{var sy=Number(window.scrollY||0);if(!isFinite(sy)||sy<0)sy=0;var dirty=false;var checked=0;var limit=200;var textTypes={"":1,"text":1,"email":1,"search":1,"url":1,"tel":1,"number":1};var els=document.querySelectorAll('textarea,input,[contenteditable="true"],[contenteditable=""]');for(var i=0;i<els.length&&checked<limit;i++){var el=els[i];checked++;var tag=el.tagName;if(tag==="TEXTAREA"){if(el.value!==el.defaultValue&&(el.value||"").trim().length>0){dirty=true;break;}}else if(tag==="INPUT"){var tp=(el.getAttribute("type")||"").toLowerCase();if(!textTypes[tp])continue;if(el.value!==el.defaultValue&&(el.value||"").trim().length>0){dirty=true;break;}}else{if((el.getAttribute("role")||"").toLowerCase()==="searchbox")continue;var txt=(el.innerText||"").trim();if(txt.length>0){dirty=true;break;}}}return JSON.stringify({scrollY:sy,formDirty:dirty});}catch(_){return JSON.stringify({scrollY:0,formDirty:false});}})();"#
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn parse_sleep_probe_json(raw: &str) -> (Option<f64>, bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return (None, false);
+    }
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return (None, false);
+    };
+    if let Some(num) = parsed.as_f64() {
+        return (num.is_finite().then_some(num).filter(|&v| v >= 0.0), false);
+    }
+    let obj = if let Some(inner_str) = parsed.as_str() {
+        match serde_json::from_str::<serde_json::Value>(inner_str) {
+            Ok(v) => v,
+            Err(_) => return (None, false),
+        }
+    } else {
+        parsed
+    };
+    let scroll_y = obj
+        .get("scrollY")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let form_dirty = obj
+        .get("formDirty")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    (scroll_y, form_dirty)
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn should_abort_sleep_for_dirty_form(force: bool, form_dirty: bool) -> bool {
+    !force && form_dirty
+}
+
+/// Formats a timestamped screenshot PNG filename (`AnvilBrowser-Screenshot-YYYYMMDD-HHMMSS.png`).
+pub fn format_screenshot_filename(
+    year: u16,
+    month: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+) -> String {
+    format!(
+        "AnvilBrowser-Screenshot-{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}.png"
+    )
+}
+
+/// Returns a non-colliding screenshot path inside `dir`, appending `-2`, `-3`, ... when a file
+/// with the same timestamp already exists.
+pub fn deduplicate_screenshot_path(dir: &Path, filename: &str) -> PathBuf {
+    let safe = sanitize_download_filename(filename);
+    let candidate = dir.join(&safe);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, ext) = split_filename_ext(&safe);
+    let ext = if ext.is_empty() { ".png" } else { ext };
+    for n in 2..=9999u32 {
+        let path = dir.join(format!("{stem}-{n}{ext}"));
+        if !path.exists() {
+            return path;
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    dir.join(format!("{stem}-{ts}{ext}"))
 }
 
 #[cfg(any(windows, test))]

@@ -285,7 +285,7 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
         PopupKind::ShieldMenu => (s(276), s(212)),
         PopupKind::RamMenu => (s(272), s(188)),
         PopupKind::MainMenu => {
-            let rows = if data.is_private { 8 } else { 9 };
+            let rows = if data.is_private { 9 } else { 10 };
             (s(264), s(16 + rows * 32 + 27))
         }
         PopupKind::SettingsDrawer(_) => (s(SETTINGS_W_LOGICAL), s(SETTINGS_H_LOGICAL)),
@@ -624,6 +624,14 @@ pub(super) fn build_popover_regions_with_scroll(
                     PopupAction::ToggleBookmark,
                 );
             }
+            push_row(
+                &mut regions,
+                &mut y,
+                IconId::Camera,
+                "Ekran Görüntüsü Al",
+                "Ctrl+Shift+X",
+                PopupAction::TakeScreenshot,
+            );
             push_row(
                 &mut regions,
                 &mut y,

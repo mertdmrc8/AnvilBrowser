@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2_12,
     ICoreWebView2_14, ICoreWebView2_15, ICoreWebView2_2, ICoreWebView2_4, ICoreWebView2_8,
-    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, COREWEBVIEW2_DOWNLOAD_STATE,
+    COREWEBVIEW2_DOWNLOAD_STATE,
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
     COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
@@ -589,8 +589,6 @@ pub(super) fn wire_tab_handlers(
                     return Ok(());
                 }
                 let (state_str, is_paused) = if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON(0);
-                    let _ = unsafe { dl_op.InterruptReason(&mut reason) };
                     let mut can_resume = BOOL::default();
                     let resumable = unsafe { dl_op.CanResume(&mut can_resume) }.is_ok()
                         && can_resume.as_bool();
@@ -990,7 +988,7 @@ pub(super) fn wire_tab_handlers(
                                     let _ = popup_wv
                                         .add_NavigationStarting(&popup_nav_handler, &mut nav_tok);
                                 }
-                                let cert_tok = popup_wv.cast::<ICoreWebView2_14>().ok().map(
+                                let cert_tok = popup_wv.cast::<ICoreWebView2_14>().ok().and_then(
                                     |wv14| {
                                         let mut tok = 0i64;
                                         let cert_handler =
@@ -1001,12 +999,13 @@ pub(super) fn wire_tab_handlers(
                                                 }),
                                             );
                                         unsafe {
-                                            let _ = wv14.add_ServerCertificateErrorDetected(
+                                            wv14.add_ServerCertificateErrorDetected(
                                                 &cert_handler,
                                                 &mut tok,
-                                            );
+                                            )
                                         }
-                                        tok
+                                        .is_ok()
+                                        .then_some(tok)
                                     },
                                 );
                                 let weak_q_pf = weak_q_popup.clone();

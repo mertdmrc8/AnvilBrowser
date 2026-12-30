@@ -362,6 +362,7 @@ impl BrowserApp {
             (IconId::Sleep, "Pasif Sekmeleri Uyut", "Arka plan belleğini boşalt", None, PopupAction::SleepAllInactive),
             (IconId::Shield, "Kalkanı Aç / Kapat", "Adblock v2 genel anahtar", None, PopupAction::ToggleAdblockGlobal),
             (IconId::Split, "Geliştirici Araçları", "DevTools panelini aç", Some("F12"), PopupAction::OpenDevTools),
+            (IconId::Camera, "Ekran Görüntüsü Al", "Sayfanın PNG görüntüsünü kaydet", Some("Ctrl+Shift+X"), PopupAction::TakeScreenshot),
             (IconId::Reload, "Kapatılan Sekmeyi Geri Aç", "Son kapatılan sekme", Some("Ctrl+Shift+T"), PopupAction::ReopenClosedTab),
         ];
         for (icon, title, sub, badge, action) in builtins {
@@ -871,7 +872,7 @@ impl BrowserApp {
                     .sleep_all_inactive_now(&self.session, &self.settings);
                 for tab_id in due {
                     let preview = self.preview_path_for(tab_id);
-                    self.webview.prepare_and_sleep_tab(tab_id, preview);
+                    self.webview.prepare_and_sleep_tab(tab_id, preview, true);
                 }
                 self.request_ram_sample();
                 self.invalidate();
@@ -946,7 +947,7 @@ impl BrowserApp {
             PopupAction::SleepTabNow(tab_id) => {
                 if self.sleep.sleep_tab_now(&self.session, tab_id) {
                     let preview = self.preview_path_for(tab_id);
-                    self.webview.prepare_and_sleep_tab(tab_id, preview);
+                    self.webview.prepare_and_sleep_tab(tab_id, preview, true);
                     self.request_ram_sample();
                 }
                 self.last_popover_kind = None;
@@ -1281,7 +1282,7 @@ impl BrowserApp {
                 for tab_id in due {
                     let preview = self.preview_path_for(tab_id);
                     self.loaded_home_tabs.remove(&tab_id);
-                    self.webview.prepare_and_sleep_tab(tab_id, preview);
+                    self.webview.prepare_and_sleep_tab(tab_id, preview, true);
                 }
                 self.request_ram_sample();
                 self.invalidate();
@@ -1498,6 +1499,11 @@ impl BrowserApp {
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 let focused = self.session.focused_tab_id();
                 self.webview.open_devtools(focused);
+            }
+            PopupAction::TakeScreenshot => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.take_screenshot();
             }
             PopupAction::ToggleBookmark => {
                 self.toggle_bookmark();

@@ -62,9 +62,10 @@ use crate::ui::layout::Rect;
 
 use super::helpers::{
     build_cosmetic_inject_js, build_early_adblock_doc_created_js, build_find_count_js,
-    build_find_js, classify_document_request, map_resource_context,
-    normalize_permission_origin, parse_find_match_count_json, percent_decode_utf8,
-    resize_preview_jpeg, should_navigate_on_wake,
+    build_find_js, build_sleep_probe_js, classify_document_request, map_resource_context,
+    normalize_permission_origin, parse_find_match_count_json, parse_sleep_probe_json,
+    percent_decode_utf8, resize_preview_jpeg, should_abort_sleep_for_dirty_form,
+    should_navigate_on_wake,
 };
 
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -301,6 +302,8 @@ pub(super) struct PendingTabRequest {
 pub(super) struct SleepOp {
     pub(super) op_id: u64,
     pub(super) started_at: Instant,
+    pub(super) force: bool,
+    pub(super) form_dirty: bool,
     pub(super) scroll_done: bool,
     pub(super) preview_done: bool,
     pub(super) scroll_y: Option<f64>,
@@ -350,10 +353,11 @@ pub(super) enum InternalMsg {
         gen: u64,
         result: Result<ICoreWebView2Controller, String>,
     },
-    SleepScrollDone {
+    SleepProbeDone {
         tab_id: TabId,
         op_id: u64,
         scroll_y: Option<f64>,
+        form_dirty: bool,
     },
     BrowserProcessExited,
     PopupReady {
@@ -652,7 +656,119 @@ impl WebViewManager {
         );
     }
 
-    pub fn prepare_and_sleep_tab(&mut self, tab_id: TabId, preview_out_path: Option<PathBuf>) {
+    pub fn capture_screenshot_png(&mut self, tab_id: TabId, out_path: PathBuf) {
+        let path_str = out_path.to_string_lossy().to_string();
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            self.emit_event(WebViewEvent::ScreenshotCaptured {
+                tab_id,
+                path: path_str,
+                ok: false,
+                error: Some("Aktif sekme içeriği henüz hazır değil.".to_string()),
+            });
+            return;
+        };
+        let Some(stream) = (unsafe { SHCreateMemStream(None) }) else {
+            self.emit_event(WebViewEvent::ScreenshotCaptured {
+                tab_id,
+                path: path_str,
+                ok: false,
+                error: Some("Ekran görüntüsü belleği oluşturulamadı.".to_string()),
+            });
+            return;
+        };
+        let stream_for_cb = stream.clone();
+        let tx = self.event_tx.clone();
+        let wake = Arc::clone(&self.wake_ui);
+        let cb_path = path_str.clone();
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
+            let png_res = if hr.is_ok() {
+                read_istream_bytes(&stream_for_cb)
+            } else {
+                Err(format!("CapturePreview başarısız oldu: {hr:?}"))
+            };
+            match png_res {
+                Ok(png_bytes) if !png_bytes.is_empty() => {
+                    let out_path_w = out_path.clone();
+                    let tx_w = tx.clone();
+                    let wake_w = Arc::clone(&wake);
+                    let path_w = cb_path.clone();
+                    let spawn_res = std::thread::Builder::new()
+                        .name("anvil-screenshot-save".to_string())
+                        .spawn(move || {
+                            match atomic_write_bytes(&out_path_w, &png_bytes) {
+                                Ok(()) => {
+                                    let _ = tx_w.send(WebViewEvent::ScreenshotCaptured {
+                                        tab_id,
+                                        path: path_w,
+                                        ok: true,
+                                        error: None,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = tx_w.send(WebViewEvent::ScreenshotCaptured {
+                                        tab_id,
+                                        path: path_w,
+                                        ok: false,
+                                        error: Some(format!("Dosya kaydedilemedi: {err}")),
+                                    });
+                                }
+                            }
+                            wake_w();
+                        });
+                    if let Err(err) = spawn_res {
+                        let _ = tx.send(WebViewEvent::ScreenshotCaptured {
+                            tab_id,
+                            path: cb_path.clone(),
+                            ok: false,
+                            error: Some(format!("Kayıt iş parçacığı başlatılamadı: {err}")),
+                        });
+                        wake();
+                    }
+                }
+                Ok(_) => {
+                    let _ = tx.send(WebViewEvent::ScreenshotCaptured {
+                        tab_id,
+                        path: cb_path.clone(),
+                        ok: false,
+                        error: Some("Ekran görüntüsü boş döndü.".to_string()),
+                    });
+                    wake();
+                }
+                Err(err) => {
+                    let _ = tx.send(WebViewEvent::ScreenshotCaptured {
+                        tab_id,
+                        path: cb_path.clone(),
+                        ok: false,
+                        error: Some(err),
+                    });
+                    wake();
+                }
+            }
+            Ok(())
+        }));
+
+        if let Err(err) = unsafe {
+            tab.webview.CapturePreview(
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                &stream,
+                &handler,
+            )
+        } {
+            self.emit_event(WebViewEvent::ScreenshotCaptured {
+                tab_id,
+                path: path_str,
+                ok: false,
+                error: Some(format!("Ekran görüntüsü başlatılamadı: {err}")),
+            });
+        }
+    }
+
+    pub fn prepare_and_sleep_tab(
+        &mut self,
+        tab_id: TabId,
+        preview_out_path: Option<PathBuf>,
+        force: bool,
+    ) {
         if self.pending_tabs.remove(&tab_id).is_some() {
             self.emit_event(WebViewEvent::TabSlept {
                 tab_id,
@@ -695,6 +811,8 @@ impl WebViewManager {
         tab.sleep_op = Some(SleepOp {
             op_id,
             started_at: Instant::now(),
+            force,
+            form_dirty: false,
             scroll_done: false,
             preview_done: false,
             scroll_y: None,
@@ -705,17 +823,15 @@ impl WebViewManager {
         let wake_scroll = Arc::clone(&self.wake_ui);
         let tx_scroll = self.event_tx.clone();
         let scroll_guard = sleep_guard.clone();
-        let scroll_handler = ExecuteScriptCompletedHandler::create(Box::new(
+        let probe_handler = ExecuteScriptCompletedHandler::create(Box::new(
             move |hr, result_json| {
                 if !scroll_guard.is_active() {
                     return Ok(());
                 }
-                let scroll_y = if hr.is_ok() {
-                    serde_json::from_str::<f64>(&result_json)
-                        .ok()
-                        .filter(|v| v.is_finite() && *v >= 0.0)
+                let (scroll_y, form_dirty) = if hr.is_ok() {
+                    parse_sleep_probe_json(&result_json)
                 } else {
-                    None
+                    (None, false)
                 };
                 if let Some(y) = scroll_y {
                     let _ = tx_scroll.send(WebViewEvent::ScrollCaptured(tab_id, y));
@@ -723,10 +839,11 @@ impl WebViewManager {
                 if let Some(dropped) = push_internal(
                     &weak_q_scroll,
                     &wake_scroll,
-                    InternalMsg::SleepScrollDone {
+                    InternalMsg::SleepProbeDone {
                         tab_id,
                         op_id,
                         scroll_y,
+                        form_dirty,
                     },
                 ) {
                     cleanup_dropped_msg(dropped);
@@ -735,8 +852,8 @@ impl WebViewManager {
             },
         ));
 
-        let scroll_err = unsafe { tab.webview.ExecuteScript(w!("window.scrollY || 0"), &scroll_handler) }
-            .is_err();
+        let probe_js = HSTRING::from(build_sleep_probe_js());
+        let scroll_err = unsafe { tab.webview.ExecuteScript(&probe_js, &probe_handler) }.is_err();
         if scroll_err {
             if let Some(op) = tab.sleep_op.as_mut() {
                 op.scroll_done = true;
@@ -1295,25 +1412,37 @@ impl WebViewManager {
                     gen,
                     result,
                 } => self.handle_tab_created(tab_id, gen, result),
-                InternalMsg::SleepScrollDone {
+                InternalMsg::SleepProbeDone {
                     tab_id,
                     op_id,
                     scroll_y,
+                    form_dirty,
                 } => {
-                    let matched = if let Some(op) =
-                        self.tabs.get_mut(&tab_id).and_then(|t| t.sleep_op.as_mut())
-                    {
-                        if op.op_id == op_id {
-                            op.scroll_y = scroll_y;
-                            op.scroll_done = true;
-                            true
+                    let mut abort_dirty = false;
+                    let matched = if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                        if let Some(op) = tab.sleep_op.as_mut() {
+                            if op.op_id == op_id {
+                                op.scroll_y = scroll_y;
+                                op.form_dirty = form_dirty;
+                                op.scroll_done = true;
+                                if should_abort_sleep_for_dirty_form(op.force, form_dirty) {
+                                    tab.active_sleep_op.store(0, Ordering::Release);
+                                    tab.sleep_op = None;
+                                    abort_dirty = true;
+                                }
+                                true
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         }
                     } else {
                         false
                     };
-                    if matched {
+                    if abort_dirty {
+                        self.emit_event(WebViewEvent::TabSleepAbortedFormDirty(tab_id));
+                    } else if matched {
                         self.maybe_finish_sleep(tab_id);
                     }
                 }
@@ -1414,7 +1543,9 @@ impl WebViewManager {
         }
     }
 
-    pub(super) fn handle_browser_process_exited(&mut self) {
+    pub(super) fn reset_state_on_browser_process_exit(&mut self) {
+        self.pending_tabs.clear();
+        self.creating_tabs.clear();
         let tabs: Vec<LiveTab> = self.tabs.drain().map(|(_, t)| t).collect();
         for tab in tabs {
             teardown_live_tab(tab);
@@ -1429,6 +1560,14 @@ impl WebViewManager {
             self.cancelled_popups.borrow_mut().insert(popup_id);
             destroy_window_if_valid(HWND(raw_hwnd as *mut _));
         }
+        loop {
+            let next = self.internal_queue.borrow_mut().pop_front();
+            let Some(msg) = next else {
+                break;
+            };
+            cleanup_dropped_msg(msg);
+        }
+        while self.preview_rx.try_recv().is_ok() {}
         let downloads: Vec<ActiveDownloadEntry> = self
             .active_downloads
             .borrow_mut()
@@ -1441,6 +1580,11 @@ impl WebViewManager {
         self.environment = None;
         self.env_initializing = false;
         self.browser_pid = None;
+        self.emit_event(WebViewEvent::BrowserProcessExited);
+    }
+
+    pub(super) fn handle_browser_process_exited(&mut self) {
+        self.reset_state_on_browser_process_exit();
         let _ = self.init_environment();
     }
 
@@ -1661,12 +1805,26 @@ impl WebViewManager {
     }
 
     pub(super) fn maybe_finish_sleep(&mut self, tab_id: TabId) {
+        let mut abort_dirty = false;
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
             if tab.visible {
                 tab.active_sleep_op.store(0, Ordering::Release);
                 tab.sleep_op = None;
                 return;
             }
+            if tab
+                .sleep_op
+                .as_ref()
+                .is_some_and(|op| should_abort_sleep_for_dirty_form(op.force, op.form_dirty))
+            {
+                tab.active_sleep_op.store(0, Ordering::Release);
+                tab.sleep_op = None;
+                abort_dirty = true;
+            }
+        }
+        if abort_dirty {
+            self.emit_event(WebViewEvent::TabSleepAbortedFormDirty(tab_id));
+            return;
         }
         let ready = self
             .tabs

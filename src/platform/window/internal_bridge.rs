@@ -104,9 +104,10 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
     }
 }
 
-fn is_dangerous_download_ext(path: &str) -> bool {
+pub(crate) fn is_dangerous_download_ext(path: &str) -> bool {
     const DANGEROUS: &[&str] = &[
-        "exe", "msi", "bat", "cmd", "ps1", "vbs", "scr", "com", "pif", "lnk",
+        "exe", "msi", "bat", "cmd", "ps1", "vbs", "scr", "com", "pif", "lnk", "hta", "js", "jse",
+        "wsf", "wsh", "reg", "jar", "msc", "cpl", "dll", "iso", "vhd", "vhdx", "appx", "msix",
     ];
     std::path::Path::new(path)
         .extension()

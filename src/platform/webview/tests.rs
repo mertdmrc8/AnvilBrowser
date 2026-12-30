@@ -371,7 +371,7 @@ fn webview_manager_sleep_uninitialized_tab_emits_tab_slept() {
         1.25,
         false,
     );
-    mgr.prepare_and_sleep_tab(42, Some(PathBuf::from("unused.jpg")));
+    mgr.prepare_and_sleep_tab(42, Some(PathBuf::from("unused.jpg")), false);
     match rx.try_recv().expect("expected TabSlept event") {
         WebViewEvent::TabSlept {
             tab_id,
@@ -395,7 +395,7 @@ fn webview_manager_sleep_uninitialized_tab_emits_tab_slept() {
         1.0,
         false,
     );
-    mgr.prepare_and_sleep_tab(43, None);
+    mgr.prepare_and_sleep_tab(43, None, true);
     assert!(matches!(
         rx.try_recv(),
         Ok(WebViewEvent::TabSlept {
@@ -406,7 +406,7 @@ fn webview_manager_sleep_uninitialized_tab_emits_tab_slept() {
     ));
 
     // Sleeping an unknown tab also completes cleanly without hanging.
-    mgr.prepare_and_sleep_tab(999, Some(PathBuf::from("unused.jpg")));
+    mgr.prepare_and_sleep_tab(999, Some(PathBuf::from("unused.jpg")), false);
     assert!(matches!(
         rx.try_recv(),
         Ok(WebViewEvent::TabSlept {
@@ -686,9 +686,157 @@ fn about_blank_fragment_and_bidi_filename_and_find_count_parser() {
 
     let js = build_find_count_js("anvil", false, false);
     assert!(js.contains("createTreeWalker"));
+    assert!(js.contains("new Map()"));
+    assert!(js.contains("styleCache"));
     assert!(js.contains("toLowerCase()"));
     assert!(!js.contains("toLocaleLowerCase"));
     assert!(js.contains("if(!document.body)"));
+}
+
+#[test]
+fn sleep_probe_parser_and_dirty_form_abort_rules_work() {
+    let js = build_sleep_probe_js();
+    assert!(js.contains("scrollY"));
+    assert!(js.contains("formDirty"));
+    assert!(js.contains("contenteditable"));
+    assert!(js.contains("defaultValue"));
+    assert!(js.contains("200"));
+
+    assert_eq!(
+        parse_sleep_probe_json(r#"{"scrollY":123.5,"formDirty":true}"#),
+        (Some(123.5), true)
+    );
+    assert_eq!(
+        parse_sleep_probe_json(r#""{\"scrollY\":42,\"formDirty\":false}""#),
+        (Some(42.0), false)
+    );
+    assert_eq!(parse_sleep_probe_json("250"), (Some(250.0), false));
+    assert_eq!(parse_sleep_probe_json("null"), (None, false));
+    assert_eq!(parse_sleep_probe_json("{bad"), (None, false));
+
+    assert!(should_abort_sleep_for_dirty_form(false, true));
+    assert!(!should_abort_sleep_for_dirty_form(false, false));
+    assert!(!should_abort_sleep_for_dirty_form(true, true));
+    assert!(!should_abort_sleep_for_dirty_form(true, false));
+}
+
+#[test]
+fn screenshot_filename_and_collision_dedup_work() {
+    let name = format_screenshot_filename(2026, 4, 9, 8, 5, 3);
+    assert_eq!(name, "AnvilBrowser-Screenshot-20260409-080503.png");
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "anvil_shot_dedup_{}_{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let p1 = deduplicate_screenshot_path(&dir, &name);
+    assert_eq!(p1, dir.join(&name));
+    std::fs::write(&p1, b"1").expect("write p1");
+
+    let p2 = deduplicate_screenshot_path(&dir, &name);
+    assert_eq!(
+        p2,
+        dir.join("AnvilBrowser-Screenshot-20260409-080503-2.png")
+    );
+    std::fs::write(&p2, b"2").expect("write p2");
+
+    let p3 = deduplicate_screenshot_path(&dir, &name);
+    assert_eq!(
+        p3,
+        dir.join("AnvilBrowser-Screenshot-20260409-080503-3.png")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn browser_process_exited_clears_pending_creating_and_emits_event_and_missing_screenshot_fails_cleanly() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::sync::{Arc, RwLock};
+    use crate::adblock_engine::AdblockService;
+    use crate::config::AppPaths;
+    use crate::ui::layout::Rect;
+
+    let (tx, rx) = mpsc::channel();
+    let mut mgr = WebViewManager::new(
+        AppPaths::from_base(std::env::temp_dir().join("anvil_wv_exit_test")),
+        false,
+        Arc::new(RwLock::new(AdblockService::from_rules_for_test(&[]))),
+        Arc::new(RwLock::new(BTreeSet::new())),
+        Arc::new(AtomicBool::new(true)),
+        tx,
+        Arc::new(|| {}),
+    );
+
+    mgr.creating_tabs.insert(
+        10,
+        host::PendingTabRequest {
+            gen: 1,
+            parent_hwnd: 0,
+            url: "https://example.com".to_string(),
+            pending_html: None,
+            bounds: Rect::new(0, 0, 800, 600),
+            scroll_y: 0.0,
+            zoom_factor: 1.0,
+            visible: true,
+            low_memory: false,
+            muted: false,
+            cancelled: false,
+        },
+    );
+    mgr.pending_tabs.insert(
+        11,
+        host::PendingTabRequest {
+            gen: 2,
+            parent_hwnd: 0,
+            url: "https://example.org".to_string(),
+            pending_html: None,
+            bounds: Rect::new(0, 0, 800, 600),
+            scroll_y: 0.0,
+            zoom_factor: 1.0,
+            visible: true,
+            low_memory: false,
+            muted: false,
+            cancelled: false,
+        },
+    );
+    mgr.internal_queue
+        .borrow_mut()
+        .push_back(host::InternalMsg::ClosePopup(99));
+
+    mgr.reset_state_on_browser_process_exit();
+    assert!(mgr.creating_tabs.is_empty());
+    assert!(mgr.pending_tabs.is_empty());
+    assert!(mgr.internal_queue.borrow().is_empty());
+
+    let mut saw_exit = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, WebViewEvent::BrowserProcessExited) {
+            saw_exit = true;
+        }
+    }
+    assert!(saw_exit, "expected WebViewEvent::BrowserProcessExited");
+
+    // Capturing screenshot on an unmounted tab emits a clean failure event.
+    mgr.capture_screenshot_png(999, PathBuf::from("C:\\Temp\\nope.png"));
+    let ev = rx.try_recv().expect("expected ScreenshotCaptured event");
+    assert!(matches!(
+        ev,
+        WebViewEvent::ScreenshotCaptured {
+            tab_id: 999,
+            ok: false,
+            error: Some(_),
+            ..
+        }
+    ));
 }
 
 #[cfg(windows)]
