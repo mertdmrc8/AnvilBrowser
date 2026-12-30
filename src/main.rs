@@ -23,6 +23,9 @@ fn main() {
     };
 
     #[cfg(windows)]
+    let _running_mutex = anvil_browser::single_instance::acquire_running_mutex();
+
+    #[cfg(windows)]
     let should_cleanup = !args.is_private && _instance_guard.is_some();
     #[cfg(not(windows))]
     let should_cleanup = !args.is_private;
@@ -34,6 +37,20 @@ fn main() {
     if let Err(err) = anvil_browser::platform::window::run_browser_window_with_args(args) {
         report_startup_error(&err);
         std::process::exit(1);
+    }
+
+    // Release mutex handles BEFORE spawning the restarted binary so the new instance
+    // cleanly acquires primary ownership without forwarding to our exiting process.
+    #[cfg(windows)]
+    {
+        drop(_instance_guard);
+        drop(_running_mutex);
+    }
+
+    if anvil_browser::platform::window::take_relaunch_requested() {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).spawn();
+        }
     }
 }
 

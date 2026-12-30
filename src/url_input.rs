@@ -57,7 +57,11 @@ pub fn resolve_omnibox_with_custom(
             || scheme.eq_ignore_ascii_case("file")
         {
             if let Ok(parsed) = Url::parse(trimmed) {
-                if scheme.eq_ignore_ascii_case("file") || parsed.host_str().is_some() {
+                if scheme.eq_ignore_ascii_case("file") {
+                    if is_safe_local_file_url(&parsed) {
+                        return parsed.into();
+                    }
+                } else if parsed.host_str().is_some() {
                     return parsed.into();
                 }
             }
@@ -69,9 +73,13 @@ pub fn resolve_omnibox_with_custom(
     let authority = &trimmed[..auth_end];
     let rest = &trimmed[auth_end..];
 
-    // Guard against scheme-less `user:pass@host` leaking credentials to a search engine.
+    // Guard against scheme-less `user:pass@host` or bare credential-like `token@host`
+    // leaking secrets to a search engine.
     if let Some((userinfo, host_part)) = authority.rsplit_once('@') {
-        if userinfo.contains(':') && !host_part.is_empty() {
+        if !userinfo.is_empty()
+            && !host_part.is_empty()
+            && should_guard_bare_userinfo(userinfo, host_part, rest)
+        {
             let stripped = format!("{host_part}{rest}");
             if let Some(scheme_prefixed) = resolve_authority_to_url(host_part, &stripped) {
                 if let Ok(parsed) = Url::parse(&scheme_prefixed) {
@@ -199,6 +207,265 @@ pub fn extract_domain(url_str: &str) -> Option<String> {
             .filter(|h| !h.is_empty()),
         _ => None,
     }
+}
+
+/// Returns `true` only for local `file://` URLs (empty host or `localhost`, never remote SMB/UNC).
+fn is_safe_local_file_url(parsed: &Url) -> bool {
+    if parsed.scheme() != "file" {
+        return false;
+    }
+    let host_ok = parsed
+        .host_str()
+        .is_none_or(|h| h.is_empty() || h.eq_ignore_ascii_case("localhost"));
+    if !host_ok {
+        return false;
+    }
+    if let Ok(path) = parsed.to_file_path() {
+        let s = path.to_string_lossy();
+        if s.starts_with("\\\\") || s.starts_with("//") {
+            return false;
+        }
+    } else if parsed.path().starts_with("//") || parsed.path().contains('\\') {
+        return false;
+    }
+    true
+}
+
+fn should_guard_bare_userinfo(userinfo: &str, host_part: &str, rest: &str) -> bool {
+    if userinfo.contains(':') {
+        return true;
+    }
+    if !rest.is_empty() || host_part.contains(':') {
+        return true;
+    }
+    if host_part.eq_ignore_ascii_case("localhost")
+        || host_part.parse::<Ipv4Addr>().is_ok()
+        || host_part.starts_with('[')
+    {
+        return true;
+    }
+    looks_like_secret_token(userinfo)
+}
+
+fn looks_like_secret_token(userinfo: &str) -> bool {
+    let lower = userinfo.to_ascii_lowercase();
+    const TOKEN_PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "sk-",
+        "sk_",
+        "pk_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "akia",
+        "eyj",
+        "pat_",
+        "tok_",
+        "token",
+        "secret",
+        "bearer",
+        "apikey",
+        "api_key",
+        "api-key",
+    ];
+    if TOKEN_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    if userinfo.len() >= 16 {
+        let has_alpha = userinfo.bytes().any(|b| b.is_ascii_alphabetic());
+        let has_digit = userinfo.bytes().any(|b| b.is_ascii_digit());
+        if has_alpha && has_digit {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_latin_char(ch: char) -> bool {
+    matches!(
+        ch,
+        'A'..='Z'
+            | 'a'..='z'
+            | '\u{00C0}'..='\u{00D6}'
+            | '\u{00D8}'..='\u{00F6}'
+            | '\u{00F8}'..='\u{024F}'
+            | '\u{1E00}'..='\u{1EFF}'
+    )
+}
+
+fn is_cyrillic_char(ch: char) -> bool {
+    matches!(ch, '\u{0400}'..='\u{052F}' | '\u{2DE0}'..='\u{2DFF}' | '\u{A640}'..='\u{A69F}')
+}
+
+fn is_greek_char(ch: char) -> bool {
+    matches!(ch, '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}')
+}
+
+/// Returns `true` when an IDN label mixes Latin with Cyrillic or Greek characters
+/// (classic visual homograph / spoofing pattern such as `pаypal.com`).
+pub fn is_mixed_script_homograph(label: &str) -> bool {
+    let mut has_latin = false;
+    let mut has_cyrillic_or_greek = false;
+    for ch in label.chars() {
+        if is_latin_char(ch) {
+            has_latin = true;
+        } else if is_cyrillic_char(ch) || is_greek_char(ch) {
+            has_cyrillic_or_greek = true;
+        }
+        if has_latin && has_cyrillic_or_greek {
+            return true;
+        }
+    }
+    false
+}
+
+/// Decodes a single RFC 3492 punycode label body (the part after `xn--`).
+fn decode_punycode_body(input: &str) -> Option<String> {
+    const BASE: u32 = 36;
+    const TMIN: u32 = 1;
+    const TMAX: u32 = 26;
+    const SKEW: u32 = 38;
+    const DAMP: u32 = 700;
+    const INITIAL_BIAS: u32 = 72;
+    const INITIAL_N: u32 = 128;
+
+    let bytes = input.as_bytes();
+    let delim = bytes.iter().rposition(|&b| b == b'-');
+    let mut output: Vec<char> = Vec::new();
+    let mut idx = 0usize;
+    if let Some(d) = delim {
+        for &b in &bytes[..d] {
+            if !b.is_ascii() {
+                return None;
+            }
+            output.push(b as char);
+        }
+        idx = d + 1;
+    }
+
+    let mut n = INITIAL_N;
+    let mut i: u32 = 0;
+    let mut bias = INITIAL_BIAS;
+
+    while idx < bytes.len() {
+        let old_i = i;
+        let mut w: u32 = 1;
+        let mut k = BASE;
+        loop {
+            if idx >= bytes.len() {
+                return None;
+            }
+            let b = bytes[idx];
+            idx += 1;
+            let digit = match b {
+                b'a'..=b'z' => (b - b'a') as u32,
+                b'A'..=b'Z' => (b - b'A') as u32,
+                b'0'..=b'9' => (b - b'0') as u32 + 26,
+                _ => return None,
+            };
+            i = i.checked_add(digit.checked_mul(w)?)?;
+            let t = if k <= bias {
+                TMIN
+            } else if k >= bias + TMAX {
+                TMAX
+            } else {
+                k - bias
+            };
+            if digit < t {
+                break;
+            }
+            w = w.checked_mul(BASE - t)?;
+            k = k.checked_add(BASE)?;
+        }
+
+        let out_len_plus_1 = (output.len() as u32).checked_add(1)?;
+        // adapt(i - old_i, out_len_plus_1, old_i == 0)
+        let mut delta = i - old_i;
+        delta = if old_i == 0 { delta / DAMP } else { delta / 2 };
+        delta += delta / out_len_plus_1;
+        let mut adapt_k = 0u32;
+        while delta > ((BASE - TMIN) * TMAX) / 2 {
+            delta /= BASE - TMIN;
+            adapt_k += BASE;
+        }
+        bias = adapt_k + (((BASE - TMIN + 1) * delta) / (delta + SKEW));
+
+        n = n.checked_add(i / out_len_plus_1)?;
+        i %= out_len_plus_1;
+        let ch = char::from_u32(n)?;
+        output.insert(i as usize, ch);
+        i = i.checked_add(1)?;
+    }
+
+    Some(output.into_iter().collect())
+}
+
+/// Formats a hostname safely for display: preserves ASCII/single-script Unicode IDN labels,
+/// but forces punycode (`xn--...`) for any label that mixes Latin with Cyrillic or Greek.
+pub fn safe_display_host(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .split('.')
+        .map(|label| {
+            if label.len() > 4 && label.as_bytes()[..4].eq_ignore_ascii_case(b"xn--") {
+                if let Some(decoded) = decode_punycode_body(&label[4..]) {
+                    if !decoded.is_empty()
+                        && !is_mixed_script_homograph(&decoded)
+                        && !decoded.chars().any(char::is_control)
+                    {
+                        return decoded;
+                    }
+                }
+                label.to_ascii_lowercase()
+            } else if is_mixed_script_homograph(label) {
+                url::Host::parse(label)
+                    .map(|h| h.to_string())
+                    .unwrap_or_else(|_| label.to_string())
+            } else {
+                label.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Formats an HTTP(S) URL safely for the address bar display:
+/// - strips `user:pass@` userinfo so `https://trusted.com@evil.com` cannot spoof origin,
+/// - applies mixed-script IDN homograph protection (keeps `xn--...` punycode when mixed).
+pub fn format_display_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    let Ok(mut parsed) = Url::parse(trimmed) else {
+        return raw_url.to_string();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return raw_url.to_string();
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    let ascii_serialized = parsed.to_string();
+    let Some(ascii_host) = parsed.host_str() else {
+        return ascii_serialized;
+    };
+    let display_host = safe_display_host(ascii_host);
+    if display_host == ascii_host {
+        return ascii_serialized;
+    }
+    let scheme_prefix = format!("{}://", parsed.scheme());
+    if let Some(after_scheme) = ascii_serialized.strip_prefix(&scheme_prefix) {
+        if let Some(rest) = after_scheme.strip_prefix(ascii_host) {
+            return format!("{scheme_prefix}{display_host}{rest}");
+        }
+    }
+    ascii_serialized
 }
 
 fn resolve_authority_to_url(authority: &str, full_input: &str) -> Option<String> {
@@ -572,5 +839,78 @@ mod tests {
             ),
             "https://translate.google.com/?url=https://example.com"
         );
+    }
+
+    #[test]
+    fn wave2_omnibox_rejects_remote_file_guards_bare_tokens_strips_userinfo_and_guards_idn() {
+        // Remote file:// SMB/UNC hosts must NOT navigate as file://
+        for remote_file in [
+            "file://evil-server/share/payload.html",
+            "file://192.168.1.50/c$/secret.txt",
+        ] {
+            let res = resolve_omnibox(remote_file, SearchEngine::Google);
+            assert!(
+                !res.starts_with("file://"),
+                "remote file URL should not pass through: {remote_file} -> {res}"
+            );
+        }
+        // Local file:/// and file://localhost/ remain allowed.
+        assert_eq!(
+            resolve_omnibox("file://localhost/C:/docs/index.html", SearchEngine::Google),
+            "file:///C:/docs/index.html"
+        );
+
+        // Bare credential-like token@host (without ':') must NEVER leak to search engine.
+        for secret_input in [
+            "ghp_1234567890abcdef@github.com",
+            "secret_token@internal.corp/api",
+            "tok_abcdef1234567890@example.com",
+            "myapikey@nas:8080/panel",
+            "access12345678901234@localhost",
+        ] {
+            let res = resolve_omnibox(secret_input, SearchEngine::Google);
+            assert!(
+                !res.contains("google.com/search"),
+                "token leaked to search: {secret_input} -> {res}"
+            );
+            assert!(
+                !res.contains('@'),
+                "userinfo must be stripped: {secret_input} -> {res}"
+            );
+        }
+
+        // Display URL strips user:pass@ spoofing.
+        assert_eq!(
+            format_display_url("https://trusted.com:443@evil.com/login?a=1"),
+            "https://evil.com/login?a=1"
+        );
+        assert_eq!(
+            format_display_url("https://bank.com@phish.example/"),
+            "https://phish.example/"
+        );
+
+        // Mixed-script IDN homograph (Latin + Cyrillic 'а' U+0430) stays punycode!
+        let spoofy = "p\u{0430}ypal.com";
+        assert!(is_mixed_script_homograph("p\u{0430}ypal"));
+        let spoofy_url = Url::parse(&format!("https://{spoofy}/login")).unwrap();
+        let displayed = format_display_url(spoofy_url.as_str());
+        assert!(
+            displayed.contains("xn--"),
+            "mixed-script IDN must remain punycode, got {displayed}"
+        );
+        assert!(
+            !displayed.contains('\u{0430}'),
+            "mixed-script Cyrillic char must not be shown, got {displayed}"
+        );
+
+        // Mixed Latin + Greek ('ο' U+03BF) also stays punycode.
+        assert!(is_mixed_script_homograph("g\u{03BF}ogle"));
+        assert!(safe_display_host("g\u{03BF}ogle.com").starts_with("xn--"));
+
+        // Legitimate single-script Turkish IDN displays cleanly.
+        assert!(!is_mixed_script_homograph("türkçe"));
+        let tr_url = Url::parse("https://türkçe.example/sayfa").unwrap();
+        let tr_display = format_display_url(tr_url.as_str());
+        assert_eq!(tr_display, "https://türkçe.example/sayfa");
     }
 }

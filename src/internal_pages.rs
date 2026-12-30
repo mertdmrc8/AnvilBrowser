@@ -52,6 +52,8 @@ pub struct UpdateBannerState {
     pub release_notes: Option<String>,
     pub download_percent: Option<u8>,
     pub busy: bool,
+    pub restart_ready: bool,
+    pub integrity_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +72,7 @@ pub struct SettingsPageData<'a> {
     pub update: UpdateBannerState,
     pub is_private: bool,
     pub chrome_all_importing: bool,
+    pub chrome_profiles_loading: bool,
     pub chrome_profiles: &'a [ChromeProfileOption],
     pub status_message: Option<&'a str>,
 }
@@ -217,13 +220,18 @@ pub enum InternalPageMessage {
         #[serde(default)]
         profile_id: Option<String>,
     },
-    ImportChromeBookmarksAuto,
+    ImportChromeBookmarksAuto {
+        #[serde(default)]
+        profile_id: Option<String>,
+    },
+    RefreshChromeProfiles,
     ImportChromeBookmarksHtml,
     ExportBookmarksHtml,
     PickDownloadDir,
     ResetDownloadDir,
     CheckForUpdates,
     InstallUpdate,
+    RestartBrowser,
     CancelUpdateDownload,
     SearchPasswords {
         query: String,
@@ -396,24 +404,14 @@ pub fn parse_internal_message(raw_json: &str) -> Option<InternalPageMessage> {
             Some(InternalPageMessage::ResetSitePermission { origin, permission })
         }
         InternalPageMessage::ImportChromeAll { profile_id } => {
-            let cleaned = match profile_id {
-                None => None,
-                Some(raw) => {
-                    let t = raw.trim();
-                    if t.is_empty() {
-                        None
-                    } else if t.chars().count() > 128
-                        || t.chars()
-                            .any(|c| c == '\0' || c.is_control() || matches!(c, '/' | '\\'))
-                        || t.contains("..")
-                    {
-                        return None;
-                    } else {
-                        Some(t.to_string())
-                    }
-                }
-            };
+            let cleaned = validate_profile_id(profile_id)?;
             Some(InternalPageMessage::ImportChromeAll {
+                profile_id: cleaned,
+            })
+        }
+        InternalPageMessage::ImportChromeBookmarksAuto { profile_id } => {
+            let cleaned = validate_profile_id(profile_id)?;
+            Some(InternalPageMessage::ImportChromeBookmarksAuto {
                 profile_id: cleaned,
             })
         }
@@ -1017,7 +1015,11 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
         "Chrome'dan Hepsini Aktar"
     };
     let mut profile_select_html = String::new();
-    if data.chrome_profiles.is_empty() {
+    if data.chrome_profiles_loading && data.chrome_profiles.is_empty() {
+        profile_select_html.push_str(
+            r#"<select id="chromeProfileSelect" class="sel" disabled><option value="">Profiller taranıyor...</option></select>"#,
+        );
+    } else if data.chrome_profiles.is_empty() {
         profile_select_html.push_str(
             r#"<select id="chromeProfileSelect" class="sel" disabled><option value="">Profil bulunamadı (HTML / CSV kullanın)</option></select>"#,
         );
@@ -1042,14 +1044,25 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
         }
         profile_select_html.push_str("</select>");
     }
+    let refresh_prof_dis = if data.is_private || data.chrome_profiles_loading {
+        " disabled"
+    } else {
+        ""
+    };
+    let refresh_prof_lbl = if data.chrome_profiles_loading {
+        "Taranıyor..."
+    } else {
+        "Profilleri Yenile"
+    };
     let _ = write!(
         html,
-        r#"    <section class="panel" id="veri" data-search="chrome yer imleri ice disari aktar import export sifreler ayarlar tek tik profil">
-      <h2>Chrome İçe / Dışa Aktar</h2>
+        r#"    <section class="panel" id="veri" data-search="chrome firefox yer imleri ice disari aktar import export sifreler ayarlar tek tik profil">
+      <h2>Tarayıcı Verilerini İçe / Dışa Aktar</h2>
       <div class="row">
-        <div class="row-meta"><div class="row-title">Tek Tıkla Tüm Verileri Aktar</div><div class="row-sub">Ayarlar, yer imleri ve şifreleri seçili Chrome/Edge profilinden aktarın</div></div>
+        <div class="row-meta"><div class="row-title">Tek Tıkla Tüm Verileri Aktar</div><div class="row-sub">Ayarlar, yer imleri ve şifreleri seçili Chrome/Edge/Firefox profilinden aktarın</div></div>
         <div class="row-inline">
           {profile_select_html}
+          <button type="button" class="btn" id="refreshChromeProfilesBtn"{refresh_prof_dis}>{refresh_prof_lbl}</button>
           <button type="button" class="btn btn-primary" id="importChromeAllBtn"{import_all_dis}>{import_all_lbl}</button>
         </div>
       </div>
@@ -1129,25 +1142,35 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     } else {
         &data.update.status_text
     });
+    let integrity_sub = data
+        .update
+        .integrity_note
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!(r#"<div class="row-sub">{}</div>"#, escape_html(s)))
+        .unwrap_or_default();
+    let action_btn = if data.update.restart_ready {
+        r#"<button type="button" class="btn btn-primary" id="restartBrowserBtn">Yeniden Başlat</button>"#.to_string()
+    } else if let Some(ver) = &data.update.available_version {
+        format!(
+            r#"<button type="button" class="btn btn-primary" id="installUpdateBtn"{}>v{} Yükle</button>"#,
+            if data.update.busy { " disabled" } else { "" },
+            escape_html(ver)
+        )
+    } else {
+        String::new()
+    };
     let _ = write!(
         html,
         r#"      <div class="row">
-        <div class="row-meta"><div class="row-title">Sürüm Durumu</div><div class="row-sub">{esc_upd_status}</div></div>
+        <div class="row-meta"><div class="row-title">Sürüm Durumu</div><div class="row-sub">{esc_upd_status}</div>{integrity_sub}</div>
         <div class="row-inline">
           <button type="button" class="btn" id="checkUpdatesBtn"{chk_dis}>Kontrol Et</button>
-          {install_btn}
+          {action_btn}
         </div>
       </div>
 "#,
         chk_dis = if data.update.busy { " disabled" } else { "" },
-        install_btn = if let Some(ver) = &data.update.available_version {
-            format!(
-                r#"<button type="button" class="btn btn-primary" id="installUpdateBtn">v{} Yükle</button>"#,
-                escape_html(ver)
-            )
-        } else {
-            String::new()
-        },
     );
     if let Some(pct) = data.update.download_percent {
         let p = pct.min(100);
@@ -1307,15 +1330,19 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
   document.querySelectorAll("[data-reset-origin]").forEach((b)=>b.addEventListener("click",()=>post({type:"reset_site_permission",origin:b.getAttribute("data-reset-origin"),permission:b.getAttribute("data-reset-perm")})));
   const bind=(id,msg)=>{const el=document.getElementById(id);if(el)el.addEventListener("click",()=>post(msg));};
   const ica=document.getElementById("importChromeAllBtn"),cps=document.getElementById("chromeProfileSelect");
-  if(ica)ica.addEventListener("click",()=>post({type:"import_chrome_all",profile_id:(cps&&cps.value)?cps.value:null}));
+  const selectedProfileId=()=>(cps&&cps.value)?cps.value:null;
+  if(ica)ica.addEventListener("click",()=>post({type:"import_chrome_all",profile_id:selectedProfileId()}));
+  const icAuto=document.getElementById("importChromeAutoBtn");
+  if(icAuto)icAuto.addEventListener("click",()=>post({type:"import_chrome_bookmarks_auto",profile_id:selectedProfileId()}));
+  bind("refreshChromeProfilesBtn",{type:"refresh_chrome_profiles"});
   bind("importPasswordsCsvSettingsBtn",{type:"import_passwords_csv"});
-  bind("importChromeAutoBtn",{type:"import_chrome_bookmarks_auto"});
   bind("importChromeHtmlBtn",{type:"import_chrome_bookmarks_html"});
   bind("exportBookmarksBtn",{type:"export_bookmarks_html"});
   bind("pickDownloadDirBtn",{type:"pick_download_dir"});
   bind("resetDownloadDirBtn",{type:"reset_download_dir"});
   bind("checkUpdatesBtn",{type:"check_for_updates"});
   bind("installUpdateBtn",{type:"install_update"});
+  bind("restartBrowserBtn",{type:"restart_browser"});
   bind("cancelUpdateBtn",{type:"cancel_update_download"});
 })();
 </script>
@@ -1528,7 +1555,7 @@ pub fn render_passwords_html(data: &PasswordsPageData<'_>) -> String {
     });
   }
   const icAll=document.getElementById("importChromeAllPwBtn"),ic=document.getElementById("importCsvBtn"),ec=document.getElementById("exportCsvBtn");
-  if(icAll)icAll.addEventListener("click",()=>post({type:"import_chrome_all"}));
+  if(icAll)icAll.addEventListener("click",()=>post({type:"import_chrome_all",profile_id:"__all__"}));
   if(ic)ic.addEventListener("click",()=>post({type:"import_passwords_csv"}));
   if(ec)ec.addEventListener("click",()=>post({type:"export_passwords_csv"}));
   const ca=document.getElementById("clearAllPwBtn");
@@ -2342,6 +2369,26 @@ fn normalize_domain_input(raw: &str) -> Option<String> {
     }
 }
 
+fn validate_profile_id(profile_id: Option<String>) -> Option<Option<String>> {
+    match profile_id {
+        None => Some(None),
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                Some(None)
+            } else if t.chars().count() > 128
+                || t.chars()
+                    .any(|c| c == '\0' || c.is_control() || matches!(c, '/' | '\\'))
+                || t.contains("..")
+            {
+                None
+            } else {
+                Some(Some(t.to_string()))
+            }
+        }
+    }
+}
+
 fn validate_nav_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     for route in [
@@ -2437,9 +2484,12 @@ mod tests {
                     release_notes: Some("Hız ve cam arayüz iyileştirmeleri".to_string()),
                     download_percent: Some(55),
                     busy: false,
+                    restart_ready: false,
+                    integrity_note: None,
                 },
                 is_private: false,
                 chrome_all_importing: false,
+                chrome_profiles_loading: false,
                 chrome_profiles: &[],
                 status_message: None,
             };
@@ -2558,6 +2608,7 @@ mod tests {
             update: UpdateBannerState::default(),
             is_private: true,
             chrome_all_importing: false,
+            chrome_profiles_loading: false,
             chrome_profiles: &[],
             status_message: None,
         });
@@ -2850,13 +2901,61 @@ mod tests {
             update: UpdateBannerState::default(),
             is_private: false,
             chrome_all_importing: false,
+            chrome_profiles_loading: false,
             chrome_profiles: &profile_opts,
             status_message: None,
         });
         assert!(multi_settings.contains(r#"id="chromeProfileSelect""#));
         assert!(multi_settings.contains(r#"value="Chrome|Default" selected"#));
         assert!(multi_settings.contains(r#"value="__all__">Tüm Profiller (Hepsini Birleştir)"#));
+        assert!(multi_settings.contains(r#"id="refreshChromeProfilesBtn""#));
         assert!(multi_settings.contains(r#"id="importPasswordsCsvSettingsBtn""#));
         assert!(multi_settings.contains("Şifre CSV'si İçe Aktar"));
+
+        // Verify Wave 2 messages & portable restart button rendering.
+        assert_eq!(
+            parse_internal_message(r#"{"type":"import_chrome_bookmarks_auto","profile_id":"__all__"}"#),
+            Some(InternalPageMessage::ImportChromeBookmarksAuto {
+                profile_id: Some("__all__".to_string())
+            })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"import_chrome_bookmarks_auto"}"#),
+            Some(InternalPageMessage::ImportChromeBookmarksAuto { profile_id: None })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"refresh_chrome_profiles"}"#),
+            Some(InternalPageMessage::RefreshChromeProfiles)
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"restart_browser"}"#),
+            Some(InternalPageMessage::RestartBrowser)
+        );
+        let restart_settings = render_settings_html(&SettingsPageData {
+            theme: theme_by_id(ThemeId::SunsetGlass),
+            settings: &Settings::default(),
+            workspaces: &[],
+            site_permissions: &[],
+            adblock_refresh_status: None,
+            adblock_refreshing: false,
+            update: UpdateBannerState {
+                status_text: "Güncellendi — yeniden başlatın".to_string(),
+                available_version: None,
+                release_notes: None,
+                download_percent: None,
+                busy: false,
+                restart_ready: true,
+                integrity_note: Some("SHA-256 doğrulandı".to_string()),
+            },
+            is_private: false,
+            chrome_all_importing: false,
+            chrome_profiles_loading: true,
+            chrome_profiles: &[],
+            status_message: None,
+        });
+        assert!(restart_settings.contains(r#"id="restartBrowserBtn""#));
+        assert!(restart_settings.contains("Yeniden Başlat"));
+        assert!(restart_settings.contains("Profiller taranıyor..."));
+        assert!(restart_settings.contains("SHA-256 doğrulandı"));
     }
 }

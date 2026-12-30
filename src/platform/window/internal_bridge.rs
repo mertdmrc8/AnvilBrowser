@@ -1,7 +1,6 @@
 use std::sync::atomic::Ordering;
 
 
-use crate::chrome_import;
 use crate::config::{
     canonical_internal_url, CRASH_PAGE_URL, DOWNLOADS_PAGE_URL, HISTORY_PAGE_URL,
     HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
@@ -54,7 +53,8 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::RemoveAdblockPausedDomain { .. }
                 | InternalPageMessage::ResetSitePermission { .. }
                 | InternalPageMessage::ImportChromeAll { .. }
-                | InternalPageMessage::ImportChromeBookmarksAuto
+                | InternalPageMessage::ImportChromeBookmarksAuto { .. }
+                | InternalPageMessage::RefreshChromeProfiles
                 | InternalPageMessage::ImportChromeBookmarksHtml
                 | InternalPageMessage::ExportBookmarksHtml
                 | InternalPageMessage::ImportPasswordsCsv
@@ -62,6 +62,7 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::ResetDownloadDir
                 | InternalPageMessage::CheckForUpdates
                 | InternalPageMessage::InstallUpdate
+                | InternalPageMessage::RestartBrowser
                 | InternalPageMessage::CancelUpdateDownload
         ),
         PASSWORDS_PAGE_URL => matches!(
@@ -74,6 +75,7 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::CopyPassword { .. }
                 | InternalPageMessage::DeletePassword { .. }
                 | InternalPageMessage::ImportChromeAll { .. }
+                | InternalPageMessage::RefreshChromeProfiles
                 | InternalPageMessage::ImportPasswordsCsv
                 | InternalPageMessage::ExportPasswordsCsv
                 | InternalPageMessage::ClearAllPasswords
@@ -119,6 +121,38 @@ pub(crate) fn is_dangerous_download_ext(path: &str) -> bool {
 }
 
 impl BrowserApp {
+    pub(super) fn load_home_favicon_data_uri_cached(
+        &self,
+        fav_dir: &std::path::Path,
+        domain: &str,
+    ) -> Option<String> {
+        let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        let path = favicon_cache_path(fav_dir, &key);
+        let mtime = std::fs::metadata(&path).ok()?.modified().ok()?;
+        if let Some((cached_mtime, cached_uri)) = self.home_favicon_cache.borrow().get(&key) {
+            if *cached_mtime == mtime {
+                return cached_uri.clone();
+            }
+        }
+        let decoded = load_home_favicon_data_uri(fav_dir, &key);
+        let mut cache = self.home_favicon_cache.borrow_mut();
+        if cache.len() >= MAX_HOME_FAVICON_DATA_URI_CACHE && !cache.contains_key(&key) {
+            // Bounded eviction: drop oldest half by mtime to avoid repeated thrashing.
+            let mut entries: Vec<(String, std::time::SystemTime)> =
+                cache.iter().map(|(k, (t, _))| (k.clone(), *t)).collect();
+            entries.sort_by_key(|(_, t)| *t);
+            let remove_count = (cache.len() / 2).max(1);
+            for (old_key, _) in entries.into_iter().take(remove_count) {
+                cache.remove(&old_key);
+            }
+        }
+        cache.insert(key, (mtime, decoded.clone()));
+        decoded
+    }
+
     pub(super) fn render_current_home_html(&self) -> String {
         self.render_current_home_html_with_error(None)
     }
@@ -149,7 +183,7 @@ impl BrowserApp {
                 if domain.is_empty() {
                     return None;
                 }
-                let favicon_data_uri = load_home_favicon_data_uri(&fav_dir, &domain);
+                let favicon_data_uri = self.load_home_favicon_data_uri_cached(&fav_dir, &domain);
                 let title = if site.title.trim().is_empty() {
                     domain
                 } else {
@@ -167,7 +201,7 @@ impl BrowserApp {
             .map(|bm| {
                 let domain = extract_domain(&bm.url).unwrap_or_default();
                 let favicon_data_uri = if !domain.is_empty() {
-                    load_home_favicon_data_uri(&fav_dir, &domain)
+                    self.load_home_favicon_data_uri_cached(&fav_dir, &domain)
                 } else {
                     None
                 };
@@ -270,26 +304,43 @@ impl BrowserApp {
                     }
                 }
                 let (upd_status, avail_ver, upd_busy) = self.update_ui_fields();
-                let (release_notes, download_percent) = match &self.update_state {
-                    UpdateUiState::Available(info) => {
-                        (Some(info.release_notes.clone()), None)
-                    }
-                    UpdateUiState::Downloading { info, percent } => {
-                        (Some(info.release_notes.clone()), *percent)
-                    }
-                    _ => (None, None),
-                };
+                let (release_notes, download_percent, restart_ready, integrity_note) =
+                    match &self.update_state {
+                        UpdateUiState::Available(info) => {
+                            let note = if info.expected_sha256.is_some() {
+                                Some("Doğrulama: SHA-256 özeti + Authenticode imza denetimi (imzasız topluluk derlemeleri SHA-256 ile doğrulanır).".to_string())
+                            } else {
+                                Some("Uyarı: Bu sürümde SHA-256 doğrulama özeti eksik; elle indirme önerilir.".to_string())
+                            };
+                            (Some(info.release_notes.clone()), None, false, note)
+                        }
+                        UpdateUiState::Downloading { info, percent } => {
+                            let note = Some("SHA-256 ve Authenticode imza doğrulaması indirildikten sonra çalıştırılacak.".to_string());
+                            (Some(info.release_notes.clone()), *percent, false, note)
+                        }
+                        UpdateUiState::InstalledPortable { authenticode_signed } => {
+                            let note = if *authenticode_signed {
+                                Some("Bütünlük: Authenticode dijital imza + SHA-256 doğrulandı.".to_string())
+                            } else {
+                                Some("Bütünlük: SHA-256 özeti doğrulandı (imzasız topluluk derlemesi).".to_string())
+                            };
+                            (None, None, true, note)
+                        }
+                        _ => (None, None, false, None),
+                    };
                 let chrome_profiles: Vec<ChromeProfileOption> = if self.is_private {
                     Vec::new()
                 } else {
-                    chrome_import::detect_all_chrome_profiles()
-                        .into_iter()
+                    self.cached_chrome_profiles
+                        .iter()
                         .map(|p| ChromeProfileOption {
                             label: p.display_label(),
-                            id: p.id,
+                            id: p.id.clone(),
                         })
                         .collect()
                 };
+                let chrome_profiles_loading = !self.is_private
+                    && (!self.chrome_profile_scan_done || self.chrome_profile_scanning);
                 let data = SettingsPageData {
                     theme,
                     settings: &self.settings,
@@ -303,9 +354,12 @@ impl BrowserApp {
                         release_notes,
                         download_percent,
                         busy: upd_busy,
+                        restart_ready,
+                        integrity_note,
                     },
                     is_private: self.is_private,
                     chrome_all_importing: self.chrome_all_importing,
+                    chrome_profiles_loading,
                     chrome_profiles: &chrome_profiles,
                     status_message: status,
                 };
@@ -498,6 +552,9 @@ impl BrowserApp {
         let Some(canon) = canonical_internal_url(route) else {
             return;
         };
+        if canon == SETTINGS_PAGE_URL || canon == PASSWORDS_PAGE_URL {
+            self.trigger_chrome_profile_scan_if_needed(false);
+        }
         let existing = self.session.workspaces().iter().find_map(|ws| {
             ws.tabs
                 .iter()
@@ -782,99 +839,11 @@ impl BrowserApp {
             InternalPageMessage::ImportChromeAll { profile_id } => {
                 self.start_chrome_all_import_background(profile_id);
             }
-            InternalPageMessage::ImportChromeBookmarksAuto => {
-                if !self.is_private {
-                    let profiles = chrome_import::detect_all_chrome_profiles();
-                    let bm_profiles: Vec<&chrome_import::ChromeProfileDir> =
-                        profiles.iter().filter(|p| p.has_bookmarks).collect();
-                    let mut chosen: Option<(&chrome_import::ChromeProfileDir, Vec<chrome_import::ImportedBookmark>)> = None;
-                    let mut warnings = Vec::new();
-                    let mut found_any = false;
-                    for profile in &bm_profiles {
-                        let (items, read_any, bm_warnings) =
-                            chrome_import::import_bookmarks_from_profile(profile);
-                        if read_any {
-                            found_any = true;
-                        }
-                        if !items.is_empty() {
-                            chosen = Some((profile, items));
-                            break;
-                        }
-                        for w in bm_warnings {
-                            warnings.push(format!("{} ({}): {w}", profile.browser_name, profile.profile_name));
-                        }
-                    }
-
-                    if let Some((profile, items)) = chosen {
-                        if let Some(ref db) = self.db {
-                            match db.import_bookmarks(&items, now_ms as i64) {
-                                Ok((ins, upd)) => {
-                                    self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
-                                        title: "Yer İmi İçe Aktarma".to_string(),
-                                        text: format!(
-                                            "{} ({}) yer imleri aktarıldı: {ins} yeni, {upd} güncellendi.",
-                                            profile.browser_name, profile.profile_name
-                                        ),
-                                        is_error: false,
-                                    });
-                                }
-                                Err(err) => {
-                                    self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
-                                        title: "Yer İmi İçe Aktarma Hatası".to_string(),
-                                        text: format!("Veritabanı hatası:\n{err}"),
-                                        is_error: true,
-                                    });
-                                }
-                            }
-                            self.refresh_bookmark_state_cache();
-                            self.refresh_open_home_tabs();
-                            self.invalidate();
-                        }
-                    } else if found_any && !warnings.is_empty() {
-                        self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
-                            title: "Yer İmi İçe Aktarma".to_string(),
-                            text: format!(
-                                "Bulunan yer imi dosyaları okunamadı:\n{}",
-                                warnings.join("\n")
-                            ),
-                            is_error: false,
-                        });
-                    } else if found_any {
-                        let list = bm_profiles
-                            .iter()
-                            .map(|p| format!("• {}", p.display_label()))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
-                            title: "Yer İmi İçe Aktarma".to_string(),
-                            text: format!(
-                                "Yer imi dosyası bulundu ancak içe aktarılabilir (http/https) yer imi kaydı yok:\n{list}\n\nTarayıcınızdan HTML olarak dışa aktarabilir (Ctrl+Shift+O → Yer İmlerini Dışa Aktar) veya 'HTML İçe Aktar' düğmesiyle başka bir Bookmarks JSON / HTML dosyası seçebilirsiniz."
-                            ),
-                            is_error: false,
-                        });
-                    } else {
-                        let detail = if profiles.is_empty() {
-                            "Bilgisayarda otomatik Chromium tarayıcı profili (Chrome, Edge, Brave, Vivaldi, Chromium, Yandex, Opera, Opera GX) bulunamadı.".to_string()
-                        } else {
-                            let list = profiles
-                                .iter()
-                                .map(|p| format!("• {}", p.display_label()))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            format!(
-                                "Taranan profillerde yer imi dosyası (Bookmarks / Account Bookmarks) bulunamadı:\n{list}"
-                            )
-                        };
-                        self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
-                            title: "Yer İmi İçe Aktarma".to_string(),
-                            text: format!(
-                                "{detail}\n\nTarayıcınızdan HTML olarak dışa aktarabilir (Ctrl+Shift+O → Yer İmlerini Dışa Aktar) veya 'HTML İçe Aktar' düğmesiyle doğrudan Bookmarks JSON / HTML dosyasını seçebilirsiniz."
-                            ),
-                            is_error: false,
-                        });
-                    }
-                    self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
-                }
+            InternalPageMessage::RefreshChromeProfiles => {
+                self.trigger_chrome_profile_scan_if_needed(true);
+            }
+            InternalPageMessage::ImportChromeBookmarksAuto { profile_id } => {
+                self.start_chrome_bookmarks_auto_import_background(profile_id);
             }
             InternalPageMessage::ImportChromeBookmarksHtml => {
                 if !self.is_private {
@@ -900,6 +869,7 @@ impl BrowserApp {
             }
             InternalPageMessage::CheckForUpdates => self.start_update_check(false),
             InternalPageMessage::InstallUpdate => self.start_update_install(),
+            InternalPageMessage::RestartBrowser => self.restart_browser_after_update(),
             InternalPageMessage::CancelUpdateDownload => {
                 self.update_cancel.store(true, Ordering::Release);
             }

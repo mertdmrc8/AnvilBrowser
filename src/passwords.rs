@@ -40,8 +40,9 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Normalizes a credential or page URL to its lowercase exact host (stripping a single leading
-/// `www.` only when the remainder still contains a `.`). For loopback hosts (`localhost`,
-/// `127.0.0.0/8`, `::1`, `[::1]`), preserves non-default `:port` so dev servers never collide.
+/// `www.` only when the remainder still contains a `.`). Preserves non-default `:port` for ALL
+/// hosts so `intranet.corp:8443` and `intranet.corp` never collide, and preserves explicit or
+/// scheme-default `:port` for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`, `[::1]`).
 /// Returns `None` for invalid or non-HTTP(S) URLs.
 pub fn normalize_credential_host(raw_url: &str) -> Option<String> {
     let trimmed = raw_url.trim();
@@ -101,6 +102,8 @@ pub fn normalize_credential_host(raw_url: &str) -> Option<String> {
         } else {
             Some(normalized.to_string())
         }
+    } else if let Some(port) = parsed.port() {
+        Some(format!("{normalized}:{port}"))
     } else {
         Some(normalized.to_string())
     }
@@ -858,7 +861,7 @@ pub fn build_autofill_js(username: &str, password: &str) -> String {
         .replace("</", "<\\/");
 
     format!(
-        r#"(function(){{try{{var u={user_json};var p={pass_json};var setter=(Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')||{{}}).set;function vis(el){{if(!el||el.disabled||el.readOnly)return false;var st=window.getComputedStyle(el);if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity)===0)return false;var r=el.getBoundingClientRect();return r.width>0&&r.height>0;}}var trSearchRe=/(?:^|[^a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc])ara(?:ma)?(?:[^a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc]|$)/i;function isSearch(el){{if(!el)return true;var t=(el.type||'').toLowerCase();if(t==='search')return true;if((el.getAttribute('role')||'').toLowerCase()==='combobox')return true;if((el.name||'').toLowerCase()==='q')return true;var ph=(el.placeholder||'').toLowerCase();var al=(el.getAttribute('aria-label')||'').toLowerCase();return ph.indexOf('search')!==-1||al.indexOf('search')!==-1||trSearchRe.test(ph)||trSearchRe.test(al);}}function collectInputs(root,depth){{var out=[];depth=depth||0;if(depth>6||!root||!root.querySelectorAll)return out;var nodes=root.querySelectorAll('*');for(var i=0;i<nodes.length;i++){{var el=nodes[i];if(el.tagName==='INPUT')out.push(el);if(el.shadowRoot){{var sub=collectInputs(el.shadowRoot,depth+1);for(var j=0;j<sub.length;j++)out.push(sub[j]);}}if(el.tagName==='IFRAME'){{try{{if(el.contentDocument){{var fsub=collectInputs(el.contentDocument,depth+1);for(var k=0;k<fsub.length;k++)out.push(fsub[k]);}}}}catch(_){{}}}}}}return out;}}function setVal(el,val){{if(!el)return;el.dispatchEvent(new KeyboardEvent('keydown',{{bubbles:true,composed:true}}));if(setter){{setter.call(el,val);}}else{{el.value=val;}}el.dispatchEvent(new Event('input',{{bubbles:true,composed:true}}));el.dispatchEvent(new KeyboardEvent('keyup',{{bubbles:true,composed:true}}));el.dispatchEvent(new Event('change',{{bubbles:true,composed:true}}));el.dispatchEvent(new Event('blur',{{bubbles:true,composed:true}}));}}var userSel='input[type="email"],input[type="text"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="user" i],input[name*="email" i],input[name*="login" i]';var allInputs=collectInputs(document,0);var pwList=allInputs.filter(function(el){{return el.matches('input[type="password"]')&&vis(el);}});var activeForm=document.activeElement&&document.activeElement.form?document.activeElement.form:null;var pw=null;if(activeForm){{pw=pwList.find(function(el){{return el.form===activeForm;}})||null;}}if(!pw&&pwList.length>0){{pw=pwList[0];}}if(pw){{var scope=pw.form||pw.ownerDocument||document;var cands=collectInputs(scope,0).filter(function(el){{return el.matches(userSel)&&vis(el)&&!isSearch(el);}});var userEl=null;for(var i=cands.length-1;i>=0;i--){{var c=cands[i];if(c===pw)continue;if(c.compareDocumentPosition(pw)&Node.DOCUMENT_POSITION_FOLLOWING){{userEl=c;break;}}}}if(!userEl&&pw.form){{userEl=cands.find(function(c){{return c!==pw;}})||null;}}if(userEl&&u.length>0){{setVal(userEl,u);}}if(p.length>0){{setVal(pw,p);pw.focus();}}return;}}if(u.length>0){{var step1=allInputs.filter(function(el){{return el.matches('input[type="email"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="email" i],input[name*="user" i],input[name*="login" i],input[type="text"]')&&vis(el)&&!isSearch(el);}});if(step1.length>0){{setVal(step1[0],u);step1[0].focus();}}}}}}catch(_){{}}}})();"#
+        r#"(function(){{try{{var u={user_json};var p={pass_json};var setter=(Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')||{{}}).set;function vis(el){{if(!el||el.disabled||el.readOnly)return false;var st=window.getComputedStyle(el);if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity)===0)return false;var r=el.getBoundingClientRect();return r.width>0&&r.height>0;}}var trSearchRe=/(?:^|[^a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc])ara(?:ma)?(?:[^a-z\u00e7\u011f\u0131\u00f6\u015f\u00fc]|$)/i;function isSearch(el){{if(!el)return true;var t=(el.type||'').toLowerCase();if(t==='search')return true;if((el.getAttribute('role')||'').toLowerCase()==='combobox')return true;if((el.name||'').toLowerCase()==='q')return true;var ph=(el.placeholder||'').toLowerCase();var al=(el.getAttribute('aria-label')||'').toLowerCase();return ph.indexOf('search')!==-1||al.indexOf('search')!==-1||trSearchRe.test(ph)||trSearchRe.test(al);}}var step1TokRe=/(?:email|e-?mail|e-?posta|user(?:name)?|kullan[i\u0131]c[i\u0131]|login|account|hesap)/i;function isStep1User(el){{if(!el)return false;var t=(el.type||'text').toLowerCase();if(t!=='email'&&t!=='text'&&t!=='tel'&&t!=='')return false;if(t==='email')return true;var ac=(el.getAttribute('autocomplete')||'').toLowerCase();if(ac.indexOf('username')!==-1||ac.indexOf('email')!==-1)return true;return step1TokRe.test(el.name||'')||step1TokRe.test(el.id||'')||step1TokRe.test(el.placeholder||'');}}function collectInputs(root,depth){{var out=[];depth=depth||0;if(depth>6||!root||!root.querySelectorAll)return out;var nodes=root.querySelectorAll('*');for(var i=0;i<nodes.length;i++){{var el=nodes[i];if(el.tagName==='INPUT')out.push(el);if(el.shadowRoot){{var sub=collectInputs(el.shadowRoot,depth+1);for(var j=0;j<sub.length;j++)out.push(sub[j]);}}if(el.tagName==='IFRAME'){{try{{if(el.contentDocument){{var fsub=collectInputs(el.contentDocument,depth+1);for(var k=0;k<fsub.length;k++)out.push(fsub[k]);}}}}catch(_){{}}}}}}return out;}}function setVal(el,val){{if(!el)return;el.dispatchEvent(new KeyboardEvent('keydown',{{bubbles:true,composed:true}}));if(setter){{setter.call(el,val);}}else{{el.value=val;}}el.dispatchEvent(new Event('input',{{bubbles:true,composed:true}}));el.dispatchEvent(new KeyboardEvent('keyup',{{bubbles:true,composed:true}}));el.dispatchEvent(new Event('change',{{bubbles:true,composed:true}}));el.dispatchEvent(new Event('blur',{{bubbles:true,composed:true}}));}}var userSel='input[type="email"],input[type="text"],input[autocomplete*="user" i],input[autocomplete="email" i],input[name*="user" i],input[name*="email" i],input[name*="login" i]';var allInputs=collectInputs(document,0);var pwList=allInputs.filter(function(el){{return el.matches('input[type="password"]')&&vis(el);}});var activeForm=document.activeElement&&document.activeElement.form?document.activeElement.form:null;var pw=null;if(activeForm){{pw=pwList.find(function(el){{return el.form===activeForm;}})||null;}}if(!pw&&pwList.length>0){{pw=pwList[0];}}if(pw){{var scope=pw.form||pw.ownerDocument||document;var cands=collectInputs(scope,0).filter(function(el){{return el.matches(userSel)&&vis(el)&&!isSearch(el);}});var userEl=null;for(var i=cands.length-1;i>=0;i--){{var c=cands[i];if(c===pw)continue;if(c.compareDocumentPosition(pw)&Node.DOCUMENT_POSITION_FOLLOWING){{userEl=c;break;}}}}if(!userEl&&pw.form){{userEl=cands.find(function(c){{return c!==pw;}})||null;}}if(userEl&&u.length>0){{setVal(userEl,u);}}if(p.length>0){{setVal(pw,p);pw.focus();}}return;}}if(u.length>0){{var step1=allInputs.filter(function(el){{return isStep1User(el)&&vis(el)&&!isSearch(el);}});if(step1.length>0){{setVal(step1[0],u);step1[0].focus();}}}}}}catch(_){{}}}})();"#
     )
 }
 
@@ -1187,8 +1190,24 @@ mod tests {
             Some("example.com".to_string())
         );
         assert_eq!(
+            normalize_credential_host("https://example.com:443/login"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            normalize_credential_host("http://example.com:80/login"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
             normalize_credential_host("http://accounts.google.com:8443/signin"),
-            Some("accounts.google.com".to_string())
+            Some("accounts.google.com:8443".to_string())
+        );
+        assert_eq!(
+            normalize_credential_host("https://intranet.corp:8443/login"),
+            Some("intranet.corp:8443".to_string())
+        );
+        assert_ne!(
+            normalize_credential_host("https://intranet.corp:8443/login"),
+            normalize_credential_host("https://intranet.corp/login")
         );
         assert_eq!(
             normalize_credential_host("www.www.example.com/path"),
@@ -1381,6 +1400,11 @@ mod tests {
         assert!(js.contains("composed:true"));
         assert!(js.contains("input[type=\"password\"]"));
         assert!(js.contains("input[type=\"email\"]"));
+        assert!(js.contains("isStep1User(el)"));
+        assert!(
+            !js.contains(",input[type=\"text\"]')&&vis(el)"),
+            "bare input[type=text] must not be matched in passwordless step-1"
+        );
     }
 
     #[test]

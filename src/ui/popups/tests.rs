@@ -18,6 +18,7 @@ fn sample_popover_data() -> PopoverData {
         update_status_text: "Güncel sürümü kullanıyorsunuz".to_string(),
         update_available_version: None,
         update_busy: false,
+        update_restart_ready: false,
         is_bookmarked: false,
         ram_mb: 152,
         active_tab_count: 1,

@@ -9,6 +9,66 @@ use crate::passwords::{self, ImportedCredential, SavedPasswordRecord};
 pub const DEFAULT_BOOKMARK_GROUP: &str = "Genel";
 pub const MIN_SITE_ZOOM: f64 = 0.25;
 pub const MAX_SITE_ZOOM: f64 = 5.0;
+const LATEST_SCHEMA_VERSION: i32 = 2;
+
+pub type EncryptedExportRow = (String, String, String, Vec<u8>, String);
+
+/// Credential whose password has already been DPAPI-encrypted on a background thread
+/// so SQLite writes on the UI thread never block on CryptoAPI/DPAPI calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreEncryptedCredential {
+    pub site_name: String,
+    pub url: String,
+    pub host: String,
+    pub username: String,
+    pub password_blob: Vec<u8>,
+    pub note: String,
+}
+
+/// Encrypts imported plaintext credentials with DPAPI (for use on background worker threads)
+/// and immediately zeroizes each plaintext password in `creds`.
+pub fn encrypt_imported_credentials(
+    creds: &mut [ImportedCredential],
+) -> Result<Vec<PreEncryptedCredential>, String> {
+    let mut out = Vec::with_capacity(creds.len());
+    for cred in creds.iter_mut() {
+        let host = passwords::normalize_credential_host(&cred.url)
+            .or_else(|| passwords::normalize_credential_host(&cred.host));
+        let url_trimmed = cred.url.trim().to_string();
+        let res = if let Some(host) = host.filter(|_| !url_trimmed.is_empty() && !cred.password.is_empty()) {
+            let blob = passwords::encrypt_password(&cred.password);
+            // Zeroize plaintext immediately after encryption.
+            unsafe {
+                passwords::zeroize_bytes(cred.password.as_bytes_mut());
+            }
+            cred.password.clear();
+            let blob = blob?;
+            let site_name = if cred.site_name.trim().is_empty() {
+                host.clone()
+            } else {
+                cred.site_name.trim().to_string()
+            };
+            Some(PreEncryptedCredential {
+                site_name,
+                url: url_trimmed,
+                host,
+                username: cred.username.clone(),
+                password_blob: blob,
+                note: cred.note.clone(),
+            })
+        } else {
+            unsafe {
+                passwords::zeroize_bytes(cred.password.as_bytes_mut());
+            }
+            cred.password.clear();
+            None
+        };
+        if let Some(item) = res {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
 
 /// Extracts a normalized lowercase host for per-domain zoom persistence,
 /// ignoring internal, blank, `data:`, and `file:` URLs. Preserves loopback ports.
@@ -74,7 +134,8 @@ impl BrowserDb {
             "PRAGMA busy_timeout = 5000;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;",
         )?;
         Self::init_with_conn(conn)
     }
@@ -82,6 +143,12 @@ impl BrowserDb {
     pub fn open_in_memory() -> Result<Self, rusqlite::Error> {
         let conn = Connection::open_in_memory()?;
         Self::init_with_conn(conn)
+    }
+
+    pub fn checkpoint_and_optimize(&self) {
+        let _ = self
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
     }
 
     fn init_with_conn(conn: Connection) -> Result<Self, rusqlite::Error> {
@@ -103,88 +170,111 @@ impl BrowserDb {
             },
         )?;
 
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                url TEXT NOT NULL UNIQUE,
-                title TEXT NOT NULL,
-                visit_count INTEGER NOT NULL DEFAULT 1,
-                last_visited_ms INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_history_last_visited
-                ON history(last_visited_ms DESC);
+        let schema_ver: i32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(0);
 
-            CREATE TABLE IF NOT EXISTS bookmarks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                url TEXT NOT NULL UNIQUE,
-                title TEXT NOT NULL,
-                group_name TEXT NOT NULL DEFAULT 'Genel',
-                sort_order INTEGER NOT NULL DEFAULT 0,
-                created_ms INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_bookmarks_created
-                ON bookmarks(created_ms DESC);
+        if schema_ver < LATEST_SCHEMA_VERSION {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    visit_count INTEGER NOT NULL DEFAULT 1,
+                    last_visited_ms INTEGER NOT NULL,
+                    url_folded TEXT NOT NULL DEFAULT '',
+                    title_folded TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_history_last_visited
+                    ON history(last_visited_ms DESC);
 
-            CREATE TABLE IF NOT EXISTS downloads (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                url TEXT NOT NULL,
-                filename TEXT NOT NULL,
-                dest_path TEXT NOT NULL,
-                status TEXT NOT NULL,
-                created_ms INTEGER NOT NULL,
-                bytes_received INTEGER NOT NULL DEFAULT 0,
-                total_bytes INTEGER
-            );
-            CREATE INDEX IF NOT EXISTS idx_downloads_created
-                ON downloads(created_ms DESC);
+                CREATE TABLE IF NOT EXISTS bookmarks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    group_name TEXT NOT NULL DEFAULT 'Genel',
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_ms INTEGER NOT NULL,
+                    url_folded TEXT NOT NULL DEFAULT '',
+                    title_folded TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_bookmarks_created
+                    ON bookmarks(created_ms DESC);
 
-            CREATE TABLE IF NOT EXISTS saved_passwords (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                site_name TEXT NOT NULL,
-                url TEXT NOT NULL,
-                host TEXT NOT NULL,
-                username TEXT NOT NULL,
-                password_blob BLOB NOT NULL,
-                note TEXT NOT NULL DEFAULT '',
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL,
-                UNIQUE(host, username)
-            );
-            CREATE INDEX IF NOT EXISTS idx_saved_passwords_host
-                ON saved_passwords(host);
+                CREATE TABLE IF NOT EXISTS downloads (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    dest_path TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL,
+                    bytes_received INTEGER NOT NULL DEFAULT 0,
+                    total_bytes INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS idx_downloads_created
+                    ON downloads(created_ms DESC);
 
-            CREATE TABLE IF NOT EXISTS site_zoom (
-                host TEXT PRIMARY KEY,
-                zoom_factor REAL NOT NULL,
-                updated_ms INTEGER NOT NULL
-            );
+                CREATE TABLE IF NOT EXISTS saved_passwords (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    site_name TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    password_blob BLOB NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(host, username)
+                );
+                CREATE INDEX IF NOT EXISTS idx_saved_passwords_host
+                    ON saved_passwords(host);
 
-            CREATE TABLE IF NOT EXISTS speed_dial_hidden (
-                domain TEXT PRIMARY KEY,
-                hidden_ms INTEGER NOT NULL
-            );
+                CREATE TABLE IF NOT EXISTS site_zoom (
+                    host TEXT PRIMARY KEY,
+                    zoom_factor REAL NOT NULL,
+                    updated_ms INTEGER NOT NULL
+                );
 
-            CREATE TABLE IF NOT EXISTS speed_dial_order (
-                domain TEXT PRIMARY KEY,
-                sort_order INTEGER NOT NULL
-            );",
-        )?;
-        ensure_bookmarks_group_column(&conn)?;
-        ensure_bookmarks_sort_order_column(&conn)?;
-        ensure_downloads_size_columns(&conn)?;
+                CREATE TABLE IF NOT EXISTS speed_dial_hidden (
+                    domain TEXT PRIMARY KEY,
+                    hidden_ms INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS speed_dial_order (
+                    domain TEXT PRIMARY KEY,
+                    sort_order INTEGER NOT NULL
+                );",
+            )?;
+            ensure_bookmarks_group_column(&conn)?;
+            ensure_bookmarks_sort_order_column(&conn)?;
+            ensure_downloads_size_columns(&conn)?;
+            ensure_folded_search_columns(&conn)?;
+            backfill_folded_search_columns(&conn)?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_history_url_folded ON history(url_folded);
+                 CREATE INDEX IF NOT EXISTS idx_history_title_folded ON history(title_folded);
+                 CREATE INDEX IF NOT EXISTS idx_bookmarks_url_folded ON bookmarks(url_folded);
+                 CREATE INDEX IF NOT EXISTS idx_bookmarks_title_folded ON bookmarks(title_folded);",
+            )?;
+            conn.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
+        }
         Ok(Self { conn })
     }
 
     pub fn add_history(&self, url: &str, title: &str, now_ms: i64) -> Result<(), rusqlite::Error> {
         let normalized_title = if title.trim().is_empty() { "" } else { title };
+        let url_folded = fold_tr_index(url);
+        let title_folded = fold_tr_index(normalized_title);
         self.conn.execute(
-            "INSERT INTO history (url, title, visit_count, last_visited_ms)
-             VALUES (?1, ?2, 1, ?3)
+            "INSERT INTO history (url, title, visit_count, last_visited_ms, url_folded, title_folded)
+             VALUES (?1, ?2, 1, ?3, ?4, ?5)
              ON CONFLICT(url) DO UPDATE SET
                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE history.title END,
+                title_folded = CASE WHEN excluded.title != '' THEN excluded.title_folded ELSE history.title_folded END,
+                url_folded = excluded.url_folded,
                 visit_count = history.visit_count + 1,
                 last_visited_ms = excluded.last_visited_ms",
-            params![url, normalized_title, now_ms],
+            params![url, normalized_title, now_ms, url_folded, title_folded],
         )?;
         Ok(())
     }
@@ -197,11 +287,29 @@ impl BrowserDb {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let needle = query.trim();
+        let needle = fold_tr_index(query.trim());
+        if needle.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, url, title, visit_count, last_visited_ms
+                 FROM history
+                 ORDER BY last_visited_ms DESC, visit_count DESC, id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![clamp_limit(limit)], |row| {
+                Ok(HistoryEntry {
+                    id: row.get(0)?,
+                    url: row.get(1)?,
+                    title: row.get(2)?,
+                    visit_count: row.get(3)?,
+                    last_visited_ms: row.get(4)?,
+                })
+            })?;
+            return rows.collect();
+        }
         let mut stmt = self.conn.prepare(
             "SELECT id, url, title, visit_count, last_visited_ms
              FROM history
-             WHERE anvil_contains(url, ?1) OR anvil_contains(title, ?1)
+             WHERE instr(url_folded, ?1) > 0 OR instr(title_folded, ?1) > 0
              ORDER BY last_visited_ms DESC, visit_count DESC, id DESC
              LIMIT ?2",
         )?;
@@ -223,6 +331,7 @@ impl BrowserDb {
         tx.execute("DELETE FROM speed_dial_hidden", [])?;
         tx.execute("DELETE FROM speed_dial_order", [])?;
         tx.commit()?;
+        let _ = self.conn.execute_batch("VACUUM;");
         Ok(())
     }
 
@@ -380,14 +489,18 @@ impl BrowserDb {
         now_ms: i64,
     ) -> Result<(), rusqlite::Error> {
         let group = normalize_bookmark_group(group_name);
+        let url_folded = fold_tr_index(url);
+        let title_folded = fold_tr_index(title);
         self.conn.execute(
-            "INSERT INTO bookmarks (url, title, group_name, created_ms)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO bookmarks (url, title, group_name, created_ms, url_folded, title_folded)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(url) DO UPDATE SET
                 title = excluded.title,
                 group_name = excluded.group_name,
-                created_ms = excluded.created_ms",
-            params![url, title, group, now_ms],
+                created_ms = excluded.created_ms,
+                url_folded = excluded.url_folded,
+                title_folded = excluded.title_folded",
+            params![url, title, group, now_ms, url_folded, title_folded],
         )?;
         Ok(())
     }
@@ -413,9 +526,13 @@ impl BrowserDb {
         group_name: &str,
     ) -> Result<bool, rusqlite::Error> {
         let group = normalize_bookmark_group(group_name);
+        let new_url_trimmed = new_url.trim();
+        let title_trimmed = title.trim();
+        let url_folded = fold_tr_index(new_url_trimmed);
+        let title_folded = fold_tr_index(title_trimmed);
         let updated = self.conn.execute(
-            "UPDATE bookmarks SET url = ?1, title = ?2, group_name = ?3 WHERE url = ?4",
-            params![new_url.trim(), title.trim(), group, old_url],
+            "UPDATE bookmarks SET url = ?1, title = ?2, group_name = ?3, url_folded = ?4, title_folded = ?5 WHERE url = ?6",
+            params![new_url_trimmed, title_trimmed, group, url_folded, title_folded, old_url],
         )?;
         Ok(updated > 0)
     }
@@ -469,26 +586,33 @@ impl BrowserDb {
         let tx = self.conn.unchecked_transaction()?;
         let mut inserted = 0usize;
         let mut updated = 0usize;
+        let mut seen_batch = HashSet::new();
 
         for item in items {
             let trimmed_url = item.url.trim();
-            if parse_http_url(trimmed_url).is_none() {
+            let Some(parsed) = parse_http_url(trimmed_url) else {
+                continue;
+            };
+            let canonical_url = parsed.to_string();
+            if !seen_batch.insert(canonical_url.clone()) {
                 continue;
             }
             let existed: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM bookmarks WHERE url = ?1)",
-                params![trimmed_url],
+                params![canonical_url],
                 |row| row.get(0),
             )?;
             let group = normalize_bookmark_group(&item.group_name);
             let title = if item.title.trim().is_empty() {
-                trimmed_url
+                canonical_url.as_str()
             } else {
                 item.title.trim()
             };
+            let url_folded = fold_tr_index(&canonical_url);
+            let title_folded = fold_tr_index(title);
             tx.execute(
-                "INSERT INTO bookmarks (url, title, group_name, created_ms)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO bookmarks (url, title, group_name, created_ms, url_folded, title_folded)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(url) DO UPDATE SET
                     title = CASE
                         WHEN bookmarks.title IS NOT NULL
@@ -497,6 +621,14 @@ impl BrowserDb {
                         THEN bookmarks.title
                         ELSE excluded.title
                     END,
+                    title_folded = CASE
+                        WHEN bookmarks.title IS NOT NULL
+                            AND TRIM(bookmarks.title) != ''
+                            AND bookmarks.title != bookmarks.url
+                        THEN bookmarks.title_folded
+                        ELSE excluded.title_folded
+                    END,
+                    url_folded = excluded.url_folded,
                     group_name = CASE
                         WHEN bookmarks.group_name IS NOT NULL
                             AND TRIM(bookmarks.group_name) != ''
@@ -505,7 +637,7 @@ impl BrowserDb {
                         ELSE excluded.group_name
                     END,
                     created_ms = bookmarks.created_ms",
-                params![trimmed_url, title, group, now_ms],
+                params![canonical_url, title, group, now_ms, url_folded, title_folded],
             )?;
             if existed {
                 updated += 1;
@@ -750,21 +882,36 @@ impl BrowserDb {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let needle = query.trim();
+        let needle = fold_tr_index(query.trim());
         let mut results = Vec::with_capacity(limit.min(64));
         let mut seen = HashSet::new();
 
+        let map_pair = |row: &rusqlite::Row<'_>| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        };
+
         {
-            let mut bm_stmt = self.conn.prepare(
-                "SELECT url, title
-                 FROM bookmarks
-                 WHERE anvil_contains(url, ?1) OR anvil_contains(title, ?1)
-                 ORDER BY created_ms DESC, id DESC
-                 LIMIT ?2",
-            )?;
-            let bm_rows = bm_stmt.query_map(params![needle, clamp_limit(limit)], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
+            let mut bm_stmt = if needle.is_empty() {
+                self.conn.prepare(
+                    "SELECT url, title
+                     FROM bookmarks
+                     ORDER BY created_ms DESC, id DESC
+                     LIMIT ?1",
+                )?
+            } else {
+                self.conn.prepare(
+                    "SELECT url, title
+                     FROM bookmarks
+                     WHERE instr(url_folded, ?1) > 0 OR instr(title_folded, ?1) > 0
+                     ORDER BY created_ms DESC, id DESC
+                     LIMIT ?2",
+                )?
+            };
+            let bm_rows = if needle.is_empty() {
+                bm_stmt.query_map(params![clamp_limit(limit)], map_pair)?
+            } else {
+                bm_stmt.query_map(params![needle, clamp_limit(limit)], map_pair)?
+            };
             for row in bm_rows {
                 let (url, title) = row?;
                 if seen.insert(url.clone()) {
@@ -779,17 +926,27 @@ impl BrowserDb {
 
         if results.len() < limit {
             let fetch_limit = limit.saturating_add(seen.len());
-            let mut hist_stmt = self.conn.prepare(
-                "SELECT url, title
-                 FROM history
-                 WHERE anvil_contains(url, ?1) OR anvil_contains(title, ?1)
-                 ORDER BY visit_count DESC, last_visited_ms DESC, id DESC
-                 LIMIT ?2",
-            )?;
-            let hist_rows =
-                hist_stmt.query_map(params![needle, clamp_limit(fetch_limit)], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?;
+            let mut hist_stmt = if needle.is_empty() {
+                self.conn.prepare(
+                    "SELECT url, title
+                     FROM history
+                     ORDER BY visit_count DESC, last_visited_ms DESC, id DESC
+                     LIMIT ?1",
+                )?
+            } else {
+                self.conn.prepare(
+                    "SELECT url, title
+                     FROM history
+                     WHERE instr(url_folded, ?1) > 0 OR instr(title_folded, ?1) > 0
+                     ORDER BY visit_count DESC, last_visited_ms DESC, id DESC
+                     LIMIT ?2",
+                )?
+            };
+            let hist_rows = if needle.is_empty() {
+                hist_stmt.query_map(params![clamp_limit(fetch_limit)], map_pair)?
+            } else {
+                hist_stmt.query_map(params![needle, clamp_limit(fetch_limit)], map_pair)?
+            };
             for row in hist_rows {
                 if results.len() >= limit {
                     break;
@@ -806,6 +963,69 @@ impl BrowserDb {
         }
 
         Ok(results)
+    }
+
+    /// Inserts credentials that were already DPAPI-encrypted on a background thread so the
+    /// UI thread only executes a fast SQLite transaction.
+    pub fn import_preencrypted_credentials(
+        &self,
+        creds: &[PreEncryptedCredential],
+        now_ms: i64,
+    ) -> Result<(usize, usize), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|err| format!("Veritabanı işlemi başlatılamadı: {err}"))?;
+        let mut inserted = 0usize;
+        let mut updated = 0usize;
+
+        for cred in creds {
+            let Some(host) = passwords::normalize_credential_host(&cred.url)
+                .or_else(|| passwords::normalize_credential_host(&cred.host))
+            else {
+                continue;
+            };
+            if cred.url.trim().is_empty() || cred.password_blob.is_empty() {
+                continue;
+            }
+            let existed: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM saved_passwords WHERE host = ?1 AND username = ?2)",
+                    params![host, cred.username],
+                    |row| row.get(0),
+                )
+                .map_err(|err| format!("Mevcut parola kontrol edilemedi: {err}"))?;
+            let site_name = if cred.site_name.trim().is_empty() {
+                host.as_str()
+            } else {
+                cred.site_name.trim()
+            };
+            tx.execute(
+                "INSERT INTO saved_passwords (site_name, url, host, username, password_blob, note, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                 ON CONFLICT(host, username) DO UPDATE SET
+                    site_name = excluded.site_name,
+                    url = CASE
+                        WHEN LOWER(saved_passwords.url) LIKE 'https://%' AND LOWER(excluded.url) LIKE 'http://%'
+                        THEN saved_passwords.url
+                        ELSE excluded.url
+                    END,
+                    password_blob = excluded.password_blob,
+                    note = excluded.note,
+                    updated_at = excluded.updated_at",
+                params![site_name, cred.url.trim(), host, cred.username, cred.password_blob, cred.note, now_ms],
+            )
+            .map_err(|err| format!("Parola kaydedilemedi: {err}"))?;
+            if existed {
+                updated += 1;
+            } else {
+                inserted += 1;
+            }
+        }
+
+        tx.commit()
+            .map_err(|err| format!("Parola işlemi onaylanamadı: {err}"))?;
+        Ok((inserted, updated))
     }
 
     pub fn import_credentials(
@@ -923,7 +1143,36 @@ impl BrowserDb {
     }
 
     pub fn clear_passwords(&self) -> Result<usize, rusqlite::Error> {
-        self.conn.execute("DELETE FROM saved_passwords", [])
+        let deleted = self.conn.execute("DELETE FROM saved_passwords", [])?;
+        let _ = self.conn.execute_batch("VACUUM;");
+        Ok(deleted)
+    }
+
+    /// Snapshots encrypted password rows `(site_name, url, username, password_blob, note)`
+    /// without performing any DPAPI decryption on the calling thread.
+    pub fn list_encrypted_passwords_for_export(&self) -> Result<Vec<EncryptedExportRow>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT site_name, url, username, password_blob, note
+                 FROM saved_passwords
+                 ORDER BY site_name ASC, username ASC, id ASC",
+            )
+            .map_err(|err| format!("Parolalar okunamadı: {err}"))?;
+        let raw_rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|err| format!("Parola satırları okunamadı: {err}"))?;
+        raw_rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("Parola kaydı okunamadı: {err}"))
     }
 
     pub fn upsert_single_password(
@@ -1012,19 +1261,48 @@ impl BrowserDb {
                 let blob = passwords::encrypt_password(plain)?;
                 self.conn.execute(
                     "UPDATE saved_passwords
-                     SET site_name = ?1, url = ?2, host = ?3, username = ?4, password_blob = ?5, note = ?6, updated_at = ?7
+                     SET site_name = ?1,
+                         url = CASE
+                             WHEN saved_passwords.host = ?3
+                                 AND LOWER(saved_passwords.url) LIKE 'https://%'
+                                 AND LOWER(?2) LIKE 'http://%'
+                             THEN saved_passwords.url
+                             ELSE ?2
+                         END,
+                         host = ?3,
+                         username = ?4,
+                         password_blob = ?5,
+                         note = ?6,
+                         updated_at = ?7
                      WHERE id = ?8",
                     params![resolved_name, normalized_url, host, username, blob, note, now_ms, id],
                 )
             }
             None => self.conn.execute(
                 "UPDATE saved_passwords
-                 SET site_name = ?1, url = ?2, host = ?3, username = ?4, note = ?5, updated_at = ?6
+                 SET site_name = ?1,
+                     url = CASE
+                         WHEN saved_passwords.host = ?3
+                             AND LOWER(saved_passwords.url) LIKE 'https://%'
+                             AND LOWER(?2) LIKE 'http://%'
+                         THEN saved_passwords.url
+                         ELSE ?2
+                     END,
+                     host = ?3,
+                     username = ?4,
+                     note = ?5,
+                     updated_at = ?6
                  WHERE id = ?7",
                 params![resolved_name, normalized_url, host, username, note, now_ms, id],
             ),
         }
-        .map_err(|err| format!("Parola güncellenemedi: {err}"))?;
+        .map_err(|err| {
+            if is_unique_constraint_error(&err) {
+                "Bu site ve kullanıcı adı için zaten kayıtlı bir şifre bulunuyor.".to_string()
+            } else {
+                format!("Parola güncellenemedi: {err}")
+            }
+        })?;
         Ok(updated > 0)
     }
 
@@ -1103,6 +1381,24 @@ impl BrowserDb {
         zeroize_plain_rows(&mut plain_rows);
         Ok(csv)
     }
+}
+
+impl Drop for BrowserDb {
+    fn drop(&mut self) {
+        self.checkpoint_and_optimize();
+    }
+}
+
+fn is_unique_constraint_error(err: &rusqlite::Error) -> bool {
+    if let rusqlite::Error::SqliteFailure(code, msg) = err {
+        if code.code == rusqlite::ErrorCode::ConstraintViolation {
+            return code.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                || msg
+                    .as_deref()
+                    .is_some_and(|m| m.contains("UNIQUE constraint failed"));
+        }
+    }
+    err.to_string().contains("UNIQUE constraint failed")
 }
 
 fn parse_http_url(raw: &str) -> Option<url::Url> {
@@ -1429,6 +1725,62 @@ fn ensure_downloads_size_columns(conn: &Connection) -> Result<(), rusqlite::Erro
         conn.execute("ALTER TABLE downloads ADD COLUMN total_bytes INTEGER", [])?;
     }
     Ok(())
+}
+
+fn ensure_folded_search_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+    for table in ["history", "bookmarks"] {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !columns.iter().any(|col| col == "url_folded") {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN url_folded TEXT NOT NULL DEFAULT ''"),
+                [],
+            )?;
+        }
+        if !columns.iter().any(|col| col == "title_folded") {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN title_folded TEXT NOT NULL DEFAULT ''"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn backfill_folded_search_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let tx = conn.unchecked_transaction()?;
+    for table in ["history", "bookmarks"] {
+        let rows: Vec<(i64, String, String)> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id, url, title FROM {table} WHERE url_folded = '' AND url != ''"
+            ))?;
+            let collected = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            collected
+        };
+        if !rows.is_empty() {
+            let mut upd = tx.prepare(&format!(
+                "UPDATE {table} SET url_folded = ?1, title_folded = ?2 WHERE id = ?3"
+            ))?;
+            for (id, url, title) in rows {
+                upd.execute(params![fold_tr_index(&url), fold_tr_index(&title), id])?;
+            }
+        }
+    }
+    tx.commit()
+}
+
+pub(crate) fn fold_tr_index(s: &str) -> String {
+    fold_tr_unicode(s).replace('ı', "i")
 }
 
 fn normalize_bookmark_group(group_name: &str) -> String {
@@ -2492,5 +2844,107 @@ mod tests {
         assert_eq!(mrows[0].filename, "f.bin");
         assert_eq!(mrows[0].bytes_received, 0);
         assert_eq!(mrows[0].total_bytes, None);
+    }
+
+    #[test]
+    fn wave2_sqlite_hardening_preencrypted_import_update_guard_and_canonical_bookmarks() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "anvil_browser_wave2_db_test_{}_{nanos}",
+            std::process::id()
+        ));
+        let db_path = dir.join("browser.db");
+
+        {
+            let db = BrowserDb::open(&db_path).unwrap();
+            let secure_del: i32 = db
+                .conn
+                .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(secure_del, 1);
+            let user_ver: i32 = db
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(user_ver, LATEST_SCHEMA_VERSION);
+
+            // Canonical bookmark import dedups https://example.com and https://example.com/.
+            let items = vec![
+                crate::chrome_import::ImportedBookmark {
+                    url: "https://example.com".to_string(),
+                    title: "Example".to_string(),
+                    group_name: "Work / Docs".to_string(),
+                },
+                crate::chrome_import::ImportedBookmark {
+                    url: "https://example.com/".to_string(),
+                    title: "Example Duplicate".to_string(),
+                    group_name: "Work / Docs".to_string(),
+                },
+            ];
+            let (ins, upd) = db.import_bookmarks(&items, 1000).unwrap();
+            assert_eq!((ins, upd), (1, 0));
+            assert_eq!(db.list_bookmarks().unwrap().len(), 1);
+
+            // Pre-encrypted credentials import & update_password_by_id hardening.
+            let mut raw_creds = vec![
+                ImportedCredential {
+                    site_name: "Bank".to_string(),
+                    url: "https://bank.example/login".to_string(),
+                    host: "bank.example".to_string(),
+                    username: "alice".to_string(),
+                    password: "secret1".to_string(),
+                    note: String::new(),
+                },
+                ImportedCredential {
+                    site_name: "Bank".to_string(),
+                    url: "https://bank.example/login".to_string(),
+                    host: "bank.example".to_string(),
+                    username: "bob".to_string(),
+                    password: "secret2".to_string(),
+                    note: String::new(),
+                },
+            ];
+            let pre = encrypt_imported_credentials(&mut raw_creds).unwrap();
+            assert!(raw_creds[0].password.is_empty());
+            assert_eq!(db.import_preencrypted_credentials(&pre, 2000).unwrap(), (2, 0));
+
+            let all_pw = db.list_passwords(10).unwrap();
+            let alice = all_pw.iter().find(|p| p.username == "alice").unwrap();
+            // Attempting https -> http downgrade on same host preserves https://.
+            assert!(db
+                .update_password_by_id(
+                    alice.id,
+                    "Bank",
+                    "http://bank.example/login",
+                    "alice",
+                    None,
+                    "note",
+                    3000,
+                )
+                .unwrap());
+            let alice_after = db.get_password_by_id(alice.id).unwrap().unwrap();
+            assert!(alice_after.url.starts_with("https://"));
+
+            // Duplicate (host, username) returns clean Turkish error instead of raw SQLite UNIQUE error.
+            let dup_err = db
+                .update_password_by_id(
+                    alice.id,
+                    "Bank",
+                    "https://bank.example/login",
+                    "bob",
+                    None,
+                    "",
+                    4000,
+                )
+                .unwrap_err();
+            assert!(dup_err.contains("zaten kayıtlı"), "got: {dup_err}");
+            assert!(!dup_err.contains("UNIQUE constraint"), "got: {dup_err}");
+
+            db.checkpoint_and_optimize();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -36,14 +36,13 @@ use crate::config::{
 };
 use crate::lifecycle::SleepCoordinator;
 use crate::memory::AsyncRamMonitor;
-use crate::passwords::ImportedCredential;
 use crate::platform::webview::{
     format_screenshot_filename, PermissionDecision, WebViewEvent, WebViewManager,
 };
 use crate::session::{
     BrowserSession, TabId, TabLifecycleState,
 };
-use crate::storage::{normalize_site_zoom_host, BrowserDb};
+use crate::storage::{normalize_site_zoom_host, BrowserDb, PreEncryptedCredential};
 use crate::theme::{theme_by_id, Color, ThemeId, ThemeTokens};
 use crate::ui::anim::ChromeMotionState;
 use crate::ui::layout::{
@@ -58,7 +57,7 @@ use crate::ui::renderer::{
     decode_favicon_pixmap, tab_favicon_slot_px, ChromeRenderState, ChromeRenderer,
 };
 use crate::updater::{ReleaseInfo, UpdateEvent};
-use crate::url_input::{extract_domain, resolve_omnibox_with_custom};
+use crate::url_input::{extract_domain, format_display_url, resolve_omnibox_with_custom};
 
 use super::actions::{
     compute_url_edit_rect, compute_zoom_on_url_change, should_consume_escape, BrowserAction,
@@ -120,6 +119,7 @@ pub(super) const DWM_COLOR_NONE: u32 = 0xFFFF_FFFE;
 pub(super) const MAX_CSV_IMPORT_BYTES: u64 = 20 * 1024 * 1024;
 pub(super) const MAX_BOOKMARKS_IMPORT_BYTES: u64 = 20 * 1024 * 1024;
 pub(super) const MAX_FAVICON_CACHE_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_HOME_FAVICON_DATA_URI_CACHE: usize = 256;
 pub(super) const ES_AUTOHSCROLL: u32 = 0x0080;
 pub(super) const ES_LEFT: u32 = 0x0000;
 
@@ -184,8 +184,31 @@ pub(super) enum UpdateUiState {
         info: ReleaseInfo,
         percent: Option<u8>,
     },
-    InstalledPortable,
+    InstalledPortable {
+        authenticode_signed: bool,
+    },
     Error(String),
+}
+
+pub(super) struct PreEncryptedChromeAllResult {
+    pub(super) browser_name: &'static str,
+    pub(super) profile_name: String,
+    pub(super) settings: Option<crate::chrome_import::ImportedChromeSettings>,
+    pub(super) bookmarks: Vec<crate::chrome_import::ImportedBookmark>,
+    pub(super) preencrypted_credentials: Vec<PreEncryptedCredential>,
+    pub(super) v20_protected_count: usize,
+    pub(super) failed_count: usize,
+    pub(super) warnings: Vec<String>,
+}
+
+pub(super) enum AsyncBgJobResult {
+    ChromeProfilesScanned(Vec<crate::chrome_import::ChromeProfileDir>),
+    BookmarksFileParsed(Result<Vec<crate::chrome_import::ImportedBookmark>, String>),
+    ChromeBookmarksAutoImported(
+        Result<crate::chrome_import::BookmarksAutoImportOutcome, String>,
+    ),
+    PasswordsCsvExported(Result<(), String>),
+    ScreenshotDibReady(Result<Vec<u8>, String>),
 }
 
 pub(super) enum VaultGatedAction {
@@ -327,15 +350,22 @@ pub(crate) struct BrowserApp {
     pub(super) adblock_fail_count: u32,
     pub(super) adblock_backoff_until: Option<Instant>,
     pub(super) adblock_refresh_status: Option<String>,
-    pub(super) adblock_refresh_tx: mpsc::Sender<Result<usize, String>>,
-    pub(super) adblock_refresh_rx: Receiver<Result<usize, String>>,
-    pub(super) csv_import_tx: mpsc::Sender<Result<Vec<ImportedCredential>, String>>,
-    pub(super) csv_import_rx: Receiver<Result<Vec<ImportedCredential>, String>>,
-    pub(super) chrome_all_import_tx:
-        mpsc::Sender<Result<crate::chrome_import::ChromeAllImportBundle, String>>,
-    pub(super) chrome_all_import_rx:
-        Receiver<Result<crate::chrome_import::ChromeAllImportBundle, String>>,
+    pub(super) adblock_refresh_tx:
+        mpsc::Sender<(Result<crate::adblock_engine::AdblockRefreshOutcome, String>, Vec<String>)>,
+    pub(super) adblock_refresh_rx:
+        Receiver<(Result<crate::adblock_engine::AdblockRefreshOutcome, String>, Vec<String>)>,
+    pub(super) csv_import_tx: mpsc::Sender<Result<Vec<PreEncryptedCredential>, String>>,
+    pub(super) csv_import_rx: Receiver<Result<Vec<PreEncryptedCredential>, String>>,
+    pub(super) chrome_all_import_tx: mpsc::Sender<Result<PreEncryptedChromeAllResult, String>>,
+    pub(super) chrome_all_import_rx: Receiver<Result<PreEncryptedChromeAllResult, String>>,
     pub(super) chrome_all_importing: bool,
+    pub(super) cached_chrome_profiles: Vec<crate::chrome_import::ChromeProfileDir>,
+    pub(super) chrome_profile_scan_done: bool,
+    pub(super) chrome_profile_scanning: bool,
+    pub(super) bg_job_tx: mpsc::Sender<AsyncBgJobResult>,
+    pub(super) bg_job_rx: Receiver<AsyncBgJobResult>,
+    pub(super) home_favicon_cache:
+        RefCell<HashMap<String, (std::time::SystemTime, Option<String>)>>,
     pub(super) update_state: UpdateUiState,
     pub(super) update_check_silent: bool,
     pub(super) updating_shutdown: bool,
@@ -531,6 +561,7 @@ impl BrowserApp {
         let (adblock_refresh_tx, adblock_refresh_rx) = mpsc::channel();
         let (csv_import_tx, csv_import_rx) = mpsc::channel();
         let (chrome_all_import_tx, chrome_all_import_rx) = mpsc::channel();
+        let (bg_job_tx, bg_job_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
 
         let (event_tx, event_rx) = mpsc::channel();
@@ -631,6 +662,12 @@ impl BrowserApp {
             chrome_all_import_tx,
             chrome_all_import_rx,
             chrome_all_importing: false,
+            cached_chrome_profiles: Vec::new(),
+            chrome_profile_scan_done: false,
+            chrome_profile_scanning: false,
+            bg_job_tx,
+            bg_job_rx,
+            home_favicon_cache: RefCell::new(HashMap::new()),
             update_state: UpdateUiState::Idle,
             update_check_silent: false,
             updating_shutdown: false,
@@ -1054,6 +1091,9 @@ impl BrowserApp {
         self.session.record_navigation(tab_id, final_url, title);
         let _ = self.apply_site_zoom_if_host_changed(tab_id, &old_url, final_url);
         if let Some(route) = internal_route {
+            if route == SETTINGS_PAGE_URL || route == crate::config::PASSWORDS_PAGE_URL {
+                self.trigger_chrome_profile_scan_if_needed(false);
+            }
             self.tab_favicons.remove(&tab_id);
             self.loaded_home_tabs.remove(&tab_id);
             let woke = self.wake_tab_if_sleeping(tab_id);
@@ -1474,6 +1514,9 @@ impl BrowserApp {
                     muted,
                 );
                 if let Some(route) = canonical_internal_url(&url) {
+                    if route == SETTINGS_PAGE_URL || route == crate::config::PASSWORDS_PAGE_URL {
+                        self.trigger_chrome_profile_scan_if_needed(false);
+                    }
                     if !self.loaded_home_tabs.contains(&tab_id) {
                         let html = self.render_internal_page(route, tab_id);
                         self.webview.navigate_to_html(tab_id, &html);
@@ -1521,7 +1564,7 @@ impl BrowserApp {
             self.url_display = if tab.url == HOME_PAGE_URL || tab.url == "about:blank" {
                 URL_PLACEHOLDER_DISPLAY.to_string()
             } else {
-                tab.url.clone()
+                format_display_url(&tab.url)
             };
         } else {
             self.url_display.clear();
@@ -1554,7 +1597,9 @@ impl BrowserApp {
             zoom_percent,
         ) = if let Some(tab) = focused_tab {
             (
-                tab.url.starts_with("https://"),
+                tab.url
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https://")),
                 tab.blocked_count,
                 AdblockService::is_page_paused(
                     &tab.url,

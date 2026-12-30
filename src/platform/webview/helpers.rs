@@ -133,6 +133,18 @@ pub fn build_cosmetic_inject_js(css: &str) -> String {
     )
 }
 
+/// Removes the early document-start generic cosmetic stylesheet (`#__anvil_cosmetic_early`)
+/// when `$generichide`, `$elemhide`, `@@` allow rules, or `#@#` exceptions apply on the page.
+pub fn build_remove_early_cosmetic_js() -> &'static str {
+    "(function(){var e=document.getElementById(\"__anvil_cosmetic_early\");if(e)e.remove();})();"
+}
+
+/// Removes both early and page-specific cosmetic stylesheets when cosmetic hiding is disabled
+/// or suppressed on the current page.
+pub fn build_remove_all_cosmetic_js() -> &'static str {
+    "(function(){var e=document.getElementById(\"__anvil_cosmetic_early\");if(e)e.remove();var p=document.getElementById(\"__anvil_cosmetic\");if(p)p.remove();})();"
+}
+
 /// Builds a document-start JS snippet for zero-FOUC generic cosmetic CSS and host-gated YouTube
 /// mitigation while respecting paused domains and protected Google endpoints.
 pub fn build_early_adblock_doc_created_js(

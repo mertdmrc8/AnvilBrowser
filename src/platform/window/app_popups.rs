@@ -85,6 +85,19 @@ pub(super) fn push_private_completed_download(
     records.truncate(MAX_PRIVATE_DOWNLOAD_RECORDS);
 }
 
+pub(super) fn is_insecure_non_loopback_http(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !parsed.scheme().eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return true;
+    };
+    !passwords::is_loopback_host(host)
+}
+
 pub(super) fn finalize_downloads_popover_model(
     mut items: Vec<DownloadFlyoutItem>,
     is_private: bool,
@@ -234,6 +247,8 @@ impl BrowserApp {
 
         let (update_status_text, update_available_version, update_busy) =
             self.update_ui_fields();
+        let update_restart_ready =
+            matches!(self.update_state, UpdateUiState::InstalledPortable { .. });
         PopoverData {
             is_private: self.is_private,
             current_url,
@@ -247,6 +262,7 @@ impl BrowserApp {
             update_status_text,
             update_available_version,
             update_busy,
+            update_restart_ready,
             is_bookmarked,
             ram_mb: self.ram_mb,
             active_tab_count,
@@ -554,10 +570,9 @@ impl BrowserApp {
         let alive = Arc::clone(&self.window_alive);
         let raw_hwnd = self.hwnd.0 as isize;
         std::thread::spawn(move || {
-            // Build and persist refreshed engine completely off-lock so WebResourceRequested
-            // readers never block during network I/O.
-            let mut fresh =
-                AdblockService::from_cache_with_custom_rules(&filters_dir, &custom_rules);
+            // Build and persist refreshed engine completely off-lock without deserializing the
+            // old `engine.dat` first, and compile custom rules once on the background thread.
+            let mut fresh = AdblockService::new_empty();
             let result = fresh.refresh_online_lists(&filters_dir);
             if result.is_ok() {
                 fresh.apply_custom_rules(&custom_rules);
@@ -565,7 +580,7 @@ impl BrowserApp {
                     *guard = fresh;
                 }
             }
-            let _ = tx.send(result);
+            let _ = tx.send((result, custom_rules));
             if alive.load(Ordering::Acquire) {
                 unsafe {
                     let _ = PostMessageW(
@@ -581,18 +596,26 @@ impl BrowserApp {
 
     pub(super) fn drain_adblock_refresh(&mut self) {
         let mut updated = false;
-        while let Ok(res) = self.adblock_refresh_rx.try_recv() {
+        while let Ok((res, applied_custom_rules)) = self.adblock_refresh_rx.try_recv() {
             self.adblock_refreshing = false;
             self.adblock_refresh_status = Some(match res {
-                Ok(count) => {
+                Ok(outcome) => {
                     self.adblock_fail_count = 0;
                     self.adblock_backoff_until = None;
-                    if let Ok(mut guard) = self.adblock_shared.write() {
-                        guard.apply_custom_rules(&self.settings.custom_adblock_rules);
+                    // Only re-compile custom rules on UI thread if the user modified them while
+                    // the background refresh was in flight.
+                    if self.settings.custom_adblock_rules != applied_custom_rules {
+                        if let Ok(mut guard) = self.adblock_shared.write() {
+                            guard.apply_custom_rules(&self.settings.custom_adblock_rules);
+                        }
                     }
                     self.settings.last_adblock_update_secs = now_epoch_secs();
                     self.save_settings_if_normal();
-                    format!("Güncellendi ({count} kural)")
+                    if let Some(warn) = outcome.warning {
+                        format!("Güncellendi ({} kural) — {warn}", outcome.rule_count)
+                    } else {
+                        format!("Güncellendi ({} kural)", outcome.rule_count)
+                    }
                 }
                 Err(err) => {
                     self.adblock_fail_count = self.adblock_fail_count.saturating_add(1);
@@ -638,12 +661,24 @@ impl BrowserApp {
                 };
                 (msg, Some(info.version.clone()), true)
             }
-            UpdateUiState::InstalledPortable => (
-                "Güncellendi — yeniden başlatın".to_string(),
-                None,
-                false,
-            ),
+            UpdateUiState::InstalledPortable { authenticode_signed } => {
+                let msg = if *authenticode_signed {
+                    "Güncellendi (Authenticode + SHA-256) — yeniden başlatın"
+                } else {
+                    "Güncellendi (SHA-256 doğrulandı) — yeniden başlatın"
+                };
+                (msg.to_string(), None, false)
+            }
             UpdateUiState::Error(msg) => (format!("Hata: {msg}"), None, false),
+        }
+    }
+
+    pub(super) fn restart_browser_after_update(&mut self) {
+        self.updating_shutdown = true;
+        self.save_state_if_normal();
+        super::request_relaunch_on_exit();
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
 
@@ -822,7 +857,7 @@ impl BrowserApp {
                     updated = true;
                     refresh_settings_page = true;
                 }
-                UpdateEvent::InstallerLaunched => {
+                UpdateEvent::InstallerLaunched { .. } => {
                     self.updating_shutdown = true;
                     self.save_state_if_normal();
                     unsafe {
@@ -830,9 +865,14 @@ impl BrowserApp {
                     }
                     return;
                 }
-                UpdateEvent::DownloadFinished(_path) => {
+                UpdateEvent::DownloadFinished {
+                    path: _,
+                    authenticode_signed,
+                } => {
                     self.update_check_silent = false;
-                    self.update_state = UpdateUiState::InstalledPortable;
+                    self.update_state = UpdateUiState::InstalledPortable {
+                        authenticode_signed,
+                    };
                     updated = true;
                     refresh_settings_page = true;
                 }
@@ -932,6 +972,7 @@ impl BrowserApp {
             PopupAction::RefreshAdblockLists => self.start_adblock_refresh_background(),
             PopupAction::CheckForUpdates => self.start_update_check(false),
             PopupAction::InstallUpdate => self.start_update_install(),
+            PopupAction::RestartBrowser => self.restart_browser_after_update(),
             PopupAction::SleepAllInactive => {
                 let due = self
                     .sleep
@@ -1390,7 +1431,9 @@ impl BrowserApp {
             }
             PopupAction::ImportChromeAll => {
                 self.confirm_clear_passwords_until = None;
-                self.start_chrome_all_import_background(None);
+                self.start_chrome_all_import_background(Some(
+                    crate::chrome_import::ALL_PROFILES_ID.to_string(),
+                ));
             }
             PopupAction::ImportPasswordsCsv => {
                 self.confirm_clear_passwords_until = None;
@@ -1440,22 +1483,31 @@ impl BrowserApp {
             PopupAction::AutofillPassword(id) => {
                 if !self.is_private {
                     let focused = self.session.focused_tab_id();
-                    let current_url = self
+                    let tab_info = self
                         .session
                         .tab(focused)
-                        .map(|t| t.url.clone())
-                        .unwrap_or_default();
-                    if let Some(rec) = self
-                        .db
-                        .as_ref()
-                        .and_then(|db| db.find_passwords_for_url(&current_url).ok())
-                        .and_then(|rows| rows.into_iter().find(|r| r.id == id))
-                    {
-                        if let Ok(mut plain) = passwords::decrypt_password(&rec.password_blob) {
-                            let mut js = passwords::build_autofill_js(&rec.username, &plain);
-                            self.webview.execute_script(focused, &js);
-                            zeroize_string(&mut js);
-                            zeroize_string(&mut plain);
+                        .map(|t| (t.url.clone(), t.tls_valid));
+                    if let Some((current_url, tls_valid)) = tab_info {
+                        if tls_valid == Some(false) {
+                            self.show_toast(
+                                "Güvensiz SSL sertifikası nedeniyle otomatik doldurma engellendi.",
+                            );
+                        } else if is_insecure_non_loopback_http(&current_url) {
+                            self.show_toast(
+                                "Güvensiz HTTP sayfada otomatik doldurma engellendi.",
+                            );
+                        } else if let Some(rec) = self
+                            .db
+                            .as_ref()
+                            .and_then(|db| db.find_passwords_for_url(&current_url).ok())
+                            .and_then(|rows| rows.into_iter().find(|r| r.id == id))
+                        {
+                            if let Ok(mut plain) = passwords::decrypt_password(&rec.password_blob) {
+                                let mut js = passwords::build_autofill_js(&rec.username, &plain);
+                                self.webview.execute_script(focused, &js);
+                                zeroize_string(&mut js);
+                                zeroize_string(&mut plain);
+                            }
                         }
                     }
                 }

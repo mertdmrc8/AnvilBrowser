@@ -23,6 +23,9 @@ const MAX_JSON_DEPTH: usize = 64;
 const MAX_CHROME_JSON_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_LOGIN_DATA_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_URL_CHARS: usize = 2048;
+const MAX_FOLDER_GROUP_CHARS: usize = 64;
+const FILE_READ_RETRY_ATTEMPTS: usize = 3;
+const FILE_READ_RETRY_BACKOFF_MS: u64 = 35;
 
 pub const ALL_PROFILES_ID: &str = "__all__";
 const BOOKMARK_MARKER_FILES: [&str; 4] = [
@@ -261,13 +264,54 @@ impl Drop for ZeroizingCredSet {
     }
 }
 
+/// Canonicalizes an `http://` or `https://` bookmark URL via `url::Url::parse`
+/// so `https://example.com` and `https://example.com/` always normalize identically.
+pub fn canonicalize_bookmark_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+/// Formats nested bookmark folders as `"Parent / Child"` (ignoring root boilerplate folders
+/// and bounding total length to 64 characters).
+pub(crate) fn format_folder_hierarchy(segments: &[String]) -> String {
+    let clean: Vec<&str> = segments
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !is_boilerplate_folder(s))
+        .collect();
+    if clean.is_empty() {
+        return DEFAULT_BOOKMARK_GROUP.to_string();
+    }
+    let joined = clean.join(" / ");
+    if joined.chars().count() <= MAX_FOLDER_GROUP_CHARS {
+        return joined;
+    }
+    // Truncate cleanly to <= 64 chars without dangling separator.
+    let truncated: String = joined.chars().take(MAX_FOLDER_GROUP_CHARS).collect();
+    let trimmed = truncated.trim_end_matches(|c: char| c.is_whitespace() || c == '/');
+    if trimmed.is_empty() {
+        DEFAULT_BOOKMARK_GROUP.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Parses Chrome / Edge / Firefox Netscape HTML bookmark exports into flat
-/// [`ImportedBookmark`] entries while preserving folder names as `group_name`.
+/// [`ImportedBookmark`] entries while preserving nested folder paths as `"Parent / Child"`.
 /// Root/boilerplate folders map to `"Genel"`, only `http://` and `https://` URLs
-/// are accepted, HTML entities are decoded, and output is capped at 20,000 items.
+/// are accepted, URLs are canonicalized & deduplicated, HTML entities are decoded,
+/// and output is capped at 20,000 items.
 pub fn parse_netscape_bookmarks_html(html: &str) -> Vec<ImportedBookmark> {
     let input = html.strip_prefix('\u{feff}').unwrap_or(html);
     let mut out = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
     let mut folder_stack: Vec<Option<String>> = Vec::new();
     let mut pending_folder: Option<String> = None;
 
@@ -344,26 +388,24 @@ pub fn parse_netscape_bookmarks_html(html: &str) -> Vec<ImportedBookmark> {
         if tag_name.eq_ignore_ascii_case("a") {
             let (inner, after_close) = read_until_closing_tag(input, next_pos, "a");
             if let Some(raw_href) = extract_html_attr(attrs, "href") {
-                let decoded_url = decode_html_entities(raw_href).trim().to_string();
-                if is_http_or_https(&decoded_url) {
-                    let decoded_title = decode_html_entities(inner).trim().to_string();
-                    let title = if decoded_title.is_empty() {
-                        decoded_url.clone()
-                    } else {
-                        decoded_title
-                    };
-                    let group_name = folder_stack
-                        .iter()
-                        .rev()
-                        .flatten()
-                        .next()
-                        .cloned()
-                        .unwrap_or_else(|| DEFAULT_BOOKMARK_GROUP.to_string());
-                    out.push(ImportedBookmark {
-                        url: decoded_url,
-                        title,
-                        group_name,
-                    });
+                let decoded_url = decode_html_entities(raw_href);
+                if let Some(canonical_url) = canonicalize_bookmark_url(&decoded_url) {
+                    if seen_urls.insert(canonical_url.clone()) {
+                        let decoded_title = decode_html_entities(inner).trim().to_string();
+                        let title = if decoded_title.is_empty() {
+                            canonical_url.clone()
+                        } else {
+                            decoded_title
+                        };
+                        let segments: Vec<String> =
+                            folder_stack.iter().flatten().cloned().collect();
+                        let group_name = format_folder_hierarchy(&segments);
+                        out.push(ImportedBookmark {
+                            url: canonical_url,
+                            title,
+                            group_name,
+                        });
+                    }
                 }
             }
             pos = after_close;
@@ -398,9 +440,10 @@ pub fn parse_chrome_bookmarks_json(json: &str) -> Result<Vec<ImportedBookmark>, 
 
     let mut out = Vec::new();
     let mut seen_urls = std::collections::HashSet::new();
+    let mut folder_path = Vec::new();
     for key in KNOWN_ROOTS {
         if let Some(branch) = roots.get(key) {
-            walk_chrome_bookmark_node(branch, None, 0, &mut out, &mut seen_urls);
+            walk_chrome_bookmark_node(branch, &mut folder_path, 0, &mut out, &mut seen_urls);
         }
         if out.len() >= MAX_IMPORTED_BOOKMARKS {
             return Ok(out);
@@ -413,7 +456,7 @@ pub fn parse_chrome_bookmarks_json(json: &str) -> Result<Vec<ImportedBookmark>, 
     extra_keys.sort();
     for key in extra_keys {
         if let Some(branch) = roots.get(key) {
-            walk_chrome_bookmark_node(branch, None, 0, &mut out, &mut seen_urls);
+            walk_chrome_bookmark_node(branch, &mut folder_path, 0, &mut out, &mut seen_urls);
         }
         if out.len() >= MAX_IMPORTED_BOOKMARKS {
             break;
@@ -424,7 +467,7 @@ pub fn parse_chrome_bookmarks_json(json: &str) -> Result<Vec<ImportedBookmark>, 
 
 fn walk_chrome_bookmark_node(
     node: &Value,
-    current_group: Option<&str>,
+    folder_path: &mut Vec<String>,
     depth: usize,
     out: &mut Vec<ImportedBookmark>,
     seen_urls: &mut std::collections::HashSet<String>,
@@ -438,13 +481,13 @@ fn walk_chrome_bookmark_node(
     let node_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
     match node_type {
         "url" => {
-            let Some(raw_url) = obj.get("url").and_then(Value::as_str).map(str::trim) else {
+            let Some(raw_url) = obj.get("url").and_then(Value::as_str) else {
                 return;
             };
-            if !is_http_or_https(raw_url) {
+            let Some(canonical_url) = canonicalize_bookmark_url(raw_url) else {
                 return;
-            }
-            if !seen_urls.insert(raw_url.to_string()) {
+            };
+            if !seen_urls.insert(canonical_url.clone()) {
                 return;
             }
             let raw_title = obj
@@ -453,15 +496,13 @@ fn walk_chrome_bookmark_node(
                 .map(str::trim)
                 .unwrap_or("");
             let title = if raw_title.is_empty() {
-                raw_url.to_string()
+                canonical_url.clone()
             } else {
                 raw_title.to_string()
             };
-            let group_name = current_group
-                .unwrap_or(DEFAULT_BOOKMARK_GROUP)
-                .to_string();
+            let group_name = format_folder_hierarchy(folder_path);
             out.push(ImportedBookmark {
-                url: raw_url.to_string(),
+                url: canonical_url,
                 title,
                 group_name,
             });
@@ -472,24 +513,29 @@ fn walk_chrome_bookmark_node(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let next_group = if depth == 0 || is_boilerplate_folder(folder_name) {
-                current_group
+            let pushed = if depth > 0 && !folder_name.is_empty() && !is_boilerplate_folder(folder_name)
+            {
+                folder_path.push(folder_name.to_string());
+                true
             } else {
-                Some(folder_name)
+                false
             };
             if let Some(children) = obj.get("children").and_then(Value::as_array) {
                 for child in children {
-                    walk_chrome_bookmark_node(child, next_group, depth + 1, out, seen_urls);
+                    walk_chrome_bookmark_node(child, folder_path, depth + 1, out, seen_urls);
                     if out.len() >= MAX_IMPORTED_BOOKMARKS {
                         break;
                     }
                 }
             }
+            if pushed {
+                folder_path.pop();
+            }
         }
         _ => {
             if let Some(children) = obj.get("children").and_then(Value::as_array) {
                 for child in children {
-                    walk_chrome_bookmark_node(child, current_group, depth + 1, out, seen_urls);
+                    walk_chrome_bookmark_node(child, folder_path, depth + 1, out, seen_urls);
                     if out.len() >= MAX_IMPORTED_BOOKMARKS {
                         break;
                     }
@@ -529,6 +575,7 @@ pub fn detect_all_chrome_profiles() -> Vec<ChromeProfileDir> {
         (None, Some(r)) => {
             let mut found = Vec::new();
             collect_roaming_opera_profiles(&r, &mut found);
+            collect_firefox_profiles(&r, &mut found);
             sort_detected_profiles(found)
         }
         (None, None) => Vec::new(),
@@ -588,8 +635,60 @@ pub fn detect_all_chrome_profiles_in_roots(
     }
     if let Some(roaming) = roaming_app_data {
         collect_roaming_opera_profiles(roaming, &mut found);
+        collect_firefox_profiles(roaming, &mut found);
     }
     sort_detected_profiles(found)
+}
+
+fn collect_firefox_profiles(
+    roaming_app_data: &Path,
+    out: &mut Vec<(u8, Option<SystemTime>, ChromeProfileDir)>,
+) {
+    let profiles_root = roaming_app_data
+        .join("Mozilla")
+        .join("Firefox")
+        .join("Profiles");
+    let Ok(entries) = std::fs::read_dir(&profiles_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let profile_dir = entry.path();
+        let places = profile_dir.join("places.sqlite");
+        if !is_non_empty_file(&places) {
+            continue;
+        }
+        let dir_name = entry.file_name().to_string_lossy().to_string();
+        let profile_name = dir_name
+            .split_once('.')
+            .map(|(_, rest)| rest.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&dir_name)
+            .to_string();
+        let mtime = std::fs::metadata(&places)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        out.push((
+            4, // bookmarks present
+            mtime,
+            ChromeProfileDir {
+                id: format!("Firefox|{dir_name}"),
+                browser_name: "Firefox",
+                dir_name,
+                user_data_dir: profiles_root.clone(),
+                profile_dir,
+                profile_name,
+                has_bookmarks: true,
+                has_passwords: false,
+                has_preferences: false,
+            },
+        ));
+    }
 }
 
 fn collect_roaming_opera_profiles(
@@ -1768,6 +1867,7 @@ fn read_chrome_login_data_sqlite_with_mode(
     };
     let conn = Connection::open_with_flags(db_path, flags)
         .map_err(|err| format!("Login Data veritabanı açılamadı: {err}"))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
 
     let primary_sql = "SELECT origin_url, action_url, username_value, password_value, signon_realm FROM logins WHERE blacklisted_by_user = 0 LIMIT ?1";
     let fallback_sql = "SELECT origin_url, action_url, username_value, password_value, signon_realm FROM logins LIMIT ?1";
@@ -1897,9 +1997,10 @@ fn read_login_db_via_shared_copy(
     win_crypto::copy_file_shared_read(src, &tmp_path, MAX_LOGIN_DATA_BYTES)?;
 
     let src_wal_path = sqlite_sidecar_path(src, "-wal");
+    let tmp_wal_path = sqlite_sidecar_path(&tmp_path, "-wal");
+    let tmp_shm_path = sqlite_sidecar_path(&tmp_path, "-shm");
     let mut has_wal = false;
     if src_wal_path.is_file() {
-        let tmp_wal_path = sqlite_sidecar_path(&tmp_path, "-wal");
         // Gracefully ignore WAL copy failure (Chrome may checkpoint/remove it mid-read).
         if win_crypto::copy_file_shared_read(&src_wal_path, &tmp_wal_path, MAX_LOGIN_DATA_BYTES)
             .is_ok()
@@ -1909,7 +2010,164 @@ fn read_login_db_via_shared_copy(
             let _ = std::fs::remove_file(&tmp_wal_path);
         }
     }
-    read_chrome_login_data_sqlite_with_mode(&tmp_path, master_key, has_wal)
+    let primary = read_chrome_login_data_sqlite_with_mode(&tmp_path, master_key, has_wal);
+    if primary.is_err() && has_wal {
+        // Fallback: delete potentially inconsistent copied WAL/SHM and retry read-only against base DB.
+        let _ = std::fs::remove_file(&tmp_wal_path);
+        let _ = std::fs::remove_file(&tmp_shm_path);
+        return read_chrome_login_data_sqlite_with_mode(&tmp_path, master_key, false);
+    }
+    primary
+}
+
+/// Reads Firefox `places.sqlite` bookmarks (`moz_bookmarks` JOIN `moz_places`) in read-only mode,
+/// reconstructing nested folder hierarchies (`"Parent / Child"`) and canonicalizing URLs.
+pub fn read_firefox_bookmarks_sqlite(db_path: &Path) -> Result<Vec<ImportedBookmark>, String> {
+    read_firefox_bookmarks_sqlite_with_mode(db_path, false)
+}
+
+fn read_firefox_bookmarks_sqlite_with_mode(
+    db_path: &Path,
+    allow_wal_replay: bool,
+) -> Result<Vec<ImportedBookmark>, String> {
+    let flags = if allow_wal_replay {
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    };
+    let conn = Connection::open_with_flags(db_path, flags)
+        .map_err(|err| format!("Firefox places.sqlite açılamadı: {err}"))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
+
+    // Load folder hierarchy map: id -> (parent_id, title).
+    let mut folders: std::collections::HashMap<i64, (i64, String)> =
+        std::collections::HashMap::new();
+    {
+        let mut fstmt = conn
+            .prepare("SELECT id, parent, COALESCE(title, '') FROM moz_bookmarks WHERE type = 2")
+            .map_err(|err| format!("Firefox yer imi klasörleri okunamadı: {err}"))?;
+        let frows = fstmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|err| format!("Firefox yer imi klasörleri sorgulanamadı: {err}"))?;
+        for r in frows.flatten() {
+            folders.insert(r.0, (r.1, r.2));
+        }
+    }
+
+    let resolve_folder = |start_parent: i64| -> String {
+        let mut chain = Vec::new();
+        let mut cur = start_parent;
+        let mut visited = std::collections::HashSet::new();
+        while cur > 0 && visited.insert(cur) && chain.len() < 32 {
+            let Some((parent, name)) = folders.get(&cur) else {
+                break;
+            };
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !is_firefox_root_folder(trimmed) {
+                chain.push(trimmed.to_string());
+            }
+            cur = *parent;
+        }
+        chain.reverse();
+        format_folder_hierarchy(&chain)
+    };
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.url, COALESCE(b.title, p.title, ''), b.parent
+             FROM moz_bookmarks b
+             JOIN moz_places p ON b.fk = p.id
+             WHERE b.type = 1
+             ORDER BY b.dateAdded DESC, b.id DESC
+             LIMIT ?1",
+        )
+        .map_err(|err| format!("Firefox yer imleri sorgulanamadı: {err}"))?;
+
+    let mut rows = stmt
+        .query([MAX_IMPORTED_BOOKMARKS as i64])
+        .map_err(|err| format!("Firefox yer imleri okunamadı: {err}"))?;
+
+    let mut out = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| format!("Firefox yer imi satırı okunamadı: {err}"))?
+    {
+        let raw_url: String = row.get(0).unwrap_or_default();
+        let raw_title: String = row.get(1).unwrap_or_default();
+        let parent_id: i64 = row.get(2).unwrap_or(0);
+        let Some(canonical_url) = canonicalize_bookmark_url(&raw_url) else {
+            continue;
+        };
+        if !seen_urls.insert(canonical_url.clone()) {
+            continue;
+        }
+        let title = if raw_title.trim().is_empty() {
+            canonical_url.clone()
+        } else {
+            raw_title.trim().to_string()
+        };
+        let group_name = resolve_folder(parent_id);
+        out.push(ImportedBookmark {
+            url: canonical_url,
+            title,
+            group_name,
+        });
+    }
+    Ok(out)
+}
+
+fn is_firefox_root_folder(raw: &str) -> bool {
+    let folded = fold_tr_unicode(raw.trim());
+    is_boilerplate_folder(&folded)
+        || matches!(
+            folded.as_str(),
+            "menu"
+                | "toolbar"
+                | "unfiled"
+                | "mobile"
+                | "root"
+                | "places"
+                | "tags"
+                | "bookmarks toolbar"
+                | "yer imleri menüsü"
+                | "yer imleri araç çubuğu"
+                | "yer işaretleri menüsü"
+                | "yer işaretleri araç çubuğu"
+        )
+}
+
+fn read_firefox_bookmarks_via_shared_copy(src: &Path) -> Result<Vec<ImportedBookmark>, String> {
+    let tmp_path = unique_temp_login_data_path();
+    let _tmp_guard = TempFileGuard(tmp_path.clone());
+    win_crypto::copy_file_shared_read(src, &tmp_path, MAX_LOGIN_DATA_BYTES)?;
+
+    let src_wal_path = sqlite_sidecar_path(src, "-wal");
+    let tmp_wal_path = sqlite_sidecar_path(&tmp_path, "-wal");
+    let tmp_shm_path = sqlite_sidecar_path(&tmp_path, "-shm");
+    let mut has_wal = false;
+    if src_wal_path.is_file() {
+        if win_crypto::copy_file_shared_read(&src_wal_path, &tmp_wal_path, MAX_LOGIN_DATA_BYTES)
+            .is_ok()
+        {
+            has_wal = true;
+        } else {
+            let _ = std::fs::remove_file(&tmp_wal_path);
+        }
+    }
+    let primary = read_firefox_bookmarks_sqlite_with_mode(&tmp_path, has_wal);
+    if primary.is_err() && has_wal {
+        let _ = std::fs::remove_file(&tmp_wal_path);
+        let _ = std::fs::remove_file(&tmp_shm_path);
+        return read_firefox_bookmarks_sqlite_with_mode(&tmp_path, false);
+    }
+    primary
 }
 
 fn merge_bookmarks_dedup(
@@ -1917,10 +2175,14 @@ fn merge_bookmarks_dedup(
     incoming: Vec<ImportedBookmark>,
     seen_urls: &mut std::collections::HashSet<String>,
 ) {
-    for item in incoming {
+    for mut item in incoming {
         if dst.len() >= MAX_IMPORTED_BOOKMARKS {
             break;
         }
+        let Some(canonical) = canonicalize_bookmark_url(&item.url) else {
+            continue;
+        };
+        item.url = canonical;
         if seen_urls.insert(item.url.clone()) {
             dst.push(item);
         }
@@ -2009,6 +2271,7 @@ pub fn import_from_chrome_selection_in_roots(
         (None, Some(r)) => {
             let mut found = Vec::new();
             collect_roaming_opera_profiles(r, &mut found);
+            collect_firefox_profiles(r, &mut found);
             sort_detected_profiles(found)
         }
         (None, None) => Vec::new(),
@@ -2125,12 +2388,113 @@ fn import_and_merge_chrome_profiles(
     }
 }
 
-/// Reads bookmarks from a Chrome/Edge profile directory (`Bookmarks`, falling back
-/// to `Bookmarks.bak`, plus merging `Account Bookmarks` when present).
+#[derive(Debug, Clone)]
+pub struct BookmarksAutoImportOutcome {
+    pub source_label: String,
+    pub bookmarks: Vec<ImportedBookmark>,
+    pub found_any_file: bool,
+    pub scanned_profiles: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Imports bookmarks according to `#chromeProfileSelect` (`None`, `Some("__all__")`, or exact
+/// discovered profile `id`) for background-thread execution without blocking the UI thread.
+pub fn import_bookmarks_from_selection(
+    profile_id: Option<&str>,
+) -> Result<BookmarksAutoImportOutcome, String> {
+    let profiles = detect_all_chrome_profiles();
+    import_bookmarks_from_detected_profiles(&profiles, profile_id)
+}
+
+pub fn import_bookmarks_from_detected_profiles(
+    profiles: &[ChromeProfileDir],
+    profile_id: Option<&str>,
+) -> Result<BookmarksAutoImportOutcome, String> {
+    let scanned_profiles: Vec<String> = profiles.iter().map(|p| p.display_label()).collect();
+    if profiles.is_empty() {
+        return Ok(BookmarksAutoImportOutcome {
+            source_label: String::new(),
+            bookmarks: Vec::new(),
+            found_any_file: false,
+            scanned_profiles,
+            warnings: Vec::new(),
+        });
+    }
+
+    let selected: Vec<&ChromeProfileDir> = match profile_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ALL_PROFILES_ID) => profiles.iter().filter(|p| p.has_bookmarks).collect(),
+        Some(exact_id) => {
+            let found = profiles
+                .iter()
+                .find(|p| p.id == exact_id)
+                .ok_or_else(|| "Seçilen tarayıcı profili bulunamadı.".to_string())?;
+            vec![found]
+        }
+        None => profiles.iter().filter(|p| p.has_bookmarks).collect(),
+    };
+
+    let merge_all = matches!(
+        profile_id.map(str::trim),
+        Some(ALL_PROFILES_ID)
+    );
+
+    let mut merged = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    let mut found_any_file = false;
+    let mut warnings = Vec::new();
+    let mut source_label = String::new();
+    let mut merged_profile_count = 0usize;
+
+    for profile in &selected {
+        let (items, read_any, bm_warnings) = import_bookmarks_from_profile(profile);
+        if read_any {
+            found_any_file = true;
+        }
+        for w in bm_warnings {
+            warnings.push(format!("{} ({}): {w}", profile.browser_name, profile.profile_name));
+        }
+        if !items.is_empty() {
+            if merge_all {
+                merge_bookmarks_dedup(&mut merged, items, &mut seen_urls);
+                merged_profile_count += 1;
+            } else {
+                source_label = format!("{} ({})", profile.browser_name, profile.profile_name);
+                merge_bookmarks_dedup(&mut merged, items, &mut seen_urls);
+                break;
+            }
+        }
+    }
+
+    if merge_all && !merged.is_empty() {
+        source_label = format!("Tüm Profiller ({merged_profile_count} profil)");
+    }
+
+    Ok(BookmarksAutoImportOutcome {
+        source_label,
+        bookmarks: merged,
+        found_any_file,
+        scanned_profiles,
+        warnings,
+    })
+}
+
+/// Reads bookmarks from a Chrome/Edge/Firefox profile directory (`Bookmarks`, falling back
+/// to `Bookmarks.bak`, plus merging `Account Bookmarks` when present, or Firefox `places.sqlite`).
 /// Returns `(bookmarks, found_any_bookmark_file, warnings)`.
 pub fn import_bookmarks_from_profile(
     profile: &ChromeProfileDir,
 ) -> (Vec<ImportedBookmark>, bool, Vec<String>) {
+    if profile.browser_name == "Firefox" {
+        let places = profile.profile_dir.join("places.sqlite");
+        if is_non_empty_file(&places) {
+            return match read_firefox_bookmarks_via_shared_copy(&places) {
+                Ok(items) => (items, true, Vec::new()),
+                Err(err) => (Vec::new(), true, vec![format!("Firefox yer imleri okunamadı: {err}")]),
+            };
+        }
+        return (Vec::new(), false, Vec::new());
+    }
+
     let mut bookmarks = Vec::new();
     let mut seen_urls = std::collections::HashSet::new();
     let mut read_any_bm_file = false;
@@ -2209,6 +2573,21 @@ pub fn import_bookmarks_from_profile(
 /// WAL sidecars) from a detected Chrome/Edge profile directory.
 /// Individual missing/unreadable files record Turkish warnings instead of aborting.
 pub fn import_all_from_chrome_profile(profile: &ChromeProfileDir) -> ChromeAllImportBundle {
+    if profile.browser_name == "Firefox" {
+        let (bookmarks, read_any_bm_file, mut warnings) = import_bookmarks_from_profile(profile);
+        if !read_any_bm_file {
+            warnings.push("Firefox places.sqlite dosyası bulunamadı.".to_string());
+        }
+        return ChromeAllImportBundle {
+            browser_name: profile.browser_name,
+            profile_name: format_bundle_profile_name(profile),
+            settings: None,
+            bookmarks,
+            passwords: ChromePasswordImportOutcome::default(),
+            warnings,
+        };
+    }
+
     let mut warnings = Vec::new();
 
     // 1. Preferences
@@ -2305,21 +2684,54 @@ pub fn import_all_from_chrome_profile(profile: &ChromeProfileDir) -> ChromeAllIm
     }
 }
 
+fn is_transient_sharing_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(32) | Some(33))
+}
+
 fn read_file_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String, String> {
-    let file = std::fs::File::open(path).map_err(|err| format!("Dosya açılamadı: {err}"))?;
-    let mut buf = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|err| format!("Dosya okunamadı: {err}"))?;
-    if buf.len() as u64 > max_bytes {
-        passwords::zeroize_bytes(&mut buf);
-        return Err("Dosya boyut sınırını aşıyor (en fazla 20 MB).".to_string());
+    let mut last_err = String::new();
+    for attempt in 0..FILE_READ_RETRY_ATTEMPTS {
+        match std::fs::File::open(path) {
+            Ok(file) => {
+                let mut buf = Vec::new();
+                match file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf) {
+                    Ok(_) => {
+                        if buf.len() as u64 > max_bytes {
+                            passwords::zeroize_bytes(&mut buf);
+                            return Err("Dosya boyut sınırını aşıyor (en fazla 20 MB).".to_string());
+                        }
+                        return String::from_utf8(buf).map_err(|err| {
+                            let mut invalid = err.into_bytes();
+                            passwords::zeroize_bytes(&mut invalid);
+                            "Dosya geçerli UTF-8 kodlamasında değil.".to_string()
+                        });
+                    }
+                    Err(err) => {
+                        passwords::zeroize_bytes(&mut buf);
+                        if attempt + 1 < FILE_READ_RETRY_ATTEMPTS && is_transient_sharing_error(&err) {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                FILE_READ_RETRY_BACKOFF_MS,
+                            ));
+                            continue;
+                        }
+                        return Err(format!("Dosya okunamadı: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                if attempt + 1 < FILE_READ_RETRY_ATTEMPTS && is_transient_sharing_error(&err) {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        FILE_READ_RETRY_BACKOFF_MS,
+                    ));
+                    continue;
+                }
+                last_err = format!("Dosya açılamadı: {err}");
+                break;
+            }
+        }
     }
-    String::from_utf8(buf).map_err(|err| {
-        let mut invalid = err.into_bytes();
-        passwords::zeroize_bytes(&mut invalid);
-        "Dosya geçerli UTF-8 kodlamasında değil.".to_string()
-    })
+    Err(last_err)
 }
 
 fn unique_temp_login_data_path() -> PathBuf {
@@ -2705,7 +3117,7 @@ mod tests {
 
         assert_eq!(items[2].url, "http://localhost:3000/app");
         assert_eq!(items[2].title, "Local Dev");
-        assert_eq!(items[2].group_name, "Araçlar");
+        assert_eq!(items[2].group_name, "Geliştirme / Araçlar");
 
         assert_eq!(items[3].url, "https://www.wikipedia.org/");
         assert_eq!(items[3].title, "Vikipedi");
@@ -2761,7 +3173,7 @@ mod tests {
         assert_eq!(items[0].group_name, "Genel");
         assert_eq!(items[0].url, "https://www.google.com/");
         assert_eq!(items[1].group_name, "Video / Flow");
-        assert_eq!(items[2].group_name, "Eğitim");
+        assert_eq!(items[2].group_name, "Video / Flow / Eğitim");
         assert_eq!(items[2].title, "https://example.edu/course");
         assert_eq!(items[3].group_name, "Genel");
         assert_eq!(items[4].group_name, "Genel");
@@ -3572,6 +3984,154 @@ mod tests {
 
         assert!(parse_bookmarks_auto("   {broken json").is_err());
         assert!(parse_bookmarks_auto(" \u{feff}[{\"url\":\"https://example.com\"}]").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave2_nested_folders_canonical_dedup_wal_fallback_and_firefox_bookmarks() {
+        // 1. Nested folder hierarchy in Chrome JSON + URL canonicalization & dedup.
+        let json = r#"{
+            "roots": {
+                "bookmark_bar": {
+                    "type": "folder",
+                    "name": "Yer İmleri Çubuğu",
+                    "children": [
+                        {
+                            "type": "folder",
+                            "name": "Work",
+                            "children": [
+                                {
+                                    "type": "folder",
+                                    "name": "Docs",
+                                    "children": [
+                                        {"type": "url", "name": "Work Spec", "url": "https://work.example"},
+                                        {"type": "url", "name": "Work Spec Dup", "url": "https://work.example/"}
+                                    ]
+                                }
+                            ]
+                        },
+                        {
+                            "type": "folder",
+                            "name": "Personal",
+                            "children": [
+                                {
+                                    "type": "folder",
+                                    "name": "Docs",
+                                    "children": [
+                                        {"type": "url", "name": "Personal Note", "url": "https://personal.example"}
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let json_bms = parse_chrome_bookmarks_json(json).unwrap();
+        assert_eq!(json_bms.len(), 2);
+        assert_eq!(json_bms[0].url, "https://work.example/");
+        assert_eq!(json_bms[0].group_name, "Work / Docs");
+        assert_eq!(json_bms[1].url, "https://personal.example/");
+        assert_eq!(json_bms[1].group_name, "Personal / Docs");
+
+        // 2. Nested folder hierarchy & dedup in Netscape HTML.
+        let html = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
+        <DL><p>
+            <DT><H3>Bookmarks Bar</H3>
+            <DL><p>
+                <DT><H3>Work</H3>
+                <DL><p>
+                    <DT><H3>Docs</H3>
+                    <DL><p>
+                        <DT><A HREF="https://a.example">A1</A>
+                        <DT><A HREF="https://a.example/">A2 Dup</A>
+                    </DL><p>
+                </DL><p>
+            </DL><p>
+        </DL><p>"#;
+        let html_bms = parse_netscape_bookmarks_html(html);
+        assert_eq!(html_bms.len(), 1);
+        assert_eq!(html_bms[0].url, "https://a.example/");
+        assert_eq!(html_bms[0].group_name, "Work / Docs");
+
+        // 3. Long nested folder path is bounded to <= 64 chars.
+        let long_group = format_folder_hierarchy(&[
+            "VeryLongTopLevelFolderName".to_string(),
+            "AnotherVeryLongSubFolderName".to_string(),
+            "DeepLeafFolderName".to_string(),
+        ]);
+        assert!(long_group.chars().count() <= MAX_FOLDER_GROUP_CHARS);
+
+        // 4. Firefox profile discovery + places.sqlite bookmark import.
+        let root = std::env::temp_dir().join(format!(
+            "anvil_wave2_firefox_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let local = root.join("Local");
+        let roaming = root.join("Roaming");
+        let ff_prof = roaming
+            .join("Mozilla")
+            .join("Firefox")
+            .join("Profiles")
+            .join("abc12345.default-release");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&ff_prof).unwrap();
+        let places = ff_prof.join("places.sqlite");
+        {
+            let conn = Connection::open(&places).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT);
+                 CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER, title TEXT, dateAdded INTEGER);
+                 INSERT INTO moz_bookmarks VALUES (1, 2, NULL, 0, 'root', 1);
+                 INSERT INTO moz_bookmarks VALUES (2, 2, NULL, 1, 'toolbar', 2);
+                 INSERT INTO moz_bookmarks VALUES (10, 2, NULL, 2, 'Dev', 3);
+                 INSERT INTO moz_bookmarks VALUES (11, 2, NULL, 10, 'Rust', 4);
+                 INSERT INTO moz_places VALUES (100, 'https://rust-lang.org', 'Rust Lang');
+                 INSERT INTO moz_bookmarks VALUES (20, 1, 100, 11, 'Rust Home', 5);
+                 INSERT INTO moz_places VALUES (101, 'place:type=6', 'Smart Folder');
+                 INSERT INTO moz_bookmarks VALUES (21, 1, 101, 2, 'Smart', 6);",
+            )
+            .unwrap();
+        }
+        let detected = detect_all_chrome_profiles_in_roots(&local, Some(&roaming));
+        let ff = detected
+            .iter()
+            .find(|p| p.browser_name == "Firefox")
+            .expect("Firefox profile should be discovered");
+        assert_eq!(ff.profile_name, "default-release");
+        assert!(ff.has_bookmarks);
+        assert!(!ff.has_passwords);
+
+        let (ff_bms, found, warnings) = import_bookmarks_from_profile(ff);
+        assert!(found);
+        assert!(warnings.is_empty());
+        assert_eq!(ff_bms.len(), 1);
+        assert_eq!(ff_bms[0].url, "https://rust-lang.org/");
+        assert_eq!(ff_bms[0].title, "Rust Home");
+        assert_eq!(ff_bms[0].group_name, "Dev / Rust");
+
+        let auto = import_bookmarks_from_detected_profiles(&detected, Some(ALL_PROFILES_ID)).unwrap();
+        assert_eq!(auto.bookmarks.len(), 1);
+        assert!(auto.source_label.contains("Tüm Profiller"));
+
+        // 5. Corrupt -wal sidecar falls back cleanly to base DB copy.
+        let login_db = root.join("Login Data");
+        {
+            let conn = Connection::open(&login_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE logins (origin_url TEXT, action_url TEXT, username_value TEXT, password_value BLOB, signon_realm TEXT, blacklisted_by_user INTEGER);
+                 INSERT INTO logins VALUES ('https://site.example/login', '', 'u', X'76323031323334', 'https://site.example/', 0);",
+            )
+            .unwrap();
+        }
+        std::fs::write(sqlite_sidecar_path(&login_db, "-wal"), b"CORRUPT_WAL_BYTES_12345").unwrap();
+        let outcome = read_login_db_via_shared_copy(&login_db, None).unwrap();
+        assert_eq!(outcome.v20_protected_count, 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -821,7 +821,11 @@ pub(super) fn exec_deferred_ops(
                                                 let parsed =
                                                     passwords::parse_google_chrome_csv(&raw);
                                                 zeroize_string(&mut raw);
-                                                parsed
+                                                parsed.and_then(|mut creds| {
+                                                    crate::storage::encrypt_imported_credentials(
+                                                        &mut creds,
+                                                    )
+                                                })
                                             }
                                             Err(err) => {
                                                 let mut invalid = err.into_bytes();
@@ -857,51 +861,35 @@ pub(super) fn exec_deferred_ops(
             }
             DeferredWinOp::PickBookmarksAndImport => {
                 if let Some(bm_path) = passwords::pick_bookmarks_file_dialog(hwnd.0 as isize) {
-                    let status_res = read_file_bounded_utf8(
-                        &bm_path,
-                        MAX_BOOKMARKS_IMPORT_BYTES,
-                        "Yer imleri dosyası çok büyük (en fazla 20 MB).",
-                    )
-                    .and_then(|raw| chrome_import::parse_bookmarks_auto(&raw));
-                    let mut msg_box = None;
-                    let _ = with_ctx(hwnd, |ctx| {
-                        if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                            match status_res {
-                                Ok(items) => {
-                                    let now_ms = now_epoch_ms() as i64;
-                                    if let Some(ref db) = app.db {
-                                        match db.import_bookmarks(&items, now_ms) {
-                                            Ok((ins, upd)) => {
-                                                msg_box = Some((
-                                                    "Yer İmleri İçe Aktarıldı".to_string(),
-                                                    format!(
-                                                        "{ins} yeni yer imi eklendi, {upd} güncellendi."
-                                                    ),
-                                                    false,
-                                                ));
-                                            }
-                                            Err(e) => {
-                                                msg_box = Some((
-                                                    "Hata".to_string(),
-                                                    format!("Veritabanı hatası: {e}"),
-                                                    true,
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    app.refresh_bookmark_state_cache();
-                                    app.refresh_open_home_tabs();
-                                    app.invalidate();
-                                }
-                                Err(err) => {
-                                    msg_box =
-                                        Some(("İçe Aktarma Hatası".to_string(), err, true));
+                    let worker_args = with_ctx(hwnd, |ctx| {
+                        let app = ctx.app.try_borrow().ok()?;
+                        Some((
+                            app.bg_job_tx.clone(),
+                            Arc::clone(&app.window_alive),
+                            app.hwnd.0 as isize,
+                        ))
+                    })
+                    .flatten();
+                    if let Some((tx, alive, raw_hwnd)) = worker_args {
+                        std::thread::spawn(move || {
+                            let res = read_file_bounded_utf8(
+                                &bm_path,
+                                MAX_BOOKMARKS_IMPORT_BYTES,
+                                "Yer imleri dosyası çok büyük (en fazla 20 MB).",
+                            )
+                            .and_then(|raw| chrome_import::parse_bookmarks_auto(&raw));
+                            let _ = tx.send(AsyncBgJobResult::BookmarksFileParsed(res));
+                            if alive.load(Ordering::Acquire) {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(HWND(raw_hwnd as *mut _)),
+                                        WM_APP_WEBVIEW_WAKE,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
                                 }
                             }
-                        }
-                    });
-                    if let Some((title, text, is_error)) = msg_box {
-                        show_message_box(hwnd, &title, &text, is_error);
+                        });
                     }
                 }
             }
@@ -1006,37 +994,66 @@ pub(super) fn exec_deferred_ops(
                     "csv",
                     "AnvilBrowser-Sifreler.csv",
                 ) {
-                    let csv_res = with_ctx(hwnd, |ctx| {
+                    let snapshot = with_ctx(hwnd, |ctx| {
                         let app = ctx.app.try_borrow().ok()?;
-                        app.db.as_ref().map(|db| db.export_passwords_csv())
+                        let rows_res = app
+                            .db
+                            .as_ref()
+                            .map(|db| db.list_encrypted_passwords_for_export())?;
+                        Some((
+                            rows_res,
+                            app.bg_job_tx.clone(),
+                            Arc::clone(&app.window_alive),
+                            app.hwnd.0 as isize,
+                        ))
                     })
                     .flatten();
-                    if let Some(res) = csv_res {
-                        match res {
-                            Ok(mut csv) => {
-                                let write_res = atomic_write_bytes(&dest, csv.as_bytes());
-                                zeroize_string(&mut csv);
-                                match write_res {
-                                    Ok(()) => show_message_box(
-                                        hwnd,
-                                        "Dışa Aktarma Tamamlandı",
-                                        "Şifreler CSV dosyasına aktarıldı. Bu dosyayı güvenli bir yerde saklayın veya işiniz bitince silin.",
-                                        false,
-                                    ),
-                                    Err(err) => show_message_box(
-                                        hwnd,
-                                        "Dışa Aktarma Hatası",
-                                        &format!("Dosya yazılamadı: {err}"),
-                                        true,
-                                    ),
-                                }
+                    if let Some((rows_res, tx, alive, raw_hwnd)) = snapshot {
+                        match rows_res {
+                            Ok(encrypted_rows) => {
+                                std::thread::spawn(move || {
+                                    let res = (|| -> Result<(), String> {
+                                        let mut plain_rows: Vec<(
+                                            String,
+                                            String,
+                                            String,
+                                            String,
+                                            String,
+                                        )> = Vec::with_capacity(encrypted_rows.len());
+                                        for (site, url, user, blob, note) in encrypted_rows {
+                                            match passwords::decrypt_password(&blob) {
+                                                Ok(pw) => plain_rows.push((site, url, user, pw, note)),
+                                                Err(err) => {
+                                                    for (_, _, _, ref mut pw, _) in &mut plain_rows {
+                                                        zeroize_string(pw);
+                                                    }
+                                                    return Err(err);
+                                                }
+                                            }
+                                        }
+                                        let mut csv = passwords::export_credentials_csv(&plain_rows);
+                                        for (_, _, _, ref mut pw, _) in &mut plain_rows {
+                                            zeroize_string(pw);
+                                        }
+                                        let write_res = atomic_write_bytes(&dest, csv.as_bytes())
+                                            .map_err(|err| format!("Dosya yazılamadı: {err}"));
+                                        zeroize_string(&mut csv);
+                                        write_res
+                                    })();
+                                    let _ = tx.send(AsyncBgJobResult::PasswordsCsvExported(res));
+                                    if alive.load(Ordering::Acquire) {
+                                        unsafe {
+                                            let _ = PostMessageW(
+                                                Some(HWND(raw_hwnd as *mut _)),
+                                                WM_APP_WEBVIEW_WAKE,
+                                                WPARAM(0),
+                                                LPARAM(0),
+                                            );
+                                        }
+                                    }
+                                });
                             }
-                            Err(err) => show_message_box(
-                                hwnd,
-                                "Dışa Aktarma Hatası",
-                                &err,
-                                true,
-                            ),
+                            Err(err) => show_message_box(hwnd, "Dışa Aktarma Hatası", &err, true),
                         }
                     }
                 }
@@ -1128,20 +1145,30 @@ pub(super) fn exec_deferred_ops(
                 }
             }
             DeferredWinOp::CopyScreenshotImage(path) => {
-                let msg = match copy_png_file_to_clipboard_dib(hwnd, &path) {
-                    Ok(()) => "Ekran görüntüsü panoya kopyalandı.".to_string(),
-                    Err(err) => format!("Pano hatası: {err}"),
-                };
-                let next_ops = with_ctx(hwnd, |ctx| {
-                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                        app.show_toast(msg);
-                        app.take_deferred_ops()
-                    } else {
-                        Vec::new()
-                    }
-                });
-                if let Some(nops) = next_ops {
-                    exec_deferred_ops(hwnd, url_edit, popup_host, nops);
+                let worker_args = with_ctx(hwnd, |ctx| {
+                    let app = ctx.app.try_borrow().ok()?;
+                    Some((
+                        app.bg_job_tx.clone(),
+                        Arc::clone(&app.window_alive),
+                        app.hwnd.0 as isize,
+                    ))
+                })
+                .flatten();
+                if let Some((tx, alive, raw_hwnd)) = worker_args {
+                    std::thread::spawn(move || {
+                        let res = decode_png_file_to_cf_dib(&path);
+                        let _ = tx.send(AsyncBgJobResult::ScreenshotDibReady(res));
+                        if alive.load(Ordering::Acquire) {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(raw_hwnd as *mut _)),
+                                    WM_APP_WEBVIEW_WAKE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    });
                 }
             }
             DeferredWinOp::ShowMessageBox {

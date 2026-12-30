@@ -833,24 +833,9 @@ pub(super) fn encode_rgba_as_cf_dib(width: u32, height: u32, rgba: &[u8]) -> Opt
     Some(dib)
 }
 
-pub(super) fn copy_png_file_to_clipboard_dib(hwnd: HWND, path: &str) -> Result<(), String> {
+/// Decodes a screenshot PNG file and converts it to a `CF_DIB` payload on a background thread.
+pub(super) fn decode_png_file_to_cf_dib(path: &str) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
-    const CF_DIB: u32 = 8;
-    const GMEM_MOVEABLE: u32 = 0x0002;
-    #[link(name = "user32")]
-    extern "system" {
-        fn OpenClipboard(h_wnd_new_owner: isize) -> i32;
-        fn EmptyClipboard() -> i32;
-        fn SetClipboardData(u_format: u32, h_mem: isize) -> isize;
-        fn CloseClipboard() -> i32;
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> isize;
-        fn GlobalLock(h_mem: isize) -> *mut u8;
-        fn GlobalUnlock(h_mem: isize) -> i32;
-        fn GlobalFree(h_mem: isize) -> isize;
-    }
 
     if !is_screenshot_png_path(path) {
         return Err("PNG dosyası bulunamadı veya geçersiz.".to_string());
@@ -876,8 +861,32 @@ pub(super) fn copy_png_file_to_clipboard_dib(hwnd: HWND, path: &str) -> Result<(
         .decode()
         .map_err(|e| format!("PNG çözümlenemedi: {e}"))?;
     let rgba = img.into_rgba8();
-    let dib = encode_rgba_as_cf_dib(rgba.width(), rgba.height(), rgba.as_raw())
-        .ok_or_else(|| "DIB dönüştürme başarısız oldu.".to_string())?;
+    encode_rgba_as_cf_dib(rgba.width(), rgba.height(), rgba.as_raw())
+        .ok_or_else(|| "DIB dönüştürme başarısız oldu.".to_string())
+}
+
+/// Writes an already-encoded `CF_DIB` buffer to the Windows clipboard on the UI thread.
+pub(super) fn write_cf_dib_to_clipboard(hwnd: HWND, dib: &[u8]) -> Result<(), String> {
+    const CF_DIB: u32 = 8;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(h_wnd_new_owner: isize) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(u_format: u32, h_mem: isize) -> isize;
+        fn CloseClipboard() -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> isize;
+        fn GlobalLock(h_mem: isize) -> *mut u8;
+        fn GlobalUnlock(h_mem: isize) -> i32;
+        fn GlobalFree(h_mem: isize) -> isize;
+    }
+
+    if dib.is_empty() {
+        return Err("DIB verisi boş.".to_string());
+    }
 
     unsafe {
         if OpenClipboard(hwnd.0 as isize) == 0 {

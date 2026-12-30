@@ -5,6 +5,7 @@ use std::time::Duration;
 use adblock::engine::Engine;
 use adblock::lists::{parse_filter, FilterSet, ParseOptions};
 use adblock::request::Request;
+use adblock::resources::{MimeType, PermissionMask, Resource, ResourceType};
 use url::{Host, Url};
 
 use crate::config::atomic_write_bytes;
@@ -19,6 +20,7 @@ const CACHE_FLAG_ONLINE: u32 = 1;
 const CACHE_HEADER_LEN: usize = 8 + 4 + 4 + 8 + 4;
 
 const MAX_COSMETIC_SELECTORS: usize = 4096;
+const MAX_EARLY_GENERIC_SELECTORS: usize = 512;
 const MAX_SELECTOR_LEN: usize = 512;
 const GENERIC_BASELINE_URL: &str = "https://anvil-generic-baseline.invalid/";
 const AUTO_REFRESH_INTERVAL_SECS: u64 = 7 * 86_400;
@@ -224,9 +226,16 @@ const YOUTUBE_MITIGATION_JS: &str = r##"(function () {
 })();"##;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdblockRedirect {
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdblockDecision {
     pub blocked: bool,
     pub matched_rule: Option<String>,
+    pub redirect: Option<AdblockRedirect>,
 }
 
 impl AdblockDecision {
@@ -234,8 +243,21 @@ impl AdblockDecision {
         Self {
             blocked: false,
             matched_rule: None,
+            redirect: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageCosmeticPlan {
+    pub css: Option<String>,
+    pub remove_early_css: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdblockRefreshOutcome {
+    pub rule_count: usize,
+    pub warning: Option<String>,
 }
 
 pub struct AdblockService {
@@ -243,10 +265,39 @@ pub struct AdblockService {
     generic_selectors: HashSet<String>,
     custom_engine: Option<Engine>,
     custom_allow_engine: Option<Engine>,
+    custom_allow_domains: Vec<String>,
     custom_generic_selectors: HashSet<String>,
+    cache_bundled_hash_stale: bool,
 }
 
 impl AdblockService {
+    /// Creates an empty service without deserializing `engine.dat` — ideal as a staging
+    /// instance before `refresh_online_lists`.
+    pub fn new_empty() -> Self {
+        let mut engine = Engine::default();
+        attach_default_redirect_resources(&mut engine);
+        Self {
+            engine,
+            generic_selectors: HashSet::new(),
+            custom_engine: None,
+            custom_allow_engine: None,
+            custom_allow_domains: Vec::new(),
+            custom_generic_selectors: HashSet::new(),
+            cache_bundled_hash_stale: false,
+        }
+    }
+
+    /// Returns `true` when the loaded online cache was built against an older bundled ruleset
+    /// hash, signaling that a background refresh should run immediately to pick up hotfixes.
+    pub fn needs_refresh(&self) -> bool {
+        self.cache_bundled_hash_stale
+    }
+
+    /// Returns domains allowlisted via custom `@@` rules so document-start scripts skip them.
+    pub fn custom_allowlisted_domains(&self) -> &[String] {
+        &self.custom_allow_domains
+    }
+
     /// Returns `true` when online filter lists should be refreshed (never updated or >= 7 days elapsed).
     pub fn should_auto_refresh(last_updated_secs: u64, now_secs: u64) -> bool {
         last_updated_secs == 0
@@ -254,17 +305,22 @@ impl AdblockService {
     }
 
     /// Loads the serialized `filters_dir/engine.dat` snapshot (preserving downloaded online caches
-    /// across minor app updates unless `CACHE_SCHEMA_VERSION` changes); otherwise compiles the
-    /// bundled baseline ruleset and atomically persists a fresh snapshot.
+    /// across minor app updates while marking `cache_bundled_hash_stale` if bundled rules changed);
+    /// otherwise compiles the bundled baseline ruleset and atomically persists a fresh snapshot.
     pub fn from_bundled_or_cache(filters_dir: &Path) -> Self {
         let cache_path = filters_dir.join(ENGINE_CACHE_FILE);
-        if let Some((engine, generic_selectors)) = try_load_cached_engine(&cache_path) {
+        if let Some((mut engine, generic_selectors, stale_bundled_hash)) =
+            try_load_cached_engine(&cache_path)
+        {
+            attach_default_redirect_resources(&mut engine);
             return Self {
                 engine,
                 generic_selectors,
                 custom_engine: None,
                 custom_allow_engine: None,
+                custom_allow_domains: Vec::new(),
                 custom_generic_selectors: HashSet::new(),
+                cache_bundled_hash_stale: stale_bundled_hash,
             };
         }
 
@@ -277,7 +333,9 @@ impl AdblockService {
             generic_selectors,
             custom_engine: None,
             custom_allow_engine: None,
+            custom_allow_domains: Vec::new(),
             custom_generic_selectors: HashSet::new(),
+            cache_bundled_hash_stale: false,
         }
     }
 
@@ -292,18 +350,26 @@ impl AdblockService {
     pub fn apply_custom_rules(&mut self, custom_rules: &[String]) {
         let mut block_and_cosmetic = Vec::new();
         let mut allow_rules = Vec::new();
+        let mut allow_domains = Vec::new();
         for rule in custom_rules.iter().map(|s| s.trim()) {
             if rule.is_empty() || rule.starts_with('!') {
                 continue;
             }
             if let Some(stripped) = rule.strip_prefix("@@") {
-                if !stripped.trim().is_empty() {
-                    allow_rules.push(stripped.trim());
+                let s = stripped.trim();
+                if !s.is_empty() {
+                    allow_rules.push(s);
+                    if let Some(dom) = extract_allowlist_domain_from_rule(s) {
+                        allow_domains.push(dom);
+                    }
                 }
             } else {
                 block_and_cosmetic.push(rule);
             }
         }
+        allow_domains.sort();
+        allow_domains.dedup();
+        self.custom_allow_domains = allow_domains;
 
         if block_and_cosmetic.is_empty() {
             self.custom_engine = None;
@@ -334,7 +400,9 @@ impl AdblockService {
             generic_selectors,
             custom_engine: None,
             custom_allow_engine: None,
+            custom_allow_domains: Vec::new(),
             custom_generic_selectors: HashSet::new(),
+            cache_bundled_hash_stale: false,
         }
     }
 
@@ -405,6 +473,10 @@ impl AdblockService {
                 return AdblockDecision {
                     blocked: true,
                     matched_rule: custom_result.filter.and_then(|info| info.raw_line),
+                    redirect: custom_result
+                        .redirect
+                        .as_deref()
+                        .and_then(parse_data_uri_redirect),
                 };
             }
         }
@@ -414,48 +486,72 @@ impl AdblockService {
             AdblockDecision {
                 blocked: true,
                 matched_rule: result.filter.and_then(|info| info.raw_line),
+                redirect: result
+                    .redirect
+                    .as_deref()
+                    .and_then(parse_data_uri_redirect),
             }
         } else {
             AdblockDecision::allow()
         }
     }
 
-    /// Returns sanitized, fault-isolated CSS rules (one rule per selector) to hide ad containers on
-    /// `page_url`, prioritizing site-specific selectors before generic selectors so large generic
-    /// lists can never evict hostname-specific rules.
-    pub fn cosmetic_css_for_page(
+    /// Computes cosmetic CSS and whether `#__anvil_cosmetic_early` must be removed (e.g. when
+    /// `$generichide`, `$elemhide`, `@@` allow rules, or page pause apply).
+    pub fn cosmetic_plan_for_page(
         &self,
         page_url: &str,
         paused_domains: &BTreeSet<String>,
         enabled: bool,
-    ) -> Option<String> {
+    ) -> PageCosmeticPlan {
         if !enabled
             || Self::is_page_paused(page_url, paused_domains)
             || Self::is_protected_google_endpoint(page_url)
         {
-            return None;
+            return PageCosmeticPlan {
+                css: None,
+                remove_early_css: true,
+            };
         }
-        extract_domain(page_url)?;
+        if extract_domain(page_url).is_none() {
+            return PageCosmeticPlan {
+                css: None,
+                remove_early_css: true,
+            };
+        }
 
         if let Some(ref custom_allow) = self.custom_allow_engine {
             if let Ok(req) = Request::new(page_url, page_url, "document", "get") {
                 if custom_allow.check_network_request(&req).should_block() {
-                    return None;
+                    return PageCosmeticPlan {
+                        css: None,
+                        remove_early_css: true,
+                    };
                 }
             }
         }
 
         let mut site_specific = Vec::new();
         let mut generic = Vec::new();
+        let mut exceptions: HashSet<String> = HashSet::new();
 
         let resources = self.engine.url_cosmetic_resources(page_url);
+        let mut generichide = resources.generichide;
+        for ex in resources.exceptions {
+            let trimmed = ex.trim();
+            if !trimmed.is_empty() {
+                exceptions.insert(trimmed.to_string());
+            }
+        }
         for sel in resources.hide_selectors {
             let trimmed = sel.trim();
             if !is_safe_css_selector(trimmed) {
                 continue;
             }
             if self.generic_selectors.contains(trimmed) {
-                generic.push(trimmed.to_string());
+                if !generichide {
+                    generic.push(trimmed.to_string());
+                }
             } else {
                 site_specific.push(trimmed.to_string());
             }
@@ -463,21 +559,43 @@ impl AdblockService {
 
         if let Some(ref custom) = self.custom_engine {
             let custom_resources = custom.url_cosmetic_resources(page_url);
+            if custom_resources.generichide {
+                generichide = true;
+            }
+            for ex in custom_resources.exceptions {
+                let trimmed = ex.trim();
+                if !trimmed.is_empty() {
+                    exceptions.insert(trimmed.to_string());
+                }
+            }
             for sel in custom_resources.hide_selectors {
                 let trimmed = sel.trim();
                 if !is_safe_css_selector(trimmed) {
                     continue;
                 }
                 if self.custom_generic_selectors.contains(trimmed) {
-                    generic.push(trimmed.to_string());
+                    if !generichide {
+                        generic.push(trimmed.to_string());
+                    }
                 } else {
                     site_specific.push(trimmed.to_string());
                 }
             }
         }
 
+        if generichide {
+            generic.clear();
+        }
+        if !exceptions.is_empty() {
+            site_specific.retain(|sel| !exceptions.contains(sel));
+            generic.retain(|sel| !exceptions.contains(sel));
+        }
+
         if site_specific.is_empty() && generic.is_empty() {
-            return None;
+            return PageCosmeticPlan {
+                css: None,
+                remove_early_css: true,
+            };
         }
 
         site_specific.sort();
@@ -499,7 +617,23 @@ impl AdblockService {
             .collect::<Vec<_>>()
             .join("\n");
 
-        Some(css)
+        PageCosmeticPlan {
+            css: Some(css),
+            remove_early_css: generichide || !exceptions.is_empty(),
+        }
+    }
+
+    /// Returns sanitized, fault-isolated CSS rules (one rule per selector) to hide ad containers on
+    /// `page_url`, prioritizing site-specific selectors before generic selectors so large generic
+    /// lists can never evict hostname-specific rules.
+    pub fn cosmetic_css_for_page(
+        &self,
+        page_url: &str,
+        paused_domains: &BTreeSet<String>,
+        enabled: bool,
+    ) -> Option<String> {
+        self.cosmetic_plan_for_page(page_url, paused_domains, enabled)
+            .css
     }
 
     /// Returns the lightweight YouTube ad-mitigation script strictly for YouTube video hosts
@@ -520,7 +654,8 @@ impl AdblockService {
             .then_some(YOUTUBE_MITIGATION_JS)
     }
 
-    /// Returns a capped generic cosmetic stylesheet for early document-start injection.
+    /// Returns a compact capped generic cosmetic stylesheet (max 512 selectors) for early
+    /// document-start injection so every iframe does not parse thousands of selectors at start.
     pub fn generic_cosmetic_css(&self) -> Option<String> {
         let mut generic: Vec<&str> = self
             .generic_selectors
@@ -534,7 +669,7 @@ impl AdblockService {
         }
         generic.sort_unstable();
         generic.dedup();
-        generic.truncate(MAX_COSMETIC_SELECTORS);
+        generic.truncate(MAX_EARLY_GENERIC_SELECTORS);
         Some(
             generic
                 .into_iter()
@@ -562,7 +697,7 @@ impl AdblockService {
     /// Downloads EasyList and EasyPrivacy (required core lists) plus EasyList Turkey (optional
     /// regional list) over HTTPS with timeout, content-type, lossy UTF-8, and size caps, persists
     /// `filters_dir/engine.dat` atomically, and swaps the running engine only after success.
-    pub fn refresh_online_lists(&mut self, filters_dir: &Path) -> Result<usize, String> {
+    pub fn refresh_online_lists(&mut self, filters_dir: &Path) -> Result<AdblockRefreshOutcome, String> {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(FETCH_TIMEOUT))
             .https_only(true)
@@ -580,16 +715,35 @@ impl AdblockService {
             fetched.push(body);
             extra_rule_counts.push(count);
         }
+        let mut regional_failed = false;
         for &url in OPTIONAL_REGIONAL_LIST_URLS {
-            if let Ok(body) = fetch_list_https(&agent, url) {
-                if let Ok(count) = validate_online_filter_list(&body, url) {
+            match fetch_list_https(&agent, url).and_then(|body| {
+                let count = validate_online_filter_list(&body, url)?;
+                Ok((body, count))
+            }) {
+                Ok((body, count)) => {
                     fetched.push(body);
                     extra_rule_counts.push(count);
+                }
+                Err(_) => {
+                    regional_failed = true;
                 }
             }
         }
 
-        self.rebuild_and_persist_with_counts(filters_dir, &fetched, Some(&extra_rule_counts), CACHE_FLAG_ONLINE)
+        let rule_count = self.rebuild_and_persist_with_counts(
+            filters_dir,
+            &fetched,
+            Some(&extra_rule_counts),
+            CACHE_FLAG_ONLINE,
+        )?;
+        let warning = regional_failed.then(|| {
+            "EasyList Turkey indirilemedi; temel listeler güncellendi.".to_string()
+        });
+        Ok(AdblockRefreshOutcome {
+            rule_count,
+            warning,
+        })
     }
 
     #[cfg(test)]
@@ -630,8 +784,130 @@ impl AdblockService {
 
         self.engine = new_engine;
         self.generic_selectors = new_generic;
+        self.cache_bundled_hash_stale = false;
         Ok(total_rules)
     }
+}
+
+fn attach_default_redirect_resources(engine: &mut Engine) {
+    // Minimal safe neutered redirect resources (no executable ad logic).
+    let resources = [
+        Resource {
+            name: "noopjs".to_string(),
+            aliases: vec!["noop.js".to_string(), "empty".to_string()],
+            kind: ResourceType::Mime(MimeType::ApplicationJavascript),
+            // "(function(){})();"
+            content: "KGZ1bmN0aW9uKCl7fSkoKTs=".to_string(),
+            dependencies: Vec::new(),
+            permission: PermissionMask::default(),
+        },
+        Resource {
+            name: "noopcss".to_string(),
+            aliases: vec!["noop.css".to_string()],
+            kind: ResourceType::Mime(MimeType::TextCss),
+            content: String::new(),
+            dependencies: Vec::new(),
+            permission: PermissionMask::default(),
+        },
+        Resource {
+            name: "nooptext".to_string(),
+            aliases: vec!["noop.txt".to_string()],
+            kind: ResourceType::Mime(MimeType::TextPlain),
+            content: String::new(),
+            dependencies: Vec::new(),
+            permission: PermissionMask::default(),
+        },
+        Resource {
+            name: "1x1.gif".to_string(),
+            aliases: vec!["1x1-transparent.gif".to_string()],
+            kind: ResourceType::Mime(MimeType::ImageGif),
+            content: "R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==".to_string(),
+            dependencies: Vec::new(),
+            permission: PermissionMask::default(),
+        },
+        Resource {
+            name: "2x2.png".to_string(),
+            aliases: vec!["2x2-transparent.png".to_string()],
+            kind: ResourceType::Mime(MimeType::ImagePng),
+            content: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAC0lEQVQI12NgAAIAAAUAAeImBZsAAAAASUVORK5CYII=".to_string(),
+            dependencies: Vec::new(),
+            permission: PermissionMask::default(),
+        },
+    ];
+    engine.use_resources(resources);
+}
+
+fn parse_data_uri_redirect(data_uri: &str) -> Option<AdblockRedirect> {
+    let rest = data_uri.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let is_b64 = meta.ends_with(";base64");
+    let mime = meta
+        .strip_suffix(";base64")
+        .unwrap_or(meta)
+        .trim();
+    let content_type = if mime.is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        mime.to_string()
+    };
+    let body = if is_b64 {
+        decode_base64_simple(payload)?
+    } else {
+        payload.as_bytes().to_vec()
+    };
+    Some(AdblockRedirect { content_type, body })
+}
+
+fn decode_base64_simple(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Extracts a clean hostname from a custom `@@` allow rule (e.g. `||example.com^`,
+/// `||example.com/$document`, `https://example.com/`) for the early document-start skip list.
+fn extract_allowlist_domain_from_rule(rule_without_at: &str) -> Option<String> {
+    let body = rule_without_at.split('$').next()?.trim();
+    let candidate = if let Some(rest) = body.strip_prefix("||") {
+        rest.split(['^', '/', '?', '#']).next().unwrap_or("")
+    } else if body.starts_with("http://") || body.starts_with("https://") {
+        return extract_normalized_host(body);
+    } else {
+        return None;
+    };
+    normalize_domain_pattern(candidate)
 }
 
 fn fetch_list_https(agent: &ureq::Agent, url: &str) -> Result<String, String> {
@@ -697,7 +973,7 @@ fn encode_cache(snapshot: &[u8], generic_selectors: &HashSet<String>, flags: u32
     buf
 }
 
-fn decode_cache(bytes: &[u8]) -> Option<(HashSet<String>, &[u8])> {
+fn decode_cache(bytes: &[u8]) -> Option<(HashSet<String>, &[u8], bool)> {
     if bytes.len() <= CACHE_HEADER_LEN {
         return None;
     }
@@ -710,8 +986,10 @@ fn decode_cache(bytes: &[u8]) -> Option<(HashSet<String>, &[u8])> {
     }
     let flags = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
     let stored_hash = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
-    // Preserve downloaded online caches across minor app updates; only invalidate bundled-only caches.
-    if (flags & CACHE_FLAG_ONLINE) == 0 && stored_hash != fnv1a_64(BUNDLED_RULES.as_bytes()) {
+    let bundled_hash_mismatch = stored_hash != fnv1a_64(BUNDLED_RULES.as_bytes());
+    // Invalidate bundled-only caches immediately when bundled rules change;
+    // preserve online caches offline while marking them stale so background refresh runs immediately.
+    if (flags & CACHE_FLAG_ONLINE) == 0 && bundled_hash_mismatch {
         return None;
     }
     let generic_len = u32::from_le_bytes(bytes[24..28].try_into().ok()?) as usize;
@@ -725,7 +1003,7 @@ fn decode_cache(bytes: &[u8]) -> Option<(HashSet<String>, &[u8])> {
         .filter(|line| !line.is_empty())
         .map(str::to_string)
         .collect();
-    Some((generic_selectors, &bytes[generic_end..]))
+    Some((generic_selectors, &bytes[generic_end..], bundled_hash_mismatch))
 }
 
 fn fnv1a_64(data: &[u8]) -> u64 {
@@ -737,16 +1015,16 @@ fn fnv1a_64(data: &[u8]) -> u64 {
     hash
 }
 
-fn try_load_cached_engine(cache_path: &Path) -> Option<(Engine, HashSet<String>)> {
+fn try_load_cached_engine(cache_path: &Path) -> Option<(Engine, HashSet<String>, bool)> {
     let meta = std::fs::metadata(cache_path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CACHE_BYTES {
         return None;
     }
     let bytes = std::fs::read(cache_path).ok()?;
-    let (generic_selectors, payload) = decode_cache(&bytes)?;
+    let (generic_selectors, payload, stale_bundled_hash) = decode_cache(&bytes)?;
     let mut engine = Engine::default();
     engine.deserialize(payload).ok()?;
-    Some((engine, generic_selectors))
+    Some((engine, generic_selectors, stale_bundled_hash))
 }
 
 fn build_engine(lists: &[&str], debug: bool) -> Engine {
@@ -755,7 +1033,9 @@ fn build_engine(lists: &[&str], debug: bool) -> Engine {
     for list in lists {
         filter_set.add_filter_list((*list).to_string(), options);
     }
-    Engine::new_with_filter_set(filter_set)
+    let mut engine = Engine::new_with_filter_set(filter_set);
+    attach_default_redirect_resources(&mut engine);
+    engine
 }
 
 fn compute_generic_selectors(engine: &Engine) -> HashSet<String> {
@@ -1470,6 +1750,10 @@ mod tests {
             "downloaded online cache must survive bundled rules hash changes"
         );
         assert!(
+            preserved.needs_refresh(),
+            "online cache with mismatched bundled hash must flag immediate background refresh"
+        );
+        assert!(
             rebuilt
                 .check_request(
                     "https://googleads.g.doubleclick.net/pagead/id",
@@ -1737,5 +2021,80 @@ mod tests {
                 .blocked
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_redirect_resources_cosmetic_exceptions_generichide_and_early_cap() {
+        let mut service = AdblockService::from_rules_for_test(&[
+            "||ads.example/script.js$redirect=noopjs",
+            "||ads.example/pixel.gif$redirect=1x1.gif",
+            "##div[data-generic-ad]",
+            "site.example##.site-specific-ad",
+            "@@||generichide.example^$generichide",
+            "generichide.example##.only-site-ad",
+        ]);
+        let paused = BTreeSet::new();
+
+        let js_dec = service.check_request(
+            "https://ads.example/script.js",
+            "https://site.example/",
+            "script",
+            &paused,
+            true,
+        );
+        assert!(js_dec.blocked);
+        let js_redir = js_dec.redirect.expect("expected noopjs redirect");
+        assert_eq!(js_redir.content_type, "application/javascript");
+        assert!(!js_redir.body.is_empty());
+
+        let gif_dec = service.check_request(
+            "https://ads.example/pixel.gif",
+            "https://site.example/",
+            "image",
+            &paused,
+            true,
+        );
+        assert!(gif_dec.blocked);
+        let gif_redir = gif_dec.redirect.expect("expected 1x1.gif redirect");
+        assert_eq!(gif_redir.content_type, "image/gif");
+        assert!(gif_redir.body.starts_with(b"GIF89a"));
+
+        // Baseline page gets both site-specific and generic selectors before exceptions.
+        let base_plan = service.cosmetic_plan_for_page("https://site.example/page", &paused, true);
+        let base_css = base_plan.css.expect("expected baseline CSS");
+        assert!(base_css.contains(".site-specific-ad"));
+        assert!(base_css.contains("div[data-generic-ad]"));
+
+        // $generichide suppresses generic selectors and signals early CSS removal while keeping site-specific.
+        let gh_plan =
+            service.cosmetic_plan_for_page("https://generichide.example/page", &paused, true);
+        assert!(gh_plan.remove_early_css);
+        let gh_css = gh_plan.css.expect("site-specific rule should remain");
+        assert!(gh_css.contains(".only-site-ad"));
+        assert!(!gh_css.contains("div[data-generic-ad]"));
+
+        // Custom #@# cosmetic exception removes both site-specific and generic selectors.
+        service.apply_custom_rules(&[
+            "site.example#@#.site-specific-ad".to_string(),
+            "site.example#@#div[data-generic-ad]".to_string(),
+            "@@||allowlisted.example^".to_string(),
+        ]);
+        assert_eq!(
+            service.custom_allowlisted_domains(),
+            &["allowlisted.example".to_string()]
+        );
+        let ex_plan = service.cosmetic_plan_for_page("https://site.example/page", &paused, true);
+        assert!(ex_plan.remove_early_css);
+        assert!(ex_plan.css.is_none());
+
+        // Early generic cosmetic CSS caps at 512 selectors.
+        let mut many = Vec::new();
+        for i in 0..700 {
+            many.push(format!("##div[data-ad-slot=\"{i}\"]"));
+        }
+        let many_refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let big = AdblockService::from_rules_for_test(&many_refs);
+        let early = big.generic_cosmetic_css().unwrap();
+        assert_eq!(early.lines().count(), MAX_EARLY_GENERIC_SELECTORS);
     }
 }

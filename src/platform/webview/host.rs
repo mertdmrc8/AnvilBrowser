@@ -70,7 +70,8 @@ use crate::ui::layout::Rect;
 
 use super::helpers::{
     build_cosmetic_inject_js, build_early_adblock_doc_created_js, build_find_count_js,
-    build_find_js, build_screenshot_preview_rgba, build_sleep_probe_js, classify_document_request,
+    build_find_js, build_remove_all_cosmetic_js, build_remove_early_cosmetic_js,
+    build_screenshot_preview_rgba, build_sleep_probe_js, classify_document_request,
     generate_home_bridge_nonce, inject_home_bridge_nonce_script, map_resource_context,
     normalize_permission_origin, parse_find_match_count_json, parse_sleep_probe_json,
     percent_decode_utf8, resize_preview_jpeg, sanitize_download_filename,
@@ -2344,12 +2345,16 @@ pub(super) fn refresh_doc_created_adblock_script(
             .unwrap_or_else(|e| e.into_inner());
         let engine = adblock_ctx.adblock.read().unwrap_or_else(|e| e.into_inner());
         let generic_css = engine.generic_cosmetic_css();
+        let mut combined_skip = paused.clone();
+        for dom in engine.custom_allowlisted_domains() {
+            combined_skip.insert(dom.clone());
+        }
         build_early_adblock_doc_created_js(
             generic_css.as_deref(),
             AdblockService::youtube_mitigation_js(),
             AdblockService::youtube_video_hosts(),
             AdblockService::protected_google_domains(),
-            &paused,
+            &combined_skip,
         )
     };
     let slot = Rc::clone(script_id_cell);
@@ -2514,20 +2519,40 @@ pub(super) fn attach_adblock_handler(
             (ty, page)
         };
 
-        let blocked = {
+        let decision = {
             let paused = ctx
                 .paused_domains
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             let engine = ctx.adblock.read().unwrap_or_else(|e| e.into_inner());
-            engine
-                .check_request(&req_url, page_url, resource_type, &paused, true)
-                .blocked
+            engine.check_request(&req_url, page_url, resource_type, &paused, true)
         };
-        if blocked {
-            if let Ok(resp) = unsafe {
-                env_clone.CreateWebResourceResponse(None, 204, w!("No Content"), w!(""))
-            } {
+        if decision.blocked {
+            let resp = if let Some(ref redir) = decision.redirect {
+                let stream = if redir.body.is_empty() {
+                    unsafe { SHCreateMemStream(None) }
+                } else {
+                    unsafe { SHCreateMemStream(Some(&redir.body)) }
+                };
+                let headers = HSTRING::from(format!(
+                    "Content-Type: {}\r\nAccess-Control-Allow-Origin: *",
+                    redir.content_type
+                ));
+                unsafe {
+                    env_clone.CreateWebResourceResponse(
+                        stream.as_ref(),
+                        200,
+                        w!("OK"),
+                        &headers,
+                    )
+                }
+                .or_else(|_| unsafe {
+                    env_clone.CreateWebResourceResponse(None, 204, w!("No Content"), w!(""))
+                })
+            } else {
+                unsafe { env_clone.CreateWebResourceResponse(None, 204, w!("No Content"), w!("")) }
+            };
+            if let Ok(resp) = resp {
                 unsafe {
                     let _ = args.SetResponse(&resp);
                 }
@@ -2556,20 +2581,31 @@ pub(super) fn inject_page_scripts(webview: &ICoreWebView2, adblock_ctx: &SharedA
     if page_url.is_empty() {
         return;
     }
-    let (cosmetic_css, yt_script) = {
+    let (cosmetic_plan, yt_script) = {
         let paused = adblock_ctx
             .paused_domains
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let engine = adblock_ctx.adblock.read().unwrap_or_else(|e| e.into_inner());
-        let css = engine.cosmetic_css_for_page(&page_url, &paused, true);
+        let plan = engine.cosmetic_plan_for_page(&page_url, &paused, true);
         let yt = engine.youtube_mitigation_script(&page_url, &paused, true);
-        (css, yt)
+        (plan, yt)
     };
-    if let Some(css) = cosmetic_css {
+    if let Some(css) = cosmetic_plan.css {
+        if cosmetic_plan.remove_early_css {
+            let rm = HSTRING::from(build_remove_early_cosmetic_js());
+            unsafe {
+                let _ = webview.ExecuteScript(&rm, None);
+            }
+        }
         let js = HSTRING::from(build_cosmetic_inject_js(&css));
         unsafe {
             let _ = webview.ExecuteScript(&js, None);
+        }
+    } else {
+        let rm = HSTRING::from(build_remove_all_cosmetic_js());
+        unsafe {
+            let _ = webview.ExecuteScript(&rm, None);
         }
     }
     if let Some(yt_js) = yt_script {

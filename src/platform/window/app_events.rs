@@ -57,6 +57,7 @@ use super::win32_helpers::*;
 impl BrowserApp {
     pub(super) fn drain_webview_events(&mut self) {
         self.webview.poll_internal();
+        self.drain_bg_jobs();
         let mut needs_paint = false;
         let mut pending_fs: Option<(TabId, bool)> = None;
         let mut pending_actions: Vec<BrowserAction> = Vec::new();
@@ -560,7 +561,11 @@ impl BrowserApp {
                                             &self.paths.favicons_dir(),
                                             &host,
                                         );
-                                        let _ = atomic_write_bytes(&path, &png_bytes);
+                                        if atomic_write_bytes(&path, &png_bytes).is_ok() {
+                                            self.home_favicon_cache
+                                                .borrow_mut()
+                                                .remove(&host.to_ascii_lowercase());
+                                        }
                                     }
                                 }
                             }
@@ -1023,15 +1028,285 @@ impl BrowserApp {
         }
     }
 
+    pub(super) fn trigger_chrome_profile_scan_if_needed(&mut self, force: bool) {
+        if self.is_private || self.chrome_profile_scanning {
+            return;
+        }
+        if !force && self.chrome_profile_scan_done {
+            return;
+        }
+        self.chrome_profile_scanning = true;
+        if force {
+            self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+        }
+        let tx = self.bg_job_tx.clone();
+        let alive = Arc::clone(&self.window_alive);
+        let raw_hwnd = self.hwnd.0 as isize;
+        let spawn_res = std::thread::Builder::new()
+            .name("anvil-profile-scan".to_string())
+            .spawn(move || {
+                let profiles = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    crate::chrome_import::detect_all_chrome_profiles,
+                ))
+                .unwrap_or_default();
+                let _ = tx.send(AsyncBgJobResult::ChromeProfilesScanned(profiles));
+                if alive.load(Ordering::Acquire) {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(raw_hwnd as *mut _)),
+                            WM_APP_WEBVIEW_WAKE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        if spawn_res.is_err() {
+            self.chrome_profile_scanning = false;
+            self.chrome_profile_scan_done = true;
+        }
+    }
+
+    pub(super) fn start_chrome_bookmarks_auto_import_background(
+        &mut self,
+        profile_id: Option<String>,
+    ) {
+        if self.is_private {
+            return;
+        }
+        self.internal_status_msgs.insert(
+            SETTINGS_PAGE_URL,
+            "Yer imleri arka planda taranıyor ve içe aktarılıyor...".to_string(),
+        );
+        self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+        let tx = self.bg_job_tx.clone();
+        let alive = Arc::clone(&self.window_alive);
+        let raw_hwnd = self.hwnd.0 as isize;
+        let spawn_res = std::thread::Builder::new()
+            .name("anvil-bm-auto-import".to_string())
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::chrome_import::import_bookmarks_from_selection(profile_id.as_deref())
+                }))
+                .unwrap_or_else(|_| {
+                    Err("Yer imi içe aktarma sırasında beklenmeyen bir hata oluştu.".to_string())
+                });
+                let _ = tx.send(AsyncBgJobResult::ChromeBookmarksAutoImported(res));
+                if alive.load(Ordering::Acquire) {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(raw_hwnd as *mut _)),
+                            WM_APP_WEBVIEW_WAKE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        if let Err(err) = spawn_res {
+            self.internal_status_msgs.insert(
+                SETTINGS_PAGE_URL,
+                format!("Yer imi içe aktarma başlatılamadı: {err}"),
+            );
+            self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+        }
+    }
+
+    pub(super) fn drain_bg_jobs(&mut self) {
+        let mut refresh_settings = false;
+        let mut refresh_passwords = false;
+        let mut refresh_home = false;
+        let mut needs_paint = false;
+
+        while let Ok(job) = self.bg_job_rx.try_recv() {
+            match job {
+                AsyncBgJobResult::ChromeProfilesScanned(profiles) => {
+                    self.cached_chrome_profiles = profiles;
+                    self.chrome_profile_scan_done = true;
+                    self.chrome_profile_scanning = false;
+                    refresh_settings = true;
+                    refresh_passwords = true;
+                }
+                AsyncBgJobResult::BookmarksFileParsed(res) => match res {
+                    Ok(items) => {
+                        let now_ms = now_epoch_ms() as i64;
+                        if let Some(ref db) = self.db {
+                            match db.import_bookmarks(&items, now_ms) {
+                                Ok((ins, upd)) => {
+                                    self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                        title: "Yer İmleri İçe Aktarıldı".to_string(),
+                                        text: format!(
+                                            "{ins} yeni yer imi eklendi, {upd} güncellendi."
+                                        ),
+                                        is_error: false,
+                                    });
+                                }
+                                Err(e) => {
+                                    self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                        title: "Hata".to_string(),
+                                        text: format!("Veritabanı hatası: {e}"),
+                                        is_error: true,
+                                    });
+                                }
+                            }
+                        }
+                        self.refresh_bookmark_state_cache();
+                        refresh_home = true;
+                        needs_paint = true;
+                    }
+                    Err(err) => {
+                        self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                            title: "İçe Aktarma Hatası".to_string(),
+                            text: err,
+                            is_error: true,
+                        });
+                    }
+                },
+                AsyncBgJobResult::ChromeBookmarksAutoImported(res) => {
+                    let now_ms = now_epoch_ms() as i64;
+                    match res {
+                        Ok(outcome) => {
+                            if !outcome.bookmarks.is_empty() {
+                                if let Some(ref db) = self.db {
+                                    match db.import_bookmarks(&outcome.bookmarks, now_ms) {
+                                        Ok((ins, upd)) => {
+                                            let msg = format!(
+                                                "{} yer imleri aktarıldı: {ins} yeni, {upd} güncellendi.",
+                                                outcome.source_label
+                                            );
+                                            self.internal_status_msgs
+                                                .insert(SETTINGS_PAGE_URL, msg.clone());
+                                            self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                                title: "Yer İmi İçe Aktarma".to_string(),
+                                                text: msg,
+                                                is_error: false,
+                                            });
+                                        }
+                                        Err(err) => {
+                                            self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                                title: "Yer İmi İçe Aktarma Hatası".to_string(),
+                                                text: format!("Veritabanı hatası:\n{err}"),
+                                                is_error: true,
+                                            });
+                                        }
+                                    }
+                                    self.refresh_bookmark_state_cache();
+                                    refresh_home = true;
+                                    needs_paint = true;
+                                }
+                            } else if outcome.found_any_file && !outcome.warnings.is_empty() {
+                                self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                    title: "Yer İmi İçe Aktarma".to_string(),
+                                    text: format!(
+                                        "Bulunan yer imi dosyaları okunamadı:\n{}",
+                                        outcome.warnings.join("\n")
+                                    ),
+                                    is_error: false,
+                                });
+                            } else if outcome.found_any_file {
+                                let list = outcome
+                                    .scanned_profiles
+                                    .iter()
+                                    .map(|p| format!("• {p}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                    title: "Yer İmi İçe Aktarma".to_string(),
+                                    text: format!(
+                                        "Yer imi dosyası bulundu ancak içe aktarılabilir (http/https) yer imi kaydı yok:\n{list}\n\nTarayıcınızdan HTML olarak dışa aktarabilir veya 'HTML İçe Aktar' düğmesiyle başka bir dosya seçebilirsiniz."
+                                    ),
+                                    is_error: false,
+                                });
+                            } else {
+                                let detail = if outcome.scanned_profiles.is_empty() {
+                                    "Bilgisayarda otomatik desteklenen bir tarayıcı profili (Chrome, Edge, Brave, Vivaldi, Chromium, Yandex, Opera, Opera GX, Firefox) bulunamadı.".to_string()
+                                } else {
+                                    let list = outcome
+                                        .scanned_profiles
+                                        .iter()
+                                        .map(|p| format!("• {p}"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    format!("Taranan profillerde yer imi dosyası bulunamadı:\n{list}")
+                                };
+                                self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                    title: "Yer İmi İçe Aktarma".to_string(),
+                                    text: format!(
+                                        "{detail}\n\nTarayıcınızdan HTML olarak dışa aktarabilir veya 'HTML İçe Aktar' düğmesiyle doğrudan Bookmarks JSON / HTML dosyasını seçebilirsiniz."
+                                    ),
+                                    is_error: false,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            self.internal_status_msgs
+                                .insert(SETTINGS_PAGE_URL, err.clone());
+                            self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                                title: "Yer İmi İçe Aktarma".to_string(),
+                                text: err,
+                                is_error: false,
+                            });
+                        }
+                    }
+                    refresh_settings = true;
+                }
+                AsyncBgJobResult::PasswordsCsvExported(res) => match res {
+                    Ok(()) => {
+                        self.internal_status_msgs.insert(
+                            PASSWORDS_PAGE_URL,
+                            "Şifreler CSV dosyasına aktarıldı.".to_string(),
+                        );
+                        self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                            title: "Dışa Aktarma Tamamlandı".to_string(),
+                            text: "Şifreler CSV dosyasına aktarıldı. Bu dosyayı güvenli bir yerde saklayın veya işiniz bitince silin.".to_string(),
+                            is_error: false,
+                        });
+                        refresh_passwords = true;
+                    }
+                    Err(err) => {
+                        self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                            title: "Dışa Aktarma Hatası".to_string(),
+                            text: err,
+                            is_error: true,
+                        });
+                    }
+                },
+                AsyncBgJobResult::ScreenshotDibReady(res) => {
+                    let msg = match res {
+                        Ok(dib) => match write_cf_dib_to_clipboard(self.hwnd, &dib) {
+                            Ok(()) => "Ekran görüntüsü panoya kopyalandı.".to_string(),
+                            Err(err) => format!("Pano hatası: {err}"),
+                        },
+                        Err(err) => format!("Pano hatası: {err}"),
+                    };
+                    self.show_toast(msg);
+                }
+            }
+        }
+
+        if refresh_home {
+            self.refresh_open_home_tabs();
+        }
+        if refresh_settings {
+            self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+        }
+        if refresh_passwords {
+            self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
+        }
+        if needs_paint {
+            self.invalidate();
+        }
+    }
+
     pub(super) fn drain_csv_import(&mut self) {
         let mut got = false;
         while let Ok(res) = self.csv_import_rx.try_recv() {
             got = true;
             match res {
-                Ok(mut creds) => {
+                Ok(creds) => {
                     let now_ms = now_epoch_ms() as i64;
                     let msg = if let Some(ref db) = self.db {
-                        match db.import_credentials(&creds, now_ms) {
+                        match db.import_preencrypted_credentials(&creds, now_ms) {
                             Ok((ins, upd)) => {
                                 format!("İçe aktarıldı: {ins} yeni, {upd} güncellendi")
                             }
@@ -1040,9 +1315,6 @@ impl BrowserApp {
                     } else {
                         "Veritabanı kullanılamıyor.".to_string()
                     };
-                    for cred in &mut creds {
-                        zeroize_string(&mut cred.password);
-                    }
                     self.internal_status_msgs.remove(PASSWORDS_PAGE_URL);
                     self.password_import_status = Some(msg);
                     self.refresh_password_match_cache();
@@ -1092,7 +1364,36 @@ impl BrowserApp {
             .name("anvil-chrome-import".to_string())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::chrome_import::import_from_chrome_selection(profile_id.as_deref())
+                    let mut bundle =
+                        crate::chrome_import::import_from_chrome_selection(profile_id.as_deref())?;
+                    let mut warnings = std::mem::take(&mut bundle.warnings);
+                    let preencrypted_credentials =
+                        match crate::storage::encrypt_imported_credentials(
+                            &mut bundle.passwords.credentials,
+                        ) {
+                            Ok(enc) => enc,
+                            Err(err) => {
+                                warnings.push(format!("Şifre şifreleme hatası: {err}"));
+                                Vec::new()
+                            }
+                        };
+                    let v20_protected_count = bundle.passwords.v20_protected_count;
+                    let failed_count = bundle.passwords.failed_count;
+                    let browser_name = bundle.browser_name;
+                    let profile_name = std::mem::take(&mut bundle.profile_name);
+                    let settings = bundle.settings.take();
+                    let bookmarks = std::mem::take(&mut bundle.bookmarks);
+                    bundle.zeroize_secrets();
+                    Ok(PreEncryptedChromeAllResult {
+                        browser_name,
+                        profile_name,
+                        settings,
+                        bookmarks,
+                        preencrypted_credentials,
+                        v20_protected_count,
+                        failed_count,
+                        warnings,
+                    })
                 }))
                 .unwrap_or_else(|_| {
                     Err("Chrome içe aktarma sırasında beklenmeyen bir hata oluştu.".to_string())
@@ -1127,7 +1428,7 @@ impl BrowserApp {
             got = true;
             self.chrome_all_importing = false;
             match res {
-                Ok(mut bundle) => {
+                Ok(bundle) => {
                     let now_ms = now_epoch_ms() as i64;
                     let mut settings_applied = 0usize;
                     let mut zooms_applied = 0usize;
@@ -1135,7 +1436,7 @@ impl BrowserApp {
                     let mut bm_updated = 0usize;
                     let mut pw_inserted = 0usize;
                     let mut pw_updated = 0usize;
-                    let mut notes: Vec<String> = bundle.warnings.clone();
+                    let mut notes: Vec<String> = bundle.warnings;
 
                     if !self.is_private {
                         if let Some(ref imported_settings) = bundle.settings {
@@ -1180,8 +1481,11 @@ impl BrowserApp {
                                     }
                                 }
                             }
-                            if !bundle.passwords.credentials.is_empty() {
-                                match db.import_credentials(&bundle.passwords.credentials, now_ms) {
+                            if !bundle.preencrypted_credentials.is_empty() {
+                                match db.import_preencrypted_credentials(
+                                    &bundle.preencrypted_credentials,
+                                    now_ms,
+                                ) {
                                     Ok((ins, upd)) => {
                                         pw_inserted = ins;
                                         pw_updated = upd;
@@ -1198,11 +1502,10 @@ impl BrowserApp {
                         notes.push("Gizli pencerede içe aktarma devre dışıdır.".to_string());
                     }
 
-                    let v20_count = bundle.passwords.v20_protected_count;
-                    let failed_pw = bundle.passwords.failed_count;
+                    let v20_count = bundle.v20_protected_count;
+                    let failed_pw = bundle.failed_count;
                     let browser_name = bundle.browser_name;
-                    let profile_name = bundle.profile_name.clone();
-                    bundle.zeroize_secrets();
+                    let profile_name = bundle.profile_name;
 
                     self.refresh_bookmark_state_cache();
                     self.refresh_password_match_cache();
@@ -1306,14 +1609,20 @@ impl BrowserApp {
         let backoff_active = self
             .adblock_backoff_until
             .is_some_and(|until| Instant::now() < until);
+        let stale_bundled = self
+            .adblock_shared
+            .read()
+            .ok()
+            .is_some_and(|g| g.needs_refresh());
         if !self.is_private
             && self.settings.adblock_enabled
             && !self.adblock_refreshing
             && !backoff_active
-            && AdblockService::should_auto_refresh(
-                self.settings.last_adblock_update_secs,
-                now_secs,
-            )
+            && (stale_bundled
+                || AdblockService::should_auto_refresh(
+                    self.settings.last_adblock_update_secs,
+                    now_secs,
+                ))
         {
             self.start_adblock_refresh_background();
         }
@@ -1769,6 +2078,9 @@ impl BrowserApp {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_ANIM);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_CLIPBOARD_CLEAR);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_TOAST_HIDE);
+        }
+        if let Some(ref db) = self.db {
+            db.checkpoint_and_optimize();
         }
         self.webview.close_all();
     }
