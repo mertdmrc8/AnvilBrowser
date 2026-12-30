@@ -459,6 +459,7 @@ pub(super) struct WindowContext {
     pub(super) glass_active: Rc<Cell<bool>>,
     pub(super) fullscreen_flag: Cell<bool>,
     pub(super) close_confirm_open: Cell<bool>,
+    pub(super) modal_depth: Cell<u32>,
     pub(super) shutting_down: Cell<bool>,
     pub(super) suppress_en_change: Cell<bool>,
     pub(super) pending_url_submit: RefCell<Option<String>>,

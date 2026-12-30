@@ -103,6 +103,43 @@ fn dialog_context(hwnd: HWND) -> (&'static ThemeTokens, f32, bool) {
     .unwrap_or_else(|| (theme_by_id(ThemeId::default()), 1.0, false))
 }
 
+struct ModalDepthGuard {
+    hwnd: HWND,
+}
+
+impl ModalDepthGuard {
+    fn enter(hwnd: HWND) -> Self {
+        let _ = with_ctx(hwnd, |ctx| {
+            ctx.modal_depth.set(ctx.modal_depth.get().saturating_add(1));
+        });
+        Self { hwnd }
+    }
+}
+
+impl Drop for ModalDepthGuard {
+    fn drop(&mut self) {
+        let _ = with_ctx(self.hwnd, |ctx| {
+            ctx.modal_depth.set(ctx.modal_depth.get().saturating_sub(1));
+        });
+    }
+}
+
+fn show_tracked_modal_dialog(
+    hwnd: HWND,
+    spec: &DialogSpec<'_>,
+    theme: &ThemeTokens,
+    dpi: f32,
+) -> crate::ui::dialog::DialogResult {
+    let _depth = ModalDepthGuard::enter(hwnd);
+    show_modal_dialog(hwnd.0 as isize, spec, theme, dpi)
+}
+
+fn show_tracked_message_box(hwnd: HWND, title: &str, text: &str, is_error: bool) {
+    let (theme, dpi, anims) = dialog_context(hwnd);
+    let _depth = ModalDepthGuard::enter(hwnd);
+    show_message_box(hwnd, title, text, is_error, theme, dpi, anims);
+}
+
 pub(super) fn count_meaningful_open_tabs(session: &crate::session::BrowserSession) -> usize {
     let active_ws_id = session.active_workspace_id();
     let mut total = 0usize;
@@ -416,6 +453,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         glass_active,
         fullscreen_flag: Cell::new(false),
         close_confirm_open: Cell::new(false),
+        modal_depth: Cell::new(0),
         shutting_down: Cell::new(false),
         suppress_en_change: Cell::new(false),
         pending_url_submit: RefCell::new(None),
@@ -436,8 +474,8 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         let msg = format!(
             "Yerel veritabanı (browser.db) açılamadı. Geçmiş, yer imleri ve şifre kasası bu oturumda devre dışı kalacak.\n\nAyrıntı: {err}"
         );
-        let _ = show_modal_dialog(
-            hwnd.0 as isize,
+        let _ = show_tracked_modal_dialog(
+            hwnd,
             &DialogSpec {
                 title: "AnvilBrowser Veritabanı Uyarısı",
                 message: &msg,
@@ -946,25 +984,18 @@ pub(super) fn exec_deferred_ops(
                     })
                     .flatten();
                     if let Some(html) = html_opt {
-                        let (theme, dpi, anims) = dialog_context(hwnd);
                         match atomic_write_bytes(&dest, html.as_bytes()) {
-                            Ok(()) => show_message_box(
+                            Ok(()) => show_tracked_message_box(
                                 hwnd,
                                 "Dışa Aktarma Tamamlandı",
                                 "Yer imleri HTML dosyası kaydedildi.",
                                 false,
-                                theme,
-                                dpi,
-                                anims,
                             ),
-                            Err(err) => show_message_box(
+                            Err(err) => show_tracked_message_box(
                                 hwnd,
                                 "Dışa Aktarma Hatası",
                                 &format!("Dosya yazılamadı: {err}"),
                                 true,
-                                theme,
-                                dpi,
-                                anims,
                             ),
                         }
                     }
@@ -1099,16 +1130,7 @@ pub(super) fn exec_deferred_ops(
                                 });
                             }
                             Err(err) => {
-                                let (theme, dpi, anims) = dialog_context(hwnd);
-                                show_message_box(
-                                    hwnd,
-                                    "Dışa Aktarma Hatası",
-                                    &err,
-                                    true,
-                                    theme,
-                                    dpi,
-                                    anims,
-                                );
+                                show_tracked_message_box(hwnd, "Dışa Aktarma Hatası", &err, true);
                             }
                         }
                     }
@@ -1125,8 +1147,8 @@ pub(super) fn exec_deferred_ops(
             },
             DeferredWinOp::ConfirmCloseTab(tab_id) => {
                 let (theme, dpi, anims) = dialog_context(hwnd);
-                let confirmed = show_modal_dialog(
-                    hwnd.0 as isize,
+                let confirmed = show_tracked_modal_dialog(
+                    hwnd,
                     &DialogSpec {
                         title: "Aktif İndirme Uyarısı",
                         message: "Bu sekmede devam eden bir indirme var.\n\nSekmeyi kapatırsanız indirme kesilebilir. Devam etmek istiyor musunuz?",
@@ -1164,8 +1186,8 @@ pub(super) fn exec_deferred_ops(
                     let msg = format!(
                         "Bu dosya çalıştırılabilir bir program veya betik olabilir:\n\n{path}\n\nYalnızca güvendiğiniz kaynaklardan indirilen dosyaları açın. Açmak istiyor musunuz?"
                     );
-                    let confirmed = show_modal_dialog(
-                        hwnd.0 as isize,
+                    let confirmed = show_tracked_modal_dialog(
+                        hwnd,
                         &DialogSpec {
                             title: "Güvenlik Uyarısı",
                             message: &msg,
@@ -1253,8 +1275,7 @@ pub(super) fn exec_deferred_ops(
                 text,
                 is_error,
             } => {
-                let (theme, dpi, anims) = dialog_context(hwnd);
-                show_message_box(hwnd, &title, &text, is_error, theme, dpi, anims);
+                show_tracked_message_box(hwnd, &title, &text, is_error);
             }
             DeferredWinOp::PickDownloadDir { reopen_drawer } => {
                 if let Some(dir) =
@@ -2237,7 +2258,9 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_CLOSE => {
             let skip_close = with_ctx(hwnd, |ctx| {
-                ctx.close_confirm_open.get() || ctx.shutting_down.get()
+                ctx.modal_depth.get() > 0
+                    || ctx.close_confirm_open.get()
+                    || ctx.shutting_down.get()
             })
             .unwrap_or(false);
             if skip_close {
@@ -2265,8 +2288,8 @@ unsafe extern "system" fn main_wnd_proc(
                 let (theme, dpi, anims) = dialog_context(hwnd);
                 let is_multi_tab_only = !close_info.1 && close_info.2 && close_info.0 > 1;
                 let _ = with_ctx(hwnd, |ctx| ctx.close_confirm_open.set(true));
-                let res = show_modal_dialog(
-                    hwnd.0 as isize,
+                let res = show_tracked_modal_dialog(
+                    hwnd,
                     &DialogSpec {
                         title,
                         message: &text,
@@ -2288,8 +2311,10 @@ unsafe extern "system" fn main_wnd_proc(
                 if is_multi_tab_only && res.checkbox_checked {
                     let _ = with_ctx(hwnd, |ctx| {
                         if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                            app.settings.confirm_close_multiple_tabs = false;
-                            app.save_settings_if_normal();
+                            if !app.is_private {
+                                app.settings.confirm_close_multiple_tabs = false;
+                                app.save_settings_if_normal();
+                            }
                         }
                     });
                 }

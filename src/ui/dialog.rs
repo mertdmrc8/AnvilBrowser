@@ -22,7 +22,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, LoadCursorW, PostQuitMessage,
+    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, KillTimer, LoadCursorW, PostQuitMessage,
     RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, UpdateLayeredWindow, GWLP_USERDATA, HTCLIENT, HWND_TOP, IDC_ARROW, IDC_HAND,
     MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, ULW_ALPHA, WM_CAPTURECHANGED, WM_CLOSE,
@@ -349,6 +349,16 @@ pub(crate) fn resolve_dialog_palette(
                 )
             }
         }
+        (ThemeId::SwissInk, DialogTone::Info) => (
+            theme.accent_soft.opaque_over(card_opaque),
+            theme.accent_border.opaque_over(card_opaque),
+            Color::hex(0x9A2600),
+        ),
+        (ThemeId::DawnApricotGlass, DialogTone::Info) => (
+            theme.accent_soft.opaque_over(card_opaque),
+            theme.accent_border.opaque_over(card_opaque),
+            Color::hex(0x9A3412),
+        ),
         (_, DialogTone::Info) => (
             theme.accent_soft.opaque_over(card_opaque),
             theme.accent_border.opaque_over(card_opaque),
@@ -1434,10 +1444,10 @@ struct OwnerEnableGuard {
 impl OwnerEnableGuard {
     fn new(owner: HWND) -> Self {
         let disabled = if !owner.0.is_null() && unsafe { IsWindow(Some(owner)).as_bool() } {
-            unsafe {
-                let _ = EnableWindow(owner, false);
-            }
-            true
+            // EnableWindow returns nonzero if the window was ALREADY disabled.
+            // Only the outermost modal guard should re-enable and re-activate the owner.
+            let was_already_disabled = unsafe { EnableWindow(owner, false).as_bool() };
+            !was_already_disabled
         } else {
             false
         };
@@ -1908,7 +1918,13 @@ unsafe extern "system" fn dialog_wnd_proc(
         WM_NCDESTROY => {
             let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if raw != 0 {
-                let _ = Rc::from_raw(raw as *const RefCell<ModalDialogState>);
+                let rc = Rc::from_raw(raw as *const RefCell<ModalDialogState>);
+                if let Ok(mut st) = rc.try_borrow_mut() {
+                    if !st.done {
+                        st.result.confirmed = false;
+                        st.done = true;
+                    }
+                };
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -1965,7 +1981,10 @@ pub fn show_modal_dialog(
     let layout = compute_dialog_layout(spec, theme, dpi, work_w, work_h);
 
     let mut owner_rc = work;
-    if !owner.0.is_null() && unsafe { IsWindow(Some(owner)).as_bool() } {
+    if !owner.0.is_null()
+        && unsafe { IsWindow(Some(owner)).as_bool() }
+        && !unsafe { IsIconic(owner).as_bool() }
+    {
         let mut rc = RECT::default();
         if unsafe { GetWindowRect(owner, &mut rc).is_ok() }
             && rc.right > rc.left
@@ -2077,18 +2096,24 @@ pub fn show_modal_dialog(
         let _ = SetActiveWindow(dialog_hwnd);
         let _ = SetFocus(Some(dialog_hwnd));
         if spec.animations_enabled {
-            let _ = SetTimer(
+            let tid = SetTimer(
                 Some(dialog_hwnd),
                 DIALOG_ANIM_TIMER_ID,
                 DIALOG_ANIM_FRAME_MS,
                 None,
             );
+            if tid == 0 {
+                let mut st = state_rc.borrow_mut();
+                st.current_alpha = 255;
+                st.anim_start = None;
+                st.render_and_present(dialog_hwnd);
+            }
         }
     }
 
     let mut msg = MSG::default();
     let mut quit_code: Option<i32> = None;
-    while !state_rc.borrow().done {
+    while !state_rc.borrow().done && unsafe { IsWindow(Some(dialog_hwnd)).as_bool() } {
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if ret.0 == 0 {
             quit_code = Some(msg.wParam.0 as i32);
@@ -2369,76 +2394,95 @@ mod tests {
     #[test]
     fn all_8_themes_meet_wcag_aa_contrast_for_dialog_elements() {
         let backdrops = [Color::hex(0x000000), Color::hex(0xFFFFFF)];
+        let tones = [DialogTone::Info, DialogTone::Warning, DialogTone::Danger];
         for theme in all_themes() {
-            let pal = resolve_dialog_palette(theme, DialogTone::Info, 1.0);
-            let danger_pal = resolve_dialog_palette(theme, DialogTone::Danger, 1.0);
-            for backdrop in backdrops {
-                let card_eff = pal.card_bg.opaque_over(backdrop);
-                let title_ratio = contrast_ratio(pal.title_fg, card_eff);
-                let body_ratio = contrast_ratio(pal.body_fg, card_eff);
+            for tone in tones {
+                let pal = resolve_dialog_palette(theme, tone, 1.0);
+                for backdrop in backdrops {
+                    let card_eff = pal.card_bg.opaque_over(backdrop);
+                    let title_ratio = contrast_ratio(pal.title_fg, card_eff);
+                    let body_ratio = contrast_ratio(pal.body_fg, card_eff);
+                    assert!(
+                        title_ratio >= 7.0,
+                        "{} ({tone:?}) title contrast {:.2} < 7.0 over {}",
+                        theme.code,
+                        title_ratio,
+                        backdrop.to_hex_rgb()
+                    );
+                    assert!(
+                        body_ratio >= 7.0,
+                        "{} ({tone:?}) body contrast {:.2} < 7.0 over {}",
+                        theme.code,
+                        body_ratio,
+                        backdrop.to_hex_rgb()
+                    );
+
+                    let badge_eff = pal.badge_bg.opaque_over(card_eff);
+                    let badge_ratio = contrast_ratio(pal.badge_fg, badge_eff);
+                    assert!(
+                        badge_ratio >= 4.5,
+                        "{} ({tone:?}) badge contrast {:.2} < 4.5",
+                        theme.code,
+                        badge_ratio
+                    );
+
+                    let close_ratio = contrast_ratio(pal.close_fg, card_eff);
+                    let close_hover_eff = pal.close_hover_bg.opaque_over(card_eff);
+                    let close_hover_ratio = contrast_ratio(pal.close_hover_fg, close_hover_eff);
+                    assert!(
+                        close_ratio >= 4.5,
+                        "{} ({tone:?}) close fg contrast {:.2} < 4.5",
+                        theme.code,
+                        close_ratio
+                    );
+                    assert!(
+                        close_hover_ratio >= 4.5,
+                        "{} ({tone:?}) close hover contrast {:.2} < 4.5",
+                        theme.code,
+                        close_hover_ratio
+                    );
+
+                    let sec_eff = pal.secondary_bg.opaque_over(card_eff);
+                    let sec_hover_eff = pal.secondary_hover_bg.opaque_over(card_eff);
+                    let sec_ratio = contrast_ratio(pal.secondary_fg, sec_eff);
+                    let sec_hover_ratio = contrast_ratio(pal.secondary_fg, sec_hover_eff);
+                    assert!(
+                        sec_ratio >= 4.5,
+                        "{} ({tone:?}) secondary button contrast {:.2} < 4.5",
+                        theme.code,
+                        sec_ratio
+                    );
+                    assert!(
+                        sec_hover_ratio >= 4.5,
+                        "{} ({tone:?}) secondary hover button contrast {:.2} < 4.5",
+                        theme.code,
+                        sec_hover_ratio
+                    );
+                }
+
+                let pri_ratio = contrast_ratio(pal.primary_fg, pal.primary_bg);
+                let pri_hover_ratio = contrast_ratio(pal.primary_fg, pal.primary_hover_bg);
                 assert!(
-                    title_ratio >= 7.0,
-                    "{} title contrast {:.2} < 7.0 over {}",
+                    pri_ratio >= 4.5,
+                    "{} ({tone:?}) primary button contrast {:.2} < 4.5",
                     theme.code,
-                    title_ratio,
-                    backdrop.to_hex_rgb()
+                    pri_ratio
                 );
                 assert!(
-                    body_ratio >= 7.0,
-                    "{} body contrast {:.2} < 7.0 over {}",
+                    pri_hover_ratio >= 4.5,
+                    "{} ({tone:?}) primary hover button contrast {:.2} < 4.5",
                     theme.code,
-                    body_ratio,
-                    backdrop.to_hex_rgb()
+                    pri_hover_ratio
                 );
 
-                let sec_eff = pal.secondary_bg.opaque_over(card_eff);
-                let sec_hover_eff = pal.secondary_hover_bg.opaque_over(card_eff);
-                let sec_ratio = contrast_ratio(pal.secondary_fg, sec_eff);
-                let sec_hover_ratio = contrast_ratio(pal.secondary_fg, sec_hover_eff);
+                let cb_ratio = contrast_ratio(pal.checkbox_check_fg, pal.checkbox_checked_bg);
                 assert!(
-                    sec_ratio >= 4.5,
-                    "{} secondary button contrast {:.2} < 4.5",
+                    cb_ratio >= 4.5,
+                    "{} ({tone:?}) checkbox check contrast {:.2} < 4.5",
                     theme.code,
-                    sec_ratio
-                );
-                assert!(
-                    sec_hover_ratio >= 4.5,
-                    "{} secondary hover button contrast {:.2} < 4.5",
-                    theme.code,
-                    sec_hover_ratio
+                    cb_ratio
                 );
             }
-
-            let pri_ratio = contrast_ratio(pal.primary_fg, pal.primary_bg);
-            let pri_hover_ratio = contrast_ratio(pal.primary_fg, pal.primary_hover_bg);
-            assert!(
-                pri_ratio >= 4.5,
-                "{} primary button contrast {:.2} < 4.5",
-                theme.code,
-                pri_ratio
-            );
-            assert!(
-                pri_hover_ratio >= 4.5,
-                "{} primary hover button contrast {:.2} < 4.5",
-                theme.code,
-                pri_hover_ratio
-            );
-
-            let danger_ratio = contrast_ratio(danger_pal.primary_fg, danger_pal.primary_bg);
-            let danger_hover_ratio =
-                contrast_ratio(danger_pal.primary_fg, danger_pal.primary_hover_bg);
-            assert!(
-                danger_ratio >= 4.5,
-                "{} danger button contrast {:.2} < 4.5",
-                theme.code,
-                danger_ratio
-            );
-            assert!(
-                danger_hover_ratio >= 4.5,
-                "{} danger hover button contrast {:.2} < 4.5",
-                theme.code,
-                danger_hover_ratio
-            );
         }
     }
 }
