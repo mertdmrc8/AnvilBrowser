@@ -997,3 +997,103 @@ fn encode_rgba_as_cf_dib_emits_valid_bottom_up_32bit_header_and_pixels() {
     assert!(!is_screenshot_png_path(""));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(windows)]
+#[test]
+fn wave2_aggregate_download_progress_bookmark_slots_reorder_and_pinned_tab_guards() {
+    use super::app_core::{compute_aggregate_download_progress, compute_bookmark_reorder_urls};
+    use crate::storage::Bookmark;
+    use crate::ui::{build_bookmark_bar_slots, BookmarkBarSlot};
+
+    // 1. Mixed known + unknown totals still report percentage for known downloads.
+    assert_eq!(compute_aggregate_download_progress(&[]), (0, None, false));
+    assert_eq!(
+        compute_aggregate_download_progress(&[(500, None)]),
+        (1, None, true)
+    );
+    assert_eq!(
+        compute_aggregate_download_progress(&[(500, None), (250, Some(500))]),
+        (2, Some(50), false)
+    );
+    assert_eq!(
+        compute_aggregate_download_progress(&[(300, Some(1000)), (700, Some(1000))]),
+        (2, Some(50), false)
+    );
+
+    // 2. Bookmarks bar slots group top-level "Genel" / empty items first, then deterministic folders.
+    let raw = vec![
+        Bookmark {
+            id: 1,
+            url: "https://a.example/".to_string(),
+            title: "A".to_string(),
+            group_name: "Genel".to_string(),
+            created_ms: 1,
+        },
+        Bookmark {
+            id: 2,
+            url: "https://f1.example/".to_string(),
+            title: "F1".to_string(),
+            group_name: "İş".to_string(),
+            created_ms: 2,
+        },
+        Bookmark {
+            id: 3,
+            url: "https://b.example/".to_string(),
+            title: "B".to_string(),
+            group_name: "".to_string(),
+            created_ms: 3,
+        },
+        Bookmark {
+            id: 4,
+            url: "https://f2.example/".to_string(),
+            title: "F2".to_string(),
+            group_name: "İş".to_string(),
+            created_ms: 4,
+        },
+        Bookmark {
+            id: 5,
+            url: "https://c.example/".to_string(),
+            title: "C".to_string(),
+            group_name: "Genel".to_string(),
+            created_ms: 5,
+        },
+    ];
+    let slots = build_bookmark_bar_slots(&raw);
+    assert_eq!(slots.len(), 4);
+    assert!(matches!(&slots[0], BookmarkBarSlot::Item(b) if b.url == "https://a.example/"));
+    assert!(matches!(&slots[1], BookmarkBarSlot::Item(b) if b.url == "https://b.example/"));
+    assert!(matches!(&slots[2], BookmarkBarSlot::Item(b) if b.url == "https://c.example/"));
+    assert!(matches!(
+        &slots[3],
+        BookmarkBarSlot::Folder { group_name, items } if group_name == "İş" && items.len() == 2
+    ));
+
+    // Reorder top-level items cleanly; folder slot index (3) is rejected.
+    assert_eq!(
+        compute_bookmark_reorder_urls(&slots, 0, 2),
+        Some(vec![
+            "https://b.example/".to_string(),
+            "https://c.example/".to_string(),
+            "https://a.example/".to_string(),
+        ])
+    );
+    assert_eq!(compute_bookmark_reorder_urls(&slots, 0, 0), None);
+    assert_eq!(compute_bookmark_reorder_urls(&slots, 0, 3), None);
+
+    // 3. Pinned tabs are excluded from "Close tabs to right" / "Close other tabs" eligibility.
+    let mut sess = crate::session::BrowserSession::new_default(1000);
+    let t1 = sess.focused_tab_id();
+    let t2 = sess.open_tab("https://two.example/".to_string(), 1001);
+    let _ = sess.toggle_pin(t2);
+    let tabs = &sess.active_workspace().tabs;
+    let pos_t1 = tabs.iter().position(|t| t.id == t1).unwrap();
+    let has_right_for_t1 = tabs[pos_t1 + 1..].iter().any(|t| !t.pinned);
+    let has_other_for_t1 = tabs.iter().any(|t| t.id != t1 && !t.pinned);
+    assert!(!has_right_for_t1, "pinned tab to the right must not enable close-right");
+    assert!(!has_other_for_t1, "only pinned other tab must not enable close-others");
+    let t3 = sess.open_tab("https://three.example/".to_string(), 1002);
+    let tabs2 = &sess.active_workspace().tabs;
+    let pos_t1_after = tabs2.iter().position(|t| t.id == t1).unwrap();
+    assert!(tabs2[pos_t1_after + 1..].iter().any(|t| !t.pinned));
+    assert!(tabs2.iter().any(|t| t.id != t3 && !t.pinned));
+}

@@ -82,6 +82,7 @@ pub struct LayoutOptions {
     pub show_downloads_btn: bool,
     pub show_game_mode_btn: bool,
     pub show_bookmark_star: bool,
+    pub url_security_pill_width_logical: i32,
     pub show_bookmarks_bar: bool,
     pub bookmark_bar_widths_logical: Vec<i32>,
     pub audio_tab_ids: Vec<TabId>,
@@ -101,6 +102,7 @@ impl Default for LayoutOptions {
             show_downloads_btn: false,
             show_game_mode_btn: false,
             show_bookmark_star: false,
+            url_security_pill_width_logical: 0,
             show_bookmarks_bar: false,
             bookmark_bar_widths_logical: Vec::new(),
             audio_tab_ids: Vec::new(),
@@ -118,6 +120,7 @@ pub struct ChromeLayout {
     pub bookmarks_bar: Rect,
     pub bookmark_bar_items: Vec<(usize, Rect)>,
     pub bookmarks_bar_overflow: Rect,
+    pub bookmark_bar_overflow_idx: Option<usize>,
     pub left_rail: Rect,
     pub sidebar_toggle_btn: Rect,
     pub back_btn: Rect,
@@ -125,6 +128,7 @@ pub struct ChromeLayout {
     pub reload_btn: Rect,
     pub home_btn: Rect,
     pub url_box: Rect,
+    pub url_security_btn: Rect,
     pub url_bookmark_btn: Rect,
     pub shield_btn: Rect,
     pub zoom_btn: Rect,
@@ -165,6 +169,7 @@ pub enum HitTarget {
     Forward,
     Reload,
     Home,
+    UrlSecurity,
     UrlBox,
     UrlBookmark,
     Shield,
@@ -211,13 +216,20 @@ pub fn bookmark_chip_logical_width(title: &str) -> i32 {
     (35 + (chars * 13 + 1) / 2).clamp(56, 150)
 }
 
+/// Estimates a compact logical chip width (`64..=160` logical px) for a bookmarks bar folder chip
+/// (folder icon + group name + tiny chevron).
+pub fn bookmark_folder_chip_logical_width(group_name: &str) -> i32 {
+    let chars = group_name.trim().chars().count().clamp(1, 22) as i32;
+    (48 + (chars * 13 + 1) / 2).clamp(64, 160)
+}
+
 fn layout_bookmarks_bar(
     bar: Rect,
     dpi_scale: f32,
     widths_logical: &[i32],
-) -> (Vec<(usize, Rect)>, Rect) {
+) -> (Vec<(usize, Rect)>, Rect, Option<usize>) {
     if bar.is_empty() || widths_logical.is_empty() {
-        return (Vec::new(), Rect::ZERO);
+        return (Vec::new(), Rect::ZERO, None);
     }
     let pad_x = scale_px(8, dpi_scale);
     let gap = scale_px(4, dpi_scale);
@@ -226,12 +238,12 @@ fn layout_bookmarks_bar(
     let ov_w = scale_px(24, dpi_scale);
     let avail = (bar.w - 2 * pad_x).max(0);
     if avail <= 0 {
-        return (Vec::new(), Rect::ZERO);
+        return (Vec::new(), Rect::ZERO, Some(0));
     }
 
     let scaled_widths: Vec<i32> = widths_logical
         .iter()
-        .map(|&w| scale_px(w.clamp(40, 150), dpi_scale).max(1))
+        .map(|&w| scale_px(w.clamp(40, 160), dpi_scale).max(1))
         .collect();
     let total_all: i64 = scaled_widths.iter().map(|&w| w as i64).sum::<i64>()
         + (scaled_widths.len().saturating_sub(1) as i64) * (gap as i64);
@@ -243,7 +255,7 @@ fn layout_bookmarks_bar(
             items.push((idx, Rect::new(cur_x, chip_y, w, chip_h)));
             cur_x += w + gap;
         }
-        return (items, Rect::ZERO);
+        return (items, Rect::ZERO, None);
     }
 
     let overflow = if avail >= ov_w {
@@ -258,14 +270,61 @@ fn layout_bookmarks_bar(
     };
     let mut items = Vec::new();
     let mut cur_x = bar.x + pad_x;
+    let mut overflow_idx = None;
     for (idx, w) in scaled_widths.into_iter().enumerate() {
         if cur_x + w > chips_limit {
+            overflow_idx = Some(idx);
             break;
         }
         items.push((idx, Rect::new(cur_x, chip_y, w, chip_h)));
         cur_x += w + gap;
     }
-    (items, overflow)
+    (items, overflow, overflow_idx)
+}
+
+/// Computes the clickable site-info / security pill rectangle inside the left end of `url_box`
+/// covering the padlock / `LockWarn` icon and optional `"Güvenli değil"` / `"Güvensiz"` badge.
+pub fn compute_url_security_btn(
+    url_box: Rect,
+    dpi_scale: f32,
+    warn_pill_logical_w: i32,
+    url_bookmark_btn: Rect,
+) -> Rect {
+    if url_box.is_empty() || url_box.w < scale_px(40, dpi_scale) {
+        return Rect::ZERO;
+    }
+    let left_pad = scale_px(4, dpi_scale);
+    let btn_h = scale_px(22, dpi_scale).min((url_box.h - scale_px(4, dpi_scale)).max(1));
+    let x = url_box.x + left_pad;
+    let y = url_box.y + (url_box.h - btn_h) / 2;
+    let base_w = scale_px(22, dpi_scale);
+    let right_cap = if !url_bookmark_btn.is_empty() {
+        url_bookmark_btn.x - scale_px(4, dpi_scale)
+    } else {
+        url_box.right() - left_pad
+    };
+    let max_w = (right_cap - x).max(0);
+    if max_w <= 0 || btn_h <= 0 {
+        return Rect::ZERO;
+    }
+    let want_pill = warn_pill_logical_w > 0 && url_box.w >= scale_px(180, dpi_scale);
+    let desired_w = if want_pill {
+        // Covers pad_x(9) - left_pad(4) + icon(13) + gap(7) + pill_w + trailing(3)
+        let with_pill = scale_px(28 + warn_pill_logical_w, dpi_scale);
+        if with_pill + scale_px(32, dpi_scale) <= max_w {
+            with_pill
+        } else {
+            base_w
+        }
+    } else {
+        base_w
+    };
+    let w = desired_w.min(max_w);
+    if w <= 0 {
+        Rect::ZERO
+    } else {
+        Rect::new(x, y, w, btn_h)
+    }
 }
 
 /// Computes the bookmark star button rectangle tucked inside the right end of `url_box`
@@ -346,6 +405,7 @@ pub fn compute_layout_with_options(
             bookmarks_bar: Rect::ZERO,
             bookmark_bar_items: Vec::new(),
             bookmarks_bar_overflow: Rect::ZERO,
+            bookmark_bar_overflow_idx: None,
             left_rail: Rect::ZERO,
             sidebar_toggle_btn: Rect::ZERO,
             back_btn: Rect::ZERO,
@@ -353,6 +413,7 @@ pub fn compute_layout_with_options(
             reload_btn: Rect::ZERO,
             home_btn: Rect::ZERO,
             url_box: Rect::ZERO,
+            url_security_btn: Rect::ZERO,
             url_bookmark_btn: Rect::ZERO,
             shield_btn: Rect::ZERO,
             zoom_btn: Rect::ZERO,
@@ -409,7 +470,7 @@ pub fn compute_layout_with_options(
         } else {
             Rect::ZERO
         };
-        let (bookmark_bar_items, bookmarks_bar_overflow) =
+        let (bookmark_bar_items, bookmarks_bar_overflow, bookmark_bar_overflow_idx) =
             layout_bookmarks_bar(bookmarks_bar, dpi_scale, &options.bookmark_bar_widths_logical);
         let canvas_top = if !bookmarks_bar.is_empty() {
             bookmarks_bar.bottom()
@@ -428,6 +489,17 @@ pub fn compute_layout_with_options(
             canvas_outer.h - 2 * pad_y,
         );
         let split = compute_split_panes_with_headers(inner_canvas, dpi_scale, split_ratio, true);
+        let url_bookmark_btn = compute_url_bookmark_btn(
+            toolbar_items.url_box,
+            dpi_scale,
+            options.show_bookmark_star,
+        );
+        let url_security_btn = compute_url_security_btn(
+            toolbar_items.url_box,
+            dpi_scale,
+            options.url_security_pill_width_logical,
+            url_bookmark_btn,
+        );
 
         return ChromeLayout {
             window,
@@ -436,6 +508,7 @@ pub fn compute_layout_with_options(
             bookmarks_bar,
             bookmark_bar_items,
             bookmarks_bar_overflow,
+            bookmark_bar_overflow_idx,
             left_rail: Rect::ZERO,
             sidebar_toggle_btn: Rect::ZERO,
             back_btn: toolbar_items.back_btn,
@@ -443,11 +516,8 @@ pub fn compute_layout_with_options(
             reload_btn: toolbar_items.reload_btn,
             home_btn: toolbar_items.home_btn,
             url_box: toolbar_items.url_box,
-            url_bookmark_btn: compute_url_bookmark_btn(
-                toolbar_items.url_box,
-                dpi_scale,
-                options.show_bookmark_star,
-            ),
+            url_security_btn,
+            url_bookmark_btn,
             shield_btn: toolbar_items.shield_btn,
             zoom_btn: toolbar_items.zoom_btn,
             passwords_btn: toolbar_items.passwords_btn,
@@ -515,7 +585,7 @@ pub fn compute_layout_with_options(
     } else {
         Rect::ZERO
     };
-    let (bookmark_bar_items, bookmarks_bar_overflow) =
+    let (bookmark_bar_items, bookmarks_bar_overflow, bookmark_bar_overflow_idx) =
         layout_bookmarks_bar(bookmarks_bar, dpi_scale, &options.bookmark_bar_widths_logical);
     let canvas_top = if !bookmarks_bar.is_empty() {
         bookmarks_bar.bottom()
@@ -539,6 +609,17 @@ pub fn compute_layout_with_options(
         canvas_outer.h - 2 * pad_y,
     );
     let split = compute_split_panes_with_headers(inner_canvas, dpi_scale, split_ratio, true);
+    let url_bookmark_btn = compute_url_bookmark_btn(
+        top_items.url_box,
+        dpi_scale,
+        options.show_bookmark_star,
+    );
+    let url_security_btn = compute_url_security_btn(
+        top_items.url_box,
+        dpi_scale,
+        options.url_security_pill_width_logical,
+        url_bookmark_btn,
+    );
 
     ChromeLayout {
         window,
@@ -547,6 +628,7 @@ pub fn compute_layout_with_options(
         bookmarks_bar,
         bookmark_bar_items,
         bookmarks_bar_overflow,
+        bookmark_bar_overflow_idx,
         left_rail,
         sidebar_toggle_btn: top_items.sidebar_toggle_btn,
         back_btn: top_items.back_btn,
@@ -554,11 +636,8 @@ pub fn compute_layout_with_options(
         reload_btn: top_items.reload_btn,
         home_btn: top_items.home_btn,
         url_box: top_items.url_box,
-        url_bookmark_btn: compute_url_bookmark_btn(
-            top_items.url_box,
-            dpi_scale,
-            options.show_bookmark_star,
-        ),
+        url_security_btn,
+        url_bookmark_btn,
         shield_btn: top_items.shield_btn,
         zoom_btn: top_items.zoom_btn,
         passwords_btn: top_items.passwords_btn,
@@ -635,6 +714,7 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
             (layout.forward_btn, HitTarget::Forward),
             (layout.reload_btn, HitTarget::Reload),
             (layout.home_btn, HitTarget::Home),
+            (layout.url_security_btn, HitTarget::UrlSecurity),
             (layout.url_bookmark_btn, HitTarget::UrlBookmark),
             (layout.url_box, HitTarget::UrlBox),
             (layout.shield_btn, HitTarget::Shield),
@@ -700,6 +780,7 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
         (layout.forward_btn, HitTarget::Forward),
         (layout.reload_btn, HitTarget::Reload),
         (layout.home_btn, HitTarget::Home),
+        (layout.url_security_btn, HitTarget::UrlSecurity),
         (layout.url_bookmark_btn, HitTarget::UrlBookmark),
         (layout.url_box, HitTarget::UrlBox),
         (layout.shield_btn, HitTarget::Shield),
@@ -3049,6 +3130,7 @@ mod tests {
             (layout.forward_btn, HitTarget::Forward),
             (layout.reload_btn, HitTarget::Reload),
             (layout.home_btn, HitTarget::Home),
+            (layout.url_security_btn, HitTarget::UrlSecurity),
             (layout.url_bookmark_btn, HitTarget::UrlBookmark),
             (layout.url_box, HitTarget::UrlBox),
             (layout.shield_btn, HitTarget::Shield),
@@ -3743,6 +3825,88 @@ mod tests {
             assert!(fs.bookmarks_bar.is_empty());
             assert!(fs.bookmark_bar_items.is_empty());
             assert!(fs.bookmarks_bar_overflow.is_empty());
+            assert!(fs.bookmark_bar_overflow_idx.is_none());
+        }
+    }
+
+    #[test]
+    fn url_security_btn_hit_tests_before_url_box_and_expands_for_warning_pill() {
+        let tabs = [1u64, 2];
+        let workspaces = [1u64, 2];
+        for pos in [TabBarPosition::Left, TabBarPosition::Top] {
+            let normal = compute_layout_with_options(
+                1280,
+                720,
+                1.0,
+                true,
+                false,
+                None,
+                &tabs,
+                0,
+                &workspaces,
+                LayoutOptions {
+                    tab_bar_position: pos,
+                    show_bookmark_star: true,
+                    url_security_pill_width_logical: 0,
+                    ..LayoutOptions::default()
+                },
+            );
+            assert!(!normal.url_security_btn.is_empty());
+            assert!(rect_contains_rect(normal.url_box, normal.url_security_btn));
+            assert!(normal.url_security_btn.right() < normal.url_bookmark_btn.x);
+            let (sx, sy) = rect_center(normal.url_security_btn);
+            assert_eq!(hit_test(&normal, sx, sy), HitTarget::UrlSecurity);
+            let (ux, uy) = rect_center(normal.url_box);
+            assert_eq!(hit_test(&normal, ux, uy), HitTarget::UrlBox);
+
+            let warn = compute_layout_with_options(
+                1280,
+                720,
+                1.0,
+                true,
+                false,
+                None,
+                &tabs,
+                0,
+                &workspaces,
+                LayoutOptions {
+                    tab_bar_position: pos,
+                    show_bookmark_star: true,
+                    url_security_pill_width_logical: 76,
+                    ..LayoutOptions::default()
+                },
+            );
+            assert!(
+                warn.url_security_btn.w > normal.url_security_btn.w + 50,
+                "warning pill should widen url_security_btn ({:?}): warn={} normal={}",
+                pos,
+                warn.url_security_btn.w,
+                normal.url_security_btn.w
+            );
+            assert!(warn.url_security_btn.right() < warn.url_bookmark_btn.x);
+            let (wx, wy) = rect_center(warn.url_security_btn);
+            assert_eq!(hit_test(&warn, wx, wy), HitTarget::UrlSecurity);
+
+            // Overflow index tracks exact first overflowing bookmark slot.
+            let ov = compute_layout_with_options(
+                760,
+                600,
+                1.0,
+                false,
+                false,
+                None,
+                &tabs,
+                0,
+                &workspaces,
+                LayoutOptions {
+                    tab_bar_position: pos,
+                    show_bookmarks_bar: true,
+                    bookmark_bar_widths_logical: vec![120; 15],
+                    ..LayoutOptions::default()
+                },
+            );
+            assert_eq!(ov.bookmark_bar_overflow_idx, Some(ov.bookmark_bar_items.len()));
+            assert!(bookmark_folder_chip_logical_width("Geliştirme") >= 64);
         }
     }
 }

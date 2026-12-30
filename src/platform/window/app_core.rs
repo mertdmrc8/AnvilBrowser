@@ -35,7 +35,7 @@ use crate::config::{
     HOME_PAGE_URL, SETTINGS_PAGE_URL,
 };
 use crate::lifecycle::SleepCoordinator;
-use crate::memory::AsyncRamMonitor;
+use crate::memory::{AsyncRamMonitor, RamBreakdown};
 use crate::platform::webview::{
     format_screenshot_filename, PermissionDecision, WebViewEvent, WebViewManager,
 };
@@ -46,9 +46,11 @@ use crate::storage::{normalize_site_zoom_host, BrowserDb, PreEncryptedCredential
 use crate::theme::{theme_by_id, Color, ThemeId, ThemeTokens};
 use crate::ui::anim::ChromeMotionState;
 use crate::ui::layout::{
-    bookmark_chip_logical_width, compute_active_tab_scroll_target, compute_layout_with_options,
-    scale_px, ChromeLayout, HitTarget, LayoutOptions, Rect,
+    bookmark_chip_logical_width, bookmark_folder_chip_logical_width,
+    compute_active_tab_scroll_target, compute_layout_with_options, scale_px, ChromeLayout,
+    HitTarget, LayoutOptions, Rect,
 };
+use crate::ui::{build_bookmark_bar_slots, BookmarkBarSlot};
 use crate::ui::popups::{
     HoverPreviewData,
     PopoverData, PopupAction, PopupHost, PopupKind,
@@ -153,6 +155,62 @@ pub(super) struct TabDragState {
     pub(super) start_x: i32,
     pub(super) start_y: i32,
     pub(super) active: bool,
+}
+
+pub(super) struct BookmarkDragState {
+    pub(super) slot_idx: usize,
+    pub(super) start_x: i32,
+    pub(super) ctrl_held: bool,
+    pub(super) active: bool,
+    pub(super) target_slot_idx: usize,
+    pub(super) insert_x: Option<i32>,
+}
+
+/// Computes `(active_count, known_aggregate_percent, is_indeterminate)` across active downloads.
+///
+/// Downloads with known `total_bytes > 0` contribute to the aggregate percentage even when
+/// another concurrent active download has unknown total size.
+pub(crate) fn compute_aggregate_download_progress(
+    active_downloads: &[(u64, Option<u64>)],
+) -> (usize, Option<u8>, bool) {
+    let active_count = active_downloads.len();
+    let mut known_received = 0u64;
+    let mut known_total = 0u64;
+    for &(received, total_opt) in active_downloads {
+        if let Some(tot) = total_opt.filter(|&t| t > 0) {
+            known_received = known_received.saturating_add(received.min(tot));
+            known_total = known_total.saturating_add(tot);
+        }
+    }
+    let pct = known_received
+        .saturating_mul(100)
+        .checked_div(known_total)
+        .map(|p| p.min(100) as u8);
+    let indeterminate = active_count > 0 && pct.is_none();
+    (active_count, pct, indeterminate)
+}
+
+/// Reorders top-level `BookmarkBarSlot::Item` slots from `from_idx` to `to_idx` and returns
+/// the resulting ordered URLs for `db.reorder_bookmarks_in_group`, or `None` if no move occurs.
+pub(crate) fn compute_bookmark_reorder_urls(
+    slots: &[BookmarkBarSlot],
+    from_idx: usize,
+    to_idx: usize,
+) -> Option<Vec<String>> {
+    let mut urls: Vec<String> = slots
+        .iter()
+        .take_while(|s| matches!(s, BookmarkBarSlot::Item(_)))
+        .filter_map(|s| match s {
+            BookmarkBarSlot::Item(bm) => Some(bm.url.clone()),
+            BookmarkBarSlot::Folder { .. } => None,
+        })
+        .collect();
+    if from_idx >= urls.len() || to_idx >= urls.len() || from_idx == to_idx {
+        return None;
+    }
+    let moved = urls.remove(from_idx);
+    urls.insert(to_idx, moved);
+    Some(urls)
 }
 
 pub(super) enum PendingHover {
@@ -420,7 +478,7 @@ pub(crate) struct BrowserApp {
     pub(super) command_palette_query: String,
     pub(super) loaded_home_tabs: HashSet<TabId>,
     pub(super) tab_favicons: HashMap<TabId, tiny_skia::Pixmap>,
-    pub(super) bookmark_bar_entries: Vec<crate::storage::Bookmark>,
+    pub(super) bookmark_bar_entries: Vec<BookmarkBarSlot>,
     pub(super) domain_favicons: HashMap<String, Option<tiny_skia::Pixmap>>,
     pub(super) cached_password_match_count: usize,
     pub(super) cached_focused_bookmarked: bool,
@@ -460,6 +518,7 @@ pub(crate) struct BrowserApp {
     pub(super) url_display: String,
     pub(super) dragging_split: bool,
     pub(super) tab_drag: Option<TabDragState>,
+    pub(super) bookmark_drag: Option<BookmarkDragState>,
     pub(super) user_fullscreen: bool,
     pub(super) html_fullscreen: bool,
     pub(super) html_fullscreen_tab: Option<TabId>,
@@ -468,8 +527,11 @@ pub(crate) struct BrowserApp {
     pub(super) saved_style: Option<isize>,
     pub(super) ram_monitor: AsyncRamMonitor,
     pub(super) ram_mb: u64,
+    pub(super) ram_breakdown: RamBreakdown,
     pub(super) pending_nav_dir: HashMap<TabId, i8>,
     pub(super) download_rows: HashMap<u64, DownloadTrack>,
+    pub(super) downloads_completed_until: Option<Instant>,
+    pub(super) downloads_anim_phase: f32,
     pub(super) private_completed_downloads: VecDeque<PrivateDownloadRecord>,
     pub(super) motion: ChromeMotionState,
     pub(super) anim_timer_running: bool,
@@ -798,6 +860,7 @@ impl BrowserApp {
             url_display: String::new(),
             dragging_split: false,
             tab_drag: None,
+            bookmark_drag: None,
             user_fullscreen: false,
             html_fullscreen: false,
             html_fullscreen_tab: None,
@@ -806,8 +869,11 @@ impl BrowserApp {
             saved_style: None,
             ram_monitor,
             ram_mb: 0,
+            ram_breakdown: RamBreakdown::default(),
             pending_nav_dir: HashMap::new(),
             download_rows: HashMap::new(),
+            downloads_completed_until: None,
+            downloads_anim_phase: 0.0,
             private_completed_downloads: VecDeque::new(),
             motion,
             anim_timer_running: false,
@@ -831,11 +897,23 @@ impl BrowserApp {
             None
         };
         let focused_id = self.session.focused_tab_id();
-        let zoom_pct = self
-            .session
-            .tab(focused_id)
+        let focused_tab = self.session.tab(focused_id);
+        let zoom_pct = focused_tab
             .map(|t| (t.zoom_factor * 100.0).round() as u16)
             .unwrap_or(self.settings.default_zoom_percent);
+        let url_security_pill_width_logical = if self.url_edit_active {
+            0
+        } else if let Some(tab) = focused_tab {
+            if tab.tls_valid == Some(false) {
+                76
+            } else if super::app_popups::is_insecure_non_loopback_http(&tab.url) {
+                56
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let active_dl = self.download_rows.values().any(|d| d.in_progress);
         let tabs = &self.session.active_workspace().tabs;
         let mut audio_tab_ids = Vec::new();
@@ -852,13 +930,18 @@ impl BrowserApp {
         let bookmark_bar_widths_logical = if show_bookmarks_bar {
             self.bookmark_bar_entries
                 .iter()
-                .map(|bm| {
-                    let label = if !bm.title.trim().is_empty() {
-                        bm.title.trim()
-                    } else {
-                        bm.url.trim()
-                    };
-                    bookmark_chip_logical_width(label)
+                .map(|slot| match slot {
+                    BookmarkBarSlot::Item(bm) => {
+                        let label = if !bm.title.trim().is_empty() {
+                            bm.title.trim()
+                        } else {
+                            bm.url.trim()
+                        };
+                        bookmark_chip_logical_width(label)
+                    }
+                    BookmarkBarSlot::Folder { group_name, .. } => {
+                        bookmark_folder_chip_logical_width(group_name)
+                    }
                 })
                 .collect()
         } else {
@@ -874,6 +957,7 @@ impl BrowserApp {
             show_downloads_btn: active_dl || self.has_any_downloads,
             show_game_mode_btn: self.settings.game_flow_mode,
             show_bookmark_star: self.focused_shows_bookmark_star(),
+            url_security_pill_width_logical,
             show_bookmarks_bar,
             bookmark_bar_widths_logical,
             audio_tab_ids,
@@ -931,6 +1015,26 @@ impl BrowserApp {
         }
     }
 
+    pub(super) fn has_indeterminate_downloads(&self) -> bool {
+        let pairs: Vec<(u64, Option<u64>)> = self
+            .download_rows
+            .values()
+            .filter(|d| d.in_progress)
+            .map(|d| (d.bytes_received, d.total_bytes))
+            .collect();
+        compute_aggregate_download_progress(&pairs).2
+    }
+
+    pub(super) fn is_downloads_animating(&self) -> bool {
+        let completed_active = self
+            .downloads_completed_until
+            .is_some_and(|until| Instant::now() < until);
+        if !self.popup_animations_enabled() {
+            return completed_active;
+        }
+        self.has_indeterminate_downloads() || completed_active
+    }
+
     pub(super) fn ensure_anim_timer(&mut self) {
         if !self.popup_animations_enabled() {
             let prev_scroll = self.tab_scroll_offset;
@@ -942,13 +1046,20 @@ impl BrowserApp {
                 self.tab_scroll_offset = next_scroll;
                 self.sync_layout_and_views();
             }
-            if self.anim_timer_running {
+            if !self.is_downloads_animating() && self.anim_timer_running {
                 self.anim_timer_running = false;
                 self.deferred_ops.push(DeferredWinOp::StopAnimTimer);
+            } else if self.is_downloads_animating() && !self.anim_timer_running {
+                self.anim_timer_running = true;
+                self.last_anim_tick = Instant::now();
+                self.deferred_ops.push(DeferredWinOp::StartAnimTimer);
             }
             return;
         }
-        if (self.motion.is_animating() || self.is_loading_animating()) && !self.anim_timer_running
+        if (self.motion.is_animating()
+            || self.is_loading_animating()
+            || self.is_downloads_animating())
+            && !self.anim_timer_running
         {
             self.anim_timer_running = true;
             self.last_anim_tick = Instant::now();
@@ -990,22 +1101,37 @@ impl BrowserApp {
     }
 
     pub(super) fn on_anim_timer(&mut self) {
+        let now = Instant::now();
+        let mut dl_btn_dirty = false;
+        if let Some(until) = self.downloads_completed_until {
+            if now >= until {
+                self.downloads_completed_until = None;
+                dl_btn_dirty = true;
+            }
+        }
         if !self.popup_animations_enabled() {
             self.motion.snap_all();
             self.tab_loading_progress
                 .retain(|_, lb| lb.fade_elapsed.is_none());
-            if self.anim_timer_running {
+            if dl_btn_dirty {
+                self.invalidate_rect(self.layout.downloads_btn);
+            }
+            if !self.is_downloads_animating() && self.anim_timer_running {
                 self.anim_timer_running = false;
                 self.deferred_ops.push(DeferredWinOp::StopAnimTimer);
             }
             return;
         }
-        let now = Instant::now();
         let dt = now
             .saturating_duration_since(self.last_anim_tick)
             .as_secs_f32()
             .clamp(0.001, 0.05);
         self.last_anim_tick = now;
+
+        if self.has_indeterminate_downloads() {
+            self.downloads_anim_phase = (self.downloads_anim_phase + dt * 1.15).rem_euclid(1.0);
+            dl_btn_dirty = true;
+        }
 
         let step = self.motion.step(dt);
         if step.scroll_changed {
@@ -1052,14 +1178,19 @@ impl BrowserApp {
 
         if step.sidebar_changed {
             self.invalidate();
-        } else if step.changed || load_changed {
-            if !step.changed && load_changed {
+        } else if step.changed || load_changed || dl_btn_dirty {
+            if !step.changed && !load_changed && dl_btn_dirty {
+                self.invalidate_rect(self.layout.downloads_btn);
+            } else if !step.changed && load_changed {
                 // F1: Only loading progress animated -> invalidate ONLY the bottom loading strip of top_bar.
                 let tb = self.layout.top_bar;
                 if !tb.is_empty() {
                     let bar_h = scale_px(2, self.dpi_scale).max(2);
                     let glow_h = (bar_h + scale_px(2, self.dpi_scale)).min(tb.h);
                     self.invalidate_rect(Rect::new(tb.x, tb.bottom() - glow_h, tb.w, glow_h));
+                }
+                if dl_btn_dirty {
+                    self.invalidate_rect(self.layout.downloads_btn);
                 }
             } else {
                 let tab_strip = if self.layout.is_top_tabs {
@@ -1072,13 +1203,18 @@ impl BrowserApp {
                 }
                 if step.url_changed || load_changed {
                     self.invalidate_rect(self.layout.top_bar);
+                } else if dl_btn_dirty {
+                    self.invalidate_rect(self.layout.downloads_btn);
                 }
                 if step.hover_changed {
                     self.invalidate_for_hit_target(self.hovered_target);
                 }
             }
         }
-        if !self.motion.is_animating() && !self.is_loading_animating() {
+        if !self.motion.is_animating()
+            && !self.is_loading_animating()
+            && !self.is_downloads_animating()
+        {
             self.anim_timer_running = false;
             self.deferred_ops.push(DeferredWinOp::StopAnimTimer);
         }
@@ -1127,13 +1263,14 @@ impl BrowserApp {
             self.bookmark_bar_entries.clear();
             return;
         }
-        let next_entries = self
+        let raw_entries = self
             .db
             .as_ref()
             .and_then(|db| db.list_bookmarks().ok())
             .unwrap_or_default();
-        let entries_changed = next_entries != self.bookmark_bar_entries;
-        self.bookmark_bar_entries = next_entries;
+        let next_slots = build_bookmark_bar_slots(&raw_entries);
+        let entries_changed = next_slots != self.bookmark_bar_entries;
+        self.bookmark_bar_entries = next_slots;
         self.queue_bookmark_bar_favicon_decodes();
         if entries_changed && !self.layout.bookmarks_bar.is_empty() {
             self.recompute_chrome_layout_only();
@@ -1147,7 +1284,10 @@ impl BrowserApp {
         let slot_px = scale_px(14, self.dpi_scale).max(12) as u32;
         let fav_dir = self.paths.favicons_dir();
         let mut to_decode: Vec<(String, PathBuf)> = Vec::new();
-        for bm in self.bookmark_bar_entries.iter().take(40) {
+        for slot in self.bookmark_bar_entries.iter().take(40) {
+            let BookmarkBarSlot::Item(bm) = slot else {
+                continue;
+            };
             let Some(domain) = extract_domain(&bm.url) else {
                 continue;
             };
@@ -1668,6 +1808,8 @@ impl BrowserApp {
                 }
             }
         }
+        self.webview
+            .set_force_dark_domains(self.settings.force_dark_domains.clone());
         self.webview.set_download_dir(
             self.settings
                 .download_dir
@@ -2108,26 +2250,20 @@ impl BrowserApp {
             .get(&focused_id)
             .map(String::as_str)
             .unwrap_or("");
-        let mut active_downloads_count = 0usize;
-        let mut dl_received = 0u64;
-        let mut dl_total = 0u64;
-        let mut all_have_total = true;
-        for dl in self.download_rows.values() {
-            if dl.in_progress {
-                active_downloads_count += 1;
-                dl_received = dl_received.saturating_add(dl.bytes_received);
-                if let Some(tot) = dl.total_bytes.filter(|&t| t > 0) {
-                    dl_total = dl_total.saturating_add(tot);
-                } else {
-                    all_have_total = false;
-                }
-            }
-        }
-        let download_progress_pct = if active_downloads_count > 0 && all_have_total && dl_total > 0
-        {
-            Some(((dl_received.saturating_mul(100)) / dl_total).min(100) as u8)
-        } else {
-            None
+        let active_dl_pairs: Vec<(u64, Option<u64>)> = self
+            .download_rows
+            .values()
+            .filter(|dl| dl.in_progress)
+            .map(|dl| (dl.bytes_received, dl.total_bytes))
+            .collect();
+        let (active_downloads_count, download_progress_pct, downloads_indeterminate) =
+            compute_aggregate_download_progress(&active_dl_pairs);
+        let downloads_completed_dot = self
+            .downloads_completed_until
+            .is_some_and(|until| Instant::now() < until);
+        let (bookmark_drag_source_idx, bookmark_drag_insert_x) = match self.bookmark_drag.as_ref() {
+            Some(d) if d.active => (Some(d.slot_idx), d.insert_x),
+            _ => (None, None),
         };
 
         let ws = self.session.active_workspace();
@@ -2163,6 +2299,8 @@ impl BrowserApp {
             active_tab_id: focused_id,
             tab_favicons: &self.tab_favicons,
             bookmark_bar_entries: &self.bookmark_bar_entries,
+            bookmark_drag_source_idx,
+            bookmark_drag_insert_x,
             domain_favicons: &self.domain_favicons,
             split_focused_pane: ws.split.map(|s| s.focused),
             url_display: &self.url_display,
@@ -2190,6 +2328,9 @@ impl BrowserApp {
             zoom_percent,
             active_downloads_count,
             download_progress_pct,
+            downloads_indeterminate,
+            downloads_completed_dot,
+            downloads_anim_phase: self.downloads_anim_phase,
             game_flow_mode: self.settings.game_flow_mode,
             split_titles,
             tab_scroll_offset: self.tab_scroll_offset,
@@ -2599,6 +2740,8 @@ impl BrowserApp {
             self.last_popover_kind,
             Some(
                 PopupKind::ShieldMenu
+                    | PopupKind::SiteInfoPopover
+                    | PopupKind::ZoomPopover
                     | PopupKind::TabContextMenu(_)
                     | PopupKind::PasswordsPopover
                     | PopupKind::BookmarkPopover(_)

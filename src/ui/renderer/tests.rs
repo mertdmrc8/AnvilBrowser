@@ -1065,7 +1065,6 @@ fn dirty_rect_render_matches_full_frame_pixels_across_chrome_strips() {
 #[test]
 fn bookmarks_bar_renders_cleanly_across_all_eight_themes_empty_and_overflow() {
     use crate::config::TabBarPosition;
-    use crate::storage::Bookmark;
     use crate::ui::layout::{
         bookmark_chip_logical_width, compute_layout_with_options, LayoutOptions,
     };
@@ -1073,18 +1072,25 @@ fn bookmarks_bar_renders_cleanly_across_all_eight_themes_empty_and_overflow() {
     let mut renderer = ChromeRenderer::new();
     let tab_ids = [1u64, 2, 3];
     let ws_ids = [1u64, 2, 3];
-    let sample_bookmarks: Vec<Bookmark> = (0..18)
-        .map(|i| Bookmark {
-            id: i as i64 + 1,
-            url: format!("https://site{i}.example.com/"),
-            title: format!("Yer İmi #{i} — İstanbul"),
-            group_name: "Genel".to_string(),
-            created_ms: 1000 + i as i64,
+    let sample_bookmarks: Vec<BookmarkBarSlot> = (0..18)
+        .map(|i| {
+            BookmarkBarSlot::Item(crate::storage::Bookmark {
+                id: i as i64 + 1,
+                url: format!("https://site{i}.example.com/"),
+                title: format!("Yer İmi #{i} — İstanbul"),
+                group_name: "Genel".to_string(),
+                created_ms: 1000 + i as i64,
+            })
         })
         .collect();
     let widths: Vec<i32> = sample_bookmarks
         .iter()
-        .map(|b| bookmark_chip_logical_width(&b.title))
+        .map(|slot| match slot {
+            BookmarkBarSlot::Item(b) => bookmark_chip_logical_width(&b.title),
+            BookmarkBarSlot::Folder { group_name, .. } => {
+                crate::ui::layout::bookmark_folder_chip_logical_width(group_name)
+            }
+        })
         .collect();
 
     for pos in [TabBarPosition::Left, TabBarPosition::Top] {
@@ -1169,5 +1175,79 @@ fn bookmarks_bar_renders_cleanly_across_all_eight_themes_empty_and_overflow() {
                 pos
             );
         }
+    }
+}
+
+#[test]
+fn wave2_renderer_folders_drag_bar_downloads_shimmer_dot_and_security_hover() {
+    use crate::config::TabBarPosition;
+    use crate::storage::Bookmark;
+    use crate::ui::layout::{
+        bookmark_chip_logical_width, bookmark_folder_chip_logical_width,
+        compute_layout_with_options, LayoutOptions,
+    };
+
+    let mut renderer = ChromeRenderer::new();
+    let tab_ids = [1u64, 2];
+    let ws_ids = [1u64, 2];
+    let slots = vec![
+        BookmarkBarSlot::Item(Bookmark {
+            id: 1,
+            url: "https://rust-lang.org/".to_string(),
+            title: "Rust".to_string(),
+            group_name: "Genel".to_string(),
+            created_ms: 1000,
+        }),
+        BookmarkBarSlot::Folder {
+            group_name: "Araştırma".to_string(),
+            items: vec![Bookmark {
+                id: 2,
+                url: "https://docs.rs/".to_string(),
+                title: "Docs".to_string(),
+                group_name: "Araştırma".to_string(),
+                created_ms: 2000,
+            }],
+        },
+    ];
+    let widths = vec![
+        bookmark_chip_logical_width("Rust"),
+        bookmark_folder_chip_logical_width("Araştırma"),
+    ];
+    let layout = compute_layout_with_options(
+        1024,
+        640,
+        1.0,
+        true,
+        false,
+        None,
+        &tab_ids,
+        0,
+        &ws_ids,
+        LayoutOptions {
+            tab_bar_position: TabBarPosition::Left,
+            show_bookmarks_bar: true,
+            show_downloads_btn: true,
+            bookmark_bar_widths_logical: widths,
+            ..LayoutOptions::default()
+        },
+    );
+
+    for theme in all_themes() {
+        let mut st = ChromeRenderState::sample(theme, &layout);
+        st.bookmark_bar_entries = &slots;
+        st.bookmark_drag_source_idx = Some(0);
+        st.bookmark_drag_insert_x = Some(layout.bookmark_bar_items[1].1.x - 2);
+        st.hovered_target = HitTarget::UrlSecurity;
+        st.active_downloads_count = 1;
+        st.downloads_indeterminate = true;
+        st.downloads_anim_phase = 0.35;
+        let buf_shimmer = renderer.render_to_bgra(1024, 640, &st).to_vec();
+        assert_eq!(buf_shimmer.len(), 1024 * 640 * 4);
+
+        st.active_downloads_count = 0;
+        st.downloads_indeterminate = false;
+        st.downloads_completed_dot = true;
+        let buf_dot = renderer.render_to_bgra(1024, 640, &st).to_vec();
+        assert_ne!(buf_shimmer, buf_dot);
     }
 }

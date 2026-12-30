@@ -1660,6 +1660,7 @@ unsafe extern "system" fn main_wnd_proc(
                             | HitTarget::Forward
                             | HitTarget::Reload
                             | HitTarget::Home
+                            | HitTarget::UrlSecurity
                             | HitTarget::UrlBookmark
                             | HitTarget::Shield
                             | HitTarget::Passwords
@@ -2273,12 +2274,18 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
-            let _ = with_ctx(hwnd, |ctx| {
+            let canceled = msg == WM_CAPTURECHANGED;
+            let ops = with_ctx(hwnd, |ctx| {
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
                     app.win_max_pressed = false;
-                    app.on_left_button_up();
+                    app.on_left_button_up(canceled);
+                    app.take_deferred_ops()
+                } else {
+                    Vec::new()
                 }
-            });
+            })
+            .unwrap_or_default();
+            run_deferred_ops(hwnd, ops);
             LRESULT(0)
         }
         WM_ACTIVATEAPP => {

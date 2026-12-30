@@ -31,8 +31,9 @@ use crate::ui::layout::{
 use crate::ui::popups::{
     permission_label_tr, AutocompleteEntry, BookmarkPopoverModel, CommandEntry,
     DownloadFlyoutItem, DownloadsPopoverModel, HoverPreviewData, LibraryTab, PasswordSummary,
-    PermissionPopoverModel, PopoverData, PopupAction, PopupKind, SettingsCategory,
+    PermissionPopoverModel, PopoverData, PopupAction, PopupKind, RamTabEntry, SettingsCategory,
 };
+use crate::ui::BookmarkBarSlot;
 use crate::updater::{self, UpdateEvent};
 use crate::url_input::{extract_domain, resolve_omnibox_with_custom};
 
@@ -98,6 +99,21 @@ pub(super) fn is_insecure_non_loopback_http(url: &str) -> bool {
     !passwords::is_loopback_host(host)
 }
 
+pub(super) fn extract_http_origin(url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return String::new();
+    };
+    if parsed.scheme().eq_ignore_ascii_case("http")
+        || parsed.scheme().eq_ignore_ascii_case("https")
+    {
+        let origin = parsed.origin().ascii_serialization();
+        if origin != "null" {
+            return origin;
+        }
+    }
+    String::new()
+}
+
 pub(super) fn finalize_downloads_popover_model(
     mut items: Vec<DownloadFlyoutItem>,
     is_private: bool,
@@ -125,31 +141,72 @@ impl BrowserApp {
         let focused_id = self.session.focused_tab_id();
         let focused_tab = self.session.tab(focused_id);
         let current_url = focused_tab.map(|t| t.url.clone()).unwrap_or_default();
+        let current_origin = extract_http_origin(&current_url);
         let current_domain = extract_domain(&current_url).unwrap_or_default();
+        let current_tls_valid = focused_tab.and_then(|t| t.tls_valid);
+        let current_is_insecure_http = is_insecure_non_loopback_http(&current_url);
+        let current_zoom_percent = focused_tab
+            .map(|t| (t.zoom_factor * 100.0).round().clamp(25.0, 500.0) as u16)
+            .unwrap_or(self.settings.default_zoom_percent);
         let current_tab_blocked = focused_tab.map(|t| t.blocked_count).unwrap_or(0);
         let adblock_paused_on_site =
             AdblockService::is_page_paused(&current_url, &self.settings.adblock_paused_domains);
 
+        let visible_ids = self.session.visible_tab_ids();
         let mut total_blocked = 0u32;
         let mut active_tab_count = 0usize;
         let mut live_bg_tab_count = 0usize;
         let mut sleeping_tab_count = 0usize;
+        let mut bg_live_entries: Vec<RamTabEntry> = Vec::new();
+        let mut sleeping_entries: Vec<RamTabEntry> = Vec::new();
         for ws in self.session.workspaces() {
             for tab in &ws.tabs {
                 total_blocked = total_blocked.saturating_add(tab.blocked_count);
                 match tab.lifecycle {
                     TabLifecycleState::Active => active_tab_count += 1,
-                    TabLifecycleState::BackgroundLive => live_bg_tab_count += 1,
-                    TabLifecycleState::Sleeping => sleeping_tab_count += 1,
+                    TabLifecycleState::BackgroundLive => {
+                        live_bg_tab_count += 1;
+                        if !visible_ids.contains(&tab.id) {
+                            let domain = extract_domain(&tab.url).unwrap_or_default();
+                            let is_protected = tab.pinned
+                                || tab.playing_audio
+                                || tab.active_download
+                                || (!domain.is_empty()
+                                    && crate::lifecycle::SleepCoordinator::domain_matches_allowlist(
+                                        &domain,
+                                        &self.settings.never_sleep_domains,
+                                    ));
+                            bg_live_entries.push(RamTabEntry {
+                                id: tab.id,
+                                title: tab.title.clone(),
+                                domain,
+                                is_sleeping: false,
+                                is_protected,
+                            });
+                        }
+                    }
+                    TabLifecycleState::Sleeping => {
+                        sleeping_tab_count += 1;
+                        let domain = extract_domain(&tab.url).unwrap_or_default();
+                        sleeping_entries.push(RamTabEntry {
+                            id: tab.id,
+                            title: tab.title.clone(),
+                            domain,
+                            is_sleeping: true,
+                            is_protected: false,
+                        });
+                    }
                 }
             }
         }
+        let mut ram_tabs = bg_live_entries;
+        ram_tabs.extend(sleeping_entries);
+        ram_tabs.truncate(12);
 
         let is_bookmarked = !self.is_private
             && autocomplete.is_empty()
             && self.cached_focused_bookmarked;
 
-        let visible_ids = self.session.visible_tab_ids();
         let active_tabs = &self.session.active_workspace().tabs;
         let (
             target_pinned,
@@ -173,8 +230,10 @@ impl BrowserApp {
                 let can_split = in_active_ws
                     && (self.session.active_workspace().split.is_some()
                         || tab.id != self.session.active_workspace().active_tab);
-                let has_right = tab_pos.is_some_and(|i| i + 1 < active_tabs.len());
-                let has_other = in_active_ws && active_tabs.len() > 1;
+                let has_right = tab_pos
+                    .is_some_and(|i| active_tabs[i + 1..].iter().any(|t| !t.pinned));
+                let has_other =
+                    in_active_ws && active_tabs.iter().any(|t| t.id != tab.id && !t.pinned);
                 let is_focused = tab.id == focused_id;
                 let bookmarkable = Self::is_bookmarkable_url(&tab.url);
                 let bookmarked = !self.is_private
@@ -264,7 +323,11 @@ impl BrowserApp {
         PopoverData {
             is_private: self.is_private,
             current_url,
+            current_origin,
             current_domain,
+            current_tls_valid,
+            current_is_insecure_http,
+            current_zoom_percent,
             current_tab_blocked,
             total_blocked,
             adblock_enabled: self.settings.adblock_enabled,
@@ -277,6 +340,8 @@ impl BrowserApp {
             update_restart_ready,
             is_bookmarked,
             ram_mb: self.ram_mb,
+            ram_breakdown: self.ram_breakdown,
+            ram_tabs,
             active_tab_count,
             live_bg_tab_count,
             sleeping_tab_count,
@@ -1025,6 +1090,110 @@ impl BrowserApp {
                 }));
             }
             PopupAction::RefreshAdblockLists => self.start_adblock_refresh_background(),
+            PopupAction::ClearSiteCookies(host) => {
+                let ok = self.webview.clear_cookies_for_host(&host);
+                if ok {
+                    self.show_toast("Site çerezleri temizlendi");
+                } else {
+                    self.show_toast("Site çerezleri temizlenemedi");
+                }
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            PopupAction::ToggleForceDarkDomain(host) => {
+                let enabled = self.settings.toggle_force_dark_domain(&host);
+                self.save_settings_if_normal();
+                self.webview
+                    .set_force_dark_domains(self.settings.force_dark_domains.clone());
+                let focused = self.session.focused_tab_id();
+                self.webview.apply_force_dark_to_tab(focused, enabled);
+                if enabled {
+                    self.show_toast("Zorunlu karanlık mod etkinleştirildi");
+                } else {
+                    self.show_toast("Zorunlu karanlık mod kapatıldı");
+                }
+                let data = self.build_popover_data(None, Vec::new(), false, false);
+                self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                    only_kind: Some(PopupKind::SiteInfoPopover),
+                    data,
+                    theme_id: self.settings.theme,
+                    dpi_scale: self.dpi_scale,
+                });
+            }
+            PopupAction::SetSitePermission {
+                origin,
+                permission,
+                state,
+            } => {
+                match state {
+                    Some(allowed) => {
+                        self.settings
+                            .site_permissions
+                            .entry(origin.clone())
+                            .or_default()
+                            .insert(permission.clone(), allowed);
+                        self.webview
+                            .set_site_permission(&origin, &permission, Some(allowed));
+                        if !self.is_private {
+                            self.webview
+                                .set_profile_permission_state(&origin, &permission, allowed);
+                        }
+                    }
+                    None => {
+                        if let Some(map) = self.settings.site_permissions.get_mut(&origin) {
+                            map.remove(&permission);
+                            if map.is_empty() {
+                                self.settings.site_permissions.remove(&origin);
+                            }
+                        }
+                        self.seen_permissions
+                            .remove(&(origin.clone(), permission.clone()));
+                        self.webview.set_site_permission(&origin, &permission, None);
+                        if !self.is_private {
+                            self.webview.reset_profile_permission(&origin, &permission);
+                        }
+                    }
+                }
+                self.save_settings_if_normal();
+                if !self.is_private {
+                    let patch = self.build_site_permissions_patch_json();
+                    self.patch_open_settings_tabs(patch);
+                }
+                let data = self.build_popover_data(None, Vec::new(), false, false);
+                self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                    only_kind: Some(PopupKind::SiteInfoPopover),
+                    data,
+                    theme_id: self.settings.theme,
+                    dpi_scale: self.dpi_scale,
+                });
+            }
+            PopupAction::ZoomStep(delta_pct) => {
+                self.adjust_zoom(Some(f64::from(delta_pct) / 100.0));
+                let data = self.build_popover_data(None, Vec::new(), false, false);
+                self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                    only_kind: Some(PopupKind::ZoomPopover),
+                    data,
+                    theme_id: self.settings.theme,
+                    dpi_scale: self.dpi_scale,
+                });
+            }
+            PopupAction::ZoomReset => {
+                self.adjust_zoom(None);
+                let refresh_kind = match self.last_popover_kind {
+                    Some(PopupKind::ZoomPopover) => Some(PopupKind::ZoomPopover),
+                    Some(PopupKind::SiteInfoPopover) => Some(PopupKind::SiteInfoPopover),
+                    _ => None,
+                };
+                if let Some(kind) = refresh_kind {
+                    let data = self.build_popover_data(None, Vec::new(), false, false);
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(kind),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+            }
             PopupAction::CheckForUpdates => self.start_update_check(false),
             PopupAction::InstallUpdate => self.start_update_install(),
             PopupAction::RestartBrowser => self.restart_browser_after_update(),
@@ -1107,8 +1276,18 @@ impl BrowserApp {
                     self.webview.prepare_and_sleep_tab(tab_id, preview, true);
                     self.request_ram_sample();
                 }
-                self.last_popover_kind = None;
-                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                if matches!(self.last_popover_kind, Some(PopupKind::RamMenu)) {
+                    let data = self.build_popover_data(None, Vec::new(), false, false);
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(PopupKind::RamMenu),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                } else {
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                }
                 self.invalidate();
             }
             PopupAction::OpenTabInSplit(tab_id) => {
@@ -1763,10 +1942,20 @@ impl BrowserApp {
             }
             PopupAction::SetBookmarkGroup { url, group_name } => {
                 if !self.is_private {
-                    let res = self
-                        .db
-                        .as_ref()
-                        .map(|db| db.update_bookmark_group(&url, &group_name));
+                    let edited_title = match self.last_popover_kind.as_ref() {
+                        Some(PopupKind::BookmarkPopover(bm)) if bm.url == url => {
+                            let t = bm.title.trim();
+                            (!t.is_empty()).then(|| t.to_string())
+                        }
+                        _ => None,
+                    };
+                    let res = self.db.as_ref().map(|db| {
+                        if let Some(ref title) = edited_title {
+                            db.update_bookmark(&url, &url, title, &group_name)
+                        } else {
+                            db.update_bookmark_group(&url, &group_name)
+                        }
+                    });
                     match res {
                         Some(Ok(true)) => {
                             self.reload_bookmark_bar_entries();
@@ -1787,6 +1976,182 @@ impl BrowserApp {
                 }
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            PopupAction::BookmarkEditInput(text) => {
+                if let Some(PopupKind::BookmarkPopover(ref mut bm)) = self.last_popover_kind {
+                    if bm.creating_folder {
+                        let prev_empty = bm.new_folder_name.trim().is_empty();
+                        bm.new_folder_name = text;
+                        let now_empty = bm.new_folder_name.trim().is_empty();
+                        if prev_empty != now_empty {
+                            let next_kind = PopupKind::BookmarkPopover(bm.clone());
+                            let data = self.build_popover_data(None, Vec::new(), false, false);
+                            self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                                only_kind: Some(next_kind),
+                                data,
+                                theme_id: self.settings.theme,
+                                dpi_scale: self.dpi_scale,
+                            });
+                        }
+                    } else {
+                        bm.title = text;
+                    }
+                }
+            }
+            PopupAction::BookmarkToggleNewFolder(creating) => {
+                if let Some(PopupKind::BookmarkPopover(ref mut bm)) = self.last_popover_kind {
+                    bm.creating_folder = creating;
+                    bm.new_folder_name.clear();
+                    let next_kind = PopupKind::BookmarkPopover(bm.clone());
+                    let data = self.build_popover_data(None, Vec::new(), false, false);
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(next_kind),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+            }
+            PopupAction::BookmarkCreateFolder(raw_name) => {
+                let folder_name = raw_name.trim().to_string();
+                if let Some(PopupKind::BookmarkPopover(ref mut bm)) = self.last_popover_kind {
+                    if !folder_name.is_empty() {
+                        if !bm.groups.iter().any(|g| g == &folder_name) {
+                            bm.groups.push(folder_name.clone());
+                        }
+                        bm.current_group = folder_name.clone();
+                        let bm_url = bm.url.clone();
+                        let bm_title = bm.title.clone();
+                        bm.creating_folder = false;
+                        bm.new_folder_name.clear();
+                        let next_kind = PopupKind::BookmarkPopover(bm.clone());
+                        if !self.is_private {
+                            if let Some(ref db) = self.db {
+                                let _ = db.update_bookmark(
+                                    &bm_url,
+                                    &bm_url,
+                                    &bm_title,
+                                    &folder_name,
+                                );
+                            }
+                            self.reload_bookmark_bar_entries();
+                            self.refresh_open_home_tabs();
+                            self.invalidate();
+                            self.show_toast(format!("'{folder_name}' klasörü oluşturuldu."));
+                        }
+                        let data = self.build_popover_data(None, Vec::new(), false, false);
+                        self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                            only_kind: Some(next_kind),
+                            data,
+                            theme_id: self.settings.theme,
+                            dpi_scale: self.dpi_scale,
+                        });
+                    }
+                }
+            }
+            PopupAction::UpdateBookmarkMeta {
+                url,
+                title,
+                group_name,
+            } => {
+                if !self.is_private {
+                    let effective_title = if title.trim().is_empty() {
+                        extract_domain(&url).unwrap_or_else(|| url.clone())
+                    } else {
+                        title.trim().to_string()
+                    };
+                    let res = self
+                        .db
+                        .as_ref()
+                        .map(|db| db.update_bookmark(&url, &url, &effective_title, &group_name));
+                    match res {
+                        Some(Ok(true)) => {
+                            self.reload_bookmark_bar_entries();
+                            self.refresh_bookmark_star_state();
+                            self.refresh_open_home_tabs();
+                            self.invalidate();
+                            self.show_toast("Yer imi kaydedildi.");
+                        }
+                        Some(Ok(false)) => {
+                            self.show_toast("Güncellenecek yer imi bulunamadı.");
+                        }
+                        Some(Err(err)) => {
+                            self.show_toast(format!("Yer imi kaydedilemedi: {err}"));
+                        }
+                        None => {
+                            self.show_toast("Veritabanı kullanılamıyor.");
+                        }
+                    }
+                }
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            PopupAction::OpenBookmarkInNewTab(url) => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                if let Some(valid) = crate::home_page::validate_http_url(&url) {
+                    self.open_new_tab(valid);
+                }
+            }
+            PopupAction::OpenBookmarkInSplit(url) => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                if let Some(valid) = crate::home_page::validate_http_url(&url) {
+                    let now_ms = now_epoch_ms();
+                    let old_visible = self.session.visible_tab_ids();
+                    self.capture_visible_previews(&old_visible);
+                    let new_id = self.session.open_tab(valid.clone(), now_ms);
+                    let initial_zoom = self.resolve_zoom_for_url(&valid);
+                    if let Some(tab) = self.session.tab_mut(new_id) {
+                        tab.zoom_factor = initial_zoom;
+                    }
+                    self.load_tab_favicon_from_cache(new_id, &valid);
+                    let _ = self.session.open_tab_in_split(new_id, now_ms);
+                    self.session_dirty = true;
+                    let new_visible = self.session.visible_tab_ids();
+                    for prev_id in old_visible {
+                        if !new_visible.contains(&prev_id) {
+                            self.webview.set_tab_visible(prev_id, false, true);
+                        }
+                    }
+                    self.sync_layout_and_views();
+                    self.ensure_visible_tabs_mounted();
+                    self.sync_url_display();
+                    self.invalidate();
+                }
+            }
+            PopupAction::OpenBookmarksInNewTabs(urls) => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                for url in urls.into_iter().take(15) {
+                    if let Some(valid) = crate::home_page::validate_http_url(&url) {
+                        self.open_new_tab(valid);
+                    }
+                }
+            }
+            PopupAction::CopyText(text) => {
+                let _ = copy_text_to_clipboard_plain(self.hwnd, &text);
+                self.show_toast("Adres panoya kopyalandı.");
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            PopupAction::EditBookmark(bm) => {
+                let anchor = if !self.layout.bookmarks_bar.is_empty() {
+                    self.layout
+                        .bookmark_bar_items
+                        .iter()
+                        .find(|&&(idx, _)| {
+                            matches!(
+                                self.bookmark_bar_entries.get(idx),
+                                Some(BookmarkBarSlot::Item(b)) if b.url == bm.url
+                            )
+                        })
+                        .map(|&(_, r)| r)
+                        .unwrap_or(self.layout.bookmarks_bar)
+                } else {
+                    self.layout.url_box
+                };
+                self.open_bookmark_popover_for_existing(bm, anchor);
             }
             PopupAction::RemoveBookmarkByUrl(url) => {
                 if !self.is_private {
@@ -2025,7 +2390,17 @@ impl BrowserApp {
                     self.settings.never_sleep_domains.insert(domain);
                     self.save_settings_if_normal();
                 }
-                self.refresh_settings_popover();
+                if matches!(self.last_popover_kind, Some(PopupKind::RamMenu)) {
+                    let data = self.build_popover_data(None, Vec::new(), false, false);
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(PopupKind::RamMenu),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                } else {
+                    self.refresh_settings_popover();
+                }
                 let domains: Vec<String> = self.settings.never_sleep_domains.iter().cloned().collect();
                 self.patch_open_settings_tabs(serde_json::json!({
                     "never_sleep_domains": domains,
@@ -2158,6 +2533,12 @@ impl BrowserApp {
             HitTarget::Home if !self.layout.home_btn.is_empty() => {
                 Some((self.layout.home_btn, "Anasayfa (Alt+Home)".to_string()))
             }
+            HitTarget::UrlSecurity if !self.layout.url_security_btn.is_empty() => {
+                Some((
+                    self.layout.url_security_btn,
+                    "Site bilgisi ve izinler".to_string(),
+                ))
+            }
             HitTarget::UrlBookmark if !self.layout.url_bookmark_btn.is_empty() => {
                 let lbl = if self.cached_focused_bookmarked {
                     "Yer imini düzenle (Ctrl+D)"
@@ -2189,7 +2570,7 @@ impl BrowserApp {
                     .unwrap_or(self.settings.default_zoom_percent);
                 Some((
                     self.layout.zoom_btn,
-                    format!("Yakınlaştırma %{pct} · Sıfırla (Ctrl+0)"),
+                    format!("Yakınlaştırma %{pct} · Tıkla: Ayarla · Orta Tık: Sıfırla"),
                 ))
             }
             HitTarget::Downloads if !self.layout.downloads_btn.is_empty() => {
@@ -2263,18 +2644,23 @@ impl BrowserApp {
                 .iter()
                 .find(|&&(i, _)| i == idx)
                 .zip(self.bookmark_bar_entries.get(idx))
-                .map(|(&(_, r), bm)| {
-                    let title = if !bm.title.trim().is_empty() {
-                        bm.title.trim()
-                    } else {
-                        bm.url.trim()
-                    };
-                    (r, format!("{title}\n{}", bm.url))
+                .map(|(&(_, r), slot)| match slot {
+                    BookmarkBarSlot::Item(bm) => {
+                        let title = if !bm.title.trim().is_empty() {
+                            bm.title.trim()
+                        } else {
+                            bm.url.trim()
+                        };
+                        (r, format!("{title}\n{}", bm.url))
+                    }
+                    BookmarkBarSlot::Folder { group_name, items } => {
+                        (r, format!("{group_name} ({} yer imi)", items.len()))
+                    }
                 }),
             HitTarget::BookmarkBarOverflow if !self.layout.bookmarks_bar_overflow.is_empty() => {
                 Some((
                     self.layout.bookmarks_bar_overflow,
-                    "Tüm Yer İmleri (Anasayfa)".to_string(),
+                    "Diğer Yer İmleri".to_string(),
                 ))
             }
             _ => None,
@@ -2357,6 +2743,8 @@ impl BrowserApp {
             current_group,
             groups,
             just_added,
+            creating_folder: false,
+            new_folder_name: String::new(),
         };
         let kind = PopupKind::BookmarkPopover(model);
         let data = self.build_popover_data(None, Vec::new(), false, false);
@@ -2364,6 +2752,129 @@ impl BrowserApp {
         self.last_popover_kind = Some(kind.clone());
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
             kind,
+            screen_rect,
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(super) fn open_bookmark_popover_for_existing(
+        &mut self,
+        bm: crate::storage::Bookmark,
+        anchor: Rect,
+    ) {
+        if self.is_private || anchor.is_empty() {
+            return;
+        }
+        let mut groups = self
+            .db
+            .as_ref()
+            .and_then(|db| db.list_bookmark_groups().ok())
+            .unwrap_or_else(|| vec![DEFAULT_BOOKMARK_GROUP.to_string()]);
+        let current_group = if bm.group_name.trim().is_empty() {
+            DEFAULT_BOOKMARK_GROUP.to_string()
+        } else {
+            bm.group_name.clone()
+        };
+        if !groups.iter().any(|g| g == DEFAULT_BOOKMARK_GROUP) {
+            groups.insert(0, DEFAULT_BOOKMARK_GROUP.to_string());
+        }
+        if !groups.iter().any(|g| g == &current_group) {
+            groups.push(current_group.clone());
+        }
+        let model = BookmarkPopoverModel {
+            domain: extract_domain(&bm.url).unwrap_or_default(),
+            url: bm.url,
+            title: bm.title,
+            current_group,
+            groups,
+            just_added: false,
+            creating_folder: false,
+            new_folder_name: String::new(),
+        };
+        let kind = PopupKind::BookmarkPopover(model);
+        let data = self.build_popover_data(None, Vec::new(), false, false);
+        let screen_rect = client_rect_to_screen(self.hwnd, anchor);
+        self.last_popover_kind = Some(kind.clone());
+        self.deferred_ops.push(DeferredWinOp::ShowPopover {
+            kind,
+            screen_rect,
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(crate) fn open_bookmark_folder_popover(
+        &mut self,
+        title: String,
+        items: Vec<crate::storage::Bookmark>,
+        anchor: Rect,
+    ) {
+        if anchor.is_empty() {
+            return;
+        }
+        let kind = PopupKind::BookmarkFolderPopover { title, items };
+        let data = self.build_popover_data(None, Vec::new(), false, false);
+        let screen_rect = client_rect_to_screen(self.hwnd, anchor);
+        self.last_popover_kind = Some(kind.clone());
+        self.deferred_ops.push(DeferredWinOp::TogglePopover {
+            kind,
+            screen_rect,
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(crate) fn open_bookmark_context_menu(
+        &mut self,
+        bm: crate::storage::Bookmark,
+        client_x: i32,
+        client_y: i32,
+    ) {
+        self.pending_hover = None;
+        self.deferred_ops
+            .push(DeferredWinOp::CancelHoverTimerAndHide);
+        let anchor = client_rect_to_screen(self.hwnd, Rect::new(client_x, client_y, 1, 1));
+        let kind = PopupKind::BookmarkContextMenu(bm);
+        let data = self.build_popover_data(None, Vec::new(), false, false);
+        self.last_popover_kind = Some(kind.clone());
+        self.deferred_ops.push(DeferredWinOp::ShowPopover {
+            kind,
+            screen_rect: anchor,
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(crate) fn on_url_security_clicked(&mut self, anchor: Rect) {
+        if anchor.is_empty() {
+            return;
+        }
+        let data = self.build_popover_data(None, Vec::new(), false, false);
+        let screen_rect = client_rect_to_screen(self.hwnd, anchor);
+        self.last_popover_kind = Some(PopupKind::SiteInfoPopover);
+        self.deferred_ops.push(DeferredWinOp::TogglePopover {
+            kind: PopupKind::SiteInfoPopover,
+            screen_rect,
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(crate) fn on_zoom_pill_clicked(&mut self, anchor: Rect) {
+        if anchor.is_empty() {
+            return;
+        }
+        let data = self.build_popover_data(None, Vec::new(), false, false);
+        let screen_rect = client_rect_to_screen(self.hwnd, anchor);
+        self.last_popover_kind = Some(PopupKind::ZoomPopover);
+        self.deferred_ops.push(DeferredWinOp::TogglePopover {
+            kind: PopupKind::ZoomPopover,
             screen_rect,
             data,
             theme_id: self.settings.theme,
@@ -2459,6 +2970,9 @@ impl BrowserApp {
     }
 
     pub(crate) fn on_downloads_clicked(&mut self, anchor: Rect) {
+        if self.downloads_completed_until.take().is_some() {
+            self.invalidate_rect(self.layout.downloads_btn);
+        }
         let model = self.build_downloads_popover_model();
         let kind = PopupKind::DownloadsPopover(model);
         let data = self.build_popover_data(None, Vec::new(), false, false);

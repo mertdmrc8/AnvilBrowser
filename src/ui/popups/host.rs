@@ -41,10 +41,11 @@ use super::render::{
     render_popover_bgra_scrolled_sel_into, render_status_pill_bgra_into, render_tooltip_bgra_into,
 };
 use super::{
-    compute_anchored_popup_rect, compute_find_bar_edit_rect, compute_hover_preview_rect_at,
-    compute_palette_edit_rect, compute_status_pill_rect, compute_tooltip_rect_dpi, find_bar_size,
-    popover_preferred_size, status_pill_preferred_size, tooltip_preferred_size, HoverPreviewData,
-    PopoverData, PopupAction, PopupKind, DWM_BORDER_COLOR_ATTR,
+    compute_anchored_popup_rect, compute_bookmark_edit_rect, compute_find_bar_edit_rect,
+    compute_hover_preview_rect_at, compute_palette_edit_rect, compute_status_pill_rect,
+    compute_tooltip_rect_dpi, find_bar_size, popover_preferred_size, status_pill_preferred_size,
+    tooltip_preferred_size, HoverPreviewData, PopoverData, PopupAction, PopupKind,
+    DWM_BORDER_COLOR_ATTR,
 };
 
 pub(super) const HOVER_CLASS_NAME: PCWSTR = w!("AnvilBrowserHoverPreview");
@@ -1074,6 +1075,8 @@ impl PopupHost {
         }
         let is_auto = matches!(kind, PopupKind::Autocomplete);
         let is_palette = matches!(kind, PopupKind::CommandPalette);
+        let is_bookmark = matches!(kind, PopupKind::BookmarkPopover(_));
+        let uses_edit = is_palette || is_bookmark;
         let (pref_w, pref_h) = if is_auto {
             let (_, h) = popover_preferred_size(&kind, &data, dpi_scale);
             (screen_rect.w.max(scale_px(280, dpi_scale)), h)
@@ -1148,15 +1151,40 @@ impl PopupHost {
             st.wheel_accum = 0;
             st.opened_at = if is_auto { None } else { Some(Instant::now()) };
             st.reasserted_focus = false;
-            if is_palette {
+            if uses_edit {
                 if style_dirty {
                     st.palette_edit_style
                         .apply(st.palette_edit_hwnd, theme, dpi_scale);
                 }
+                let cue_text = match &kind {
+                    PopupKind::CommandPalette => "Komut, sekme veya yer imi ara...",
+                    PopupKind::BookmarkPopover(bm) if bm.creating_folder => "Yeni klasör adı...",
+                    PopupKind::BookmarkPopover(_) => "Yer imi başlığı...",
+                    _ => "",
+                };
+                let cue = HSTRING::from(cue_text);
+                unsafe {
+                    let _ = SendMessageW(
+                        st.palette_edit_hwnd,
+                        EM_SETCUEBANNER,
+                        Some(WPARAM(1)),
+                        Some(LPARAM(cue.as_ptr() as isize)),
+                    );
+                }
                 if kind_changed || !was_visible {
+                    let init_text = match &kind {
+                        PopupKind::BookmarkPopover(bm) => {
+                            if bm.creating_folder {
+                                bm.new_folder_name.as_str()
+                            } else {
+                                bm.title.as_str()
+                            }
+                        }
+                        _ => "",
+                    };
                     st.palette_suppress_en_change = true;
                     unsafe {
-                        let _ = SetWindowTextW(st.palette_edit_hwnd, &HSTRING::from(""));
+                        let _ = SetWindowTextW(st.palette_edit_hwnd, &HSTRING::from(init_text));
                     }
                     st.palette_suppress_en_change = false;
                 }
@@ -1197,8 +1225,12 @@ impl PopupHost {
         }
         if let Some(pe) = palette_edit {
             unsafe {
-                if is_palette {
-                    let er = compute_palette_edit_rect(w as i32, dpi_scale);
+                if uses_edit {
+                    let er = if is_bookmark {
+                        compute_bookmark_edit_rect(w as i32, dpi_scale)
+                    } else {
+                        compute_palette_edit_rect(w as i32, dpi_scale)
+                    };
                     let _ = SetWindowPos(
                         pe,
                         None,
@@ -1217,9 +1249,12 @@ impl PopupHost {
             unsafe {
                 let _ = SetForegroundWindow(self.popover_hwnd);
                 let _ = SetActiveWindow(self.popover_hwnd);
-                if is_palette {
+                if uses_edit {
                     if let Some(pe) = palette_edit {
                         let _ = SetFocus(Some(pe));
+                        if is_bookmark {
+                            let _ = SendMessageW(pe, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                        }
                     }
                 }
             }
@@ -1248,11 +1283,16 @@ impl PopupHost {
             if !kind_slot_match {
                 return None;
             }
+            let prev_bm_creating = match st.kind.as_ref() {
+                Some(PopupKind::BookmarkPopover(bm)) => Some(bm.creating_folder),
+                _ => None,
+            };
             if let Some(expected) = only_kind {
                 if matches!(
                     expected,
                     PopupKind::DownloadsPopover(_)
                         | PopupKind::BookmarkPopover(_)
+                        | PopupKind::BookmarkFolderPopover { .. }
                         | PopupKind::PermissionPopover(_)
                 ) {
                     st.kind = Some(expected.clone());
@@ -1261,6 +1301,8 @@ impl PopupHost {
             let kind = st.kind.as_ref()?;
             let is_auto = matches!(kind, PopupKind::Autocomplete);
             let is_palette = matches!(kind, PopupKind::CommandPalette);
+            let is_bookmark = matches!(kind, PopupKind::BookmarkPopover(_));
+            let uses_edit = is_palette || is_bookmark;
             let (pref_w, pref_h) = if is_auto {
                 let (_, h) = popover_preferred_size(kind, &data, dpi_scale);
                 (st.anchor_rect.w.max(scale_px(280, dpi_scale)), h)
@@ -1310,13 +1352,44 @@ impl PopupHost {
             {
                 st.selected_idx = None;
             }
-            if is_palette {
+            let mut refocus_bm_edit = false;
+            if uses_edit {
                 if style_dirty {
                     st.palette_edit_style
                         .apply(st.palette_edit_hwnd, theme, dpi_scale);
                 }
-                if st.selected_idx.is_none() {
+                if is_palette && st.selected_idx.is_none() {
                     st.selected_idx = regions.iter().position(|r| r.action.is_some());
+                }
+                if let PopupKind::BookmarkPopover(bm) = kind {
+                    if prev_bm_creating != Some(bm.creating_folder) {
+                        let cue_text = if bm.creating_folder {
+                            "Yeni klasör adı..."
+                        } else {
+                            "Yer imi başlığı..."
+                        };
+                        let next_text = if bm.creating_folder {
+                            bm.new_folder_name.as_str()
+                        } else {
+                            bm.title.as_str()
+                        };
+                        let cue = HSTRING::from(cue_text);
+                        st.palette_suppress_en_change = true;
+                        unsafe {
+                            let _ = SendMessageW(
+                                st.palette_edit_hwnd,
+                                EM_SETCUEBANNER,
+                                Some(WPARAM(1)),
+                                Some(LPARAM(cue.as_ptr() as isize)),
+                            );
+                            let _ = SetWindowTextW(
+                                st.palette_edit_hwnd,
+                                &HSTRING::from(next_text),
+                            );
+                        }
+                        st.palette_suppress_en_change = false;
+                        refocus_bm_edit = true;
+                    }
                 }
             }
             render_popover_bgra_scrolled_sel_into(
@@ -1345,13 +1418,25 @@ impl PopupHost {
                 resized,
                 target,
                 st.anim.active,
-                is_palette,
+                uses_edit,
+                is_bookmark,
+                refocus_bm_edit,
                 st.palette_edit_hwnd,
                 st.kind.clone(),
             ))
         })
         .flatten();
-        if let Some((resized, target, anim_active, is_palette, pe, updated_kind)) = updated {
+        if let Some((
+            resized,
+            target,
+            anim_active,
+            uses_edit,
+            is_bookmark,
+            refocus_bm_edit,
+            pe,
+            updated_kind,
+        )) = updated
+        {
             if let Some(k) = updated_kind {
                 *self.popover_kind.borrow_mut() = Some(k);
             }
@@ -1376,8 +1461,12 @@ impl PopupHost {
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
-                if is_palette {
-                    let er = compute_palette_edit_rect(target.w, dpi_scale);
+                if uses_edit {
+                    let er = if is_bookmark {
+                        compute_bookmark_edit_rect(target.w, dpi_scale)
+                    } else {
+                        compute_palette_edit_rect(target.w, dpi_scale)
+                    };
                     let _ = SetWindowPos(
                         pe,
                         None,
@@ -1387,6 +1476,10 @@ impl PopupHost {
                         er.h,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
+                    if refocus_bm_edit {
+                        let _ = SetFocus(Some(pe));
+                        let _ = SendMessageW(pe, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                    }
                 }
                 let _ = InvalidateRect(Some(self.popover_hwnd), None, false);
             }
