@@ -741,6 +741,7 @@ fn wave3_text_cache_glass_alpha_and_new_chrome_indicators() {
         show_game_mode_btn: true,
         show_passwords_btn: true,
         audio_tab_ids: vec![2],
+        pinned_tab_ids: vec![2],
         ..LayoutOptions::default()
     };
     let layout = compute_layout_with_options(
@@ -901,4 +902,114 @@ fn url_bookmark_star_renders_muted_accent_and_hover_states() {
     };
     assert!(star_differs(&b_un, &b_bm), "bookmarked star must tint with accent");
     assert!(star_differs(&b_un, &b_hov), "hovered star must paint hover pill");
+}
+
+#[test]
+fn wave3b_renderer_caption_restore_split_focus_tls_warn_private_and_pinned() {
+    use crate::config::TabBarPosition;
+    use crate::ui::layout::{compute_layout_with_options, LayoutOptions};
+
+    let mut renderer = ChromeRenderer::new();
+    let theme = theme_by_id(ThemeId::SunsetGlass);
+    let tab_ids = [1u64, 2, 3];
+    let ws_ids = [1u64, 2, 3];
+
+    // 1. WinMax vs WinRestore icon change when is_maximized flips (both Left Rail and Top Tabs).
+    for pos in [TabBarPosition::Left, TabBarPosition::Top] {
+        let l = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            true,
+            false,
+            Some(0.5),
+            &tab_ids,
+            0,
+            &ws_ids,
+            LayoutOptions {
+                tab_bar_position: pos,
+                pinned_tab_ids: vec![2],
+                audio_tab_ids: vec![2],
+                ..LayoutOptions::default()
+            },
+        );
+        let mut s_norm = ChromeRenderState::sample(theme, &l);
+        s_norm.is_maximized = false;
+        let b_norm = renderer.render_to_bgra(1280, 720, &s_norm).to_vec();
+
+        let mut s_max = ChromeRenderState::sample(theme, &l);
+        s_max.is_maximized = true;
+        let b_max = renderer.render_to_bgra(1280, 720, &s_max).to_vec();
+        let mut diff = 0usize;
+        for y in l.win_max_btn.y..l.win_max_btn.bottom() {
+            for x in l.win_max_btn.x..l.win_max_btn.right() {
+                let o = (y as usize * 1280 + x as usize) * 4;
+                if b_norm[o..o + 4] != b_max[o..o + 4] {
+                    diff += 1;
+                }
+            }
+        }
+        assert!(diff > 0, "is_maximized must switch WinMax to WinRestore in {pos:?}");
+    }
+
+    // 2. TLS warning badge, insecure HTTP badge, placeholder muted tint, fade-out loading bar, and narrow private mode.
+    let layout = compute_layout(1280, 720, 1.0, true, false, None, &tab_ids, 0, &ws_ids);
+    let base_buf = renderer
+        .render_to_bgra(1280, 720, &ChromeRenderState::sample(theme, &layout))
+        .to_vec();
+
+    let mut http_s = ChromeRenderState::sample(theme, &layout);
+    http_s.is_https = false;
+    http_s.is_insecure_http = true;
+    http_s.url_display = "http://insecure.example/login";
+    let http_buf = renderer.render_to_bgra(1280, 720, &http_s).to_vec();
+    assert_ne!(base_buf, http_buf);
+
+    let mut tls_s = ChromeRenderState::sample(theme, &layout);
+    tls_s.tls_error = true;
+    let tls_buf = renderer.render_to_bgra(1280, 720, &tls_s).to_vec();
+    assert_ne!(base_buf, tls_buf);
+
+    let mut ph_s = ChromeRenderState::sample(theme, &layout);
+    ph_s.is_https = false;
+    ph_s.url_display = URL_PLACEHOLDER_DISPLAY;
+    let ph_buf = renderer.render_to_bgra(1280, 720, &ph_s).to_vec();
+    assert_ne!(base_buf, ph_buf);
+
+    let mut fade_s = ChromeRenderState::sample(theme, &layout);
+    fade_s.is_loading = false;
+    fade_s.loading_progress = 1.0;
+    fade_s.loading_bar_alpha = 0.5;
+    let fade_buf = renderer.render_to_bgra(1280, 720, &fade_s).to_vec();
+    assert_ne!(base_buf, fade_buf, "completion fade bar must paint even after is_loading=false");
+
+    // Narrow window (< 170px url_box) still distinguishes private mode visually.
+    let narrow_l = compute_layout(460, 420, 1.0, false, false, None, &tab_ids, 0, &ws_ids);
+    assert!(narrow_l.url_box.w < 170);
+    let n_normal = renderer
+        .render_to_bgra(460, 420, &ChromeRenderState::sample(theme, &narrow_l))
+        .to_vec();
+    let mut n_priv_s = ChromeRenderState::sample(theme, &narrow_l);
+    n_priv_s.is_private = true;
+    let n_priv = renderer.render_to_bgra(460, 420, &n_priv_s).to_vec();
+    assert_ne!(n_normal, n_priv, "private mode must stay visible when url_box < 170px");
+
+    // 3. Gliding indicator scrolled completely offscreen does not clamp onto neighboring tabs.
+    let many: Vec<TabId> = (1..=20).collect();
+    let ov_l = compute_layout(1024, 360, 1.0, true, false, None, &many, 0, &ws_ids);
+    let mut off_s = ChromeRenderState::sample(theme, &ov_l);
+    off_s.active_tab_id = 1;
+    off_s.motion.active_tab_indicator_pos = Some((ov_l.tab_list_clip.bottom() + 200) as f32);
+    let off_buf = renderer.render_to_bgra(1024, 360, &off_s).to_vec();
+    let px = |buf: &[u8], x: i32, y: i32| {
+        let o = (y as usize * 1024 + x as usize) * 4;
+        [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]
+    };
+    let bar_x = ov_l.tab_list_clip.x + 1;
+    let near_bot = ov_l.tab_list_clip.bottom() - 4;
+    assert_ne!(
+        px(&off_buf, bar_x, near_bot),
+        [theme.accent.b, theme.accent.g, theme.accent.r, 255],
+        "offscreen gliding indicator must be skipped instead of clamped onto bottom tab"
+    );
 }

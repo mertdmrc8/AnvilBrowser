@@ -27,6 +27,8 @@ fn sample_popover_data() -> PopoverData {
         settings: Settings::default(),
         target_tab_id: Some(7),
         target_tab_pinned: false,
+        target_tab_bookmarked: false,
+        target_tab_bookmarkable: true,
         target_muted: false,
         target_tab_can_sleep: true,
         target_tab_is_visible: false,
@@ -445,10 +447,16 @@ fn popover_hit_testing_covers_all_six_settings_categories_passwords_and_menus() 
     priv_data.is_private = true;
     let priv_menu = collect_actions_for(&PopupKind::MainMenu, &priv_data, 1.0);
     assert!(!priv_menu.contains(&PopupAction::ToggleBookmark));
+    assert!(!priv_menu.contains(&PopupAction::Navigate(
+        crate::config::PASSWORDS_PAGE_URL.to_string()
+    )));
     assert!(priv_menu.contains(&PopupAction::TakeScreenshot));
     assert!(priv_menu.contains(&PopupAction::OpenSettings));
 
     let normal_menu = collect_actions_for(&PopupKind::MainMenu, &data, 1.0);
+    assert!(normal_menu.contains(&PopupAction::Navigate(
+        crate::config::PASSWORDS_PAGE_URL.to_string()
+    )));
     assert!(normal_menu.contains(&PopupAction::TakeScreenshot));
 
     let priv_perf = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Performance), &priv_data, 1.0);
@@ -829,6 +837,11 @@ fn bookmark_downloads_and_permission_popovers_hit_test_scroll_and_render_wcag_aa
         allow: false,
         remember: false,
     }));
+    assert!(perm_actions.contains(&PopupAction::ResolvePermission {
+        request_id: 42,
+        allow: false,
+        remember: true,
+    }));
 
     let perm_private = PopupKind::PermissionPopover(PermissionPopoverModel {
         request_id: 43,
@@ -841,6 +854,11 @@ fn bookmark_downloads_and_permission_popovers_hit_test_scroll_and_render_wcag_aa
     assert!(!perm_priv_actions.contains(&PopupAction::ResolvePermission {
         request_id: 43,
         allow: true,
+        remember: true,
+    }));
+    assert!(!perm_priv_actions.contains(&PopupAction::ResolvePermission {
+        request_id: 43,
+        allow: false,
         remember: true,
     }));
     assert!(perm_priv_actions.contains(&PopupAction::ResolvePermission {
@@ -872,6 +890,68 @@ fn bookmark_downloads_and_permission_popovers_hit_test_scroll_and_render_wcag_aa
             assert!(buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         }
     }
+
+    // Verify TabContextMenu bookmarked label + non-bookmarkable disable + visible focus ring over opaque PillButton.
+    let mut bm_ctx = data.clone();
+    bm_ctx.target_tab_bookmarked = true;
+    bm_ctx.target_tab_bookmarkable = true;
+    let (bm_regs, _, _) = build_popover_regions_with_scroll(
+        &PopupKind::TabContextMenu(7),
+        &bm_ctx,
+        252,
+        520,
+        1.0,
+        0,
+    );
+    assert!(bm_regs.iter().any(|r| matches!(
+        &r.kind,
+        RegionKind::MenuRow { label, disabled: false, .. } if label == "Yer İminden Kaldır"
+    )));
+
+    let mut internal_ctx = data.clone();
+    internal_ctx.target_tab_bookmarked = false;
+    internal_ctx.target_tab_bookmarkable = false;
+    let internal_actions = collect_actions_for(&PopupKind::TabContextMenu(7), &internal_ctx, 1.0);
+    assert!(
+        !internal_actions.contains(&PopupAction::BookmarkTab(7)),
+        "anvil:// tab context menu must disable bookmarking"
+    );
+
+    // Keyboard focus ring renders visibly over opaque PrimaryPill / PillButton controls.
+    let (pw, ph) = popover_preferred_size(&perm_normal, &data, 1.0);
+    let (perm_regs, _, _) =
+        build_popover_regions_with_scroll(&perm_normal, &data, pw, ph, 1.0, 0);
+    let first_btn_idx = perm_regs
+        .iter()
+        .position(|r| matches!(r.kind, RegionKind::PillButton { .. }))
+        .expect("permission pill button");
+    let theme = theme_by_id(ThemeId::SwissInk);
+    let unsel = render_popover_bgra_scrolled_sel(
+        &perm_normal,
+        &data,
+        theme,
+        1.0,
+        pw as u32,
+        ph as u32,
+        None,
+        None,
+        0,
+    );
+    let sel = render_popover_bgra_scrolled_sel(
+        &perm_normal,
+        &data,
+        theme,
+        1.0,
+        pw as u32,
+        ph as u32,
+        None,
+        Some(first_btn_idx),
+        0,
+    );
+    assert_ne!(
+        unsel, sel,
+        "selected keyboard focus ring must visibly paint on top of opaque PillButton"
+    );
 }
 
 #[test]

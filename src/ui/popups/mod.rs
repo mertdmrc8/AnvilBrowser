@@ -402,6 +402,8 @@ pub struct PopoverData {
     pub settings: Settings,
     pub target_tab_id: Option<TabId>,
     pub target_tab_pinned: bool,
+    pub target_tab_bookmarked: bool,
+    pub target_tab_bookmarkable: bool,
     pub target_muted: bool,
     pub target_tab_can_sleep: bool,
     pub target_tab_is_visible: bool,

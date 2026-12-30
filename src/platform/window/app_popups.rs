@@ -153,6 +153,8 @@ impl BrowserApp {
         let active_tabs = &self.session.active_workspace().tabs;
         let (
             target_pinned,
+            target_bookmarked,
+            target_bookmarkable,
             target_muted,
             target_can_sleep,
             target_is_visible,
@@ -174,8 +176,18 @@ impl BrowserApp {
                 let has_right = tab_pos.is_some_and(|i| i + 1 < active_tabs.len());
                 let has_other = in_active_ws && active_tabs.len() > 1;
                 let is_focused = tab.id == focused_id;
+                let bookmarkable = Self::is_bookmarkable_url(&tab.url);
+                let bookmarked = !self.is_private
+                    && bookmarkable
+                    && self
+                        .db
+                        .as_ref()
+                        .and_then(|db| db.is_bookmarked(&tab.url).ok())
+                        .unwrap_or(false);
                 (
                     tab.pinned,
+                    bookmarked,
+                    bookmarkable,
                     tab.muted,
                     can_sleep,
                     is_vis,
@@ -185,7 +197,7 @@ impl BrowserApp {
                     is_focused,
                 )
             }
-            None => (false, false, false, false, false, false, false, false),
+            None => (false, false, false, false, false, false, false, false, false, false),
         };
         let can_reopen_closed = self.session.can_reopen_closed_tab();
         let command_palette_items = if matches!(self.last_popover_kind, Some(PopupKind::CommandPalette)) {
@@ -271,6 +283,8 @@ impl BrowserApp {
             settings: self.settings.clone(),
             target_tab_id: target_tab,
             target_tab_pinned: target_pinned,
+            target_tab_bookmarked: target_bookmarked,
+            target_tab_bookmarkable: target_bookmarkable,
             target_muted,
             target_tab_can_sleep: target_can_sleep,
             target_tab_is_visible: target_is_visible,
@@ -2001,6 +2015,8 @@ impl BrowserApp {
         self.edit_style
             .apply(self.url_edit, theme, self.dpi_scale);
         self.apply_dwm_attributes();
+        let corner_r = self.viewport_corner_radius_px();
+        self.webview.set_viewport_corner_radius(corner_r);
         self.save_settings_if_normal();
         self.refresh_open_internal_tabs(None);
         self.sync_status_pill();
@@ -2047,6 +2063,30 @@ impl BrowserApp {
             return;
         }
         let tip: Option<(Rect, String)> = match target {
+            HitTarget::SidebarToggle if !self.layout.sidebar_toggle_btn.is_empty() => {
+                let lbl = if self.settings.sidebar_expanded {
+                    "Kenar Çubuğunu Daralt (Ctrl+B)"
+                } else {
+                    "Kenar Çubuğunu Genişlet (Ctrl+B)"
+                };
+                Some((self.layout.sidebar_toggle_btn, lbl.to_string()))
+            }
+            HitTarget::Back if !self.layout.back_btn.is_empty() => {
+                Some((self.layout.back_btn, "Geri (Alt+Sol)".to_string()))
+            }
+            HitTarget::Forward if !self.layout.forward_btn.is_empty() => {
+                Some((self.layout.forward_btn, "İleri (Alt+Sağ)".to_string()))
+            }
+            HitTarget::Reload if !self.layout.reload_btn.is_empty() => {
+                let focused = self.session.focused_tab_id();
+                let is_loading = self.session.tab(focused).is_some_and(|t| t.is_loading);
+                let lbl = if is_loading {
+                    "Durdur (Esc)"
+                } else {
+                    "Yenile (Ctrl+R)"
+                };
+                Some((self.layout.reload_btn, lbl.to_string()))
+            }
             HitTarget::Workspace(ws_id) => self
                 .session
                 .workspaces()
@@ -2066,7 +2106,7 @@ impl BrowserApp {
                     )
                 }),
             HitTarget::Home if !self.layout.home_btn.is_empty() => {
-                Some((self.layout.home_btn, "Anasayfa".to_string()))
+                Some((self.layout.home_btn, "Anasayfa (Alt+Home)".to_string()))
             }
             HitTarget::UrlBookmark if !self.layout.url_bookmark_btn.is_empty() => {
                 let lbl = if self.cached_focused_bookmarked {
@@ -2076,14 +2116,85 @@ impl BrowserApp {
                 };
                 Some((self.layout.url_bookmark_btn, lbl.to_string()))
             }
+            HitTarget::Shield if !self.layout.shield_btn.is_empty() => {
+                let focused = self.session.focused_tab_id();
+                let paused = self.session.tab(focused).is_some_and(|t| {
+                    AdblockService::is_page_paused(&t.url, &self.settings.adblock_paused_domains)
+                });
+                let lbl = if !self.settings.adblock_enabled {
+                    "Kalkan Kapalı"
+                } else if paused {
+                    "Kalkan Bu Sitede Duraklatıldı"
+                } else {
+                    "Kalkan & Reklam Engelleyici"
+                };
+                Some((self.layout.shield_btn, lbl.to_string()))
+            }
+            HitTarget::ZoomPill if !self.layout.zoom_btn.is_empty() => {
+                let focused = self.session.focused_tab_id();
+                let pct = self
+                    .session
+                    .tab(focused)
+                    .map(|t| (t.zoom_factor * 100.0).round() as u16)
+                    .unwrap_or(self.settings.default_zoom_percent);
+                Some((
+                    self.layout.zoom_btn,
+                    format!("Yakınlaştırma %{pct} · Sıfırla (Ctrl+0)"),
+                ))
+            }
             HitTarget::Downloads if !self.layout.downloads_btn.is_empty() => {
                 let active_dl = self.download_rows.values().filter(|d| d.in_progress).count();
                 let lbl = if active_dl > 0 {
-                    format!("İndirmeler ({active_dl} aktif)")
+                    format!("İndirmeler · {active_dl} aktif (Ctrl+J)")
                 } else {
-                    "İndirmeler".to_string()
+                    "İndirmeler (Ctrl+J)".to_string()
                 };
                 Some((self.layout.downloads_btn, lbl))
+            }
+            HitTarget::GameMode if !self.layout.game_mode_btn.is_empty() => {
+                let lbl = if self.settings.game_flow_mode {
+                    "Oyun / Akış Modu Açık (Ctrl+Alt+G)"
+                } else {
+                    "Oyun / Akış Modu (Ctrl+Alt+G)"
+                };
+                Some((self.layout.game_mode_btn, lbl.to_string()))
+            }
+            HitTarget::SplitToggle if !self.layout.split_btn.is_empty() => Some((
+                self.layout.split_btn,
+                "Bölünmüş Görünüm (Ctrl+Shift+S)".to_string(),
+            )),
+            HitTarget::RamPill if !self.layout.ram_btn.is_empty() => Some((
+                self.layout.ram_btn,
+                format!("Bellek Yönetimi · {} MB", self.ram_mb),
+            )),
+            HitTarget::Menu if !self.layout.menu_btn.is_empty() => {
+                Some((self.layout.menu_btn, "Menü".to_string()))
+            }
+            HitTarget::NewTab if !self.layout.new_tab_btn.is_empty() => {
+                Some((self.layout.new_tab_btn, "Yeni Sekme (Ctrl+T)".to_string()))
+            }
+            HitTarget::TabMute(tid) => self
+                .layout
+                .tab_mute_rects
+                .iter()
+                .find(|&&(id, _)| id == tid)
+                .map(|&(_, r)| {
+                    let muted = self.session.tab(tid).is_some_and(|t| t.muted);
+                    let lbl = if muted {
+                        "Sesi Aç (Ctrl+M)"
+                    } else {
+                        "Sustur (Ctrl+M)"
+                    };
+                    (r, lbl.to_string())
+                }),
+            HitTarget::SplitSwap if !self.layout.split_swap_btn.is_empty() => {
+                Some((self.layout.split_swap_btn, "Panelleri Değiştir".to_string()))
+            }
+            HitTarget::SplitCloseLeft if !self.layout.split_left_close.is_empty() => {
+                Some((self.layout.split_left_close, "Sol Paneli Kapat".to_string()))
+            }
+            HitTarget::SplitCloseRight if !self.layout.split_right_close.is_empty() => {
+                Some((self.layout.split_right_close, "Sağ Paneli Kapat".to_string()))
             }
             HitTarget::Passwords if !self.layout.passwords_btn.is_empty() => {
                 let lbl = if self.cached_password_match_count > 0 {
@@ -2094,7 +2205,7 @@ impl BrowserApp {
                 Some((self.layout.passwords_btn, lbl))
             }
             HitTarget::Settings if !self.layout.settings_btn.is_empty() => {
-                Some((self.layout.settings_btn, "Ayarlar".to_string()))
+                Some((self.layout.settings_btn, "Ayarlar (Ctrl+,)".to_string()))
             }
             _ => None,
         };
@@ -2315,7 +2426,10 @@ impl BrowserApp {
             origin,
             permission,
         };
-        if self.active_permission_request.is_some() {
+        if self.active_permission_request.is_some()
+            || self.url_edit_active
+            || self.popup_open_flag.get()
+        {
             self.pending_permission_queue.push_back(req);
             return;
         }

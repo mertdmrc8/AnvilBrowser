@@ -555,7 +555,7 @@ pub(super) fn render_popover_bgra_scrolled_sel_into(
     let hover_bg = theme.hover.opaque_over(pop_bg);
     let accent_soft = theme.accent_soft.opaque_over(pop_bg);
     let accent_border = theme.accent_border.opaque_over(pop_bg);
-    let danger_red = Color::hex(0xEF4444);
+    let danger_red = theme.danger_fg();
 
     let full = Rect::new(0, 0, width as i32, height as i32);
     let radius = if theme.is_swiss() {
@@ -1412,6 +1412,24 @@ pub(super) fn draw_single_region(
             renderer.draw_text_line(pm, badge, br, 8.8 * dpi, theme.muted_fg, false, false, TextAlign::Center, intersect_rect(br, eff_clip));
         }
     }
+
+    if selected {
+        let focus_r = match kind {
+            RegionKind::MenuRow { .. }
+            | RegionKind::ListRow { .. }
+            | RegionKind::AutocompleteRow { .. }
+            | RegionKind::WorkspaceMoveRow { .. }
+            | RegionKind::IconButton { .. } => 6.0 * dpi,
+            RegionKind::TogglePill { .. } | RegionKind::Chip { .. } => r.h as f32 * 0.5,
+            _ => ctrl_r,
+        };
+        let ring_color = match kind {
+            RegionKind::PrimaryPill { .. } | RegionKind::TogglePill { on: true } => theme.fg,
+            _ => theme.accent,
+        };
+        let ring_w = (2.0 * dpi).max(2.0);
+        draw_rounded_rect(pm, r, focus_r, None, Some((ring_color, ring_w)));
+    }
 }
 
 /// Renders the Find-in-Page popup background, match counter, case-sensitivity pill (`Aa`),
@@ -1515,7 +1533,7 @@ pub(super) fn render_find_bar_bgra_ex_into(
 
         if !match_text.is_empty() {
             let fg = if match_text == "0/0" {
-                Color::hex(0xEF4444)
+                theme.danger_fg()
             } else {
                 theme.muted_fg
             };

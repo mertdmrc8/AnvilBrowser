@@ -5,8 +5,8 @@ use crate::session::TabLifecycleState;
 use crate::theme::Color;
 use crate::ui::icons::{IconCache, IconId};
 use crate::ui::layout::{
-    scale_px, ChromeLayout, HitTarget, Rect, NEW_TAB_HEIGHT_LOGICAL, TAB_ROW_HEIGHT_LOGICAL,
-    TOP_TAB_HEIGHT_LOGICAL,
+    scale_px, ChromeLayout, HitTarget, Rect, MUTE_BTN_SIZE_LOGICAL, NEW_TAB_HEIGHT_LOGICAL,
+    TAB_ROW_HEIGHT_LOGICAL, TOP_TAB_HEIGHT_LOGICAL, TOP_TAB_PINNED_WIDTH_LOGICAL,
 };
 
 
@@ -77,11 +77,15 @@ pub(super) fn draw_top_tab_strip(
         let mute_icon_sz = scale_px(11, dpi).max(1) as u32;
         let full_tab_h = scale_px(TOP_TAB_HEIGHT_LOGICAL, dpi).max(1);
         let full_close_sz = scale_px(16, dpi).max(1);
+        let full_mute_sz = scale_px(MUTE_BTN_SIZE_LOGICAL, dpi).max(12);
+        let full_compact_mute_sz = scale_px(13, dpi).max(10);
         let full_tab_w = scale_px(116, dpi).max(1);
+        let pinned_tab_w = scale_px(TOP_TAB_PINNED_WIDTH_LOGICAL, dpi).max(1);
 
         let mut inferred_tab_w = full_tab_w;
-        for &(_, tr, _) in &layout.tab_rects {
-            if tr.w > inferred_tab_w {
+        for &(tid, tr, _) in &layout.tab_rects {
+            let is_pin = state.tabs.iter().find(|t| t.id == tid).is_some_and(|t| t.pinned);
+            if !is_pin && tr.w > inferred_tab_w {
                 inferred_tab_w = tr.w;
             }
         }
@@ -93,17 +97,21 @@ pub(super) fn draw_top_tab_strip(
             if tab_rect.is_empty() {
                 continue;
             }
-            let unclipped_tab = unclipped_col_rect(tab_rect, clip, inferred_tab_w, full_tab_h);
-            let close_rect = intersect_rect(raw_close_rect, tab_rect);
             let tab = state.tabs.iter().find(|t| t.id == tab_id);
+            let show_pinned = tab.is_some_and(|t| t.pinned);
+            let expected_w = if show_pinned { pinned_tab_w } else { inferred_tab_w };
+            let unclipped_tab = unclipped_col_rect(tab_rect, clip, expected_w, full_tab_h);
+            let close_rect = intersect_rect(raw_close_rect, tab_rect);
             let lifecycle = tab.map_or(TabLifecycleState::BackgroundLive, |t| t.lifecycle);
             let is_sleeping = lifecycle == TabLifecycleState::Sleeping;
             let is_primary_active = tab_id == state.active_tab_id;
             let is_visible_in_split = split_active && lifecycle == TabLifecycleState::Active;
             let is_active = is_primary_active || is_visible_in_split;
             let is_close_hovered = state.hovered_target == HitTarget::TabClose(tab_id);
-            let is_hovered =
-                state.hovered_target == HitTarget::Tab(tab_id) || is_close_hovered;
+            let is_mute_hovered = state.hovered_target == HitTarget::TabMute(tab_id);
+            let is_hovered = state.hovered_target == HitTarget::Tab(tab_id)
+                || is_close_hovered
+                || is_mute_hovered;
 
             if is_active {
                 let border = if is_primary_active {
@@ -212,11 +220,16 @@ pub(super) fn draw_top_tab_strip(
                         );
                     }
                     let ind_r = if pal.is_swiss { 0.0 } else { bar_h as f32 * 0.5 };
+                    let ind_color = if is_primary_active {
+                        theme.accent
+                    } else {
+                        scale_alpha(theme.accent, 0.45)
+                    };
                     draw_rounded_rect_clipped(
                         pm,
                         accent_bar,
                         ind_r,
-                        Some(theme.accent),
+                        Some(ind_color),
                         None,
                         clip,
                     );
@@ -268,8 +281,11 @@ pub(super) fn draw_top_tab_strip(
             };
             let opacity = if is_sleeping { SLEEP_OPACITY } else { 1.0 };
             let pad_x = scale_px(8, dpi);
-            let show_swiss_idx = pal.is_swiss && unclipped_tab.w >= scale_px(76, dpi);
-            let ix = if show_swiss_idx {
+            let show_swiss_idx =
+                pal.is_swiss && !show_pinned && unclipped_tab.w >= scale_px(76, dpi);
+            let ix = if show_pinned {
+                unclipped_tab.x + (unclipped_tab.w - icon_sz as i32) / 2
+            } else if show_swiss_idx {
                 let tab_num = state
                     .tabs
                     .iter()
@@ -306,21 +322,76 @@ pub(super) fn draw_top_tab_strip(
                 draw_icon(pm, icons, fallback_icon, icon_sz, icon_tint, ix, iy, clip, opacity);
             }
 
+            let mute_rect = layout
+                .tab_mute_rects
+                .iter()
+                .find(|&&(id, _)| id == tab_id)
+                .map_or(Rect::ZERO, |&(_, r)| intersect_rect(r, tab_rect));
+            let show_mute = !mute_rect.is_empty()
+                && tab.is_some_and(|t| t.muted || t.playing_audio);
+
+            let row_bg = if is_active {
+                pal.surface_eff
+            } else if is_hovered {
+                pal.hover_eff
+            } else {
+                pal.base_bg
+            };
+
+            // Pin indicator (separate from audio so audio never overwrites pin).
+            if show_pinned {
+                let pin_icon_sz = scale_px(9, dpi).max(8) as u32;
+                let badge_sz = pin_icon_sz as i32 + scale_px(2, dpi);
+                let bx = unclipped_tab.right() - badge_sz - scale_px(2, dpi);
+                let by = unclipped_tab.bottom() - badge_sz - scale_px(2, dpi);
+                let badge_r = Rect::new(bx, by, badge_sz, badge_sz);
+                draw_rounded_rect_clipped(
+                    pm,
+                    badge_r,
+                    badge_sz as f32 * 0.5,
+                    Some(row_bg),
+                    None,
+                    clip,
+                );
+                let px = bx + (badge_sz - pin_icon_sz as i32) / 2;
+                let py = by + (badge_sz - pin_icon_sz as i32) / 2;
+                draw_icon(pm, icons, IconId::Pin, pin_icon_sz, theme.accent, px, py, clip, 1.0);
+            } else if is_sleeping && favicon.is_some() {
+                let sleep_icon_sz = scale_px(9, dpi).max(8) as u32;
+                let badge_sz = sleep_icon_sz as i32 + scale_px(2, dpi);
+                let bx = ix + icon_sz as i32 - badge_sz + scale_px(3, dpi);
+                let by = iy + icon_sz as i32 - badge_sz + scale_px(3, dpi);
+                let badge_r = Rect::new(bx, by, badge_sz, badge_sz);
+                draw_rounded_rect_clipped(
+                    pm,
+                    badge_r,
+                    badge_sz as f32 * 0.5,
+                    Some(row_bg),
+                    None,
+                    clip,
+                );
+                let sx = bx + (badge_sz - sleep_icon_sz as i32) / 2;
+                let sy = by + (badge_sz - sleep_icon_sz as i32) / 2;
+                draw_icon(
+                    pm,
+                    icons,
+                    IconId::Sleep,
+                    sleep_icon_sz,
+                    theme.muted_fg,
+                    sx,
+                    sy,
+                    clip,
+                    1.0,
+                );
+            }
+
             let show_audio = tab.is_some_and(|t| t.playing_audio);
-            let show_pinned = tab.is_some_and(|t| t.pinned);
-            if show_audio || show_pinned {
-                let dot_sz = scale_px(if show_audio { 6 } else { 5 }, dpi).max(4);
+            if show_audio && !show_mute && !show_pinned {
+                let dot_sz = scale_px(6, dpi).max(4);
                 let ring_pad = scale_px(1, dpi).max(1);
                 let outer_sz = dot_sz + ring_pad * 2;
                 let dot_x = ix + icon_sz as i32 - dot_sz + scale_px(2, dpi);
                 let dot_y = iy + icon_sz as i32 - dot_sz + scale_px(2, dpi);
-                let row_bg = if is_active {
-                    pal.surface_eff
-                } else if is_hovered {
-                    pal.hover_eff
-                } else {
-                    pal.base_bg
-                };
                 let ring_rect =
                     Rect::new(dot_x - ring_pad, dot_y - ring_pad, outer_sz, outer_sz);
                 draw_rounded_rect_clipped(
@@ -342,73 +413,104 @@ pub(super) fn draw_top_tab_strip(
                 );
             }
 
-            let mute_rect = layout
-                .tab_mute_rects
-                .iter()
-                .find(|&&(id, _)| id == tab_id)
-                .map_or(Rect::ZERO, |&(_, r)| intersect_rect(r, tab_rect));
-            let is_mute_hovered = state.hovered_target == HitTarget::TabMute(tab_id);
-            let show_mute = !mute_rect.is_empty()
-                && tab.is_some_and(|t| t.muted || t.playing_audio);
-
-            let show_close =
-                !close_rect.is_empty() && (is_primary_active || is_hovered || is_close_hovered || is_mute_hovered);
+            let show_close = !show_pinned
+                && !close_rect.is_empty()
+                && (is_primary_active || is_hovered || is_close_hovered || is_mute_hovered);
             let unclipped_close = Rect::new(
                 unclipped_tab.right() - scale_px(6, dpi) - full_close_sz,
                 unclipped_tab.y + (unclipped_tab.h - full_close_sz) / 2,
                 full_close_sz,
                 full_close_sz,
             );
-            let title_right = if show_mute {
-                mute_rect.x - scale_px(4, dpi)
-            } else if show_close {
-                unclipped_close.x - scale_px(4, dpi)
+            let unclipped_mute = if show_pinned {
+                Rect::new(
+                    unclipped_tab.right() - full_compact_mute_sz,
+                    unclipped_tab.y,
+                    full_compact_mute_sz,
+                    full_compact_mute_sz,
+                )
             } else {
-                unclipped_tab.right() - scale_px(8, dpi)
-            };
-            let title_x = ix + icon_sz as i32 + scale_px(6, dpi);
-            let title_w = (title_right - title_x).max(0);
-            if title_w > 0 {
-                let title = tab.map_or("", |t| t.title.as_str());
-                let base_fg = if is_active { theme.fg } else { theme.muted_fg };
-                let text_color = if is_sleeping {
-                    Color::rgba(base_fg.r, base_fg.g, base_fg.b, 0x80).opaque_over(pal.base_bg)
+                let mx = if show_close {
+                    unclipped_close.x - scale_px(2, dpi) - full_mute_sz
                 } else {
-                    base_fg
+                    unclipped_tab.right() - scale_px(6, dpi) - full_mute_sz
                 };
-                let title_rect = Rect::new(title_x, unclipped_tab.y, title_w, unclipped_tab.h);
-                text.draw_line(
-                    pm,
-                    title,
-                    title_rect,
-                    11.5 * dpi,
-                    text_color,
-                    false,
-                    is_primary_active,
-                    TextAlign::Left,
-                    clip,
-                );
+                Rect::new(
+                    mx,
+                    unclipped_tab.y + (unclipped_tab.h - full_mute_sz) / 2,
+                    full_mute_sz,
+                    full_mute_sz,
+                )
+            };
+            if !show_pinned {
+                let title_right = if show_mute {
+                    unclipped_mute.x - scale_px(4, dpi)
+                } else if show_close {
+                    unclipped_close.x - scale_px(4, dpi)
+                } else {
+                    unclipped_tab.right() - scale_px(8, dpi)
+                };
+                let title_x = ix + icon_sz as i32 + scale_px(6, dpi);
+                let title_w = (title_right - title_x).max(0);
+                if title_w > 0 {
+                    let title = tab.map_or("", |t| t.title.as_str());
+                    let text_color = if is_sleeping {
+                        theme.muted_fg
+                    } else if is_active {
+                        theme.fg
+                    } else {
+                        theme.muted_fg
+                    };
+                    let title_rect = Rect::new(title_x, unclipped_tab.y, title_w, unclipped_tab.h);
+                    text.draw_line(
+                        pm,
+                        title,
+                        title_rect,
+                        11.5 * dpi,
+                        text_color,
+                        false,
+                        is_primary_active,
+                        TextAlign::Left,
+                        clip,
+                    );
+                }
             }
 
             if show_mute {
                 let is_muted = tab.is_some_and(|t| t.muted);
-                if is_mute_hovered {
+                if show_pinned {
+                    let badge_bg = if is_mute_hovered {
+                        pal.hover_eff
+                    } else if is_active {
+                        pal.tab_active_eff
+                    } else {
+                        pal.surface_eff
+                    };
                     draw_rounded_rect_clipped(
                         pm,
-                        mute_rect,
-                        mute_rect.h as f32 * 0.5,
+                        unclipped_mute,
+                        unclipped_mute.h as f32 * 0.5,
+                        Some(badge_bg),
+                        Some((pal.border_eff, 1.0)),
+                        clip,
+                    );
+                } else if is_mute_hovered {
+                    draw_rounded_rect_clipped(
+                        pm,
+                        unclipped_mute,
+                        unclipped_mute.h as f32 * 0.5,
                         Some(scale_alpha(pal.hover_eff, hover_a)),
                         None,
                         clip,
                     );
                 }
                 let mute_tint = if is_muted {
-                    WIN_CLOSE_HOVER_RED
+                    theme.danger_fg()
                 } else {
                     theme.accent
                 };
-                let mx = mute_rect.x + (mute_rect.w - mute_icon_sz as i32) / 2;
-                let my = mute_rect.y + (mute_rect.h - mute_icon_sz as i32) / 2;
+                let mx = unclipped_mute.x + (unclipped_mute.w - mute_icon_sz as i32) / 2;
+                let my = unclipped_mute.y + (unclipped_mute.h - mute_icon_sz as i32) / 2;
                 draw_icon(
                     pm,
                     icons,
@@ -459,38 +561,38 @@ pub(super) fn draw_top_tab_strip(
         {
             if bar_w > 0 {
                 let bar_h = scale_px(if pal.is_swiss { 3 } else { 2 }, dpi).max(2);
-                let min_x = clip.x;
-                let max_x = (clip.right() - bar_w).max(min_x);
-                let bar_x = (ind_cx.round() as i32 - bar_w / 2).clamp(min_x, max_x);
-                let accent_bar = Rect::new(bar_x, bar_y, bar_w.min(clip.w), bar_h);
-                if pal.is_glass {
-                    let glow_bar = Rect::new(
-                        accent_bar.x - 1,
-                        accent_bar.y,
-                        accent_bar.w + 2,
-                        accent_bar.h + scale_px(2, dpi).max(2),
-                    );
+                let bar_x = ind_cx.round() as i32 - bar_w / 2;
+                let accent_bar = Rect::new(bar_x, bar_y, bar_w, bar_h);
+                if !intersect_rect(accent_bar, clip).is_empty() {
+                    if pal.is_glass {
+                        let glow_bar = Rect::new(
+                            accent_bar.x - 1,
+                            accent_bar.y,
+                            accent_bar.w + 2,
+                            accent_bar.h + scale_px(2, dpi).max(2),
+                        );
+                        draw_rounded_rect_clipped(
+                            pm,
+                            glow_bar,
+                            glow_bar.h as f32 * 0.5,
+                            Some(scale_alpha(pal.accent, 0.28 + 0.32 * tab_pulse)),
+                            None,
+                            clip,
+                        );
+                    }
+                    let ind_r = if pal.is_swiss { 0.0 } else { bar_h as f32 * 0.5 };
                     draw_rounded_rect_clipped(
                         pm,
-                        glow_bar,
-                        glow_bar.h as f32 * 0.5,
-                        Some(scale_alpha(pal.accent, 0.28 + 0.32 * tab_pulse)),
+                        accent_bar,
+                        ind_r,
+                        Some(theme.accent),
                         None,
                         clip,
                     );
                 }
-                let ind_r = if pal.is_swiss { 0.0 } else { bar_h as f32 * 0.5 };
-                draw_rounded_rect_clipped(
-                    pm,
-                    accent_bar,
-                    ind_r,
-                    Some(theme.accent),
-                    None,
-                    clip,
-                );
             }
         }
-        // Horizontal overflow fade masks for Top Tabs.
+        // Horizontal overflow fade masks + thin scroll thumb indicator for Top Tabs.
         if layout.max_tab_scroll > 0 {
             let fade_w = scale_px(22, dpi).min(clip.w / 3);
             let edge_color = if pal.is_glass {
@@ -516,6 +618,24 @@ pub(super) fn draw_top_tab_strip(
                     pal.use_transparent_glass,
                 );
             }
+            let thumb_h = scale_px(2, dpi).max(2);
+            let total_w = (clip.w + layout.max_tab_scroll).max(1);
+            let thumb_w = ((clip.w as f32 / total_w as f32) * clip.w as f32)
+                .round()
+                .clamp(scale_px(24, dpi) as f32, clip.w as f32) as i32;
+            let travel = (clip.w - thumb_w).max(0);
+            let ratio = state.tab_scroll_offset.clamp(0, layout.max_tab_scroll) as f32
+                / layout.max_tab_scroll as f32;
+            let thumb_x = clip.x + (ratio * travel as f32).round() as i32;
+            let thumb_y = (clip.bottom() - thumb_h - 1).max(clip.y);
+            draw_rounded_rect_clipped(
+                pm,
+                Rect::new(thumb_x, thumb_y, thumb_w, thumb_h),
+                thumb_h as f32 * 0.5,
+                Some(scale_alpha(theme.muted_fg, 0.42)),
+                None,
+                clip,
+            );
         }
     }
 
@@ -554,7 +674,11 @@ pub(super) fn draw_top_tab_strip(
     draw_window_button(
         pm,
         layout.win_max_btn,
-        IconId::WinMax,
+        if state.is_maximized {
+            IconId::WinRestore
+        } else {
+            IconId::WinMax
+        },
         win_icon_sz,
         state.hovered_target == HitTarget::WinMax,
         false,
@@ -636,6 +760,8 @@ pub(super) fn draw_left_rail(
         let bar_w = scale_px(3, dpi).max(2);
         let full_tab_h = scale_px(TAB_ROW_HEIGHT_LOGICAL, dpi).max(1);
         let full_close_sz = scale_px(18, dpi).max(1);
+        let full_mute_sz = scale_px(MUTE_BTN_SIZE_LOGICAL, dpi).max(12);
+        let full_collapsed_mute_sz = scale_px(13, dpi).max(10);
         let mut has_primary_visible = false;
 
         for &(tab_id, raw_tab_rect, raw_close_rect) in &layout.tab_rects {
@@ -654,8 +780,10 @@ pub(super) fn draw_left_rail(
             let is_visible_in_split = split_active && lifecycle == TabLifecycleState::Active;
             let is_active = is_primary_active || is_visible_in_split;
             let is_close_hovered = state.hovered_target == HitTarget::TabClose(tab_id);
-            let is_hovered =
-                state.hovered_target == HitTarget::Tab(tab_id) || is_close_hovered;
+            let is_mute_hovered = state.hovered_target == HitTarget::TabMute(tab_id);
+            let is_hovered = state.hovered_target == HitTarget::Tab(tab_id)
+                || is_close_hovered
+                || is_mute_hovered;
 
             if is_active {
                 let border = if is_primary_active {
@@ -753,11 +881,16 @@ pub(super) fn draw_left_rail(
                         );
                     }
                     let ind_r = if pal.is_swiss { 0.0 } else { bar_w as f32 * 0.5 };
+                    let ind_color = if is_primary_active {
+                        theme.accent
+                    } else {
+                        scale_alpha(theme.accent, 0.45)
+                    };
                     draw_rounded_rect_clipped(
                         pm,
                         accent_bar,
                         ind_r,
-                        Some(theme.accent),
+                        Some(ind_color),
                         None,
                         clip,
                     );
@@ -863,17 +996,14 @@ pub(super) fn draw_left_rail(
             if let Some(fav_pm) = favicon {
                 blit_favicon_clipped(pm, fav_pm, ix, iy, icon_sz, clip, opacity);
             } else if is_collapsed_swiss_index {
-                let idx_fg = if is_primary_active {
+                let idx_color = if is_sleeping {
+                    theme.muted_fg
+                } else if is_primary_active {
                     theme.accent
                 } else if is_active {
                     theme.fg
                 } else {
                     theme.muted_fg
-                };
-                let idx_color = if is_sleeping {
-                    Color::rgba(idx_fg.r, idx_fg.g, idx_fg.b, 0x80).opaque_over(pal.base_bg)
-                } else {
-                    idx_fg
                 };
                 text.draw_line(
                     pm,
@@ -895,15 +1025,23 @@ pub(super) fn draw_left_rail(
                 .iter()
                 .find(|&&(id, _)| id == tab_id)
                 .map_or(Rect::ZERO, |&(_, r)| intersect_rect(r, tab_rect));
-            let is_mute_hovered = state.hovered_target == HitTarget::TabMute(tab_id);
             let show_mute = !mute_rect.is_empty()
                 && tab.is_some_and(|t| t.muted || t.playing_audio);
 
             let show_audio = tab.is_some_and(|t| t.playing_audio);
             let show_pinned = tab.is_some_and(|t| t.pinned);
-            let suppress_dot = is_collapsed_swiss_index && show_mute;
-            if (show_audio || show_pinned) && !suppress_dot {
-                let dot_sz = scale_px(if show_audio { 6 } else { 5 }, dpi).max(4);
+            let row_bg = if is_active {
+                pal.tab_active_eff
+            } else if is_hovered {
+                pal.hover_eff
+            } else if pal.is_swiss {
+                pal.base_bg
+            } else {
+                pal.surface_eff
+            };
+
+            if show_audio && !show_mute && !show_pinned {
+                let dot_sz = scale_px(6, dpi).max(4);
                 let ring_pad = scale_px(1, dpi).max(1);
                 let outer_sz = dot_sz + ring_pad * 2;
                 let (dot_x, dot_y) = if is_collapsed_swiss_index {
@@ -916,15 +1054,6 @@ pub(super) fn draw_left_rail(
                         ix + icon_sz as i32 - dot_sz + scale_px(2, dpi),
                         iy + icon_sz as i32 - dot_sz + scale_px(2, dpi),
                     )
-                };
-                let row_bg = if is_active {
-                    pal.tab_active_eff
-                } else if is_hovered {
-                    pal.hover_eff
-                } else if pal.is_swiss {
-                    pal.base_bg
-                } else {
-                    pal.surface_eff
                 };
                 let ring_rect =
                     Rect::new(dot_x - ring_pad, dot_y - ring_pad, outer_sz, outer_sz);
@@ -947,13 +1076,68 @@ pub(super) fn draw_left_rail(
                 );
             }
 
+            // Sleeping badge overlay when tab has a real favicon.
+            if is_sleeping && favicon.is_some() && !(show_pinned && !state.sidebar_expanded) {
+                let sleep_icon_sz = scale_px(9, dpi).max(8) as u32;
+                let badge_sz = sleep_icon_sz as i32 + scale_px(2, dpi);
+                let bx = ix + icon_sz as i32 - badge_sz + scale_px(3, dpi);
+                let by = iy + icon_sz as i32 - badge_sz + scale_px(3, dpi);
+                let badge_r = Rect::new(bx, by, badge_sz, badge_sz);
+                draw_rounded_rect_clipped(
+                    pm,
+                    badge_r,
+                    badge_sz as f32 * 0.5,
+                    Some(row_bg),
+                    None,
+                    clip,
+                );
+                let sx = bx + (badge_sz - sleep_icon_sz as i32) / 2;
+                let sy = by + (badge_sz - sleep_icon_sz as i32) / 2;
+                draw_icon(
+                    pm,
+                    icons,
+                    IconId::Sleep,
+                    sleep_icon_sz,
+                    theme.muted_fg,
+                    sx,
+                    sy,
+                    clip,
+                    1.0,
+                );
+            }
+
             if state.sidebar_expanded {
-                let show_close =
-                    !close_rect.is_empty() && (is_primary_active || is_hovered || is_close_hovered || is_mute_hovered);
-                let title_right = if show_mute {
-                    mute_rect.x - scale_px(4, dpi)
+                let show_close = !show_pinned
+                    && !close_rect.is_empty()
+                    && (is_primary_active || is_hovered || is_close_hovered || is_mute_hovered);
+                let unclipped_close = Rect::new(
+                    unclipped_tab.right() - scale_px(6, dpi) - full_close_sz,
+                    unclipped_tab.y + (unclipped_tab.h - full_close_sz) / 2,
+                    full_close_sz,
+                    full_close_sz,
+                );
+                let unclipped_mute = Rect::new(
+                    if show_close {
+                        unclipped_close.x - scale_px(2, dpi) - full_mute_sz
+                    } else {
+                        unclipped_tab.right() - scale_px(6, dpi) - full_mute_sz
+                    },
+                    unclipped_tab.y + (unclipped_tab.h - full_mute_sz) / 2,
+                    full_mute_sz,
+                    full_mute_sz,
+                );
+                let pin_icon_sz = scale_px(11, dpi).max(9) as u32;
+                let pin_x = if show_mute {
+                    unclipped_mute.x - scale_px(4, dpi) - pin_icon_sz as i32
+                } else {
+                    unclipped_tab.right() - scale_px(8, dpi) - pin_icon_sz as i32
+                };
+                let title_right = if show_pinned {
+                    pin_x - scale_px(4, dpi)
+                } else if show_mute {
+                    unclipped_mute.x - scale_px(4, dpi)
                 } else if show_close {
-                    close_rect.x - scale_px(4, dpi)
+                    unclipped_close.x - scale_px(4, dpi)
                 } else {
                     unclipped_tab.right() - scale_px(8, dpi)
                 };
@@ -961,16 +1145,12 @@ pub(super) fn draw_left_rail(
                 let title_w = (title_right - title_x).max(0);
                 if title_w > 0 && label_a > 0.01 {
                     let title = tab.map_or("", |t| t.title.as_str());
-                    let base_fg = if is_active { theme.fg } else { theme.muted_fg };
                     let text_color = if is_sleeping {
-                        let sleep_bg = if pal.is_swiss {
-                            pal.base_bg
-                        } else {
-                            pal.surface_eff
-                        };
-                        Color::rgba(base_fg.r, base_fg.g, base_fg.b, 0x80).opaque_over(sleep_bg)
+                        theme.muted_fg
+                    } else if is_active {
+                        theme.fg
                     } else {
-                        base_fg
+                        theme.muted_fg
                     };
                     let title_rect = Rect::new(title_x, unclipped_tab.y, title_w, unclipped_tab.h);
                     text.draw_line(
@@ -986,25 +1166,40 @@ pub(super) fn draw_left_rail(
                     );
                 }
 
+                if show_pinned && label_a > 0.01 {
+                    let pin_y = unclipped_tab.y + (unclipped_tab.h - pin_icon_sz as i32) / 2;
+                    draw_icon(
+                        pm,
+                        icons,
+                        IconId::Pin,
+                        pin_icon_sz,
+                        theme.accent,
+                        pin_x,
+                        pin_y,
+                        clip,
+                        label_a,
+                    );
+                }
+
                 if show_mute {
                     let is_muted = tab.is_some_and(|t| t.muted);
                     if is_mute_hovered {
                         draw_rounded_rect_clipped(
                             pm,
-                            mute_rect,
-                            mute_rect.h as f32 * 0.5,
+                            unclipped_mute,
+                            unclipped_mute.h as f32 * 0.5,
                             Some(scale_alpha(pal.hover_eff, hover_a)),
                             None,
                             clip,
                         );
                     }
                     let mute_tint = if is_muted {
-                        WIN_CLOSE_HOVER_RED
+                        theme.danger_fg()
                     } else {
                         theme.accent
                     };
-                    let mx = mute_rect.x + (mute_rect.w - mute_icon_sz as i32) / 2;
-                    let my = mute_rect.y + (mute_rect.h - mute_icon_sz as i32) / 2;
+                    let mx = unclipped_mute.x + (unclipped_mute.w - mute_icon_sz as i32) / 2;
+                    let my = unclipped_mute.y + (unclipped_mute.h - mute_icon_sz as i32) / 2;
                     draw_icon(
                         pm,
                         icons,
@@ -1019,12 +1214,6 @@ pub(super) fn draw_left_rail(
                 }
 
                 if show_close {
-                    let unclipped_close = Rect::new(
-                        close_rect.x,
-                        unclipped_tab.y + (unclipped_tab.h - full_close_sz) / 2,
-                        close_rect.w,
-                        full_close_sz,
-                    );
                     if is_close_hovered {
                         draw_rounded_rect_clipped(
                             pm,
@@ -1054,41 +1243,67 @@ pub(super) fn draw_left_rail(
                         1.0,
                     );
                 }
-            } else if show_mute {
-                let is_muted = tab.is_some_and(|t| t.muted);
-                let badge_bg = if is_mute_hovered {
-                    pal.hover_eff
-                } else if is_active {
-                    pal.tab_active_eff
-                } else {
-                    pal.surface_eff
-                };
-                draw_rounded_rect_clipped(
-                    pm,
-                    mute_rect,
-                    mute_rect.h as f32 * 0.5,
-                    Some(badge_bg),
-                    Some((pal.border_eff, 1.0)),
-                    clip,
-                );
-                let mute_tint = if is_muted {
-                    WIN_CLOSE_HOVER_RED
-                } else {
-                    theme.accent
-                };
-                let mx = mute_rect.x + (mute_rect.w - mute_icon_sz as i32) / 2;
-                let my = mute_rect.y + (mute_rect.h - mute_icon_sz as i32) / 2;
-                draw_icon(
-                    pm,
-                    icons,
-                    if is_muted { IconId::Mute } else { IconId::Audio },
-                    mute_icon_sz,
-                    mute_tint,
-                    mx,
-                    my,
-                    clip,
-                    1.0,
-                );
+            } else {
+                if show_pinned {
+                    let pin_icon_sz = scale_px(9, dpi).max(8) as u32;
+                    let badge_sz = pin_icon_sz as i32 + scale_px(2, dpi);
+                    let bx = unclipped_tab.right() - badge_sz - scale_px(1, dpi);
+                    let by = unclipped_tab.bottom() - badge_sz - scale_px(1, dpi);
+                    let badge_r = Rect::new(bx, by, badge_sz, badge_sz);
+                    draw_rounded_rect_clipped(
+                        pm,
+                        badge_r,
+                        badge_sz as f32 * 0.5,
+                        Some(row_bg),
+                        None,
+                        clip,
+                    );
+                    let px = bx + (badge_sz - pin_icon_sz as i32) / 2;
+                    let py = by + (badge_sz - pin_icon_sz as i32) / 2;
+                    draw_icon(pm, icons, IconId::Pin, pin_icon_sz, theme.accent, px, py, clip, 1.0);
+                }
+                if show_mute {
+                    let unclipped_mute = Rect::new(
+                        unclipped_tab.right() - full_collapsed_mute_sz,
+                        unclipped_tab.y,
+                        full_collapsed_mute_sz,
+                        full_collapsed_mute_sz,
+                    );
+                    let is_muted = tab.is_some_and(|t| t.muted);
+                    let badge_bg = if is_mute_hovered {
+                        pal.hover_eff
+                    } else if is_active {
+                        pal.tab_active_eff
+                    } else {
+                        pal.surface_eff
+                    };
+                    draw_rounded_rect_clipped(
+                        pm,
+                        unclipped_mute,
+                        unclipped_mute.h as f32 * 0.5,
+                        Some(badge_bg),
+                        Some((pal.border_eff, 1.0)),
+                        clip,
+                    );
+                    let mute_tint = if is_muted {
+                        theme.danger_fg()
+                    } else {
+                        theme.accent
+                    };
+                    let mx = unclipped_mute.x + (unclipped_mute.w - mute_icon_sz as i32) / 2;
+                    let my = unclipped_mute.y + (unclipped_mute.h - mute_icon_sz as i32) / 2;
+                    draw_icon(
+                        pm,
+                        icons,
+                        if is_muted { IconId::Mute } else { IconId::Audio },
+                        mute_icon_sz,
+                        mute_tint,
+                        mx,
+                        my,
+                        clip,
+                        1.0,
+                    );
+                }
             }
         }
 
@@ -1099,39 +1314,39 @@ pub(super) fn draw_left_rail(
                 } else {
                     scale_px(18, dpi).max(6).min(clip.h)
                 };
-                let min_y = clip.y;
-                let max_y = (clip.bottom() - glide_h).max(min_y);
-                let bar_y = (ind_cy.round() as i32 - glide_h / 2).clamp(min_y, max_y);
+                let bar_y = ind_cy.round() as i32 - glide_h / 2;
                 let accent_bar = Rect::new(clip.x, bar_y, bar_w.min(clip.w), glide_h);
-                if pal.is_glass {
-                    let glow_bar = Rect::new(
-                        accent_bar.x,
-                        accent_bar.y - 1,
-                        accent_bar.w + scale_px(2, dpi).max(2),
-                        accent_bar.h + 2,
-                    );
+                if !intersect_rect(accent_bar, clip).is_empty() {
+                    if pal.is_glass {
+                        let glow_bar = Rect::new(
+                            accent_bar.x,
+                            accent_bar.y - 1,
+                            accent_bar.w + scale_px(2, dpi).max(2),
+                            accent_bar.h + 2,
+                        );
+                        draw_rounded_rect_clipped(
+                            pm,
+                            glow_bar,
+                            glow_bar.w as f32 * 0.5,
+                            Some(scale_alpha(pal.accent, (0.28 + 0.32 * tab_pulse).clamp(0.0, 1.0))),
+                            None,
+                            clip,
+                        );
+                    }
+                    let ind_r = if pal.is_swiss { 0.0 } else { bar_w as f32 * 0.5 };
                     draw_rounded_rect_clipped(
                         pm,
-                        glow_bar,
-                        glow_bar.w as f32 * 0.5,
-                        Some(scale_alpha(pal.accent, (0.28 + 0.32 * tab_pulse).clamp(0.0, 1.0))),
+                        accent_bar,
+                        ind_r,
+                        Some(theme.accent),
                         None,
                         clip,
                     );
                 }
-                let ind_r = if pal.is_swiss { 0.0 } else { bar_w as f32 * 0.5 };
-                draw_rounded_rect_clipped(
-                    pm,
-                    accent_bar,
-                    ind_r,
-                    Some(theme.accent),
-                    None,
-                    clip,
-                );
             }
         }
 
-        // Subtle vertical overflow fade masks at top/bottom of `tab_list_clip`.
+        // Subtle vertical overflow fade masks + thin scroll thumb along rail right gutter.
         if layout.max_tab_scroll > 0 {
             let fade_h = scale_px(18, dpi).min(clip.h / 3);
             if state.tab_scroll_offset > 0 && fade_h > 0 {
@@ -1152,6 +1367,27 @@ pub(super) fn draw_left_rail(
                     Color::rgba(bot_c.r, bot_c.g, bot_c.b, 0),
                     bot_c,
                     pal.use_transparent_glass,
+                );
+            }
+            let gutter_w = rail.right() - 1 - clip.right();
+            if gutter_w >= 3 {
+                let thumb_w = scale_px(2, dpi).max(2).min(gutter_w - 1);
+                let thumb_x = clip.right() + ((gutter_w - thumb_w) / 2).max(1);
+                let total_h = (clip.h + layout.max_tab_scroll).max(1);
+                let thumb_h = ((clip.h as f32 / total_h as f32) * clip.h as f32)
+                    .round()
+                    .clamp(scale_px(24, dpi) as f32, clip.h as f32) as i32;
+                let travel = (clip.h - thumb_h).max(0);
+                let ratio = state.tab_scroll_offset.clamp(0, layout.max_tab_scroll) as f32
+                    / layout.max_tab_scroll as f32;
+                let thumb_y = clip.y + (ratio * travel as f32).round() as i32;
+                draw_rounded_rect_clipped(
+                    pm,
+                    Rect::new(thumb_x, thumb_y, thumb_w, thumb_h),
+                    thumb_w as f32 * 0.5,
+                    Some(scale_alpha(theme.muted_fg, 0.42)),
+                    None,
+                    rail,
                 );
             }
         }

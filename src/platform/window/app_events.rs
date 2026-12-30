@@ -100,6 +100,9 @@ impl BrowserApp {
                             TabLifecycleState::BackgroundLive
                         };
                     }
+                    if is_visible {
+                        self.webview.refresh_tab_corner_rgn(tab_id);
+                    }
                     if tab_id == self.session.focused_tab_id() {
                         self.focus_active_webview_if_unobscured();
                     }
@@ -200,11 +203,36 @@ impl BrowserApp {
                             tab.tls_valid = None;
                         }
                     }
+                    let anim_on = self.popup_animations_enabled();
                     if loading {
+                        let initial = if anim_on { 0.12 } else { 0.45 };
                         self.tab_loading_progress
                             .entry(tab_id)
-                            .and_modify(|p| *p = (*p).max(0.25))
-                            .or_insert(0.25);
+                            .and_modify(|lb| {
+                                if lb.fade_elapsed.is_some() {
+                                    lb.progress = initial;
+                                    lb.fade_elapsed = None;
+                                } else {
+                                    lb.progress = lb.progress.max(initial);
+                                }
+                            })
+                            .or_insert(TabLoadBarState {
+                                progress: initial,
+                                fade_elapsed: None,
+                            });
+                        if tab_id == self.session.focused_tab_id() {
+                            self.ensure_anim_timer();
+                        }
+                    } else if anim_on {
+                        if let Some(lb) = self.tab_loading_progress.get_mut(&tab_id) {
+                            if lb.fade_elapsed.is_none() {
+                                lb.progress = 1.0;
+                                lb.fade_elapsed = Some(0.0);
+                            }
+                        }
+                        if tab_id == self.session.focused_tab_id() {
+                            self.ensure_anim_timer();
+                        }
                     } else {
                         self.tab_loading_progress.remove(&tab_id);
                     }
@@ -226,7 +254,19 @@ impl BrowserApp {
                             tab.tls_valid = None;
                         }
                     }
-                    self.tab_loading_progress.remove(&tab_id);
+                    if self.popup_animations_enabled() {
+                        if let Some(lb) = self.tab_loading_progress.get_mut(&tab_id) {
+                            if lb.fade_elapsed.is_none() {
+                                lb.progress = 1.0;
+                                lb.fade_elapsed = Some(0.0);
+                            }
+                        }
+                        if tab_id == self.session.focused_tab_id() {
+                            self.ensure_anim_timer();
+                        }
+                    } else {
+                        self.tab_loading_progress.remove(&tab_id);
+                    }
                     if ok && !self.is_private {
                         if let (Some(ref db), Some(tab)) =
                             (&self.db, self.session.tab(tab_id))
@@ -1774,6 +1814,41 @@ impl BrowserApp {
                 drag.active = true;
             }
             if drag.active {
+                // Auto-scroll overflowing tab strip when dragging near start/end edge of `tab_list_clip`.
+                if self.layout.max_tab_scroll > 0 && !self.layout.tab_list_clip.is_empty() {
+                    let clip = self.layout.tab_list_clip;
+                    let step = scale_px(18, self.dpi_scale).max(8);
+                    let scroll_delta = if is_top {
+                        let edge = scale_px(24, self.dpi_scale).min(clip.w / 4).max(8);
+                        if x < clip.x + edge {
+                            -step
+                        } else if x > clip.right() - edge {
+                            step
+                        } else {
+                            0
+                        }
+                    } else {
+                        let edge = scale_px(24, self.dpi_scale).min(clip.h / 4).max(8);
+                        if y < clip.y + edge {
+                            -step
+                        } else if y > clip.bottom() - edge {
+                            step
+                        } else {
+                            0
+                        }
+                    };
+                    if scroll_delta != 0 {
+                        let next_scroll = (self.tab_scroll_offset + scroll_delta)
+                            .clamp(0, self.layout.max_tab_scroll);
+                        if next_scroll != self.tab_scroll_offset {
+                            self.tab_scroll_offset = next_scroll;
+                            self.motion.tab_scroll.snap(next_scroll as f32);
+                            self.sync_layout_and_views();
+                            self.sync_active_tab_indicator_target(false);
+                            self.invalidate();
+                        }
+                    }
+                }
                 if let Some(from_idx) = self
                     .session
                     .active_workspace()
@@ -1837,28 +1912,49 @@ impl BrowserApp {
         }
 
         let next_hover_tab = match target {
-            HitTarget::Tab(id) | HitTarget::TabClose(id) => Some(id),
+            HitTarget::Tab(id) | HitTarget::TabClose(id) | HitTarget::TabMute(id) => Some(id),
             _ => None,
         };
         if next_hover_tab != self.hovered_preview_tab {
             self.hovered_preview_tab = next_hover_tab;
-            let rect = next_hover_tab.and_then(|id| self.find_tab_rect(id));
-            self.on_tab_hover_changed(next_hover_tab, rect);
+            if !matches!(target, HitTarget::TabMute(_)) {
+                let rect = next_hover_tab.and_then(|id| self.find_tab_rect(id));
+                self.on_tab_hover_changed(next_hover_tab, rect);
+            }
         }
 
         let next_tip_target = match target {
-            HitTarget::Workspace(_)
+            HitTarget::SidebarToggle
+            | HitTarget::Back
+            | HitTarget::Forward
+            | HitTarget::Reload
             | HitTarget::Home
             | HitTarget::UrlBookmark
+            | HitTarget::Shield
+            | HitTarget::ZoomPill
             | HitTarget::Passwords
             | HitTarget::Downloads
+            | HitTarget::GameMode
+            | HitTarget::SplitToggle
+            | HitTarget::RamPill
+            | HitTarget::Menu
+            | HitTarget::NewTab
+            | HitTarget::TabMute(_)
+            | HitTarget::SplitSwap
+            | HitTarget::SplitCloseLeft
+            | HitTarget::SplitCloseRight
+            | HitTarget::Workspace(_)
             | HitTarget::Settings => target,
             _ => HitTarget::None,
         };
         if next_tip_target != self.hovered_tooltip_target {
+            let prev_tip = self.hovered_tooltip_target;
             self.hovered_tooltip_target = next_tip_target;
-            if next_hover_tab.is_none() {
+            if next_hover_tab.is_none() || matches!(next_tip_target, HitTarget::TabMute(_)) {
                 self.on_tooltip_hover_changed(next_tip_target);
+            } else if matches!(prev_tip, HitTarget::TabMute(_)) {
+                let rect = next_hover_tab.and_then(|id| self.find_tab_rect(id));
+                self.on_tab_hover_changed(next_hover_tab, rect);
             }
         }
     }
@@ -1989,6 +2085,31 @@ impl BrowserApp {
                     SetCapture(self.hwnd);
                 }
             }
+            HitTarget::SplitHeaderLeft | HitTarget::SplitHeaderRight => {
+                let pane = if target == HitTarget::SplitHeaderLeft {
+                    SplitPane::Left
+                } else {
+                    SplitPane::Right
+                };
+                if self
+                    .session
+                    .active_workspace()
+                    .split
+                    .is_some_and(|s| s.focused != pane)
+                {
+                    self.session.focus_split_pane(pane);
+                    self.sync_url_display();
+                    self.refresh_password_match_cache();
+                    self.refresh_bookmark_state_cache();
+                    self.sync_layout_and_views();
+                    self.sync_active_tab_indicator_target(true);
+                    self.sync_status_pill();
+                    self.focus_active_webview_if_unobscured();
+                    self.invalidate();
+                } else {
+                    self.focus_active_webview_if_unobscured();
+                }
+            }
             HitTarget::SplitCloseLeft | HitTarget::SplitCloseRight => {
                 let pane = if target == HitTarget::SplitCloseLeft {
                     SplitPane::Left
@@ -2065,7 +2186,7 @@ impl BrowserApp {
 
     pub(super) fn on_middle_button_down(&mut self, x: i32, y: i32) {
         match hit_test(&self.layout, x, y) {
-            HitTarget::Tab(tab_id) | HitTarget::TabClose(tab_id) => {
+            HitTarget::Tab(tab_id) | HitTarget::TabClose(tab_id) | HitTarget::TabMute(tab_id) => {
                 self.pending_hover = None;
                 self.hovered_preview_tab = None;
                 self.deferred_ops
@@ -2080,8 +2201,9 @@ impl BrowserApp {
     }
 
     pub(super) fn on_right_button_up(&mut self, x: i32, y: i32) {
-        if let HitTarget::Tab(tab_id) | HitTarget::TabClose(tab_id) =
-            hit_test(&self.layout, x, y)
+        if let HitTarget::Tab(tab_id)
+        | HitTarget::TabClose(tab_id)
+        | HitTarget::TabMute(tab_id) = hit_test(&self.layout, x, y)
         {
             self.on_tab_context_menu(tab_id, x, y);
         }

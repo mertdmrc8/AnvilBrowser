@@ -72,6 +72,13 @@ use super::actions::{
 const WM_PRINTCLIENT: u32 = 0x0318;
 const PRF_ERASEBKGND: usize = 0x0008;
 const PRF_CLIENT: usize = 0x0004;
+const MK_LBUTTON: usize = 0x0001;
+const WM_SETFOCUS: u32 = 0x0007;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_CUT: u32 = 0x0300;
+const WM_PASTE: u32 = 0x0302;
+const WM_CLEAR: u32 = 0x0303;
+const WM_UNDO: u32 = 0x0304;
 
 const MAIN_CLASS_NAME: PCWSTR = w!("AnvilBrowserMainWindow");
 const PRIVATE_CLASS_NAME: PCWSTR = w!("AnvilBrowserPrivateWindow");
@@ -352,6 +359,10 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
     });
     let popup_host =
         PopupHost::new(raw_hwnd, initial_settings.theme, popup_action_tx, wake_popup)?;
+    popup_host.set_animations_enabled(
+        !initial_settings.game_flow_mode
+            && initial_settings.animation_speed != crate::config::AnimationSpeed::Off,
+    );
     let popup_open_flag = popup_host.popover_open_flag();
     let hover_visible_flag = popup_host.hover_visible_flag();
     let find_visible_flag = popup_host.find_visible_flag();
@@ -1219,6 +1230,9 @@ pub(super) fn exec_deferred_ops(
             DeferredWinOp::StopAnimTimer => unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_ID_ANIM);
             },
+            DeferredWinOp::SetPopupAnimationsEnabled(enabled) => {
+                popup_host.set_animations_enabled(enabled);
+            }
             DeferredWinOp::DestroyMainWindow => unsafe {
                 let _ = DestroyWindow(hwnd);
             },
@@ -1320,7 +1334,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_NCMOUSEMOVE => {
             if wparam.0 as i32 == HTMAXBUTTON as i32 {
-                let _ = with_ctx(hwnd, |ctx| {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         if !app.tracking_nc_mouse_leave {
                             let mut tme = TRACKMOUSEEVENT {
@@ -1335,15 +1349,30 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                         if app.hovered_target != HitTarget::WinMax {
                             app.hovered_target = HitTarget::WinMax;
+                            if app.popup_animations_enabled() {
+                                app.motion.hover_alpha.snap(0.15);
+                                app.motion
+                                    .hover_alpha
+                                    .set_target(1.0, ChromeMotionState::HOVER_DURATION_SECS);
+                                app.ensure_anim_timer();
+                            } else {
+                                app.motion.hover_alpha.snap(1.0);
+                            }
                             app.invalidate();
                         }
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
                     }
-                });
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
             } else {
                 let _ = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         if app.hovered_target == HitTarget::WinMax {
                             app.hovered_target = HitTarget::None;
+                            app.motion.hover_alpha.snap(1.0);
                             app.invalidate();
                         }
                     }
@@ -1358,6 +1387,7 @@ unsafe extern "system" fn main_wnd_proc(
                     app.win_max_pressed = false;
                     if app.hovered_target == HitTarget::WinMax {
                         app.hovered_target = HitTarget::None;
+                        app.motion.hover_alpha.snap(1.0);
                         app.invalidate();
                     }
                 }
@@ -1398,7 +1428,14 @@ unsafe extern "system" fn main_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SETCURSOR => {
-            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+            let hit_code = (lparam.0 & 0xFFFF) as u32;
+            if hit_code == HTMAXBUTTON {
+                if let Ok(cursor) = LoadCursorW(None, IDC_HAND) {
+                    SetCursor(Some(cursor));
+                }
+                return LRESULT(1);
+            }
+            if hit_code == HTCLIENT {
                 let cursor_id = with_ctx(hwnd, |ctx| {
                     let Ok(app) = ctx.app.try_borrow() else {
                         return IDC_ARROW;
@@ -1429,6 +1466,8 @@ unsafe extern "system" fn main_wnd_proc(
                             | HitTarget::ZoomPill
                             | HitTarget::Downloads
                             | HitTarget::GameMode
+                            | HitTarget::SplitHeaderLeft
+                            | HitTarget::SplitHeaderRight
                             | HitTarget::SplitCloseLeft
                             | HitTarget::SplitCloseRight
                             | HitTarget::SplitSwap
@@ -2405,9 +2444,26 @@ unsafe extern "system" fn url_edit_subclass_proc(
             }
             res
         }
-        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+        WM_LBUTTONDOWN
+        | WM_LBUTTONUP
+        | WM_LBUTTONDBLCLK
+        | WM_PASTE
+        | WM_CUT
+        | WM_CLEAR
+        | WM_UNDO
+        | EM_SETSEL
+        | WM_SETFOCUS => {
             let res = DefSubclassProc(hwnd, msg, wparam, lparam);
             if with_ctx(main_hwnd, |ctx| ctx.glass_active.get()).unwrap_or(false) {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            res
+        }
+        WM_MOUSEMOVE => {
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            if (wparam.0 & MK_LBUTTON) != 0
+                && with_ctx(main_hwnd, |ctx| ctx.glass_active.get()).unwrap_or(false)
+            {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             res

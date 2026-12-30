@@ -54,12 +54,15 @@ use webview2_com::{
     CreateCoreWebView2EnvironmentCompletedHandler,
     ExecuteScriptCompletedHandler, WebResourceRequestedEventHandler,
 };
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn,
+};
 use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
 use windows::Win32::UI::Shell::{SHCreateMemStream, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow,
-    IsWindow, SW_SHOWNORMAL,
+    DestroyWindow, GetClassNameW, GetWindow, GetWindowRect, IsWindow, IsWindowVisible, GW_CHILD,
+    GW_HWNDNEXT, SW_SHOWNORMAL,
 };
 use windows_core::{w, BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 
@@ -355,6 +358,10 @@ pub(super) struct TabTokens {
 }
 
 pub(super) struct LiveTab {
+    pub(super) parent_hwnd: isize,
+    pub(super) bounds: Rect,
+    pub(super) child_hwnd: Option<isize>,
+    pub(super) last_rgn: Option<(i32, i32, i32)>,
     pub(super) controller: ICoreWebView2Controller,
     pub(super) webview: ICoreWebView2,
     pub(super) tokens: TabTokens,
@@ -435,6 +442,7 @@ pub struct WebViewManager {
     pub(super) autofill_state: Rc<Cell<(bool, bool)>>,
     pub(super) pending_clear_data: Option<i32>,
     pub(super) download_dir: Arc<RwLock<Option<PathBuf>>>,
+    pub(super) viewport_corner_radius: i32,
 }
 
 impl WebViewManager {
@@ -485,6 +493,29 @@ impl WebViewManager {
             autofill_state: Rc::new(Cell::new((true, true))),
             pending_clear_data: None,
             download_dir: Arc::new(RwLock::new(None)),
+            viewport_corner_radius: 0,
+        }
+    }
+
+    pub fn set_viewport_corner_radius(&mut self, radius_px: i32) {
+        let r = radius_px.max(0);
+        let changed = r != self.viewport_corner_radius;
+        self.viewport_corner_radius = r;
+        if changed {
+            for tab in self.tabs.values_mut() {
+                if tab.visible {
+                    apply_tab_corner_rgn(tab, r);
+                }
+            }
+        }
+    }
+
+    pub fn refresh_tab_corner_rgn(&mut self, tab_id: TabId) {
+        let r = self.viewport_corner_radius;
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            if tab.visible {
+                apply_tab_corner_rgn(tab, r);
+            }
         }
     }
 
@@ -572,10 +603,12 @@ impl WebViewManager {
             tab.active_sleep_op.store(0, Ordering::Release);
             tab.sleep_op = None;
             tab.visible = true;
+            tab.bounds = bounds;
             apply_bounds(&tab.controller, bounds);
             apply_zoom(&tab.controller, safe_zoom);
             apply_muted(&tab.webview, muted);
             set_controller_visibility_and_memory(&tab.controller, &tab.webview, true, false);
+            apply_tab_corner_rgn(tab, self.viewport_corner_radius);
             let current_url = read_webview_source(&tab.webview);
             if is_internal_url(&url) {
                 // Do not pass internal `anvil://*` routes to Chromium Navigate(); caller invokes navigate_to_html.
@@ -648,8 +681,13 @@ impl WebViewManager {
     }
 
     pub fn set_tab_bounds(&mut self, tab_id: TabId, bounds: Rect) {
-        if let Some(tab) = self.tabs.get(&tab_id) {
+        let r = self.viewport_corner_radius;
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            tab.bounds = bounds;
             apply_bounds(&tab.controller, bounds);
+            if tab.visible {
+                apply_tab_corner_rgn(tab, r);
+            }
         } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
             req.bounds = bounds;
         } else if let Some(req) = self.pending_tabs.get_mut(&tab_id) {
@@ -658,6 +696,7 @@ impl WebViewManager {
     }
 
     pub fn set_tab_visible(&mut self, tab_id: TabId, visible: bool, low_memory: bool) {
+        let r = self.viewport_corner_radius;
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
             tab.visible = visible;
             if visible {
@@ -670,6 +709,9 @@ impl WebViewManager {
                 visible,
                 low_memory,
             );
+            if visible {
+                apply_tab_corner_rgn(tab, r);
+            }
         } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
             req.visible = visible;
             req.low_memory = low_memory;
@@ -1938,6 +1980,10 @@ impl WebViewManager {
         if let Some(old) = self.tabs.insert(
             tab_id,
             LiveTab {
+                parent_hwnd: req.parent_hwnd,
+                bounds: req.bounds,
+                child_hwnd: None,
+                last_rgn: None,
                 controller,
                 webview,
                 tokens,
@@ -1953,6 +1999,12 @@ impl WebViewManager {
             },
         ) {
             teardown_live_tab(old);
+        }
+        if req.visible {
+            let r = self.viewport_corner_radius;
+            if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                apply_tab_corner_rgn(tab, r);
+            }
         }
 
         if let Some(html) = req.pending_html {
@@ -2151,6 +2203,105 @@ pub(super) fn apply_bounds(controller: &ICoreWebView2Controller, bounds: Rect) {
     };
     unsafe {
         let _ = controller.SetBounds(rect);
+    }
+}
+
+fn find_tab_child_hwnd(parent_hwnd: HWND, bounds: Rect, cached: Option<isize>) -> Option<HWND> {
+    let matches_bounds = |child: HWND| -> bool {
+        if child.0.is_null() || !unsafe { IsWindow(Some(child)).as_bool() } {
+            return false;
+        }
+        if !unsafe { IsWindowVisible(child).as_bool() } {
+            return false;
+        }
+        let mut cls = [0u16; 32];
+        let len = unsafe { GetClassNameW(child, &mut cls) } as usize;
+        if len > 0 && String::from_utf16_lossy(&cls[..len]).eq_ignore_ascii_case("edit") {
+            return false;
+        }
+        let mut wrc = RECT::default();
+        if unsafe { GetWindowRect(child, &mut wrc) }.is_err() {
+            return false;
+        }
+        let mut tl = POINT {
+            x: wrc.left,
+            y: wrc.top,
+        };
+        let mut br = POINT {
+            x: wrc.right,
+            y: wrc.bottom,
+        };
+        if !unsafe { ScreenToClient(parent_hwnd, &mut tl).as_bool() }
+            || !unsafe { ScreenToClient(parent_hwnd, &mut br).as_bool() }
+        {
+            return false;
+        }
+        let cw = br.x - tl.x;
+        let ch = br.y - tl.y;
+        (tl.x - bounds.x).abs() <= 2
+            && (tl.y - bounds.y).abs() <= 2
+            && (cw - bounds.w).abs() <= 2
+            && (ch - bounds.h).abs() <= 2
+    };
+
+    if let Some(raw) = cached {
+        let h = HWND(raw as *mut _);
+        if matches_bounds(h) {
+            return Some(h);
+        }
+    }
+    let mut child = unsafe { GetWindow(parent_hwnd, GW_CHILD) }.ok()?;
+    while !child.0.is_null() {
+        if matches_bounds(child) {
+            return Some(child);
+        }
+        match unsafe { GetWindow(child, GW_HWNDNEXT) } {
+            Ok(next) if !next.0.is_null() && next != child => child = next,
+            _ => break,
+        }
+    }
+    None
+}
+
+pub(super) fn apply_tab_corner_rgn(tab: &mut LiveTab, radius_px: i32) {
+    if tab.parent_hwnd == 0 || tab.bounds.w <= 0 || tab.bounds.h <= 0 {
+        return;
+    }
+    let parent = HWND(tab.parent_hwnd as *mut _);
+    let Some(child) = find_tab_child_hwnd(parent, tab.bounds, tab.child_hwnd) else {
+        return;
+    };
+    if tab.child_hwnd != Some(child.0 as isize) {
+        tab.child_hwnd = Some(child.0 as isize);
+        tab.last_rgn = None;
+    }
+    let r = radius_px.max(0);
+    if r <= 0 {
+        if tab.last_rgn.is_some() {
+            unsafe {
+                let _ = SetWindowRgn(child, None, true);
+            }
+            tab.last_rgn = None;
+        }
+        return;
+    }
+    let desired = (tab.bounds.w, tab.bounds.h, r);
+    if tab.last_rgn == Some(desired) {
+        return;
+    }
+    let d = r.saturating_mul(2).min(tab.bounds.w).min(tab.bounds.h);
+    let hrgn = unsafe { CreateRoundRectRgn(0, 0, tab.bounds.w + 1, tab.bounds.h + 1, d, d) };
+    if hrgn.is_invalid() {
+        return;
+    }
+    // Windows owns `hrgn` upon a successful (nonzero) `SetWindowRgn`; only delete on failure (0).
+    let ok = unsafe { SetWindowRgn(child, Some(hrgn), true) };
+    if ok == 0 {
+        unsafe {
+            let _ = DeleteObject(hrgn.into());
+        }
+    } else {
+        tab.last_rgn = Some(desired);
     }
 }
 

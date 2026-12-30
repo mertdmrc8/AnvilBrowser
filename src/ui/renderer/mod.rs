@@ -24,10 +24,14 @@ use crate::ui::layout::{
     scale_px, ChromeLayout, HitTarget, Rect,
 };
 
+pub const URL_PLACEHOLDER_DISPLAY: &str = "Arama yap veya adres yaz...";
+
 pub(super) const WIN_CLOSE_HOVER_RED: Color = Color::hex(0xEF4444);
 pub(super) const WIN_CLOSE_HOVER_FG: Color = Color::hex(0xFFFFFF);
 pub(super) const PRIVATE_BADGE_BG: Color = Color::rgba(0x8B, 0x5C, 0xF6, 0x26);
 pub(super) const PRIVATE_BADGE_BORDER: Color = Color::rgba(0x8B, 0x5C, 0xF6, 0x80);
+pub(super) const PRIVATE_BAR_ACCENT: Color = Color::rgba(0x8B, 0x5C, 0xF6, 0xC8);
+pub(super) const PRIVATE_BAR_WASH: Color = Color::rgba(0x8B, 0x5C, 0xF6, 0x14);
 pub(super) const SLEEP_OPACITY: f32 = 0.50;
 pub(super) const ROUNDED_CORNER_KAPPA: f32 = 0.552_284_8;
 pub(super) const MAX_TEXT_CACHE_ENTRIES: usize = 384;
@@ -73,7 +77,10 @@ pub struct ChromeRenderState<'a> {
     pub can_go_forward: bool,
     pub is_loading: bool,
     pub loading_progress: f32,
+    pub loading_bar_alpha: f32,
     pub tls_error: bool,
+    pub is_insecure_http: bool,
+    pub is_maximized: bool,
     pub status_text: &'a str,
     pub zoom_percent: u16,
     pub active_downloads_count: usize,
@@ -612,7 +619,32 @@ fn draw_split_headers(
             pal.input_bg_eff
         };
         let (ft, fb) = pill_sheen(bg, pal, if is_focused { 0.08 } else { 0.04 });
-        fill_rect_linear_v(pm, hdr, ft, fb);
+        let hdr_r = if theme.canvas_radius > 0.0 {
+            (theme.canvas_radius * dpi).min(hdr.h as f32 * 0.45)
+        } else {
+            0.0
+        };
+        if hdr_r > 0.5 {
+            let ext_h = hdr.h + hdr_r.ceil() as i32;
+            let rounded_top = Rect::new(hdr.x, hdr.y, hdr.w, ext_h);
+            draw_glass_pill_clipped(
+                pm,
+                rounded_top,
+                hdr_r,
+                ft,
+                fb,
+                scale_alpha(pal.specular_top, if is_focused { 0.85 } else { 0.45 }),
+                if is_focused {
+                    pal.accent_border_eff
+                } else {
+                    pal.border_eff
+                },
+                1.0,
+                hdr,
+            );
+        } else {
+            fill_rect_linear_v(pm, hdr, ft, fb);
+        }
         draw_hline_clipped(
             pm,
             hdr.x,
@@ -627,8 +659,28 @@ fn draw_split_headers(
         );
         if is_focused {
             let ind_h = scale_px(2, dpi).max(2);
-            let ind = Rect::new(hdr.x, hdr.y, hdr.w, ind_h.min(hdr.h));
-            fill_rect(pm, ind, theme.accent);
+            let ind_inset = if hdr_r > 0.5 {
+                (hdr_r * 0.55).round() as i32
+            } else {
+                0
+            }
+            .min(hdr.w / 4);
+            let ind_w = (hdr.w - 2 * ind_inset).max(0);
+            if ind_w > 0 {
+                let ind = Rect::new(hdr.x + ind_inset, hdr.y, ind_w, ind_h.min(hdr.h));
+                if hdr_r > 0.5 {
+                    draw_rounded_rect_clipped(
+                        pm,
+                        ind,
+                        ind.h as f32 * 0.5,
+                        Some(theme.accent),
+                        None,
+                        hdr,
+                    );
+                } else {
+                    fill_rect(pm, ind, theme.accent);
+                }
+            }
         }
 
         let mut right_limit = hdr.right() - scale_px(6, dpi);
@@ -654,7 +706,7 @@ fn draw_split_headers(
                 draw_icon_button(
                     pm,
                     swap_r,
-                    IconId::Split,
+                    IconId::Swap,
                     btn_icon_sz,
                     state.hovered_target == HitTarget::SplitSwap,
                     false,
@@ -788,11 +840,23 @@ fn draw_top_bar(
     } else {
         fill_rect(pm, top, pal.surface_eff);
     }
+    if state.is_private && top.w > 0 && top.h > 0 {
+        fill_rect(pm, top, PRIVATE_BAR_WASH);
+        let strip_h = scale_px(2, dpi).max(2).min(top.h);
+        fill_rect(pm, Rect::new(top.x, top.y, top.w, strip_h), PRIVATE_BAR_ACCENT);
+    }
     let sep = Rect::new(top.x, top.bottom() - 1, top.w, 1);
     fill_rect(pm, sep, pal.border_eff);
 
     // Glowing 2px accent loading progress bar along the bottom edge of top_bar.
-    if state.is_loading && top.w > 0 && top.h > 0 {
+    let bar_alpha = if state.loading_bar_alpha > 0.005 {
+        state.loading_bar_alpha.clamp(0.0, 1.0)
+    } else if state.is_loading {
+        1.0
+    } else {
+        0.0
+    };
+    if bar_alpha > 0.005 && (state.is_loading || state.loading_progress > 0.0) && top.w > 0 && top.h > 0 {
         let prog = if state.loading_progress.is_finite() {
             state.loading_progress.clamp(0.05, 1.0)
         } else {
@@ -804,12 +868,12 @@ fn draw_top_bar(
         fill_rect(
             pm,
             Rect::new(top.x, top.bottom() - glow_h, bar_w, glow_h),
-            scale_alpha(theme.accent, 0.28),
+            scale_alpha(theme.accent, 0.28 * bar_alpha),
         );
         fill_rect(
             pm,
             Rect::new(top.x, top.bottom() - bar_h, bar_w, bar_h),
-            theme.accent,
+            scale_alpha(theme.accent, bar_alpha),
         );
     }
 
@@ -1096,7 +1160,11 @@ fn draw_top_bar(
         draw_window_button(
             pm,
             layout.win_max_btn,
-            IconId::WinMax,
+            if state.is_maximized {
+                IconId::WinRestore
+            } else {
+                IconId::WinMax
+            },
             win_icon_sz,
             state.hovered_target == HitTarget::WinMax,
             false,
@@ -1390,13 +1458,15 @@ fn draw_url_box(
 
     let pad_x = scale_px(9, dpi);
     let icon_sz = scale_px(13, dpi).max(1) as u32;
-    let icon_id = if state.tls_error || state.is_https {
+    let icon_id = if state.tls_error || state.is_insecure_http {
+        IconId::LockWarn
+    } else if state.is_https {
         IconId::Lock
     } else {
         IconId::Globe
     };
-    let icon_tint = if state.tls_error {
-        WIN_CLOSE_HOVER_RED
+    let icon_tint = if state.tls_error || state.is_insecure_http {
+        theme.danger_fg()
     } else if state.is_https {
         theme.accent
     } else {
@@ -1440,6 +1510,29 @@ fn draw_url_box(
             TextAlign::Center,
             badge_rect,
         );
+        right_limit = badge_rect.x - scale_px(6, dpi);
+    } else if state.is_private && !state.url_edit_active && rect.w >= scale_px(90, dpi) {
+        let badge_w = scale_px(22, dpi);
+        let badge_h = scale_px(18, dpi).min((rect.h - 6).max(1));
+        let badge_rect = Rect::new(
+            right_limit - badge_w,
+            rect.y + (rect.h - badge_h) / 2,
+            badge_w,
+            badge_h,
+        );
+        let badge_bg = PRIVATE_BADGE_BG.opaque_over(pal.input_bg_eff);
+        let badge_border = PRIVATE_BADGE_BORDER.opaque_over(pal.input_bg_eff);
+        draw_rounded_rect(
+            pm,
+            badge_rect,
+            badge_h as f32 * 0.5,
+            Some(badge_bg),
+            Some((badge_border, 1.0)),
+        );
+        let sh_sz = scale_px(11, dpi).max(9) as u32;
+        let sx = badge_rect.x + (badge_rect.w - sh_sz as i32) / 2;
+        let sy = badge_rect.y + (badge_rect.h - sh_sz as i32) / 2;
+        draw_icon(pm, icons, IconId::Shield, sh_sz, theme.fg, sx, sy, badge_rect, 1.0);
         right_limit = badge_rect.x - scale_px(6, dpi);
     }
 
@@ -1491,16 +1584,63 @@ fn draw_url_box(
     // When `url_edit_active == true`, native Win32 EDIT overlays inside `url_box`;
     // skip painting `url_display` to avoid ghost text underneath the edit control.
     if !state.url_edit_active {
-        let text_x = ix + icon_sz as i32 + scale_px(7, dpi);
+        let mut text_x = ix + icon_sz as i32 + scale_px(7, dpi);
+        let warn_badge_label = if state.tls_error && rect.w >= scale_px(190, dpi) {
+            Some(("Güvenli değil", scale_px(76, dpi)))
+        } else if state.is_insecure_http && rect.w >= scale_px(180, dpi) {
+            Some(("Güvensiz", scale_px(56, dpi)))
+        } else {
+            None
+        };
+        if let Some((badge_txt, badge_w)) = warn_badge_label {
+            if text_x + badge_w + scale_px(32, dpi) < right_limit {
+                let badge_h = scale_px(18, dpi).min((rect.h - 6).max(1));
+                let badge_rect = Rect::new(
+                    text_x,
+                    rect.y + (rect.h - badge_h) / 2,
+                    badge_w,
+                    badge_h,
+                );
+                let danger = theme.danger_fg();
+                let warn_bg = Color::rgba(danger.r, danger.g, danger.b, 0x22)
+                    .opaque_over(pal.input_bg_eff);
+                let warn_border = Color::rgba(danger.r, danger.g, danger.b, 0x70)
+                    .opaque_over(pal.input_bg_eff);
+                draw_rounded_rect(
+                    pm,
+                    badge_rect,
+                    badge_h as f32 * 0.5,
+                    Some(warn_bg),
+                    Some((warn_border, 1.0)),
+                );
+                text.draw_line(
+                    pm,
+                    badge_txt,
+                    badge_rect,
+                    9.0 * dpi,
+                    danger,
+                    false,
+                    true,
+                    TextAlign::Center,
+                    badge_rect,
+                );
+                text_x = badge_rect.right() + scale_px(6, dpi);
+            }
+        }
         let text_w = (right_limit - text_x).max(0);
         if text_w > 0 {
             let text_rect = Rect::new(text_x, rect.y, text_w, rect.h);
+            let url_fg = if state.url_display == URL_PLACEHOLDER_DISPLAY {
+                theme.muted_fg
+            } else {
+                theme.fg
+            };
             text.draw_line(
                 pm,
                 state.url_display,
                 text_rect,
                 12.0 * dpi,
-                theme.fg,
+                url_fg,
                 pal.is_swiss,
                 false,
                 TextAlign::Left,

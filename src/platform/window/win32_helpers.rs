@@ -1,15 +1,18 @@
 use std::cell::Cell;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, POINT, RECT, S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject,
-    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_NORMAL, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    OUT_DEFAULT_PRECIS,
+    ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, EnumFontFamiliesExW, GetDC,
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ReleaseDC, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_MODERN, FF_SWISS, FIXED_PITCH,
+    FW_NORMAL, HGDIOBJ, LOGFONTW, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
+    TEXTMETRICW,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -19,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{w, HSTRING, PCWSTR};
 
-use crate::theme::{Color, ThemeTokens};
+use crate::theme::{Color, ThemeFamily, ThemeTokens};
 use crate::ui::layout::{
     scale_px, Rect,
 };
@@ -93,6 +96,14 @@ impl EditStyle {
         }
 
         let font_height = -(scale_px(12, dpi_scale).max(10));
+        let (pitch_and_family, face_name) = if theme.family == ThemeFamily::SwissEditorial {
+            (
+                ((FIXED_PITCH.0) | (FF_MODERN.0)) as u32,
+                swiss_mono_face_name(),
+            )
+        } else {
+            (((DEFAULT_PITCH.0) | (FF_SWISS.0)) as u32, w!("Segoe UI"))
+        };
         let new_font = unsafe {
             CreateFontW(
                 font_height,
@@ -107,8 +118,8 @@ impl EditStyle {
                 OUT_DEFAULT_PRECIS,
                 CLIP_DEFAULT_PRECIS,
                 CLEARTYPE_QUALITY,
-                ((DEFAULT_PITCH.0) | (FF_SWISS.0)) as u32,
-                w!("Segoe UI"),
+                pitch_and_family,
+                face_name,
             )
         };
         if !new_font.0.is_null() {
@@ -152,6 +163,52 @@ impl EditStyle {
                 let _ = DeleteObject(HGDIOBJ(old_brush as *mut _));
             }
         }
+    }
+}
+
+fn swiss_mono_face_name() -> PCWSTR {
+    static HAS_JETBRAINS_MONO: OnceLock<bool> = OnceLock::new();
+    let has_jb = *HAS_JETBRAINS_MONO.get_or_init(|| {
+        unsafe extern "system" fn enum_cb(
+            _lf: *const LOGFONTW,
+            _tm: *const TEXTMETRICW,
+            _font_type: u32,
+            lparam: LPARAM,
+        ) -> i32 {
+            let found = lparam.0 as *mut bool;
+            if !found.is_null() {
+                *found = true;
+            }
+            0
+        }
+        let hdc = unsafe { GetDC(None) };
+        if hdc.is_invalid() {
+            return false;
+        }
+        let mut lf = LOGFONTW {
+            lfCharSet: DEFAULT_CHARSET,
+            ..Default::default()
+        };
+        for (dst, src) in lf.lfFaceName.iter_mut().zip("JetBrains Mono".encode_utf16()) {
+            *dst = src;
+        }
+        let mut found = false;
+        unsafe {
+            let _ = EnumFontFamiliesExW(
+                hdc,
+                &lf,
+                Some(enum_cb),
+                LPARAM(&mut found as *mut bool as isize),
+                0,
+            );
+            let _ = ReleaseDC(None, hdc);
+        }
+        found
+    });
+    if has_jb {
+        w!("JetBrains Mono")
+    } else {
+        w!("Consolas")
     }
 }
 

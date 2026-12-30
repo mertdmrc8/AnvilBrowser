@@ -46,8 +46,8 @@ use crate::storage::{normalize_site_zoom_host, BrowserDb, PreEncryptedCredential
 use crate::theme::{theme_by_id, Color, ThemeId, ThemeTokens};
 use crate::ui::anim::ChromeMotionState;
 use crate::ui::layout::{
-    compute_layout_with_options, ChromeLayout,
-    HitTarget, LayoutOptions, Rect,
+    compute_active_tab_scroll_target, compute_layout_with_options, ChromeLayout, HitTarget,
+    LayoutOptions, Rect,
 };
 use crate::ui::popups::{
     HoverPreviewData,
@@ -55,6 +55,7 @@ use crate::ui::popups::{
 };
 use crate::ui::renderer::{
     decode_favicon_pixmap, tab_favicon_slot_px, ChromeRenderState, ChromeRenderer,
+    URL_PLACEHOLDER_DISPLAY,
 };
 use crate::updater::{ReleaseInfo, UpdateEvent};
 use crate::url_input::{extract_domain, format_display_url, resolve_omnibox_with_custom};
@@ -132,7 +133,13 @@ pub(super) const TAB_DRAG_THRESHOLD_LOGICAL: i32 = 6;
 pub(super) const ZOOM_STEP: f64 = 0.10;
 pub(super) const MIN_ZOOM: f64 = 0.25;
 pub(super) const MAX_ZOOM: f64 = 5.0;
-pub(super) const URL_PLACEHOLDER_DISPLAY: &str = "Arama yap veya adres yaz...";
+pub(super) const LOAD_FADE_DURATION_SECS: f32 = 0.18;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TabLoadBarState {
+    pub(super) progress: f32,
+    pub(super) fade_elapsed: Option<f32>,
+}
 
 
 pub(super) struct TabDragState {
@@ -329,6 +336,7 @@ pub(super) enum DeferredWinOp {
     },
     StartAnimTimer,
     StopAnimTimer,
+    SetPopupAnimationsEnabled(bool),
     DestroyMainWindow,
 }
 
@@ -405,7 +413,7 @@ pub(crate) struct BrowserApp {
     pub(super) crashed_tab_info: HashMap<TabId, (String, String)>,
     pub(super) tab_status_text: HashMap<TabId, String>,
     pub(super) toast_status: Option<(String, Instant)>,
-    pub(super) tab_loading_progress: HashMap<TabId, f32>,
+    pub(super) tab_loading_progress: HashMap<TabId, TabLoadBarState>,
     pub(super) has_any_downloads: bool,
     pub(super) renderer: ChromeRenderer,
     pub(super) layout: ChromeLayout,
@@ -788,7 +796,7 @@ impl BrowserApp {
             show_ram_pill: self.settings.show_ram_pill,
             show_workspaces: self.settings.show_workspaces,
             show_passwords_btn: !self.is_private,
-            show_zoom_pill: zoom_pct != 100,
+            show_zoom_pill: zoom_pct != self.settings.default_zoom_percent,
             show_downloads_btn: active_dl || self.has_any_downloads,
             show_game_mode_btn: self.settings.game_flow_mode,
             show_bookmark_star: self.focused_shows_bookmark_star(),
@@ -798,49 +806,61 @@ impl BrowserApp {
         }
     }
 
+    pub(super) fn popup_animations_enabled(&self) -> bool {
+        !self.settings.game_flow_mode && self.settings.animation_speed != AnimationSpeed::Off
+    }
+
+    pub(super) fn is_loading_animating(&self) -> bool {
+        if !self.popup_animations_enabled() {
+            return false;
+        }
+        let focused_id = self.session.focused_tab_id();
+        let Some(lb) = self.tab_loading_progress.get(&focused_id) else {
+            return false;
+        };
+        if lb.fade_elapsed.is_some() {
+            return true;
+        }
+        self.session
+            .tab(focused_id)
+            .is_some_and(|t| t.is_loading)
+            && lb.progress < 0.879
+    }
+
     pub(super) fn ensure_active_tab_scrolled_into_view(&mut self) {
         if self.layout.max_tab_scroll <= 0 || self.layout.tab_list_clip.is_empty() {
             return;
         }
         let focused_id = self.session.focused_tab_id();
-        let Some((_, tab_r, _)) = self
-            .layout
-            .tab_rects
+        let ws = self.session.active_workspace();
+        let tab_ids: Vec<TabId> = ws.tabs.iter().map(|t| t.id).collect();
+        let pinned_ids: Vec<TabId> = ws
+            .tabs
             .iter()
-            .find(|(id, r, _)| *id == focused_id && !r.is_empty())
-        else {
-            return;
-        };
-        let clip = self.layout.tab_list_clip;
-        let delta = if self.layout.is_top_tabs {
-            if tab_r.x < clip.x {
-                tab_r.x - clip.x
-            } else if tab_r.right() > clip.right() {
-                tab_r.right() - clip.right()
-            } else {
-                0
-            }
-        } else if tab_r.y < clip.y {
-            tab_r.y - clip.y
-        } else if tab_r.bottom() > clip.bottom() {
-            tab_r.bottom() - clip.bottom()
-        } else {
-            0
-        };
-        if delta != 0 {
-            let next = (self.tab_scroll_offset + delta).clamp(0, self.layout.max_tab_scroll);
-            if next != self.tab_scroll_offset {
-                self.tab_scroll_offset = next;
-                self.motion.tab_scroll.snap(next as f32);
-                self.sync_layout_and_views();
-            }
+            .filter(|t| t.pinned)
+            .map(|t| t.id)
+            .collect();
+        let next = compute_active_tab_scroll_target(
+            &self.layout,
+            &tab_ids,
+            &pinned_ids,
+            focused_id,
+            self.tab_scroll_offset,
+            self.dpi_scale,
+        );
+        if next != self.tab_scroll_offset {
+            self.tab_scroll_offset = next;
+            self.motion.tab_scroll.snap(next as f32);
+            self.sync_layout_and_views();
         }
     }
 
     pub(super) fn ensure_anim_timer(&mut self) {
-        if self.settings.game_flow_mode || self.settings.animation_speed == AnimationSpeed::Off {
+        if !self.popup_animations_enabled() {
             let prev_scroll = self.tab_scroll_offset;
             self.motion.snap_all();
+            self.tab_loading_progress
+                .retain(|_, lb| lb.fade_elapsed.is_none());
             let next_scroll = self.motion.tab_scroll.value().round() as i32;
             if next_scroll != prev_scroll {
                 self.tab_scroll_offset = next_scroll;
@@ -852,7 +872,8 @@ impl BrowserApp {
             }
             return;
         }
-        if self.motion.is_animating() && !self.anim_timer_running {
+        if (self.motion.is_animating() || self.is_loading_animating()) && !self.anim_timer_running
+        {
             self.anim_timer_running = true;
             self.last_anim_tick = Instant::now();
             self.deferred_ops.push(DeferredWinOp::StartAnimTimer);
@@ -910,10 +931,37 @@ impl BrowserApp {
                 self.sync_active_tab_indicator_target(false);
             }
         }
-        if step.changed || step.layout_changed {
+
+        let mut load_changed = false;
+        let focused_id = self.session.focused_tab_id();
+        let focused_loading = self.session.tab(focused_id).is_some_and(|t| t.is_loading);
+        let mut remove_load_entry = false;
+        if let Some(lb) = self.tab_loading_progress.get_mut(&focused_id) {
+            if let Some(ref mut fade) = lb.fade_elapsed {
+                *fade += dt;
+                load_changed = true;
+                if *fade >= LOAD_FADE_DURATION_SECS {
+                    remove_load_entry = true;
+                }
+            } else if focused_loading {
+                let remaining = (0.88 - lb.progress).max(0.0);
+                if remaining > 0.001 {
+                    lb.progress = (lb.progress + remaining * (1.0 - (-1.45 * dt).exp())).min(0.88);
+                    load_changed = true;
+                }
+            } else {
+                remove_load_entry = true;
+                load_changed = true;
+            }
+        }
+        if remove_load_entry {
+            self.tab_loading_progress.remove(&focused_id);
+        }
+
+        if step.changed || step.layout_changed || load_changed {
             self.invalidate();
         }
-        if !self.motion.is_animating() {
+        if !self.motion.is_animating() && !self.is_loading_animating() {
             self.anim_timer_running = false;
             self.deferred_ops.push(DeferredWinOp::StopAnimTimer);
         }
@@ -1516,7 +1564,19 @@ impl BrowserApp {
         }
     }
 
+    pub(super) fn viewport_corner_radius_px(&self) -> i32 {
+        if self.is_fullscreen() {
+            0
+        } else {
+            (self.theme().canvas_radius * self.dpi_scale)
+                .round()
+                .max(0.0) as i32
+        }
+    }
+
     pub(super) fn apply_webview_bounds_for_active_workspace(&mut self) {
+        let corner_r = self.viewport_corner_radius_px();
+        self.webview.set_viewport_corner_radius(corner_r);
         let ws = self.session.active_workspace();
         if let Some(split) = ws.split {
             if self.html_fullscreen {
@@ -1675,6 +1735,7 @@ impl BrowserApp {
         let focused_tab = self.session.tab(focused_id);
         let (
             is_https,
+            is_insecure_http,
             shield_count,
             adblock_paused_on_site,
             can_go_back,
@@ -1687,6 +1748,7 @@ impl BrowserApp {
                 tab.url
                     .get(..8)
                     .is_some_and(|p| p.eq_ignore_ascii_case("https://")),
+                super::app_popups::is_insecure_non_loopback_http(&tab.url),
                 tab.blocked_count,
                 AdblockService::is_page_paused(
                     &tab.url,
@@ -1701,6 +1763,7 @@ impl BrowserApp {
         } else {
             (
                 false,
+                false,
                 0,
                 false,
                 false,
@@ -1710,11 +1773,19 @@ impl BrowserApp {
                 self.settings.default_zoom_percent,
             )
         };
-        let loading_progress = self
-            .tab_loading_progress
-            .get(&focused_id)
-            .copied()
-            .unwrap_or(if is_loading { 0.35 } else { 0.0 });
+        let (loading_progress, loading_bar_alpha) =
+            if let Some(lb) = self.tab_loading_progress.get(&focused_id) {
+                let alpha = match lb.fade_elapsed {
+                    Some(elapsed) => (1.0 - elapsed / LOAD_FADE_DURATION_SECS).clamp(0.0, 1.0),
+                    None => 1.0,
+                };
+                (lb.progress, alpha)
+            } else if is_loading {
+                (0.12, 1.0)
+            } else {
+                (0.0, 0.0)
+            };
+        let is_maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
         let status_text = self
             .tab_status_text
             .get(&focused_id)
@@ -1792,7 +1863,10 @@ impl BrowserApp {
             can_go_forward,
             is_loading,
             loading_progress,
+            loading_bar_alpha,
             tls_error,
+            is_insecure_http,
+            is_maximized,
             status_text,
             zoom_percent,
             active_downloads_count,
@@ -2122,6 +2196,9 @@ impl BrowserApp {
         self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
             focus_webview: focus_target,
         });
+        if !self.popup_open_flag.get() && self.active_permission_request.is_none() {
+            self.show_next_permission_popover();
+        }
         self.invalidate();
     }
 
@@ -2158,6 +2235,9 @@ impl BrowserApp {
         self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
             focus_webview: Some(tab_id),
         });
+        if !self.popup_open_flag.get() && self.active_permission_request.is_none() {
+            self.show_next_permission_popover();
+        }
     }
 
     pub(super) fn dismiss_tab_scoped_popovers(&mut self) {
@@ -2741,17 +2821,17 @@ impl BrowserApp {
 
     pub(super) fn adjust_zoom(&mut self, delta: Option<f64>) {
         let tab_id = self.session.focused_tab_id();
+        let default_zoom = self.settings.default_zoom_factor();
         let Some((new_zoom, tab_url)) = self.session.tab_mut(tab_id).map(|tab| {
             let z = match delta {
                 Some(d) => (tab.zoom_factor + d).clamp(MIN_ZOOM, MAX_ZOOM),
-                None => 1.0,
+                None => default_zoom,
             };
             tab.zoom_factor = z;
             (z, tab.url.clone())
         }) else {
             return;
         };
-        let default_zoom = self.settings.default_zoom_factor();
         if !self.is_private {
             if let (Some(ref db), Some(host)) = (&self.db, normalize_site_zoom_host(&tab_url)) {
                 db.set_site_zoom_with_default(&host, new_zoom, default_zoom);
@@ -2828,7 +2908,13 @@ impl BrowserApp {
     pub(super) fn set_animation_speed(&mut self, speed: AnimationSpeed) {
         self.settings.animation_speed = speed;
         self.motion.set_speed_scale(speed.duration_scale());
+        self.deferred_ops
+            .push(DeferredWinOp::SetPopupAnimationsEnabled(
+                self.popup_animations_enabled(),
+            ));
         if speed == AnimationSpeed::Off {
+            self.tab_loading_progress
+                .retain(|_, lb| lb.fade_elapsed.is_none());
             self.tab_scroll_offset = self.motion.tab_scroll.value().round() as i32;
             if self.anim_timer_running {
                 self.anim_timer_running = false;
@@ -2848,6 +2934,10 @@ impl BrowserApp {
     pub(super) fn set_game_flow_mode(&mut self, enabled: bool) {
         self.settings.game_flow_mode = enabled;
         self.save_settings_if_normal();
+        self.deferred_ops
+            .push(DeferredWinOp::SetPopupAnimationsEnabled(
+                self.popup_animations_enabled(),
+            ));
         if enabled {
             let due = self
                 .sleep
@@ -2862,6 +2952,8 @@ impl BrowserApp {
             self.deferred_ops
                 .push(DeferredWinOp::CancelHoverTimerAndHide);
             self.motion.snap_all();
+            self.tab_loading_progress
+                .retain(|_, lb| lb.fade_elapsed.is_none());
             self.tab_scroll_offset = self.motion.tab_scroll.value().round() as i32;
             if self.anim_timer_running {
                 self.anim_timer_running = false;
@@ -3060,11 +3152,16 @@ impl BrowserApp {
             BrowserAction::Escape => {
                 if self.url_edit_active {
                     self.cancel_url_edit(true);
-                } else if self.find_visible_flag.get() {
-                    self.close_find_bar();
                 } else if self.popup_open_flag.get() {
+                    if let Some(active) = self.active_permission_request.take() {
+                        let _ = self
+                            .webview
+                            .resolve_permission(active.request_id, PermissionDecision::Dismiss);
+                    }
                     self.last_popover_kind = None;
                     self.deferred_ops.push(DeferredWinOp::HidePopover);
+                } else if self.find_visible_flag.get() {
+                    self.close_find_bar();
                 } else if self.user_fullscreen {
                     let html = self.html_fullscreen;
                     self.set_fullscreen_state(false, html);
