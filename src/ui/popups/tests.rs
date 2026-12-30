@@ -291,6 +291,12 @@ fn popover_hit_testing_covers_all_six_settings_categories_passwords_and_menus() 
     }
     assert!(app_actions.contains(&PopupAction::SetTabBarPosition(TabBarPosition::Top)));
     assert!(app_actions.contains(&PopupAction::SetSidebarExpanded(true)));
+    for speed in AnimationSpeed::ALL {
+        assert!(
+            app_actions.contains(&PopupAction::SetAnimationSpeed(speed)),
+            "missing SetAnimationSpeed pill for {speed:?}"
+        );
+    }
     assert!(app_actions.contains(&PopupAction::ToggleShowHomeButton));
     assert!(app_actions.contains(&PopupAction::ToggleShowRamPill));
     assert!(app_actions.contains(&PopupAction::ToggleShowWorkspaces));
@@ -862,5 +868,218 @@ fn bookmark_downloads_and_permission_popovers_hit_test_scroll_and_render_wcag_aa
             assert_eq!(buf.len(), (w * h * 4) as usize);
             assert!(buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         }
+    }
+}
+
+#[test]
+fn screenshot_preview_popover_hit_tests_anchors_and_renders_all_eight_themes() {
+    use crate::theme::contrast_ratio;
+
+    let data = sample_popover_data();
+    let path = "C:\\Users\\Test\\Downloads\\AnvilBrowser-Screenshot-20261230-101500.png".to_string();
+    let filename = "AnvilBrowser-Screenshot-20261230-101500.png".to_string();
+
+    // Non-16:9 (160x160) premultiplied RGBA thumbnail exercises letterboxing.
+    let (tw, th) = (160u32, 160u32);
+    let mut pixels = Vec::with_capacity((tw * th * 4) as usize);
+    for y in 0..th {
+        for x in 0..tw {
+            pixels.push(((x * 255) / tw) as u8);
+            pixels.push(((y * 255) / th) as u8);
+            pixels.push(180);
+            pixels.push(255);
+        }
+    }
+
+    let kind_with_img = PopupKind::ScreenshotPreview(ScreenshotPreviewModel {
+        path: path.clone(),
+        filename: filename.clone(),
+        preview_w: tw,
+        preview_h: th,
+        preview_rgba: pixels.into(),
+    });
+    let kind_fallback = PopupKind::ScreenshotPreview(ScreenshotPreviewModel {
+        path: "C:\\other.png".to_string(),
+        filename: "other.png".to_string(),
+        preview_w: 0,
+        preview_h: 0,
+        preview_rgba: std::sync::Arc::from([]),
+    });
+
+    // same_slot replaces an open screenshot preview smoothly in place.
+    assert!(kind_with_img.same_slot(&kind_fallback));
+    assert!(!kind_with_img.same_slot(&PopupKind::MainMenu));
+
+    let (w, h) = popover_preferred_size(&kind_with_img, &data, 1.0);
+    assert_eq!((w, h), (312, 286));
+    assert_eq!(
+        popover_preferred_size(&kind_with_img, &data, 1.5),
+        (468, 429)
+    );
+
+    // Bottom-right anchor inside windowed viewport (not touching monitor edge) and negative-X monitor.
+    let mon = Rect::new(0, 0, 1920, 1080);
+    let vp_windowed = Rect::new(100, 80, 1100, 680);
+    let anchor = compute_screenshot_preview_anchor(vp_windowed, w, h, 1.0);
+    let placed = compute_anchored_popup_rect(anchor, w, h, mon);
+    assert_eq!(placed.right(), vp_windowed.right() - 16);
+    assert_eq!(placed.bottom(), vp_windowed.bottom() - 16);
+
+    let neg_mon = Rect::new(-1920, 0, 1920, 1080);
+    let neg_vp = Rect::new(-1800, 60, 1280, 720);
+    let neg_anchor = compute_screenshot_preview_anchor(neg_vp, w, h, 1.0);
+    let neg_placed = compute_anchored_popup_rect(neg_anchor, w, h, neg_mon);
+    assert_eq!(neg_placed.right(), neg_vp.right() - 16);
+    assert_eq!(neg_placed.bottom(), neg_vp.bottom() - 16);
+    assert!(neg_placed.x >= neg_mon.x && neg_placed.right() <= neg_mon.right());
+
+    // Zero overlap across all regions.
+    let (regions, max_scroll, _) =
+        build_popover_regions_with_scroll(&kind_with_img, &data, w, h, 1.0, 0);
+    assert_eq!(max_scroll, 0);
+    for (i, a) in regions.iter().enumerate() {
+        assert!(
+            a.rect.x >= 0 && a.rect.y >= 0 && a.rect.right() <= w && a.rect.bottom() <= h,
+            "ScreenshotPreview region {i} {:?} overflows {w}x{h}",
+            a.rect
+        );
+        for (j, b) in regions.iter().enumerate().skip(i + 1) {
+            let ox = a.rect.x.max(b.rect.x) < a.rect.right().min(b.rect.right());
+            let oy = a.rect.y.max(b.rect.y) < a.rect.bottom().min(b.rect.bottom());
+            assert!(
+                !(ox && oy),
+                "ScreenshotPreview regions {i} {:?} and {j} {:?} overlap",
+                a.rect,
+                b.rect
+            );
+        }
+    }
+
+    // Hit-test thumbnail, Aç, Kopyala, Klasör, and close button explicitly.
+    let thumb_r = regions
+        .iter()
+        .find(|r| matches!(r.kind, RegionKind::ImagePreview))
+        .expect("ImagePreview region")
+        .rect;
+    assert_eq!(
+        hit_test_popover_scrolled(
+            &kind_with_img,
+            &data,
+            w,
+            h,
+            1.0,
+            0,
+            thumb_r.x + thumb_r.w / 2,
+            thumb_r.y + thumb_r.h / 2
+        ),
+        Some(PopupAction::OpenScreenshot(path.clone()))
+    );
+
+    let open_r = regions
+        .iter()
+        .find(|r| matches!(&r.kind, RegionKind::PrimaryPill { label } if label == "Aç"))
+        .expect("Aç PrimaryPill")
+        .rect;
+    assert_eq!(
+        hit_test_popover_scrolled(
+            &kind_with_img,
+            &data,
+            w,
+            h,
+            1.0,
+            0,
+            open_r.x + open_r.w / 2,
+            open_r.y + open_r.h / 2
+        ),
+        Some(PopupAction::OpenScreenshot(path.clone()))
+    );
+
+    let copy_r = regions
+        .iter()
+        .find(|r| matches!(&r.kind, RegionKind::PillButton { label, .. } if label == "Kopyala"))
+        .expect("Kopyala pill")
+        .rect;
+    assert_eq!(
+        hit_test_popover_scrolled(
+            &kind_with_img,
+            &data,
+            w,
+            h,
+            1.0,
+            0,
+            copy_r.x + copy_r.w / 2,
+            copy_r.y + copy_r.h / 2
+        ),
+        Some(PopupAction::CopyScreenshotImage(path.clone()))
+    );
+
+    let folder_r = regions
+        .iter()
+        .find(|r| matches!(&r.kind, RegionKind::PillButton { label, .. } if label == "Klasör"))
+        .expect("Klasör pill")
+        .rect;
+    assert_eq!(
+        hit_test_popover_scrolled(
+            &kind_with_img,
+            &data,
+            w,
+            h,
+            1.0,
+            0,
+            folder_r.x + folder_r.w / 2,
+            folder_r.y + folder_r.h / 2
+        ),
+        Some(PopupAction::RevealScreenshot(path))
+    );
+
+    let close_r = regions
+        .iter()
+        .find(|r| matches!(r.kind, RegionKind::IconButton { icon: IconId::Close }))
+        .expect("Close button")
+        .rect;
+    assert_eq!(
+        hit_test_popover_scrolled(
+            &kind_with_img,
+            &data,
+            w,
+            h,
+            1.0,
+            0,
+            close_r.x + close_r.w / 2,
+            close_r.y + close_r.h / 2
+        ),
+        Some(PopupAction::Dismiss)
+    );
+
+    // Render across ALL 8 D1 & D5 themes (both image preview and fallback icon box).
+    for theme in all_themes() {
+        let ratio = contrast_ratio(theme.accent_fg(), theme.accent);
+        assert!(
+            ratio >= 4.5,
+            "{} PrimaryPill accent_fg/accent contrast {:.2} < 4.5",
+            theme.name,
+            ratio
+        );
+        let img_buf =
+            render_popover_bgra(&kind_with_img, &data, theme, 1.0, w as u32, h as u32, None);
+        let fb_buf =
+            render_popover_bgra(&kind_fallback, &data, theme, 1.0, w as u32, h as u32, None);
+        assert_eq!(img_buf.len(), (w * h * 4) as usize);
+        assert_eq!(fb_buf.len(), (w * h * 4) as usize);
+        assert_ne!(img_buf, fb_buf);
+        assert!(img_buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        assert!(fb_buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        let distinct: HashSet<_> = img_buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| (px[0], px[1], px[2]))
+            .collect();
+        assert!(
+            distinct.len() >= 16,
+            "{} rendered too few colors ({})",
+            theme.name,
+            distinct.len()
+        );
     }
 }

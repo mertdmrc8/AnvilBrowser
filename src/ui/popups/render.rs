@@ -577,6 +577,14 @@ pub(super) fn render_popover_bgra_scrolled_sel_into(
     let clamped_scroll = scroll_offset.clamp(0, max_scroll);
     let ctrl_r = (theme.ctrl_radius * dpi).min(8.0 * dpi);
     let needs_scratch = content_clip.is_some_and(|c| !c.is_empty());
+    let preview_src = match kind {
+        PopupKind::ScreenshotPreview(model) => Some((
+            model.preview_w,
+            model.preview_h,
+            model.preview_rgba.as_ref(),
+        )),
+        _ => None,
+    };
 
     POPUP_RENDERER.with(|cell| {
         let mut r = cell.borrow_mut();
@@ -633,6 +641,7 @@ pub(super) fn render_popover_bgra_scrolled_sel_into(
                         &mut spm,
                         chrome,
                         &reg.kind,
+                        preview_src,
                         rect,
                         eff_clip,
                         hovered,
@@ -663,6 +672,7 @@ pub(super) fn render_popover_bgra_scrolled_sel_into(
                 &mut pm,
                 chrome,
                 &reg.kind,
+                preview_src,
                 rect,
                 eff_clip,
                 hovered,
@@ -757,6 +767,7 @@ pub(super) fn draw_single_region(
     pm: &mut tiny_skia::PixmapMut<'_>,
     renderer: &mut ChromeRenderer,
     kind: &RegionKind,
+    preview_src: Option<(u32, u32, &[u8])>,
     r: Rect,
     eff_clip: Rect,
     hovered: bool,
@@ -997,6 +1008,58 @@ pub(super) fn draw_single_region(
                 TextAlign::Center,
                 intersect_rect(tx, eff_clip),
             );
+        }
+        RegionKind::PrimaryPill { label } => {
+            let (border, border_w) = if hovered {
+                (theme.fg, 1.5)
+            } else {
+                (theme.accent, 1.0)
+            };
+            draw_rounded_rect(pm, r, ctrl_r, Some(theme.accent), Some((border, border_w)));
+            let tx = Rect::new(r.x + scale_px(4, dpi), r.y, (r.w - scale_px(8, dpi)).max(1), r.h);
+            renderer.draw_text_line(
+                pm,
+                label,
+                tx,
+                10.5 * dpi,
+                theme.accent_fg(),
+                false,
+                true,
+                TextAlign::Center,
+                intersect_rect(tx, eff_clip),
+            );
+        }
+        RegionKind::ImagePreview => {
+            let frame_r = if theme.is_swiss() {
+                4.0 * dpi
+            } else {
+                10.0 * dpi
+            };
+            let border_col = if hovered {
+                accent_border
+            } else {
+                theme.border.opaque_over(pop_bg)
+            };
+            draw_rounded_rect(pm, r, frame_r, Some(input_bg), None);
+            let drawn = preview_src.is_some_and(|(pw, ph, rgba)| {
+                draw_image_preview_letterboxed(pm, pw, ph, rgba, r, frame_r)
+            });
+            if !drawn {
+                let icon_sz = scale_px(28, dpi).max(16) as u32;
+                let ix = r.x + (r.w - icon_sz as i32) / 2;
+                let iy = r.y + (r.h - icon_sz as i32) / 2;
+                renderer.draw_icon(
+                    pm,
+                    IconId::Camera,
+                    icon_sz,
+                    theme.muted_fg,
+                    ix,
+                    iy,
+                    eff_clip,
+                    0.85,
+                );
+            }
+            draw_rounded_rect(pm, r, frame_r, None, Some((border_col, 1.0)));
         }
         RegionKind::Chip { label, removable } => {
             let bg = if hovered { hover_bg } else { input_bg };
@@ -1679,5 +1742,74 @@ pub(super) fn draw_rounded_pixmap(
         tiny_skia::Transform::identity(),
         None,
     );
+}
+
+fn draw_image_preview_letterboxed(
+    dst_pm: &mut tiny_skia::PixmapMut<'_>,
+    src_w: u32,
+    src_h: u32,
+    rgba: &[u8],
+    frame: Rect,
+    frame_radius: f32,
+) -> bool {
+    if src_w == 0 || src_h == 0 || frame.w <= 2 || frame.h <= 2 {
+        return false;
+    }
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(4));
+    if expected != Some(rgba.len()) {
+        return false;
+    }
+    let Some(src_pm) = tiny_skia::PixmapRef::from_bytes(rgba, src_w, src_h) else {
+        return false;
+    };
+    let inner_w = (frame.w - 2) as f32;
+    let inner_h = (frame.h - 2) as f32;
+    let scale = (inner_w / src_w as f32).min(inner_h / src_h as f32);
+    if !scale.is_finite() || scale <= 0.0 {
+        return false;
+    }
+    let draw_w = (src_w as f32 * scale).max(1.0);
+    let draw_h = (src_h as f32 * scale).max(1.0);
+    let x = (frame.x + 1) as f32 + (inner_w - draw_w) * 0.5;
+    let y = (frame.y + 1) as f32 + (inner_h - draw_h) * 0.5;
+    let right = x + draw_w;
+    let bottom = y + draw_h;
+    let r = (frame_radius - 1.0).clamp(0.0, draw_w.min(draw_h) * 0.5);
+    let c = r * 0.552_284_8;
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(right - r, y);
+    pb.cubic_to(right - r + c, y, right, y + r - c, right, y + r);
+    pb.line_to(right, bottom - r);
+    pb.cubic_to(right, bottom - r + c, right - r + c, bottom, right - r, bottom);
+    pb.line_to(x + r, bottom);
+    pb.cubic_to(x + r - c, bottom, x, bottom - r + c, x, bottom - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - c, x + r - c, y, x + r, y);
+    pb.close();
+    let Some(path) = pb.finish() else {
+        return false;
+    };
+    let paint = tiny_skia::Paint {
+        anti_alias: true,
+        shader: tiny_skia::Pattern::new(
+            src_pm,
+            tiny_skia::SpreadMode::Pad,
+            tiny_skia::FilterQuality::Bilinear,
+            1.0,
+            tiny_skia::Transform::from_scale(scale, scale).post_translate(x, y),
+        ),
+        ..Default::default()
+    };
+    dst_pm.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+    true
 }
 

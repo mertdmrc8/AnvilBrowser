@@ -17,8 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::adblock_engine::AdblockService;
 use crate::config::{
-    atomic_write_bytes, canonical_internal_url, is_internal_url, CRASH_PAGE_URL, DOWNLOADS_PAGE_URL,
-    HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
+    atomic_write_bytes, canonical_internal_url, is_internal_url, AnimationSpeed, CRASH_PAGE_URL,
+    DOWNLOADS_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
 };
 use crate::home_page::{self, HomeBridgeMessage};
 use crate::internal_pages::{
@@ -34,7 +34,9 @@ use crate::ui::layout::{
     hit_test, scale_px, split_ratio_from_x,
     HitTarget, Rect, TAB_ROW_HEIGHT_LOGICAL,
 };
-use crate::ui::popups::PopupKind;
+use crate::ui::popups::{
+    compute_screenshot_preview_anchor, popover_preferred_size, PopupKind, ScreenshotPreviewModel,
+};
 use crate::ui::renderer::{
     decode_favicon_pixmap, tab_favicon_slot_px,
 };
@@ -451,13 +453,53 @@ impl BrowserApp {
                     path,
                     ok,
                     error,
+                    preview_rgba,
                 } => {
                     if ok {
-                        let name = std::path::Path::new(&path)
+                        let filename = std::path::Path::new(&path)
                             .file_name()
                             .and_then(|n| n.to_str())
-                            .unwrap_or("ekran-goruntusu.png");
-                        self.show_toast(format!("Ekran görüntüsü kaydedildi: {name}"));
+                            .unwrap_or("ekran-goruntusu.png")
+                            .to_string();
+                        let (preview_w, preview_h, preview_pixels) =
+                            preview_rgba.unwrap_or((0, 0, Vec::new()));
+                        let kind = PopupKind::ScreenshotPreview(ScreenshotPreviewModel {
+                            path,
+                            filename,
+                            preview_w,
+                            preview_h,
+                            preview_rgba: preview_pixels.into(),
+                        });
+                        self.last_popover_kind = Some(kind.clone());
+                        let data = self.build_popover_data(None, Vec::new(), false, false);
+                        let (pref_w, pref_h) = popover_preferred_size(&kind, &data, self.dpi_scale);
+                        let vp = match self.session.active_workspace().split {
+                            Some(split) if split.focused == SplitPane::Right => {
+                                self.layout
+                                    .secondary_webview
+                                    .unwrap_or(self.layout.primary_webview)
+                            }
+                            _ => self.layout.primary_webview,
+                        };
+                        let target_vp = if !vp.is_empty() {
+                            vp
+                        } else {
+                            Rect::new(0, 0, self.client_w, self.client_h)
+                        };
+                        let anchor_client = compute_screenshot_preview_anchor(
+                            target_vp,
+                            pref_w,
+                            pref_h,
+                            self.dpi_scale,
+                        );
+                        let screen_rect = client_rect_to_screen(self.hwnd, anchor_client);
+                        self.deferred_ops.push(DeferredWinOp::ShowPopover {
+                            kind,
+                            screen_rect,
+                            data,
+                            theme_id: self.settings.theme,
+                            dpi_scale: self.dpi_scale,
+                        });
                     } else {
                         let msg = error
                             .unwrap_or_else(|| "Ekran görüntüsü alınamadı.".to_string());
@@ -980,7 +1022,7 @@ impl BrowserApp {
         }
     }
 
-    pub(super) fn start_chrome_all_import_background(&mut self) {
+    pub(super) fn start_chrome_all_import_background(&mut self, profile_id: Option<String>) {
         if self.is_private {
             let msg = "Gizli pencerede içe aktarma devre dışıdır.".to_string();
             self.internal_status_msgs.insert(SETTINGS_PAGE_URL, msg.clone());
@@ -1012,15 +1054,7 @@ impl BrowserApp {
             .name("anvil-chrome-import".to_string())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    match crate::chrome_import::detect_chrome_profile() {
-                        Some(profile) => {
-                            Ok(crate::chrome_import::import_all_from_chrome_profile(&profile))
-                        }
-                        None => Err(
-                            "Bilgisayarda otomatik Chrome veya Edge profili bulunamadı."
-                                .to_string(),
-                        ),
-                    }
+                    crate::chrome_import::import_from_chrome_selection(profile_id.as_deref())
                 }))
                 .unwrap_or_else(|_| {
                     Err("Chrome içe aktarma sırasında beklenmeyen bir hata oluştu.".to_string())
@@ -1136,7 +1170,7 @@ impl BrowserApp {
                     self.refresh_password_match_cache();
 
                     let mut lines = vec![
-                        format!("{browser_name} ({profile_name}) profilinden aktarım tamamlandı:"),
+                        format!("{browser_name} — {profile_name} profilinden aktarım tamamlandı:"),
                         if zooms_applied > 0 {
                             format!("• Ayarlar: {settings_applied} ayar, {zooms_applied} site yakınlaştırması")
                         } else {
@@ -1145,14 +1179,14 @@ impl BrowserApp {
                         format!("• Yer imleri: {bm_inserted} yeni, {bm_updated} güncellendi"),
                         format!("• Şifreler: {pw_inserted} yeni, {pw_updated} güncellendi"),
                     ];
-                    if failed_pw > 0 {
+                    if failed_pw > 0 && !notes.iter().any(|n| n.contains("çözülemedi")) {
                         lines.push(format!("• Çözülemeyen şifre satırı: {failed_pw}"));
                     }
                     if v20_count > 0 {
                         let already_explained = notes.iter().any(|n| n.contains("v20"));
                         if !already_explained {
                             lines.push(format!(
-                                "• Not: {v20_count} şifre Chrome App-Bound (v20) korumalıdır. chrome://password-manager/settings üzerinden CSV dışa aktarıp 'CSV İçe Aktar' ile aktarabilirsiniz."
+                                "• Not: {v20_count} şifre Chrome'un App-Bound (v20) koruması nedeniyle doğrudan okunamadı. Chrome'da chrome://password-manager/settings sayfasından CSV dışa aktarıp 'Şifre CSV'si İçe Aktar' düğmesiyle aktarabilirsiniz."
                             ));
                         }
                     }
@@ -1161,9 +1195,9 @@ impl BrowserApp {
                     }
                     let summary = lines.join("\n");
                     let short_summary = format!(
-                        "{browser_name} ({profile_name}): {settings_applied} ayar, {bm_inserted}+{bm_updated} yer imi, {pw_inserted}+{pw_updated} şifre aktarıldı{}.",
+                        "{browser_name} — {profile_name}: {settings_applied} ayar, {bm_inserted}+{bm_updated} yer imi, {pw_inserted}+{pw_updated} şifre aktarıldı{}.",
                         if v20_count > 0 {
-                            format!(" ({v20_count} şifre v20 korumalı — CSV İçe Aktar önerilir)")
+                            format!(" ({v20_count} şifre v20 korumalı — 'Şifre CSV'si İçe Aktar' önerilir)")
                         } else {
                             String::new()
                         }
@@ -1350,7 +1384,9 @@ impl BrowserApp {
         if target != self.hovered_target {
             self.hovered_target = target;
             if target != HitTarget::None && target != HitTarget::DragArea {
-                if !self.settings.game_flow_mode {
+                if !self.settings.game_flow_mode
+                    && self.settings.animation_speed != AnimationSpeed::Off
+                {
                     self.motion.hover_alpha.snap(0.15);
                     self.motion
                         .hover_alpha

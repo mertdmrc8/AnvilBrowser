@@ -1293,6 +1293,9 @@ impl BrowserApp {
                 self.refresh_settings_popover();
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
+            PopupAction::SetAnimationSpeed(speed) => {
+                self.set_animation_speed(speed);
+            }
             PopupAction::ToggleHoverPreview => {
                 self.settings.hover_preview_enabled = !self.settings.hover_preview_enabled;
                 if !self.settings.hover_preview_enabled {
@@ -1372,7 +1375,7 @@ impl BrowserApp {
             }
             PopupAction::ImportChromeAll => {
                 self.confirm_clear_passwords_until = None;
-                self.start_chrome_all_import_background();
+                self.start_chrome_all_import_background(None);
             }
             PopupAction::ImportPasswordsCsv => {
                 self.confirm_clear_passwords_until = None;
@@ -1568,6 +1571,24 @@ impl BrowserApp {
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.take_screenshot();
+            }
+            PopupAction::OpenScreenshot(path) => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.deferred_ops
+                    .push(DeferredWinOp::OpenScreenshotFile(path));
+            }
+            PopupAction::RevealScreenshot(path) => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.deferred_ops
+                    .push(DeferredWinOp::RevealScreenshotFile(path));
+            }
+            PopupAction::CopyScreenshotImage(path) => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.deferred_ops
+                    .push(DeferredWinOp::CopyScreenshotImage(path));
             }
             PopupAction::ToggleBookmark => {
                 self.open_bookmark_popover_for_focused();

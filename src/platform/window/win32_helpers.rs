@@ -772,3 +772,140 @@ pub(super) fn copy_text_to_clipboard_sensitive(hwnd: HWND, text: &str) -> bool {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     ok
 }
+
+pub(super) const MAX_SCREENSHOT_CLIPBOARD_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SCREENSHOT_CLIPBOARD_DIM: u32 = 8192;
+const MAX_SCREENSHOT_CLIPBOARD_ALLOC: u64 = 128 * 1024 * 1024;
+
+pub(super) fn is_screenshot_png_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        && p.is_file()
+}
+
+/// Encodes straight RGBA8 pixels as a 32-bit `BI_RGB` bottom-up Windows `CF_DIB` payload
+/// starting with a 40-byte `BITMAPINFOHEADER`.
+pub(super) fn encode_rgba_as_cf_dib(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return None;
+    }
+    let pixel_bytes = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if pixel_bytes > u32::MAX as usize || rgba.len() != pixel_bytes {
+        return None;
+    }
+    const HEADER_LEN: usize = 40;
+    let total_len = HEADER_LEN.checked_add(pixel_bytes)?;
+    let mut dib = vec![0u8; total_len];
+    dib[0..4].copy_from_slice(&(HEADER_LEN as u32).to_le_bytes()); // biSize
+    dib[4..8].copy_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    dib[8..12].copy_from_slice(&(height as i32).to_le_bytes()); // biHeight (positive = bottom-up)
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib[16..20].copy_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    dib[20..24].copy_from_slice(&(pixel_bytes as u32).to_le_bytes()); // biSizeImage
+
+    let row_bytes = (width as usize) * 4;
+    let h_usize = height as usize;
+    for dst_y in 0..h_usize {
+        let src_y = h_usize - 1 - dst_y;
+        let src_off = src_y * row_bytes;
+        let dst_off = HEADER_LEN + dst_y * row_bytes;
+        for (s, d) in rgba[src_off..src_off + row_bytes]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dib[dst_off..dst_off + row_bytes].as_chunks_mut::<4>().0.iter_mut())
+        {
+            d[0] = s[2]; // B
+            d[1] = s[1]; // G
+            d[2] = s[0]; // R
+            d[3] = s[3]; // A
+        }
+    }
+    Some(dib)
+}
+
+pub(super) fn copy_png_file_to_clipboard_dib(hwnd: HWND, path: &str) -> Result<(), String> {
+    use std::io::Read as _;
+    const CF_DIB: u32 = 8;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(h_wnd_new_owner: isize) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(u_format: u32, h_mem: isize) -> isize;
+        fn CloseClipboard() -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> isize;
+        fn GlobalLock(h_mem: isize) -> *mut u8;
+        fn GlobalUnlock(h_mem: isize) -> i32;
+        fn GlobalFree(h_mem: isize) -> isize;
+    }
+
+    if !is_screenshot_png_path(path) {
+        return Err("PNG dosyası bulunamadı veya geçersiz.".to_string());
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("Dosya açılamadı: {e}"))?;
+    let mut png_bytes = Vec::new();
+    file.take(MAX_SCREENSHOT_CLIPBOARD_BYTES.saturating_add(1))
+        .read_to_end(&mut png_bytes)
+        .map_err(|e| format!("Dosya okunamadı: {e}"))?;
+    if png_bytes.is_empty() || png_bytes.len() as u64 > MAX_SCREENSHOT_CLIPBOARD_BYTES {
+        return Err("PNG dosyası boş veya boyut sınırı (64 MB) aşıldı.".to_string());
+    }
+    let mut reader = image::ImageReader::with_format(
+        std::io::Cursor::new(&png_bytes),
+        image::ImageFormat::Png,
+    );
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SCREENSHOT_CLIPBOARD_DIM);
+    limits.max_image_height = Some(MAX_SCREENSHOT_CLIPBOARD_DIM);
+    limits.max_alloc = Some(MAX_SCREENSHOT_CLIPBOARD_ALLOC);
+    reader.limits(limits);
+    let img = reader
+        .decode()
+        .map_err(|e| format!("PNG çözümlenemedi: {e}"))?;
+    let rgba = img.into_rgba8();
+    let dib = encode_rgba_as_cf_dib(rgba.width(), rgba.height(), rgba.as_raw())
+        .ok_or_else(|| "DIB dönüştürme başarısız oldu.".to_string())?;
+
+    unsafe {
+        if OpenClipboard(hwnd.0 as isize) == 0 {
+            return Err("Pano açılamadı.".to_string());
+        }
+        let mut ok = false;
+        if EmptyClipboard() != 0 {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, dib.len());
+            if hmem != 0 {
+                let ptr = GlobalLock(hmem);
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
+                    let _ = GlobalUnlock(hmem);
+                    if SetClipboardData(CF_DIB, hmem) != 0 {
+                        ok = true;
+                    } else {
+                        let _ = GlobalFree(hmem);
+                    }
+                } else {
+                    let _ = GlobalFree(hmem);
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        if ok {
+            Ok(())
+        } else {
+            Err("Görsel panoya yazılamadı.".to_string())
+        }
+    }
+}

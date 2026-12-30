@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::HOME_PAGE_URL;
+use crate::config::{AnimationSpeed, HOME_PAGE_URL};
 use crate::storage::DEFAULT_BOOKMARK_GROUP;
 use crate::theme::{Color, ThemeTokens};
 
@@ -282,6 +282,31 @@ pub fn render_home_html_full(
     is_private: bool,
     initial_error: Option<&str>,
 ) -> String {
+    render_home_html_with_options(
+        theme,
+        search_engine_name,
+        bookmarks,
+        groups,
+        top_sites,
+        is_private,
+        initial_error,
+        AnimationSpeed::Normal,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_home_html_with_options(
+    theme: &ThemeTokens,
+    search_engine_name: &str,
+    bookmarks: &[HomeBookmarkCard],
+    groups: &[String],
+    top_sites: &[HomeTopSite],
+    is_private: bool,
+    initial_error: Option<&str>,
+    animation_speed: AnimationSpeed,
+) -> String {
+    let anim_scale = animation_speed.duration_scale();
+    let is_anim_off = animation_speed == AnimationSpeed::Off;
     let base_backdrop = if theme.is_dark {
         Color::hex(0x000000)
     } else {
@@ -305,13 +330,19 @@ pub fn render_home_html_full(
     let hover_css = color_to_css(theme.hover);
     let is_swiss = theme.is_swiss();
     let is_comic = theme.id == crate::theme::ThemeId::SwissNewsprint;
-    let body_class = if is_comic { r#" class="comic-paper""# } else { "" };
+    let body_class = match (is_comic, is_anim_off) {
+        (true, true) => r#" class="comic-paper anim-off""#,
+        (true, false) => r#" class="comic-paper""#,
+        (false, true) => r#" class="anim-off""#,
+        (false, false) => "",
+    };
     let comic_css = if is_comic {
         r#"
 .comic-paper .backdrop{opacity:1;background:radial-gradient(rgba(31,26,23,0.085) 1.15px,transparent 1.15px);background-size:11px 11px;}
 .comic-paper .top-tile,.comic-paper .card{position:relative;border:2px solid #1F1A17;border-radius:4px;background:#F6F2EA;box-shadow:4px 4px 0 #1F1A17;}
 .comic-paper .top-tile::after,.comic-paper .card::after{content:"";position:absolute;inset:0;border-radius:2px;pointer-events:none;background:radial-gradient(rgba(31,26,23,0.06) 1px,transparent 1px);background-size:8px 8px;opacity:.45;mask-image:linear-gradient(135deg,transparent 62%,#000 100%);-webkit-mask-image:linear-gradient(135deg,transparent 62%,#000 100%);}
 .comic-paper .top-tile:hover,.comic-paper .top-tile:focus-within,.comic-paper .card:hover,.comic-paper .card:focus-within{transform:translate(-2px,-2px);box-shadow:6px 6px 0 #1F1A17;border-color:#1F1A17;background:#FFFDF7;}
+.comic-paper .top-tile:hover .ico-box,.comic-paper .card:hover .ico-box{transform:translateY(-2px) scale(1.08) rotate(-3deg);}
 .comic-paper .top-tile:active,.comic-paper .card:active{transform:translate(2px,2px);box-shadow:1px 1px 0 #1F1A17;}
 .comic-paper .is-dragging-float{box-shadow:8px 8px 0 #1F1A17!important;border:2.5px solid #1F1A17!important;background:#FFFDF7!important;}
 .comic-paper .drag-placeholder{border:2px dashed #1F1A17;background:radial-gradient(rgba(38,83,59,0.16) 1.2px,transparent 1.2px),rgba(38,83,59,0.08);background-size:8px 8px;border-radius:4px;opacity:1;}
@@ -416,7 +447,7 @@ pub fn render_home_html_full(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none';">
 <title>AnvilBrowser — Anasayfa</title>
 <style>
-:root{{color-scheme:{color_scheme};--bg:{bg_css};--bg-base:{bg_base};--surface:{surface_css};--fg:{fg_css};--muted:{muted_fg_css};--border:{border_css};--input-bg:{input_bg_css};--hover:{hover_css};--hover-border:{hover_border};--accent:{accent_css};--accent-fg:{accent_fg_css};--accent-soft:{accent_soft_css};--accent-border:{accent_border_css};--danger-fg:{danger_fg};--spec-top:{spec_top_css};--glow-a:{glow_a_css};--glow-b:{glow_b_css};--sheen:{sheen_top};--glass:{glass_filter};--glass-sm:{glass_filter_sm};--spec-shadow:{spec_shadow};--shadow:{card_shadow};--shadow-hover:{card_shadow_hover};--drag-shadow:{drag_shadow};--backdrop-op:{backdrop_opacity};--url-r:{url_radius}px;--ctrl-r:{ctrl_radius}px;--card-r:{card_radius}px;--empty-r:{empty_radius}px;}}
+:root{{color-scheme:{color_scheme};--anim-scale:{anim_scale:.2};--bg:{bg_css};--bg-base:{bg_base};--surface:{surface_css};--fg:{fg_css};--muted:{muted_fg_css};--border:{border_css};--input-bg:{input_bg_css};--hover:{hover_css};--hover-border:{hover_border};--accent:{accent_css};--accent-fg:{accent_fg_css};--accent-soft:{accent_soft_css};--accent-border:{accent_border_css};--danger-fg:{danger_fg};--spec-top:{spec_top_css};--glow-a:{glow_a_css};--glow-b:{glow_b_css};--sheen:{sheen_top};--glass:{glass_filter};--glass-sm:{glass_filter_sm};--spec-shadow:{spec_shadow};--shadow:{card_shadow};--shadow-hover:{card_shadow_hover};--drag-shadow:{drag_shadow};--backdrop-op:{backdrop_opacity};--url-r:{url_radius}px;--ctrl-r:{ctrl_radius}px;--card-r:{card_radius}px;--empty-r:{empty_radius}px;}}
 *{{box-sizing:border-box;margin:0;padding:0;}}
 ::-webkit-scrollbar{{width:8px;height:8px;}}
 ::-webkit-scrollbar-track{{background:transparent;}}
@@ -424,55 +455,63 @@ pub fn render_home_html_full(
 ::-webkit-scrollbar-thumb:hover{{background:var(--accent-border);border:2px solid transparent;background-clip:content-box;}}
 html{{height:100%;background:var(--bg-base);}}
 body{{min-height:100vh;width:100%;background:transparent;position:relative;color:var(--fg);font-family:"Segoe UI Variable","Segoe UI",system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden;}}
+body.anim-off *,body.anim-off *::before,body.anim-off *::after{{animation-duration:.01ms!important;animation-delay:0ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important;}}
 .backdrop{{position:fixed;inset:0;pointer-events:none;z-index:0;background:radial-gradient(960px 460px at 50% -140px,var(--glow-a),transparent 72%),radial-gradient(760px 420px at 88% 10%,var(--glow-b),transparent 74%),radial-gradient(640px 360px at 10% 88%,var(--glow-b),transparent 76%);opacity:var(--backdrop-op);}}
 @keyframes anvilFadeUp{{from{{opacity:0;transform:translateY(10px);}}to{{opacity:1;transform:translateY(0);}}}}
+@keyframes anvilSlideDown{{from{{opacity:0;transform:translateY(-10px);}}to{{opacity:1;transform:translateY(0);}}}}
+@keyframes anvilTileIn{{from{{opacity:0;transform:translateY(14px) scale(.93);}}to{{opacity:1;transform:translateY(0) scale(1);}}}}
+@keyframes anvilPanelDrop{{from{{opacity:0;transform:translateY(-8px) scale(.98);}}to{{opacity:1;transform:translateY(0) scale(1);}}}}
 button,input,select{{font:inherit;color:inherit;}}
-.page{{position:relative;z-index:1;max-width:960px;margin:0 auto;padding:28px 32px 64px;display:flex;flex-direction:column;gap:28px;animation:anvilFadeUp .32s cubic-bezier(.22,1,.36,1) both;}}
-.topbar{{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;}}
+.page{{position:relative;z-index:1;max-width:960px;margin:0 auto;padding:28px 32px 64px;display:flex;flex-direction:column;gap:28px;}}
+.topbar{{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;animation:anvilSlideDown calc(280ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) backwards;}}
 .brand{{display:flex;align-items:center;gap:11px;font-weight:600;font-size:15px;letter-spacing:-0.015em;}}
-.logo{{width:32px;height:32px;border-radius:999px;display:grid;place-items:center;flex:none;}}
+.logo{{width:32px;height:32px;border-radius:999px;display:grid;place-items:center;flex:none;transition:transform calc(260ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}}
+.brand:hover .logo{{transform:scale(1.08) rotate(-4deg);}}
 .badge{{font-size:11px;font-weight:600;padding:3px 9px;border-radius:999px;background:var(--accent-soft);border:1px solid var(--accent-border);box-shadow:var(--spec-shadow);color:var(--fg);}}
 .top-right{{display:flex;align-items:center;gap:14px;}}
 .clock-wrap{{text-align:right;line-height:1.25;}}
 .greeting{{font-size:12px;color:var(--muted);}}
 .clock{{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:0.01em;}}
-.btn{{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:7px 13px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent),var(--surface);backdrop-filter:var(--glass-sm);-webkit-backdrop-filter:var(--glass-sm);box-shadow:var(--spec-shadow);color:var(--fg);font-size:12.5px;font-weight:500;cursor:pointer;transition:border-color .16s ease,background .16s ease,box-shadow .16s ease,transform .14s ease;}}
-.btn:hover,.btn:focus-visible{{border-color:var(--hover-border);background:linear-gradient(180deg,var(--sheen),transparent),var(--hover);box-shadow:var(--spec-shadow);outline:none;}}
-.btn:active{{transform:scale(.97);}}
+.btn{{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:7px 13px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent),var(--surface);backdrop-filter:var(--glass-sm);-webkit-backdrop-filter:var(--glass-sm);box-shadow:var(--spec-shadow);color:var(--fg);font-size:12.5px;font-weight:500;cursor:pointer;transition:border-color calc(160ms * var(--anim-scale)) ease,background calc(160ms * var(--anim-scale)) ease,box-shadow calc(160ms * var(--anim-scale)) ease,transform calc(170ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}}
+.btn:hover,.btn:focus-visible{{border-color:var(--hover-border);background:linear-gradient(180deg,var(--sheen),transparent),var(--hover);box-shadow:var(--spec-shadow);outline:none;transform:translateY(-1px);}}
+.btn:active{{transform:scale(.96);}}
 .btn-accent{{background:linear-gradient(180deg,var(--sheen),transparent),var(--accent-soft);border-color:var(--accent-border);}}
 .btn-accent:hover,.btn-accent:focus-visible{{border-color:var(--accent);background:var(--accent-soft);}}
 .btn-primary{{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);box-shadow:var(--spec-shadow);font-weight:600;padding:8px 16px;}}
 .btn-primary:hover,.btn-primary:focus-visible{{filter:brightness(0.94);border-color:var(--accent);background:var(--accent);outline:none;}}
 .btn-sm{{padding:4px 9px;font-size:11px;}}
-.hero{{display:flex;flex-direction:column;align-items:center;gap:12px;padding:40px 0 18px;}}
+.hero{{display:flex;flex-direction:column;align-items:center;gap:12px;padding:40px 0 18px;animation:anvilFadeUp calc(320ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) calc(45ms * var(--anim-scale)) backwards;}}
 .search-form{{width:100%;max-width:640px;position:relative;display:flex;align-items:center;}}
-.search-ico{{position:absolute;left:20px;color:var(--muted);pointer-events:none;display:grid;place-items:center;z-index:2;}}
-.search-input{{width:100%;padding:15px 124px 15px 50px;border-radius:var(--url-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--input-bg);backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);box-shadow:var(--spec-shadow),var(--shadow);color:var(--fg);font-size:15px;outline:none;transition:border-color .18s ease,box-shadow .18s ease;}}
+.search-ico{{position:absolute;left:20px;color:var(--muted);pointer-events:none;display:grid;place-items:center;z-index:2;transition:color calc(180ms * var(--anim-scale)) ease;}}
+.search-form:focus-within .search-ico{{color:var(--accent);}}
+.search-input{{width:100%;padding:15px 124px 15px 50px;border-radius:var(--url-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--input-bg);backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);box-shadow:var(--spec-shadow),var(--shadow);color:var(--fg);font-size:15px;outline:none;transition:border-color calc(180ms * var(--anim-scale)) ease,box-shadow calc(200ms * var(--anim-scale)) ease,transform calc(200ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}}
 .search-input::placeholder{{color:var(--muted);}}
-.search-input:focus{{border-color:var(--accent);box-shadow:var(--spec-shadow),0 0 0 2px var(--accent-soft),var(--shadow-hover);}}
+.search-input:focus{{border-color:var(--accent);box-shadow:var(--spec-shadow),0 0 0 2px var(--accent-soft),var(--shadow-hover);transform:scale(1.012);}}
 .engine-chip{{position:absolute;right:12px;padding:4px 10px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--surface);color:var(--muted);font-size:11.5px;font-weight:500;pointer-events:none;max-width:104px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;z-index:2;}}
 .private-hint{{font-size:12px;color:var(--muted);}}
 .top-sites{{display:flex;flex-direction:column;gap:12px;}}
 .top-sites-grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:10px;}}
-.top-tile{{position:relative;border-radius:var(--card-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--surface);box-shadow:var(--spec-shadow),var(--shadow);transition:border-color .16s ease,background .16s ease,box-shadow .16s ease,transform .16s ease,opacity .18s ease;}}
-.top-tile:hover,.top-tile:focus-within{{transform:translateY(-2px);border-color:var(--hover-border);background:linear-gradient(180deg,var(--sheen),transparent 62%),var(--hover);}}
-.top-tile-link{{display:flex;flex-direction:column;align-items:center;gap:7px;padding:12px 8px;border-radius:var(--card-r);text-decoration:none;color:inherit;width:100%;min-width:0;user-select:none;-webkit-user-select:none;}}
+.top-tile{{position:relative;border-radius:var(--card-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--surface);box-shadow:var(--spec-shadow),var(--shadow);animation:anvilTileIn calc(340ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) calc(var(--i,0) * 28ms * var(--anim-scale)) backwards;transition:border-color calc(170ms * var(--anim-scale)) ease,background calc(170ms * var(--anim-scale)) ease,box-shadow calc(190ms * var(--anim-scale)) ease,transform calc(210ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1),opacity calc(185ms * var(--anim-scale)) ease;}}
+.top-tile:hover,.top-tile:focus-within{{transform:translateY(-3px);border-color:var(--hover-border);background:linear-gradient(180deg,var(--sheen),transparent 62%),var(--hover);box-shadow:var(--spec-shadow),var(--shadow-hover);}}
+.top-tile:active{{transform:scale(.965);}}
+.top-tile-link{{display:flex;flex-direction:column;align-items:center;text-align:center;gap:7px;padding:14px 8px 12px;border-radius:var(--card-r);text-decoration:none;color:inherit;width:100%;min-width:0;user-select:none;-webkit-user-select:none;}}
 .top-tile-link:focus-visible{{outline:none;}}
 .top-tile-title{{font-size:11.5px;font-weight:500;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--fg);}}
-.top-tile-rm{{position:absolute;top:6px;right:6px;width:20px;height:20px;border-radius:999px;border:1px solid var(--border);background:var(--input-bg);color:var(--fg);display:grid;place-items:center;cursor:pointer;opacity:0;pointer-events:none;transition:opacity .14s ease,border-color .14s ease,color .14s ease,background .14s ease;z-index:2;}}
-.top-tile:hover .top-tile-rm,.top-tile:focus-within .top-tile-rm{{opacity:1;pointer-events:auto;}}
-.top-tile-rm:hover,.top-tile-rm:focus-visible{{border-color:var(--danger-fg);background:var(--input-bg);color:var(--danger-fg);outline:none;}}
-.section-head{{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px;}}
+.top-tile-rm{{position:absolute;top:5px;right:5px;width:20px;height:20px;border-radius:999px;border:1px solid var(--border);background:var(--input-bg);color:var(--fg);display:grid;place-items:center;cursor:pointer;opacity:0;pointer-events:none;transform:translateY(-3px) scale(.92);transition:opacity calc(150ms * var(--anim-scale)) ease,border-color calc(140ms * var(--anim-scale)) ease,color calc(140ms * var(--anim-scale)) ease,background calc(140ms * var(--anim-scale)) ease,transform calc(180ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);z-index:2;}}
+.top-tile:hover .top-tile-rm,.top-tile:focus-within .top-tile-rm{{opacity:1;pointer-events:auto;transform:translateY(0) scale(1);}}
+.top-tile-rm:hover,.top-tile-rm:focus-visible{{border-color:var(--danger-fg);background:var(--input-bg);color:var(--danger-fg);outline:none;transform:scale(1.08);}}
+.section-head{{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px;animation:anvilFadeUp calc(280ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) calc(80ms * var(--anim-scale)) backwards;}}
 .section-title{{font-size:15px;font-weight:600;color:var(--fg);letter-spacing:-0.015em;}}
 .pills{{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1;justify-content:center;}}
-.pill{{padding:5px 12px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent),var(--surface);backdrop-filter:var(--glass-sm);-webkit-backdrop-filter:var(--glass-sm);box-shadow:var(--spec-shadow);color:var(--muted);font-size:12px;font-weight:500;cursor:pointer;transition:color .15s ease,border-color .15s ease,background .15s ease;}}
+.pill{{padding:5px 12px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent),var(--surface);backdrop-filter:var(--glass-sm);-webkit-backdrop-filter:var(--glass-sm);box-shadow:var(--spec-shadow);color:var(--muted);font-size:12px;font-weight:500;cursor:pointer;transition:color calc(150ms * var(--anim-scale)) ease,border-color calc(150ms * var(--anim-scale)) ease,background calc(150ms * var(--anim-scale)) ease,transform calc(170ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}}
 .pill:hover,.pill.active{{color:var(--fg);border-color:var(--hover-border);background:linear-gradient(180deg,var(--sheen),transparent),var(--accent-soft);}}
-.pill:active{{transform:scale(.96);}}
-.add-form{{margin-bottom:18px;padding:16px;border-radius:var(--card-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 52%),var(--surface);backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);box-shadow:var(--spec-shadow),var(--shadow);display:grid;grid-template-columns:1.2fr 1fr 1fr auto;gap:10px;align-items:end;}}
+.pill:hover{{transform:translateY(-1px);}}
+.pill:active{{transform:scale(.95);}}
+.add-form{{margin-bottom:18px;padding:16px;border-radius:var(--card-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 52%),var(--surface);backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);box-shadow:var(--spec-shadow),var(--shadow);display:grid;grid-template-columns:1.2fr 1fr 1fr auto;gap:10px;align-items:end;animation:anvilPanelDrop calc(220ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) backwards;}}
 .add-form[hidden]{{display:none;}}
 .field{{display:flex;flex-direction:column;gap:4px;}}
 .field label{{font-size:11.5px;color:var(--muted);font-weight:500;}}
-.field input,.field select{{width:100%;padding:8px 11px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);box-shadow:var(--spec-shadow);font-size:12.5px;outline:none;transition:border-color .15s,box-shadow .15s;}}
+.field input,.field select{{width:100%;padding:8px 11px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);box-shadow:var(--spec-shadow);font-size:12.5px;outline:none;transition:border-color calc(150ms * var(--anim-scale)) ease,box-shadow calc(150ms * var(--anim-scale)) ease;}}
 .field input:focus,.field select:focus{{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);}}
 .form-actions{{display:flex;gap:6px;}}
 .groups{{display:flex;flex-direction:column;gap:22px;}}
@@ -480,48 +519,49 @@ button,input,select{{font:inherit;color:inherit;}}
 .group-section.drag-over{{outline:2px solid var(--accent);outline-offset:4px;border-radius:var(--card-r);}}
 .group-section.collapsed .grid{{display:none;}}
 .group-section.collapsed .group-chev{{transform:rotate(-90deg);}}
-.group-hdr{{display:flex;align-items:center;gap:8px;margin-bottom:11px;font-size:13px;font-weight:600;color:var(--fg);cursor:pointer;user-select:none;width:fit-content;padding:2px 6px 2px 2px;border-radius:var(--ctrl-r);}}
+.group-hdr{{display:flex;align-items:center;gap:8px;margin-bottom:11px;font-size:13px;font-weight:600;color:var(--fg);cursor:pointer;user-select:none;width:fit-content;padding:2px 6px 2px 2px;border-radius:var(--ctrl-r);transition:background calc(140ms * var(--anim-scale)) ease;}}
 .group-hdr:hover{{background:var(--hover);}}
-.group-chev{{width:14px;height:14px;color:var(--muted);transition:transform .16s ease;flex:none;}}
+.group-chev{{width:14px;height:14px;color:var(--muted);transition:transform calc(180ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1);flex:none;}}
 .group-count{{font-size:11px;color:var(--muted);padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--surface);}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px;}}
-.card{{position:relative;border-radius:var(--card-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 54%),var(--surface);box-shadow:var(--spec-shadow),var(--shadow);transition:border-color .18s ease,background .18s ease,transform .18s ease,box-shadow .18s ease,opacity .18s ease;}}
-.card:hover,.card:focus-within{{transform:translateY(-2px);border-color:var(--hover-border);background:linear-gradient(180deg,var(--sheen),transparent 62%),var(--hover);box-shadow:var(--spec-shadow),var(--shadow-hover);}}
-.card:active{{transform:scale(.99);}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(118px,1fr));gap:10px;}}
+.card{{position:relative;border-radius:var(--card-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 54%),var(--surface);box-shadow:var(--spec-shadow),var(--shadow);animation:anvilTileIn calc(340ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) calc(var(--i,0) * 28ms * var(--anim-scale)) backwards;transition:border-color calc(170ms * var(--anim-scale)) ease,background calc(170ms * var(--anim-scale)) ease,transform calc(210ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1),box-shadow calc(190ms * var(--anim-scale)) ease,opacity calc(185ms * var(--anim-scale)) ease;}}
+.card:hover,.card:focus-within{{transform:translateY(-3px);border-color:var(--hover-border);background:linear-gradient(180deg,var(--sheen),transparent 62%),var(--hover);box-shadow:var(--spec-shadow),var(--shadow-hover);}}
+.card:active{{transform:scale(.965);}}
+.card:has(.edit-box,.move-box){{grid-column:span 2;z-index:4;}}
 .drag-placeholder{{border-radius:var(--card-r);border:2px solid var(--accent-border);background:var(--accent-soft);opacity:.72;pointer-events:none;box-sizing:border-box;}}
-.is-dragging-float{{position:fixed!important;z-index:1000!important;pointer-events:none!important;margin:0!important;will-change:transform;border-color:var(--accent)!important;box-shadow:var(--drag-shadow)!important;transition:none!important;}}
+.is-dragging-float{{position:fixed!important;z-index:1000!important;pointer-events:none!important;margin:0!important;will-change:transform;border-color:var(--accent)!important;box-shadow:var(--drag-shadow)!important;transition:none!important;animation:none!important;}}
 .is-dragging-float .card-actions,.is-dragging-float .top-tile-rm{{opacity:0!important;pointer-events:none!important;}}
-.is-removing{{pointer-events:none!important;opacity:0!important;transform:scale(.88)!important;transition:opacity 180ms cubic-bezier(.22,1,.36,1),transform 180ms cubic-bezier(.22,1,.36,1)!important;}}
+.is-removing{{pointer-events:none!important;opacity:0!important;transform:scale(.88)!important;animation:none!important;transition:opacity calc(185ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1),transform calc(185ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1)!important;}}
 .top-tile.is-removing{{transform:scale(.82)!important;}}
 body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:none;}}
 .card-top{{position:relative;}}
-.card-link{{display:flex;align-items:center;gap:12px;padding:13px 14px;text-decoration:none;color:inherit;min-width:0;border-radius:var(--card-r);transition:padding-right .14s ease;user-select:none;-webkit-user-select:none;}}
-.card:hover .card-link,.card:focus-within .card-link{{padding-right:134px;}}
-.card:has(.edit-box,.move-box) .card-link{{padding-right:14px;}}
-.ico-box{{width:38px;height:38px;border-radius:var(--ctrl-r);display:grid;place-items:center;flex:none;overflow:hidden;border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent),var(--input-bg);box-shadow:var(--spec-shadow);}}
-.ico-box img{{width:20px;height:20px;object-fit:contain;display:block;}}
-.mono{{width:100%;height:100%;display:grid;place-items:center;color:#fff;font-size:14px;font-weight:700;}}
-.meta{{min-width:0;flex:1;}}
-.title{{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:-0.01em;}}
-.domain{{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;}}
-.card-actions{{position:absolute;top:50%;right:8px;transform:translateY(-50%);display:flex;gap:4px;opacity:0;pointer-events:none;transition:opacity .14s ease;}}
-.card:hover .card-actions,.card:focus-within .card-actions{{opacity:1;pointer-events:auto;}}
+.card-link{{display:flex;flex-direction:column;align-items:center;text-align:center;gap:7px;padding:24px 10px 12px;text-decoration:none;color:inherit;width:100%;min-width:0;border-radius:var(--card-r);user-select:none;-webkit-user-select:none;}}
+.card-link:focus-visible{{outline:none;}}
+.ico-box{{width:40px;height:40px;border-radius:var(--ctrl-r);display:grid;place-items:center;flex:none;overflow:hidden;border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent),var(--input-bg);box-shadow:var(--spec-shadow);transition:transform calc(220ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}}
+.card:hover .ico-box,.top-tile:hover .ico-box{{transform:translateY(-2px) scale(1.08);}}
+.ico-box img{{width:22px;height:22px;object-fit:contain;display:block;}}
+.mono{{width:100%;height:100%;display:grid;place-items:center;color:#fff;font-size:15px;font-weight:700;}}
+.meta{{width:100%;min-width:0;text-align:center;}}
+.title{{font-size:12px;font-weight:600;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:-0.01em;}}
+.domain{{font-size:10.5px;color:var(--muted);max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;}}
+.card-actions{{position:absolute;top:4px;right:4px;display:flex;gap:2px;opacity:0;pointer-events:none;transform:translateY(-3px) scale(.92);transition:opacity calc(150ms * var(--anim-scale)) ease,transform calc(180ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);z-index:2;}}
+.card:hover .card-actions,.card:focus-within .card-actions{{opacity:1;pointer-events:auto;transform:translateY(0) scale(1);}}
 .card:has(.edit-box,.move-box) .card-actions{{opacity:0!important;pointer-events:none!important;}}
-.act-btn{{padding:3px 7px;font-size:10.5px;font-weight:500;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);box-shadow:var(--spec-shadow);color:var(--fg);cursor:pointer;transition:border-color .14s ease,background .14s ease;}}
-.act-btn:hover{{border-color:var(--hover-border);background:var(--accent-soft);}}
+.act-btn{{width:20px;height:20px;padding:0;display:grid;place-items:center;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);box-shadow:var(--spec-shadow);color:var(--fg);cursor:pointer;transition:border-color calc(140ms * var(--anim-scale)) ease,background calc(140ms * var(--anim-scale)) ease,color calc(140ms * var(--anim-scale)) ease,transform calc(140ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}}
+.act-btn:hover,.act-btn:focus-visible{{border-color:var(--hover-border);background:var(--accent-soft);outline:none;transform:scale(1.08);}}
+.act-btn[data-act="remove"]:hover,.act-btn[data-act="remove"]:focus-visible{{border-color:var(--danger-fg);color:var(--danger-fg);background:var(--input-bg);}}
 .form-err{{grid-column:1/-1;font-size:11.5px;color:var(--danger-fg);margin-top:2px;}}
 .form-err[hidden]{{display:none;}}
-.home-err{{padding:10px 14px;border-radius:var(--ctrl-r);border:1px solid var(--danger-fg);background:rgba(239,68,68,.10);color:var(--danger-fg);font-size:12.5px;margin-bottom:14px;}}
-.home-err[hidden]{{display:none;}}
-.move-box,.edit-box{{padding:8px 10px 10px;border-top:1px solid var(--border);display:flex;gap:6px;flex-wrap:wrap;align-items:center;}}
+.move-box,.edit-box{{padding:8px 10px 10px;border-top:1px solid var(--border);display:flex;gap:6px;flex-wrap:wrap;align-items:center;animation:anvilPanelDrop calc(180ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) backwards;}}
 .edit-box{{flex-direction:column;align-items:stretch;}}
 .edit-box input,.edit-box select,.move-box select,.move-box input{{flex:1;min-width:95px;padding:5px 8px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:11.5px;outline:none;}}
 .edit-box input[hidden],.move-box input[hidden]{{display:none;}}
 .edit-row{{display:flex;gap:6px;justify-content:flex-end;}}
-.empty{{border:1px solid var(--border);border-radius:var(--empty-r);padding:44px 28px;text-align:center;background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--surface);backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);box-shadow:var(--spec-shadow),var(--shadow);display:flex;flex-direction:column;align-items:center;gap:14px;}}
+.empty{{border:1px solid var(--border);border-radius:var(--empty-r);padding:44px 28px;text-align:center;background:linear-gradient(180deg,var(--sheen),transparent 58%),var(--surface);backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);box-shadow:var(--spec-shadow),var(--shadow);display:flex;flex-direction:column;align-items:center;gap:14px;animation:anvilFadeUp calc(320ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) calc(100ms * var(--anim-scale)) backwards;}}
 .empty-ico{{width:48px;height:48px;border-radius:var(--card-r);display:grid;place-items:center;border:1px solid var(--border);background:var(--accent-soft);color:var(--accent);box-shadow:var(--spec-shadow);}}
 .empty p{{font-size:13.5px;color:var(--muted);max-width:380px;line-height:1.5;}}
 @media(max-width:720px){{.page{{padding:22px 18px 48px;}}.hero{{padding:24px 0 10px;}}.add-form{{grid-template-columns:1fr;}}}}
+@media(max-width:420px){{.card:has(.edit-box,.move-box){{grid-column:span 1;}}}}
 @media(prefers-reduced-motion:reduce){{*,*::before,*::after{{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important;}}}}{comic_css}
 </style>
 </head>
@@ -654,60 +694,7 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
     );
 
     let mut favicon_budget_left: usize = MAX_FAVICON_DATA_URI_BUDGET_BYTES;
-  let safe_top_sites: Vec<&HomeTopSite> = top_sites
-      .iter()
-      .filter(|site| validate_http_url(&site.url).is_some())
-      .take(12)
-      .collect();
-  if !safe_top_sites.is_empty() {
-      html.push_str("  <section class=\"top-sites\" id=\"topSitesWrap\" aria-label=\"Hızlı Erişim\">\n    <h2 class=\"section-title\">Hızlı Erişim</h2>\n    <div class=\"top-sites-grid\">\n");
-      for site in safe_top_sites {
-          let esc_url = escape_html(site.url.trim());
-          let domain = url::Url::parse(site.url.trim())
-              .ok()
-              .and_then(|u| u.host_str().map(str::to_string))
-              .unwrap_or_else(|| site.url.trim().to_string());
-          let title = if site.title.trim().is_empty() {
-              domain.as_str()
-          } else {
-              site.title.trim()
-          };
-          let esc_title = escape_html(title);
-          let _ = write!(
-              html,
-              r#"      <div class="top-tile" draggable="false" data-nav="{esc_url}">
-        <button type="button" class="top-tile-rm" data-rm-top="{esc_url}" title="Hızlı Erişim'den Kaldır" aria-label="Kaldır"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg></button>
-        <a class="top-tile-link" draggable="false" href="{esc_url}" data-nav="{esc_url}" title="{esc_title}">
-          <div class="ico-box">"#
-          );
-          if let Some(uri) = take_budgeted_favicon(
-              site.favicon_data_uri.as_deref(),
-              &mut favicon_budget_left,
-          ) {
-              let esc_uri = escape_html(uri);
-              let _ = write!(html, r#"<img draggable="false" src="{esc_uri}" alt="">"#);
-          } else {
-              let letter = monogram_char(title, &domain);
-              let color = monogram_color(&domain);
-              let _ = write!(
-                  html,
-                  r#"<span class="mono" style="background:{color}">{}</span>"#,
-                  escape_html(&letter)
-              );
-          }
-          let _ = write!(
-              html,
-              r#"</div>
-          <span class="top-tile-title">{esc_title}</span>
-        </a>
-      </div>
-"#
-          );
-      }
-      html.push_str("    </div>\n  </section>\n");
-  }
-
-  let safe_cards: Vec<&HomeBookmarkCard> = bookmarks
+    let safe_cards: Vec<&HomeBookmarkCard> = bookmarks
         .iter()
         .filter(|card| validate_http_url(&card.url).is_some())
         .collect();
@@ -727,6 +714,7 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
         );
     } else {
         html.push_str("    <div class=\"groups\" id=\"groupsWrap\">\n");
+        let mut bm_anim_idx = 0usize;
         for group in &effective_groups {
             let group_cards: Vec<&&HomeBookmarkCard> = safe_cards
                 .iter()
@@ -750,12 +738,14 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
                 let esc_title = escape_html(display_title(card));
                 let esc_domain = escape_html(display_domain(card));
                 let esc_card_group = escape_html(group);
+                let stagger_i = bm_anim_idx.min(14);
+                bm_anim_idx += 1;
 
                 let _ = write!(
                     html,
-                    r#"          <div class="card" draggable="false" data-url="{esc_url}" data-title="{esc_title}" data-group="{esc_card_group}">
+                    r#"          <div class="card" draggable="false" style="--i:{stagger_i}" data-url="{esc_url}" data-title="{esc_title}" data-group="{esc_card_group}">
             <div class="card-top">
-            <a class="card-link" draggable="false" href="{esc_url}" data-nav="{esc_url}">
+            <a class="card-link" draggable="false" href="{esc_url}" data-nav="{esc_url}" title="{esc_title}">
               <div class="ico-box">"#
                 );
 
@@ -784,9 +774,9 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
               </div>
             </a>
             <div class="card-actions">
-              <button type="button" class="act-btn" data-act="edit" title="Düzenle">Düzenle</button>
-              <button type="button" class="act-btn" data-act="move" title="Grup Değiştir">Taşı</button>
-              <button type="button" class="act-btn" data-act="remove" title="Sil">Sil</button>
+              <button type="button" class="act-btn" data-act="edit" title="Düzenle" aria-label="Düzenle"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 2.5a1.5 1.5 0 0 1 2.1 2.1L5.2 13l-2.7.5.5-2.7z"/></svg></button>
+              <button type="button" class="act-btn" data-act="move" title="Grup Değiştir" aria-label="Grup Değiştir"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h9l-2.5-2.5M13 11H4l2.5 2.5"/></svg></button>
+              <button type="button" class="act-btn" data-act="remove" title="Sil" aria-label="Sil"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg></button>
             </div>
             </div>
           </div>
@@ -799,13 +789,69 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
         html.push_str("    </div>\n");
     }
 
+    html.push_str("  </section>\n");
+
+    let safe_top_sites: Vec<&HomeTopSite> = top_sites
+        .iter()
+        .filter(|site| validate_http_url(&site.url).is_some())
+        .take(12)
+        .collect();
+    if !safe_top_sites.is_empty() {
+        html.push_str("  <section class=\"top-sites\" id=\"topSitesWrap\" aria-label=\"Hızlı Erişim\">\n    <h2 class=\"section-title\">Hızlı Erişim</h2>\n    <div class=\"top-sites-grid\">\n");
+        for (top_idx, site) in safe_top_sites.into_iter().enumerate() {
+            let esc_url = escape_html(site.url.trim());
+            let domain = url::Url::parse(site.url.trim())
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| site.url.trim().to_string());
+            let title = if site.title.trim().is_empty() {
+                domain.as_str()
+            } else {
+                site.title.trim()
+            };
+            let esc_title = escape_html(title);
+            let stagger_i = top_idx.min(14);
+            let _ = write!(
+                html,
+                r#"      <div class="top-tile" draggable="false" style="--i:{stagger_i}" data-nav="{esc_url}">
+        <button type="button" class="top-tile-rm" data-rm-top="{esc_url}" title="Hızlı Erişim'den Kaldır" aria-label="Kaldır"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg></button>
+        <a class="top-tile-link" draggable="false" href="{esc_url}" data-nav="{esc_url}" title="{esc_title}">
+          <div class="ico-box">"#
+            );
+            if let Some(uri) = take_budgeted_favicon(
+                site.favicon_data_uri.as_deref(),
+                &mut favicon_budget_left,
+            ) {
+                let esc_uri = escape_html(uri);
+                let _ = write!(html, r#"<img draggable="false" src="{esc_uri}" alt="">"#);
+            } else {
+                let letter = monogram_char(title, &domain);
+                let color = monogram_color(&domain);
+                let _ = write!(
+                    html,
+                    r#"<span class="mono" style="background:{color}">{}</span>"#,
+                    escape_html(&letter)
+                );
+            }
+            let _ = write!(
+                html,
+                r#"</div>
+          <span class="top-tile-title">{esc_title}</span>
+        </a>
+      </div>
+"#
+            );
+        }
+        html.push_str("    </div>\n  </section>\n");
+    }
+
     let _ = write!(
         html,
-        r##"  </section>
-</div>
+        r##"</div>
 <script>
 (function(){{
   const GROUPS={groups_json};
+  const ANIM_SCALE={anim_scale:.2};
   const post=(m)=>{{try{{window.chrome.webview.postMessage(JSON.stringify(m));}}catch(_){{}}}};
   let homeErrTimer=null;
   const homeErr=document.getElementById("homeErr");
@@ -844,7 +890,8 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
     if(afe)afe.hidden=true;
     document.querySelectorAll(".move-box,.edit-box").forEach((el)=>el.remove());
   }};
-  const reducedMotion=()=>Boolean(window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const reducedMotion=()=>ANIM_SCALE===0||Boolean(window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const animMs=(ms)=>Math.max(16,Math.round(ms*ANIM_SCALE));
   const clearFlipStyles=(el)=>{{
     if(el._flipTimer){{clearTimeout(el._flipTimer);el._flipTimer=null;}}
     el.style.transition="";
@@ -865,17 +912,19 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
       const dx=fr.left-lr.left,dy=fr.top-lr.top;
       if(Math.abs(dx)>0.5||Math.abs(dy)>0.5){{
         if(el._flipTimer){{clearTimeout(el._flipTimer);el._flipTimer=null;}}
+        el.style.animation="none";
         el.style.transition="none";
         el.style.transform="translate3d("+dx+"px,"+dy+"px,0)";
         moved.push(el);
       }}
     }});
     if(moved.length===0)return;
+    const flipMs=animMs(240);
     void document.body.offsetHeight;
     moved.forEach((el)=>{{
-      el.style.transition="transform 240ms cubic-bezier(0.22, 1, 0.36, 1)";
+      el.style.transition="transform "+flipMs+"ms cubic-bezier(0.22, 1, 0.36, 1)";
       el.style.transform="translate3d(0, 0, 0)";
-      el._flipTimer=setTimeout(()=>clearFlipStyles(el),260);
+      el._flipTimer=setTimeout(()=>clearFlipStyles(el),flipMs+25);
     }});
   }};
   const updateGroupCounts=()=>{{
@@ -1008,7 +1057,7 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
         if(!url||!tile||tile.classList.contains("is-removing"))return;
         post({{type:"remove_top_site",url}});
         tile.classList.add("is-removing");
-        const delay=reducedMotion()?0:185;
+        const delay=reducedMotion()?0:animMs(185);
         setTimeout(()=>{{
           const grid=tile.parentElement;
           const siblings=grid?Array.from(grid.querySelectorAll(".top-tile")).filter((el)=>el!==tile):[];
@@ -1053,7 +1102,7 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
           if(card.classList.contains("is-removing"))return;
           post({{type:"remove_bookmark",url}});
           card.classList.add("is-removing");
-          const delay=reducedMotion()?0:185;
+          const delay=reducedMotion()?0:animMs(185);
           setTimeout(()=>{{
             const grid=card.parentElement;
             const sec=card.closest(".group-section");
@@ -1171,14 +1220,21 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
   const hitBox=(r,x,y)=>x>=r.left&&x<=r.right&&y>=r.top&&y<=r.bottom;
   const onPointerMove=(e)=>{{
     if(!drag||e.pointerId!==drag.pointerId)return;
-    const dx=e.clientX-drag.startX,dy=e.clientY-drag.startY;
+    let dx=e.clientX-drag.startX,dy=e.clientY-drag.startY;
     if(!drag.active){{
       if(Math.hypot(dx,dy)<6)return;
       drag.active=true;
       suppressClickUntil=Date.now()+120;
-      closeOverlays();
       const item=drag.item;
+      const preRect=item.getBoundingClientRect();
+      closeOverlays();
       const rect=item.getBoundingClientRect();
+      if(Math.abs(rect.left-preRect.left)>0.5||Math.abs(rect.top-preRect.top)>0.5){{
+        drag.startX+=rect.left-preRect.left;
+        drag.startY+=rect.top-preRect.top;
+        dx=e.clientX-drag.startX;
+        dy=e.clientY-drag.startY;
+      }}
       drag.rect=rect;
       drag.origParent=item.parentElement;
       drag.origNext=item.nextSibling;
@@ -1194,6 +1250,7 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
       item.style.width=rect.width+"px";
       item.style.height=rect.height+"px";
       document.body.appendChild(item);
+      item.style.animation="none";
       item.classList.add("is-dragging-float");
       document.body.classList.add("anvil-dragging");
       try{{if(item.setPointerCapture)item.setPointerCapture(e.pointerId);}}catch(_){{}}
@@ -1309,10 +1366,11 @@ body.anvil-dragging .card:hover,body.anvil-dragging .top-tile:hover{{transform:n
       finalize();
       return;
     }}
-    cur.item.style.transition="transform 180ms cubic-bezier(0.22, 1, 0.36, 1)";
+    const dropMs=animMs(180);
+    cur.item.style.transition="transform "+dropMs+"ms cubic-bezier(0.22, 1, 0.36, 1)";
     cur.item.style.transform="translate3d("+targetDx+"px,"+targetDy+"px,0) scale(1)";
     cur.item.addEventListener("transitionend",finalize,{{once:true}});
-    setTimeout(finalize,220);
+    setTimeout(finalize,dropMs+40);
   }};
   const onPointerCancel=(e)=>{{
     if(!drag||e.pointerId!==drag.pointerId)return;
@@ -1854,12 +1912,58 @@ mod tests {
         assert!(!html.contains("draggable=\"true\""));
         assert!(html.contains("reorder_bookmarks"));
         assert!(html.contains("open_new_tab"));
-        assert!(html.contains("padding-right:134px;"));
+        assert!(html.contains("flex-direction:column;align-items:center;text-align:center;"));
         assert!(html.contains("padding:15px 124px 15px 50px;"));
         assert!(html.contains("class=\"card-top\""));
         assert!(html.contains(".card:has(.edit-box,.move-box) .card-actions"));
+        assert!(html.contains(".card:has(.edit-box,.move-box){grid-column:span 2;"));
         assert!(html.contains("__anvilHomeError"));
         assert!(html.contains("group-chev"));
+        assert!(html.contains("--anim-scale:1.00;"));
+        assert!(html.contains("const ANIM_SCALE=1.00;"));
+        assert!(html.contains("anvilTileIn"));
+        assert!(html.contains("anvilSlideDown"));
+        assert!(html.contains("anvilPanelDrop"));
+        let idx_bm = html.find(r#"aria-label="Yer İmleri""#).expect("Yer İmleri section");
+        let idx_top = html.find(r#"aria-label="Hızlı Erişim""#).expect("Hızlı Erişim section");
+        assert!(idx_bm < idx_top, "Yer İmleri must appear above Hızlı Erişim");
+        let off_html = render_home_html_with_options(
+            theme_by_id(ThemeId::SunsetGlass),
+            "Google",
+            &sample_cards(),
+            &["Genel".to_string()],
+            &top_sites,
+            false,
+            None,
+            AnimationSpeed::Off,
+        );
+        assert!(off_html.contains("--anim-scale:0.00;"));
+        assert!(off_html.contains("const ANIM_SCALE=0.00;"));
+        assert!(off_html.contains(r#"class="anim-off""#));
+        let comic_off = render_home_html_with_options(
+            theme_by_id(ThemeId::SwissNewsprint),
+            "Google",
+            &sample_cards(),
+            &["Genel".to_string()],
+            &top_sites,
+            false,
+            None,
+            AnimationSpeed::Off,
+        );
+        assert!(comic_off.contains(r#"class="comic-paper anim-off""#));
+        let smooth_html = render_home_html_with_options(
+            theme_by_id(ThemeId::SunsetGlass),
+            "Google",
+            &sample_cards(),
+            &["Genel".to_string()],
+            &top_sites,
+            false,
+            None,
+            AnimationSpeed::Smooth,
+        );
+        assert!(smooth_html.contains("--anim-scale:1.45;"));
+        assert!(smooth_html.contains("const ANIM_SCALE=1.45;"));
+        assert!(!smooth_html.contains(r#"class="anim-off""#));
         let card_css = html.split(".card{").nth(1).unwrap_or("");
         assert!(!card_css.split('}').next().unwrap_or("").contains("backdrop-filter"));
 

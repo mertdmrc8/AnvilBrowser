@@ -110,6 +110,7 @@ pub enum WebViewEvent {
         path: String,
         ok: bool,
         error: Option<String>,
+        preview_rgba: Option<(u32, u32, Vec<u8>)>,
     },
     FaviconCaptured {
         tab_id: TabId,

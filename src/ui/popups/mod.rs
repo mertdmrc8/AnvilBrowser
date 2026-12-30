@@ -9,9 +9,9 @@ mod host_procs;
 pub use self::layout::{
     compute_anchored_popup_rect, compute_find_bar_buttons, compute_find_bar_controls,
     compute_find_bar_edit_rect, compute_hover_preview_rect, compute_hover_preview_rect_at,
-    compute_palette_edit_rect, compute_status_pill_rect, compute_tooltip_rect,
-    compute_tooltip_rect_dpi, find_bar_size, popover_preferred_size, status_pill_preferred_size,
-    tooltip_preferred_size,
+    compute_palette_edit_rect, compute_screenshot_preview_anchor, compute_status_pill_rect,
+    compute_tooltip_rect, compute_tooltip_rect_dpi, find_bar_size, popover_preferred_size,
+    status_pill_preferred_size, tooltip_preferred_size,
 };
 pub(crate) use self::layout::hit_test_popover_scrolled;
 pub use self::render::{
@@ -29,7 +29,9 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 
 
-use crate::config::{NewTabBehavior, SearchEngine, Settings, StartupBehavior, TabBarPosition};
+use crate::config::{
+    AnimationSpeed, NewTabBehavior, SearchEngine, Settings, StartupBehavior, TabBarPosition,
+};
 use crate::session::{TabId, WorkspaceId};
 use crate::storage::{Bookmark, DownloadEntry, HistoryEntry};
 use crate::theme::ThemeId;
@@ -148,6 +150,16 @@ pub struct PermissionPopoverModel {
     pub is_private: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenshotPreviewModel {
+    pub path: String,
+    pub filename: String,
+    pub preview_w: u32,
+    pub preview_h: u32,
+    /// Premultiplied RGBA8 pixels (empty if decode failed -> fallback camera icon box).
+    pub preview_rgba: std::sync::Arc<[u8]>,
+}
+
 pub fn permission_label_tr(perm: &str) -> &'static str {
     match perm.trim().to_ascii_lowercase().as_str() {
         "camera" => "Kamera",
@@ -192,6 +204,7 @@ pub enum PopupKind {
     BookmarkPopover(BookmarkPopoverModel),
     DownloadsPopover(DownloadsPopoverModel),
     PermissionPopover(PermissionPopoverModel),
+    ScreenshotPreview(ScreenshotPreviewModel),
     LibraryDrawer(LibraryTab),
     Autocomplete,
     TabContextMenu(TabId),
@@ -209,6 +222,7 @@ impl PopupKind {
             (PopupKind::PermissionPopover(a), PopupKind::PermissionPopover(b)) => {
                 a.request_id == b.request_id
             }
+            (PopupKind::ScreenshotPreview(_), PopupKind::ScreenshotPreview(_)) => true,
             _ => self == other,
         }
     }
@@ -267,6 +281,7 @@ pub enum PopupAction {
     SetDefaultZoomPercent(u16),
     SetTabBarPosition(TabBarPosition),
     SetSidebarExpanded(bool),
+    SetAnimationSpeed(AnimationSpeed),
     ToggleHoverPreview,
     ToggleShowHomeButton,
     ToggleShowRamPill,
@@ -291,6 +306,9 @@ pub enum PopupAction {
     OpenPrivateWindow,
     OpenDevTools,
     TakeScreenshot,
+    OpenScreenshot(String),
+    RevealScreenshot(String),
+    CopyScreenshotImage(String),
     ToggleBookmark,
     SetBookmarkGroup {
         url: String,
@@ -423,6 +441,10 @@ pub(super) enum RegionKind {
         primary: bool,
         disabled: bool,
     },
+    PrimaryPill {
+        label: String,
+    },
+    ImagePreview,
     TogglePill {
         on: bool,
     },

@@ -55,6 +55,47 @@ pub enum TabBarPosition {
     Top,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimationSpeed {
+    Off,
+    Fast,
+    #[default]
+    Normal,
+    Smooth,
+    Cinematic,
+}
+
+impl AnimationSpeed {
+    pub const ALL: [AnimationSpeed; 5] = [
+        AnimationSpeed::Off,
+        AnimationSpeed::Fast,
+        AnimationSpeed::Normal,
+        AnimationSpeed::Smooth,
+        AnimationSpeed::Cinematic,
+    ];
+
+    pub fn duration_scale(self) -> f32 {
+        match self {
+            AnimationSpeed::Off => 0.0,
+            AnimationSpeed::Fast => 0.6,
+            AnimationSpeed::Normal => 1.0,
+            AnimationSpeed::Smooth => 1.45,
+            AnimationSpeed::Cinematic => 1.95,
+        }
+    }
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            AnimationSpeed::Off => "Kapalı",
+            AnimationSpeed::Fast => "Hızlı",
+            AnimationSpeed::Normal => "Normal",
+            AnimationSpeed::Smooth => "Akıcı",
+            AnimationSpeed::Cinematic => "Sinematik",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {
     root: PathBuf,
@@ -257,6 +298,8 @@ pub struct Settings {
     #[serde(default)]
     pub game_flow_mode: bool,
     #[serde(default)]
+    pub animation_speed: AnimationSpeed,
+    #[serde(default)]
     pub site_permissions: BTreeMap<String, BTreeMap<String, bool>>,
     #[serde(default)]
     pub window_x: Option<i32>,
@@ -303,6 +346,7 @@ impl Default for Settings {
             last_adblock_update_secs: 0,
             last_update_check_secs: 0,
             game_flow_mode: false,
+            animation_speed: AnimationSpeed::Normal,
             site_permissions: BTreeMap::new(),
             window_x: None,
             window_y: None,
@@ -617,6 +661,7 @@ mod tests {
         assert_eq!(s.last_adblock_update_secs, 0);
         assert_eq!(s.last_update_check_secs, 0);
         assert!(!s.game_flow_mode);
+        assert_eq!(s.animation_speed, AnimationSpeed::Normal);
         assert!(s.site_permissions.is_empty());
         assert_eq!(s.window_x, None);
         assert_eq!(s.window_y, None);
@@ -907,6 +952,34 @@ mod tests {
             assert_eq!(parsed.theme, expected, "raw={raw}");
             assert_eq!(parsed.auto_sleep_minutes, 17, "settings wiped for raw={raw}");
         }
+    }
+
+    #[test]
+    fn animation_speed_serde_roundtrip_scales_and_legacy_default() {
+        let cases = [
+            (AnimationSpeed::Off, "\"off\"", 0.0f32, "Kapalı"),
+            (AnimationSpeed::Fast, "\"fast\"", 0.6f32, "Hızlı"),
+            (AnimationSpeed::Normal, "\"normal\"", 1.0f32, "Normal"),
+            (AnimationSpeed::Smooth, "\"smooth\"", 1.45f32, "Akıcı"),
+            (AnimationSpeed::Cinematic, "\"cinematic\"", 1.95f32, "Sinematik"),
+        ];
+        for (speed, expected_json, expected_scale, expected_label) in cases {
+            assert_eq!(serde_json::to_string(&speed).unwrap(), expected_json);
+            assert_eq!(serde_json::from_str::<AnimationSpeed>(expected_json).unwrap(), speed);
+            assert!((speed.duration_scale() - expected_scale).abs() < 1e-5);
+            assert_eq!(speed.label_tr(), expected_label);
+
+            let s = Settings {
+                animation_speed: speed,
+                ..Default::default()
+            };
+            let encoded = serde_json::to_string(&s).unwrap();
+            let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded.animation_speed, speed);
+        }
+
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.animation_speed, AnimationSpeed::Normal);
     }
 
     #[test]
