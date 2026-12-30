@@ -19,7 +19,8 @@ use crate::passwords::{self};
 use crate::session::{
     TabId, TabLifecycleState, DEFAULT_NEW_TAB_URL,
 };
-use crate::storage::{fold_tr_unicode, AutocompleteKind};
+use crate::platform::webview::PermissionDecision;
+use crate::storage::{fold_tr_unicode, AutocompleteKind, DEFAULT_BOOKMARK_GROUP};
 use crate::theme::{theme_by_id, ThemeId};
 use crate::ui::anim::ChromeMotionState;
 use crate::ui::icons::IconId;
@@ -28,8 +29,9 @@ use crate::ui::layout::{
     HitTarget, Rect,
 };
 use crate::ui::popups::{
-    AutocompleteEntry, CommandEntry, HoverPreviewData, LibraryTab, PasswordSummary,
-    PopoverData, PopupAction, PopupKind, SettingsCategory,
+    permission_label_tr, AutocompleteEntry, BookmarkPopoverModel, CommandEntry,
+    DownloadFlyoutItem, DownloadsPopoverModel, HoverPreviewData, LibraryTab, PasswordSummary,
+    PermissionPopoverModel, PopoverData, PopupAction, PopupKind, SettingsCategory,
 };
 use crate::updater::{self, UpdateEvent};
 use crate::url_input::{extract_domain, resolve_omnibox_with_custom};
@@ -40,6 +42,64 @@ use super::actions::toggle_adblock_paused_domain;
 use super::app_core::*;
 use super::win32_helpers::*;
 use super::wnd_proc::with_ctx;
+
+pub(super) fn prune_permissions_for_tabs(
+    active: &mut Option<PendingPermissionUi>,
+    queue: &mut std::collections::VecDeque<PendingPermissionUi>,
+    tab_ids: &[TabId],
+) -> Option<PendingPermissionUi> {
+    if tab_ids.is_empty() {
+        return None;
+    }
+    queue.retain(|p| !tab_ids.contains(&p.tab_id));
+    if active
+        .as_ref()
+        .is_some_and(|p| tab_ids.contains(&p.tab_id))
+    {
+        active.take()
+    } else {
+        None
+    }
+}
+
+pub(super) fn pop_next_live_permission(
+    queue: &mut std::collections::VecDeque<PendingPermissionUi>,
+    mut is_live: impl FnMut(TabId) -> bool,
+) -> (Option<PendingPermissionUi>, Vec<u64>) {
+    let mut skipped = Vec::new();
+    while let Some(next) = queue.pop_front() {
+        if is_live(next.tab_id) {
+            return (Some(next), skipped);
+        }
+        skipped.push(next.request_id);
+    }
+    (None, skipped)
+}
+
+pub(super) fn push_private_completed_download(
+    records: &mut std::collections::VecDeque<PrivateDownloadRecord>,
+    record: PrivateDownloadRecord,
+) {
+    records.retain(|r| r.download_id != record.download_id);
+    records.push_front(record);
+    records.truncate(MAX_PRIVATE_DOWNLOAD_RECORDS);
+}
+
+pub(super) fn finalize_downloads_popover_model(
+    mut items: Vec<DownloadFlyoutItem>,
+    is_private: bool,
+) -> DownloadsPopoverModel {
+    let active_count = items
+        .iter()
+        .filter(|i| i.status == "in_progress" || i.status == "paused")
+        .count();
+    items.truncate(6);
+    DownloadsPopoverModel {
+        items,
+        active_count,
+        is_private,
+    }
+}
 
 impl BrowserApp {
     pub(super) fn build_popover_data(
@@ -74,12 +134,7 @@ impl BrowserApp {
 
         let is_bookmarked = !self.is_private
             && autocomplete.is_empty()
-            && !current_url.is_empty()
-            && self
-                .db
-                .as_ref()
-                .and_then(|db| db.is_bookmarked(&current_url).ok())
-                .unwrap_or(false);
+            && self.cached_focused_bookmarked;
 
         let visible_ids = self.session.visible_tab_ids();
         let active_tabs = &self.session.active_workspace().tabs;
@@ -362,6 +417,7 @@ impl BrowserApp {
             (IconId::Sleep, "Pasif Sekmeleri Uyut", "Arka plan belleğini boşalt", None, PopupAction::SleepAllInactive),
             (IconId::Shield, "Kalkanı Aç / Kapat", "Adblock v2 genel anahtar", None, PopupAction::ToggleAdblockGlobal),
             (IconId::Split, "Geliştirici Araçları", "DevTools panelini aç", Some("F12"), PopupAction::OpenDevTools),
+            (IconId::Camera, "Ekran Görüntüsü Al", "Sayfanın PNG görüntüsünü kaydet", Some("Ctrl+Shift+X"), PopupAction::TakeScreenshot),
             (IconId::Reload, "Kapatılan Sekmeyi Geri Aç", "Son kapatılan sekme", Some("Ctrl+Shift+T"), PopupAction::ReopenClosedTab),
         ];
         for (icon, title, sub, badge, action) in builtins {
@@ -871,7 +927,7 @@ impl BrowserApp {
                     .sleep_all_inactive_now(&self.session, &self.settings);
                 for tab_id in due {
                     let preview = self.preview_path_for(tab_id);
-                    self.webview.prepare_and_sleep_tab(tab_id, preview);
+                    self.webview.prepare_and_sleep_tab(tab_id, preview, true);
                 }
                 self.request_ram_sample();
                 self.invalidate();
@@ -946,7 +1002,7 @@ impl BrowserApp {
             PopupAction::SleepTabNow(tab_id) => {
                 if self.sleep.sleep_tab_now(&self.session, tab_id) {
                     let preview = self.preview_path_for(tab_id);
-                    self.webview.prepare_and_sleep_tab(tab_id, preview);
+                    self.webview.prepare_and_sleep_tab(tab_id, preview, true);
                     self.request_ram_sample();
                 }
                 self.last_popover_kind = None;
@@ -1017,6 +1073,7 @@ impl BrowserApp {
                     self.ensure_visible_tabs_mounted();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
+                    self.refresh_bookmark_state_cache();
                 }
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
@@ -1281,7 +1338,7 @@ impl BrowserApp {
                 for tab_id in due {
                     let preview = self.preview_path_for(tab_id);
                     self.loaded_home_tabs.remove(&tab_id);
-                    self.webview.prepare_and_sleep_tab(tab_id, preview);
+                    self.webview.prepare_and_sleep_tab(tab_id, preview, true);
                 }
                 self.request_ram_sample();
                 self.invalidate();
@@ -1499,17 +1556,66 @@ impl BrowserApp {
                 let focused = self.session.focused_tab_id();
                 self.webview.open_devtools(focused);
             }
-            PopupAction::ToggleBookmark => {
-                self.toggle_bookmark();
+            PopupAction::TakeScreenshot => {
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.take_screenshot();
+            }
+            PopupAction::ToggleBookmark => {
+                self.open_bookmark_popover_for_focused();
+            }
+            PopupAction::SetBookmarkGroup { url, group_name } => {
+                if !self.is_private {
+                    let res = self
+                        .db
+                        .as_ref()
+                        .map(|db| db.update_bookmark_group(&url, &group_name));
+                    match res {
+                        Some(Ok(true)) => {
+                            self.refresh_bookmark_state_cache();
+                            self.refresh_open_home_tabs();
+                            self.invalidate();
+                            self.show_toast(format!("Yer imi '{group_name}' klasörüne taşındı."));
+                        }
+                        Some(Ok(false)) => {
+                            self.show_toast("Taşınacak yer imi bulunamadı.".to_string());
+                        }
+                        Some(Err(err)) => {
+                            self.show_toast(format!("Yer imi taşınamadı: {err}"));
+                        }
+                        None => {
+                            self.show_toast("Veritabanı kullanılamıyor.".to_string());
+                        }
+                    }
+                }
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            PopupAction::RemoveBookmarkByUrl(url) => {
+                if !self.is_private {
+                    if let Some(ref db) = self.db {
+                        let _ = db.remove_bookmark(&url);
+                    }
+                    self.refresh_bookmark_state_cache();
+                    self.refresh_open_home_tabs();
+                    self.invalidate();
+                }
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            PopupAction::OpenHomeFromBookmark => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.open_or_focus_internal_page(HOME_PAGE_URL);
             }
             PopupAction::RemoveBookmark(url) => {
                 if !self.is_private {
                     if let Some(ref db) = self.db {
                         let _ = db.remove_bookmark(&url);
                     }
+                    self.refresh_bookmark_state_cache();
                     self.refresh_open_home_tabs();
+                    self.invalidate();
                 }
                 let data = self.build_popover_data(None, Vec::new(), true, false);
                 self.deferred_ops.push(DeferredWinOp::RefreshPopover {
@@ -1523,6 +1629,159 @@ impl BrowserApp {
                 self.open_download_entry(id);
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            PopupAction::DownloadPause { download_id, db_id } => {
+                let target_id = download_id.or_else(|| {
+                    db_id.and_then(|id| {
+                        self.download_rows
+                            .iter()
+                            .find(|(_, t)| t.db_row_id == Some(id))
+                            .map(|(&dl_id, _)| dl_id)
+                    })
+                });
+                if let Some(dl_id) = target_id {
+                    let _ = self.webview.pause_download(dl_id);
+                }
+            }
+            PopupAction::DownloadResume { download_id, db_id } => {
+                let target_id = download_id.or_else(|| {
+                    db_id.and_then(|id| {
+                        self.download_rows
+                            .iter()
+                            .find(|(_, t)| t.db_row_id == Some(id))
+                            .map(|(&dl_id, _)| dl_id)
+                    })
+                });
+                if let Some(dl_id) = target_id {
+                    let _ = self.webview.resume_download(dl_id);
+                }
+            }
+            PopupAction::DownloadCancel { download_id, db_id } => {
+                let target_id = download_id.or_else(|| {
+                    db_id.and_then(|id| {
+                        self.download_rows
+                            .iter()
+                            .find(|(_, t)| t.db_row_id == Some(id))
+                            .map(|(&dl_id, _)| dl_id)
+                    })
+                });
+                if let Some(dl_id) = target_id {
+                    let _ = self.webview.cancel_download(dl_id);
+                }
+            }
+            PopupAction::DownloadOpen { db_id, dest_path } => {
+                if let Some(id) = db_id.filter(|_| !self.is_private) {
+                    self.open_download_entry(id);
+                } else if !dest_path.is_empty() && std::path::Path::new(&dest_path).exists() {
+                    let warn_dangerous =
+                        super::internal_bridge::is_dangerous_download_ext(&dest_path);
+                    self.deferred_ops.push(DeferredWinOp::OpenDownloadConfirmed {
+                        path: dest_path,
+                        warn_dangerous,
+                    });
+                }
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            PopupAction::DownloadReveal { db_id, dest_path } => {
+                let resolved = if !dest_path.is_empty() {
+                    Some(dest_path)
+                } else if !self.is_private {
+                    db_id.and_then(|id| {
+                        self.db
+                            .as_ref()
+                            .and_then(|db| db.list_downloads(500).ok())
+                            .and_then(|list| list.into_iter().find(|d| d.id == id))
+                            .map(|d| d.dest_path)
+                    })
+                } else {
+                    None
+                };
+                if let Some(path) = resolved {
+                    if std::path::Path::new(&path).exists() {
+                        let _ = shell_reveal_in_explorer(&path);
+                    }
+                }
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            PopupAction::OpenAllDownloads => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.open_or_focus_internal_page(DOWNLOADS_PAGE_URL);
+            }
+            PopupAction::ResolvePermission {
+                request_id,
+                allow,
+                remember,
+            } => {
+                let persist = remember && !self.is_private;
+                let decision = match (allow, persist) {
+                    (true, true) => PermissionDecision::AllowAlways,
+                    (true, false) => PermissionDecision::AllowOnce,
+                    (false, true) => PermissionDecision::DenyAlways,
+                    (false, false) => PermissionDecision::DenyOnce,
+                };
+                let perm_meta = self
+                    .active_permission_request
+                    .as_ref()
+                    .filter(|r| r.request_id == request_id)
+                    .cloned();
+                let _ = self.webview.resolve_permission(request_id, decision);
+                if persist {
+                    if let Some(meta) = perm_meta.as_ref() {
+                        self.settings
+                            .site_permissions
+                            .entry(meta.origin.clone())
+                            .or_default()
+                            .insert(meta.permission.clone(), allow);
+                        self.save_settings_if_normal();
+                        self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+                    }
+                }
+                if perm_meta.is_some() {
+                    self.active_permission_request = None;
+                }
+                if matches!(
+                    self.last_popover_kind,
+                    Some(PopupKind::PermissionPopover(ref p)) if p.request_id == request_id
+                ) {
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                }
+                self.show_next_permission_popover();
+            }
+            PopupAction::PermissionDismissed(request_id) => {
+                let _ = self
+                    .webview
+                    .resolve_permission(request_id, PermissionDecision::Dismiss);
+                let was_active = self
+                    .active_permission_request
+                    .as_ref()
+                    .is_some_and(|r| r.request_id == request_id);
+                if was_active {
+                    self.active_permission_request = None;
+                }
+                if matches!(
+                    self.last_popover_kind,
+                    Some(PopupKind::PermissionPopover(ref p)) if p.request_id == request_id
+                ) {
+                    self.last_popover_kind = None;
+                }
+                if self.last_popover_kind.is_none()
+                    && !self.popup_open_flag.get()
+                    && !self.url_edit_active
+                {
+                    self.show_next_permission_popover();
+                }
+            }
+            PopupAction::PopupHidden => {
+                if !self.popup_open_flag.get() {
+                    self.last_popover_kind = None;
+                    if !self.url_edit_active && self.active_permission_request.is_none() {
+                        self.show_next_permission_popover();
+                    }
+                }
             }
             PopupAction::FindQuery { query, forward } => {
                 let focused = self.session.focused_tab_id();
@@ -1570,8 +1829,16 @@ impl BrowserApp {
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             PopupAction::Dismiss => {
+                if let Some(active) = self.active_permission_request.take() {
+                    let _ = self
+                        .webview
+                        .resolve_permission(active.request_id, PermissionDecision::Dismiss);
+                }
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
+                if !self.url_edit_active {
+                    self.show_next_permission_popover();
+                }
             }
         }
     }
@@ -1651,6 +1918,23 @@ impl BrowserApp {
             HitTarget::Home if !self.layout.home_btn.is_empty() => {
                 Some((self.layout.home_btn, "Anasayfa".to_string()))
             }
+            HitTarget::UrlBookmark if !self.layout.url_bookmark_btn.is_empty() => {
+                let lbl = if self.cached_focused_bookmarked {
+                    "Yer imini düzenle (Ctrl+D)"
+                } else {
+                    "Yer imlerine ekle (Ctrl+D)"
+                };
+                Some((self.layout.url_bookmark_btn, lbl.to_string()))
+            }
+            HitTarget::Downloads if !self.layout.downloads_btn.is_empty() => {
+                let active_dl = self.download_rows.values().filter(|d| d.in_progress).count();
+                let lbl = if active_dl > 0 {
+                    format!("İndirmeler ({active_dl} aktif)")
+                } else {
+                    "İndirmeler".to_string()
+                };
+                Some((self.layout.downloads_btn, lbl))
+            }
             HitTarget::Passwords if !self.layout.passwords_btn.is_empty() => {
                 let lbl = if self.cached_password_match_count > 0 {
                     format!("Kayıtlı Şifreler ({})", self.cached_password_match_count)
@@ -1671,6 +1955,325 @@ impl BrowserApp {
             self.pending_hover = None;
             self.deferred_ops
                 .push(DeferredWinOp::CancelHoverTimerAndHide);
+        }
+    }
+
+    pub(crate) fn on_bookmark_star_clicked(&mut self, anchor: Rect) {
+        self.open_bookmark_popover_with_anchor(anchor);
+    }
+
+    pub(crate) fn open_bookmark_popover_for_focused(&mut self) {
+        let anchor = if !self.layout.url_bookmark_btn.is_empty() {
+            self.layout.url_bookmark_btn
+        } else {
+            self.layout.url_box
+        };
+        self.open_bookmark_popover_with_anchor(anchor);
+    }
+
+    pub(super) fn open_bookmark_popover_with_anchor(&mut self, anchor: Rect) {
+        if self.is_private || anchor.is_empty() {
+            return;
+        }
+        let focused = self.session.focused_tab_id();
+        let Some((url, title)) = self
+            .session
+            .tab(focused)
+            .map(|t| (t.url.clone(), t.title.clone()))
+        else {
+            return;
+        };
+        if !Self::is_bookmarkable_url(&url) {
+            return;
+        }
+        if self.db.is_none() {
+            return;
+        }
+        let (just_added, current_group, mut groups) = {
+            let db = self.db.as_ref().expect("checked is_some above");
+            let (added, grp) = match db.get_bookmark_group(&url).ok().flatten() {
+                Some(group) => (false, group),
+                None => {
+                    let _ = db.add_bookmark_in_group(
+                        &url,
+                        &title,
+                        DEFAULT_BOOKMARK_GROUP,
+                        now_epoch_ms() as i64,
+                    );
+                    (true, DEFAULT_BOOKMARK_GROUP.to_string())
+                }
+            };
+            let grps = db
+                .list_bookmark_groups()
+                .unwrap_or_else(|_| vec![DEFAULT_BOOKMARK_GROUP.to_string()]);
+            (added, grp, grps)
+        };
+        if just_added {
+            self.refresh_bookmark_state_cache();
+            self.refresh_open_home_tabs();
+            self.invalidate();
+        }
+        if !groups.iter().any(|g| g == DEFAULT_BOOKMARK_GROUP) {
+            groups.insert(0, DEFAULT_BOOKMARK_GROUP.to_string());
+        }
+        if !groups.iter().any(|g| g == &current_group) {
+            groups.push(current_group.clone());
+        }
+        let model = BookmarkPopoverModel {
+            domain: extract_domain(&url).unwrap_or_default(),
+            url,
+            title,
+            current_group,
+            groups,
+            just_added,
+        };
+        let kind = PopupKind::BookmarkPopover(model);
+        let data = self.build_popover_data(None, Vec::new(), false, false);
+        let screen_rect = client_rect_to_screen(self.hwnd, anchor);
+        self.last_popover_kind = Some(kind.clone());
+        self.deferred_ops.push(DeferredWinOp::TogglePopover {
+            kind,
+            screen_rect,
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(super) fn build_downloads_popover_model(&self) -> DownloadsPopoverModel {
+        let mut items: Vec<DownloadFlyoutItem> = Vec::new();
+        let mut seen_db_ids = std::collections::HashSet::new();
+
+        let mut live_entries: Vec<(u64, &DownloadTrack)> =
+            self.download_rows.iter().map(|(&id, t)| (id, t)).collect();
+        live_entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (dl_id, track) in live_entries {
+            if let Some(db_id) = track.db_row_id {
+                seen_db_ids.insert(db_id);
+            }
+            let progress_percent = track.total_bytes.filter(|&tot| tot > 0).map(|tot| {
+                ((track.bytes_received.saturating_mul(100)) / tot).min(100) as u8
+            });
+            let file_exists =
+                !track.dest_path.is_empty() && std::path::Path::new(&track.dest_path).exists();
+            items.push(DownloadFlyoutItem {
+                db_id: track.db_row_id,
+                download_id: Some(dl_id),
+                filename: track.filename.clone(),
+                status: track.status.clone(),
+                progress_percent,
+                bytes_received: track.bytes_received,
+                total_bytes: track.total_bytes,
+                dest_path: track.dest_path.clone(),
+                file_exists,
+            });
+        }
+
+        if self.is_private {
+            for d in &self.private_completed_downloads {
+                let file_exists =
+                    !d.dest_path.is_empty() && std::path::Path::new(&d.dest_path).exists();
+                items.push(DownloadFlyoutItem {
+                    db_id: None,
+                    download_id: None,
+                    filename: d.filename.clone(),
+                    status: d.status.clone(),
+                    progress_percent: None,
+                    bytes_received: 0,
+                    total_bytes: None,
+                    dest_path: d.dest_path.clone(),
+                    file_exists,
+                });
+            }
+        } else if let Some(ref db) = self.db {
+            for d in db.list_downloads(6).unwrap_or_default() {
+                if seen_db_ids.contains(&d.id) {
+                    continue;
+                }
+                let file_exists =
+                    !d.dest_path.is_empty() && std::path::Path::new(&d.dest_path).exists();
+                items.push(DownloadFlyoutItem {
+                    db_id: Some(d.id),
+                    download_id: None,
+                    filename: d.filename,
+                    status: d.status,
+                    progress_percent: None,
+                    bytes_received: 0,
+                    total_bytes: None,
+                    dest_path: d.dest_path,
+                    file_exists,
+                });
+            }
+        }
+
+        finalize_downloads_popover_model(items, self.is_private)
+    }
+
+    pub(crate) fn on_downloads_clicked(&mut self, anchor: Rect) {
+        let model = self.build_downloads_popover_model();
+        let kind = PopupKind::DownloadsPopover(model);
+        let data = self.build_popover_data(None, Vec::new(), false, false);
+        let screen_rect = client_rect_to_screen(self.hwnd, anchor);
+        self.last_popover_kind = Some(kind.clone());
+        self.last_dl_popover_push = Some(Instant::now());
+        self.deferred_ops.push(DeferredWinOp::TogglePopover {
+            kind,
+            screen_rect,
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(super) fn refresh_downloads_popover_if_open(&mut self) {
+        if !matches!(self.last_popover_kind, Some(PopupKind::DownloadsPopover(_)))
+            || !self.popup_open_flag.get()
+        {
+            return;
+        }
+        let kind = PopupKind::DownloadsPopover(self.build_downloads_popover_model());
+        let data = self.build_popover_data(None, Vec::new(), false, false);
+        self.last_popover_kind = Some(kind.clone());
+        self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+            only_kind: Some(kind),
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(super) fn enqueue_permission_request(
+        &mut self,
+        request_id: u64,
+        tab_id: TabId,
+        origin: String,
+        permission: String,
+    ) {
+        let req = PendingPermissionUi {
+            request_id,
+            tab_id,
+            origin,
+            permission,
+        };
+        if self.active_permission_request.is_some() {
+            self.pending_permission_queue.push_back(req);
+            return;
+        }
+        self.show_permission_popover(req);
+    }
+
+    pub(super) fn show_permission_popover(&mut self, req: PendingPermissionUi) {
+        let model = PermissionPopoverModel {
+            request_id: req.request_id,
+            origin: req.origin.clone(),
+            permission_label: permission_label_tr(&req.permission).to_string(),
+            permission: req.permission.clone(),
+            is_private: self.is_private,
+        };
+        self.active_permission_request = Some(req);
+        let anchor_client = if !self.layout.url_box.is_empty() {
+            Rect::new(self.layout.url_box.x, self.layout.url_box.y, 1, self.layout.url_box.h)
+        } else {
+            Rect::new(
+                scale_px(12, self.dpi_scale),
+                scale_px(40, self.dpi_scale),
+                1,
+                1,
+            )
+        };
+        let screen_rect = client_rect_to_screen(self.hwnd, anchor_client);
+        let kind = PopupKind::PermissionPopover(model);
+        let data = self.build_popover_data(None, Vec::new(), false, false);
+        self.last_popover_kind = Some(kind.clone());
+        self.deferred_ops.push(DeferredWinOp::ShowPopover {
+            kind,
+            screen_rect,
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(super) fn show_next_permission_popover(&mut self) {
+        if self.active_permission_request.is_some() || self.last_popover_kind.is_some() {
+            return;
+        }
+        let (next_live, skipped_ids) = pop_next_live_permission(
+            &mut self.pending_permission_queue,
+            |tab_id| {
+                self.session
+                    .tab(tab_id)
+                    .is_some_and(|t| t.lifecycle != TabLifecycleState::Sleeping)
+            },
+        );
+        for req_id in skipped_ids {
+            let _ = self
+                .webview
+                .resolve_permission(req_id, PermissionDecision::Dismiss);
+        }
+        if let Some(next) = next_live {
+            self.show_permission_popover(next);
+        }
+    }
+
+    pub(super) fn clear_pending_permissions_for_tabs(&mut self, tab_ids: &[TabId]) {
+        if tab_ids.is_empty() {
+            return;
+        }
+        let Some(cleared_active) = prune_permissions_for_tabs(
+            &mut self.active_permission_request,
+            &mut self.pending_permission_queue,
+            tab_ids,
+        ) else {
+            return;
+        };
+        let showing_active = matches!(
+            self.last_popover_kind,
+            Some(PopupKind::PermissionPopover(ref p)) if p.request_id == cleared_active.request_id
+        );
+        if showing_active {
+            self.last_popover_kind = None;
+            self.deferred_ops.push(DeferredWinOp::HidePopover);
+        }
+        if !self.pending_permission_queue.is_empty()
+            && (showing_active || self.last_popover_kind.is_none())
+        {
+            self.show_next_permission_popover();
+        }
+    }
+
+    pub(super) fn clear_all_pending_permissions(&mut self) {
+        self.pending_permission_queue.clear();
+        self.active_permission_request = None;
+        if matches!(
+            self.last_popover_kind,
+            Some(PopupKind::PermissionPopover(_))
+        ) {
+            self.last_popover_kind = None;
+            self.deferred_ops.push(DeferredWinOp::HidePopover);
+        }
+    }
+
+    pub(super) fn handle_permission_expired(&mut self, request_id: u64) {
+        self.pending_permission_queue
+            .retain(|p| p.request_id != request_id);
+        let was_active = self
+            .active_permission_request
+            .as_ref()
+            .is_some_and(|p| p.request_id == request_id);
+        if was_active {
+            self.active_permission_request = None;
+            let showing_this = matches!(
+                self.last_popover_kind,
+                Some(PopupKind::PermissionPopover(ref p)) if p.request_id == request_id
+            );
+            if showing_this {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            if showing_this || self.last_popover_kind.is_none() {
+                self.show_next_permission_popover();
+            }
         }
     }
 

@@ -11,9 +11,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
-    GdiFlush, GetMonitorInfoW, MonitorFromRect, ScreenToClient, SelectObject, SetBkColor,
-    SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
+    GdiFlush, GetMonitorInfoW, InvalidateRect, MonitorFromRect, ScreenToClient, SelectObject,
+    SetBkColor, SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -606,7 +606,11 @@ pub(super) fn exec_deferred_ops(
                 theme_id,
                 dpi_scale,
             } => {
-                if popup_host.current_popover_kind().as_ref() == Some(&kind) {
+                if popup_host
+                    .current_popover_kind()
+                    .as_ref()
+                    .is_some_and(|cur| cur.same_slot(&kind))
+                {
                     popup_host.hide_popover();
                 } else if !popup_host.recently_deactivated_kind(&kind) {
                     popup_host.hide_hover_preview();
@@ -805,7 +809,9 @@ pub(super) fn exec_deferred_ops(
                                             }
                                         }
                                     }
+                                    app.refresh_bookmark_state_cache();
                                     app.refresh_open_home_tabs();
+                                    app.invalidate();
                                 }
                                 Err(err) => {
                                     msg_box =
@@ -896,6 +902,12 @@ pub(super) fn exec_deferred_ops(
             }
             DeferredWinOp::ArmClipboardClearTimer => unsafe {
                 SetTimer(Some(hwnd), TIMER_ID_CLIPBOARD_CLEAR, CLIPBOARD_CLEAR_MS, None);
+            },
+            DeferredWinOp::ArmToastTimer => unsafe {
+                SetTimer(Some(hwnd), TIMER_ID_TOAST_HIDE, TOAST_HIDE_MS, None);
+            },
+            DeferredWinOp::CancelToastTimer => unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_TOAST_HIDE);
             },
             DeferredWinOp::ConfirmCloseTab(tab_id) => {
                 let confirmed = unsafe {
@@ -1179,6 +1191,7 @@ unsafe extern "system" fn main_wnd_proc(
                             | HitTarget::Forward
                             | HitTarget::Reload
                             | HitTarget::Home
+                            | HitTarget::UrlBookmark
                             | HitTarget::Shield
                             | HitTarget::Passwords
                             | HitTarget::SplitToggle
@@ -1394,8 +1407,10 @@ unsafe extern "system" fn main_wnd_proc(
                         run_deferred_ops(hwnd, ops);
                     }
                 } else if notify_code == EN_CHANGE {
-                    let suppressed =
-                        with_ctx(hwnd, |ctx| ctx.suppress_en_change.get()).unwrap_or(false);
+                    let (suppressed, glass_active) = with_ctx(hwnd, |ctx| {
+                        (ctx.suppress_en_change.get(), ctx.glass_active.get())
+                    })
+                    .unwrap_or((false, false));
                     if !suppressed {
                         let text = with_ctx(hwnd, |ctx| read_window_text(ctx.url_edit));
                         if let Some(text) = text {
@@ -1409,6 +1424,11 @@ unsafe extern "system" fn main_wnd_proc(
                             }) {
                                 run_deferred_ops(hwnd, ops);
                             }
+                        }
+                    }
+                    if glass_active {
+                        if let Some(url_edit) = with_ctx(hwnd, |ctx| ctx.url_edit) {
+                            let _ = InvalidateRect(Some(url_edit), None, false);
                         }
                     }
                 } else if notify_code == EN_KILLFOCUS {
@@ -1666,6 +1686,19 @@ unsafe extern "system" fn main_wnd_proc(
                 .flatten();
                 if let Some(hash) = expected {
                     clear_clipboard_if_matches_sha256(hwnd, &hash);
+                }
+            } else if wparam.0 == TIMER_ID_TOAST_HIDE {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_TOAST_HIDE);
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        app.toast_status = None;
+                        app.sync_status_pill();
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
+                    }
+                }) {
+                    run_deferred_ops(hwnd, ops);
                 }
             }
             LRESULT(0)
@@ -2060,13 +2093,30 @@ unsafe extern "system" fn url_edit_subclass_proc(
             }
             if vk == 0x41 && ctrl && !alt && !shift {
                 let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                if with_ctx(main_hwnd, |ctx| ctx.glass_active.get()).unwrap_or(false) {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 return LRESULT(0);
             }
             if vk == 0x08 && ctrl && !alt && !shift {
                 delete_prev_word_in_edit(hwnd);
+                if with_ctx(main_hwnd, |ctx| ctx.glass_active.get()).unwrap_or(false) {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 return LRESULT(0);
             }
-            DefSubclassProc(hwnd, msg, wparam, lparam)
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            if with_ctx(main_hwnd, |ctx| ctx.glass_active.get()).unwrap_or(false) {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            res
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            if with_ctx(main_hwnd, |ctx| ctx.glass_active.get()).unwrap_or(false) {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            res
         }
         WM_CHAR => {
             // Suppress system ding beep for handled Enter, Escape, Ctrl+A, and Ctrl+Backspace keys.
@@ -2074,7 +2124,11 @@ unsafe extern "system" fn url_edit_subclass_proc(
             if ch == 0x0D || ch == 0x0A || ch == 0x1B || ch == 0x01 || ch == 0x7F {
                 return LRESULT(0);
             }
-            DefSubclassProc(hwnd, msg, wparam, lparam)
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            if with_ctx(main_hwnd, |ctx| ctx.glass_active.get()).unwrap_or(false) {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            res
         }
         WM_NCDESTROY => {
             let _ = RemoveWindowSubclass(hwnd, Some(url_edit_subclass_proc), uid_subclass);

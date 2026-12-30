@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -37,11 +37,13 @@ use crate::config::{
 use crate::lifecycle::SleepCoordinator;
 use crate::memory::AsyncRamMonitor;
 use crate::passwords::ImportedCredential;
-use crate::platform::webview::{WebViewEvent, WebViewManager};
+use crate::platform::webview::{
+    format_screenshot_filename, PermissionDecision, WebViewEvent, WebViewManager,
+};
 use crate::session::{
     BrowserSession, TabId, TabLifecycleState,
 };
-use crate::storage::BrowserDb;
+use crate::storage::{normalize_site_zoom_host, BrowserDb};
 use crate::theme::{theme_by_id, Color, ThemeId, ThemeTokens};
 use crate::ui::anim::ChromeMotionState;
 use crate::ui::layout::{
@@ -59,7 +61,7 @@ use crate::updater::{ReleaseInfo, UpdateEvent};
 use crate::url_input::{extract_domain, resolve_omnibox_with_custom};
 
 use super::actions::{
-    compute_url_edit_rect, should_consume_escape, BrowserAction,
+    compute_url_edit_rect, compute_zoom_on_url_change, should_consume_escape, BrowserAction,
 };
 
 
@@ -68,10 +70,12 @@ use super::win32_helpers::*;
 pub(super) const TIMER_ID_HOVER_PREVIEW: usize = 2;
 pub(super) const TIMER_ID_ANIM: usize = 3;
 pub(super) const TIMER_ID_CLIPBOARD_CLEAR: usize = 4;
+pub(super) const TIMER_ID_TOAST_HIDE: usize = 5;
 pub(super) const MAINTENANCE_INTERVAL_MS: u32 = 2000;
 pub(super) const HOVER_PREVIEW_DELAY_MS: u32 = 80;
 pub(super) const ANIM_FRAME_MS: u32 = 16;
 pub(super) const CLIPBOARD_CLEAR_MS: u32 = 30_000;
+pub(super) const TOAST_HIDE_MS: u32 = 4_000;
 pub(super) const SESSION_AUTOSAVE_SECS: u64 = 30;
 pub(super) const HISTORY_PRUNE_MAX_ROWS: usize = 50_000;
 
@@ -144,9 +148,29 @@ pub(super) enum PendingHover {
 pub(super) struct DownloadTrack {
     pub(super) tab_id: TabId,
     pub(super) db_row_id: Option<i64>,
+    pub(super) filename: String,
+    pub(super) dest_path: String,
+    pub(super) status: String,
     pub(super) in_progress: bool,
     pub(super) bytes_received: u64,
     pub(super) total_bytes: Option<u64>,
+}
+
+pub(super) const MAX_PRIVATE_DOWNLOAD_RECORDS: usize = 6;
+
+pub(super) struct PrivateDownloadRecord {
+    pub(super) download_id: u64,
+    pub(super) filename: String,
+    pub(super) dest_path: String,
+    pub(super) status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingPermissionUi {
+    pub(super) request_id: u64,
+    pub(super) tab_id: TabId,
+    pub(super) origin: String,
+    pub(super) permission: String,
 }
 
 pub(super) enum UpdateUiState {
@@ -248,6 +272,8 @@ pub(super) enum DeferredWinOp {
     ExportPasswordsCsv,
     PickDownloadDir { reopen_drawer: bool },
     ArmClipboardClearTimer,
+    ArmToastTimer,
+    CancelToastTimer,
     ConfirmCloseTab(TabId),
     OpenDownloadConfirmed {
         path: String,
@@ -308,16 +334,21 @@ pub(crate) struct BrowserApp {
     pub(super) loaded_home_tabs: HashSet<TabId>,
     pub(super) tab_favicons: HashMap<TabId, tiny_skia::Pixmap>,
     pub(super) cached_password_match_count: usize,
+    pub(super) cached_focused_bookmarked: bool,
+    pub(super) active_permission_request: Option<PendingPermissionUi>,
+    pub(super) pending_permission_queue: VecDeque<PendingPermissionUi>,
     pub(super) password_import_status: Option<String>,
     pub(super) password_search_query: String,
     pub(super) internal_status_msgs: HashMap<&'static str, String>,
     pub(super) last_dl_dom_push: Option<Instant>,
+    pub(super) last_dl_popover_push: Option<Instant>,
     pub(super) last_update_dom_push: Option<Instant>,
     pub(super) confirm_clear_passwords_until: Option<Instant>,
     pub(super) privacy_status: Option<String>,
     pub(super) last_copied_pw_sha256: Option<String>,
     pub(super) crashed_tab_info: HashMap<TabId, (String, String)>,
     pub(super) tab_status_text: HashMap<TabId, String>,
+    pub(super) toast_status: Option<(String, Instant)>,
     pub(super) tab_loading_progress: HashMap<TabId, f32>,
     pub(super) has_any_downloads: bool,
     pub(super) renderer: ChromeRenderer,
@@ -348,6 +379,7 @@ pub(crate) struct BrowserApp {
     pub(super) ram_mb: u64,
     pub(super) pending_nav_dir: HashMap<TabId, i8>,
     pub(super) download_rows: HashMap<u64, DownloadTrack>,
+    pub(super) private_completed_downloads: VecDeque<PrivateDownloadRecord>,
     pub(super) motion: ChromeMotionState,
     pub(super) anim_timer_running: bool,
     pub(super) last_anim_tick: Instant,
@@ -531,6 +563,10 @@ impl BrowserApp {
             show_passwords_btn: !is_private,
             show_downloads_btn: has_any_downloads,
             show_game_mode_btn: settings.game_flow_mode,
+            show_bookmark_star: !is_private
+                && session
+                    .tab(session.focused_tab_id())
+                    .is_some_and(|t| Self::is_bookmarkable_url(&t.url)),
             ..LayoutOptions::default()
         };
         let layout = compute_layout_with_options(
@@ -592,16 +628,21 @@ impl BrowserApp {
             loaded_home_tabs: HashSet::new(),
             tab_favicons: HashMap::new(),
             cached_password_match_count: 0,
+            cached_focused_bookmarked: false,
+            active_permission_request: None,
+            pending_permission_queue: VecDeque::new(),
             password_import_status: None,
             password_search_query: String::new(),
             internal_status_msgs: HashMap::new(),
             last_dl_dom_push: None,
+            last_dl_popover_push: None,
             last_update_dom_push: None,
             confirm_clear_passwords_until: None,
             privacy_status: None,
             last_copied_pw_sha256: None,
             crashed_tab_info: HashMap::new(),
             tab_status_text: HashMap::new(),
+            toast_status: None,
             tab_loading_progress: HashMap::new(),
             has_any_downloads,
             renderer: ChromeRenderer::new(),
@@ -632,6 +673,7 @@ impl BrowserApp {
             ram_mb: 0,
             pending_nav_dir: HashMap::new(),
             download_rows: HashMap::new(),
+            private_completed_downloads: VecDeque::new(),
             motion: ChromeMotionState::new(sidebar_expanded),
             anim_timer_running: false,
             last_anim_tick: Instant::now(),
@@ -639,6 +681,7 @@ impl BrowserApp {
         };
         app.sync_url_display();
         app.refresh_password_match_cache();
+        app.refresh_bookmark_state_cache();
         app.load_cached_favicons_for_active_workspace();
         app.sync_active_tab_indicator_target(false);
         app.ram_monitor.request(vec![std::process::id()]);
@@ -683,6 +726,7 @@ impl BrowserApp {
             show_zoom_pill: zoom_pct != 100,
             show_downloads_btn: active_dl || self.has_any_downloads,
             show_game_mode_btn: self.settings.game_flow_mode,
+            show_bookmark_star: self.focused_shows_bookmark_star(),
             audio_tab_ids,
             pinned_tab_ids,
             sidebar_width_override_logical,
@@ -810,6 +854,43 @@ impl BrowserApp {
         }
     }
 
+    pub(super) fn is_bookmarkable_url(url: &str) -> bool {
+        let trimmed = url.trim();
+        (trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || trimmed
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://")))
+            && extract_domain(trimmed).is_some()
+    }
+
+    pub(super) fn focused_shows_bookmark_star(&self) -> bool {
+        !self.is_private
+            && self
+                .session
+                .tab(self.session.focused_tab_id())
+                .is_some_and(|t| Self::is_bookmarkable_url(&t.url))
+    }
+
+    pub(super) fn refresh_bookmark_state_cache(&mut self) {
+        if self.is_private {
+            self.cached_focused_bookmarked = false;
+            return;
+        }
+        let focused_url = self
+            .session
+            .tab(self.session.focused_tab_id())
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        self.cached_focused_bookmarked = Self::is_bookmarkable_url(&focused_url)
+            && self
+                .db
+                .as_ref()
+                .and_then(|db| db.is_bookmarked(&focused_url).ok())
+                .unwrap_or(false);
+    }
+
     pub(super) fn refresh_password_match_cache(&mut self) {
         if self.is_private {
             self.cached_password_match_count = 0;
@@ -868,6 +949,56 @@ impl BrowserApp {
     }
 
 
+    pub(super) fn resolve_zoom_for_url(&self, url: &str) -> f64 {
+        let default_zoom = self.settings.default_zoom_factor();
+        if self.is_private {
+            return default_zoom;
+        }
+        let Some(host) = normalize_site_zoom_host(url) else {
+            return default_zoom;
+        };
+        self.db
+            .as_ref()
+            .and_then(|db| db.get_site_zoom(&host))
+            .unwrap_or(default_zoom)
+    }
+
+    pub(super) fn apply_site_zoom_if_host_changed(
+        &mut self,
+        tab_id: TabId,
+        old_url: &str,
+        new_url: &str,
+    ) -> bool {
+        let Some(current_zoom) = self.session.tab(tab_id).map(|t| t.zoom_factor) else {
+            return false;
+        };
+        let default_zoom = self.settings.default_zoom_factor();
+        let db_ref = if self.is_private {
+            None
+        } else {
+            self.db.as_ref()
+        };
+        let next = compute_zoom_on_url_change(
+            old_url,
+            new_url,
+            current_zoom,
+            default_zoom,
+            |host| db_ref.and_then(|db| db.get_site_zoom(host)),
+        );
+        if let Some(zoom) = next {
+            if let Some(tab) = self.session.tab_mut(tab_id) {
+                tab.zoom_factor = zoom;
+            }
+            self.webview.set_zoom(tab_id, zoom);
+            if tab_id == self.session.focused_tab_id() {
+                self.sync_layout_and_views();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn navigate_tab(&mut self, tab_id: TabId, target_url: &str) {
         let trimmed = target_url.trim();
         if trimmed.is_empty() {
@@ -882,11 +1013,19 @@ impl BrowserApp {
             String::new()
         };
         let final_url = internal_route.unwrap_or(trimmed);
+        let old_url = self
+            .session
+            .tab(tab_id)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
         if let Some(tab) = self.session.tab_mut(tab_id) {
             tab.crashed = false;
             tab.tls_valid = None;
+            tab.form_dirty = false;
         }
+        let prev_star = self.focused_shows_bookmark_star();
         self.session.record_navigation(tab_id, final_url, title);
+        let _ = self.apply_site_zoom_if_host_changed(tab_id, &old_url, final_url);
         if let Some(route) = internal_route {
             self.tab_favicons.remove(&tab_id);
             self.loaded_home_tabs.remove(&tab_id);
@@ -909,6 +1048,10 @@ impl BrowserApp {
         }
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.refresh_bookmark_state_cache();
+        if prev_star != self.focused_shows_bookmark_star() {
+            self.sync_layout_and_views();
+        }
         self.invalidate();
     }
 
@@ -1015,8 +1158,12 @@ impl BrowserApp {
 
         self.apply_webview_bounds_for_active_workspace();
         if self.url_edit_active {
-            let edit_rect =
-                compute_url_edit_rect(self.layout.url_box, self.dpi_scale, self.is_private);
+            let edit_rect = compute_url_edit_rect(
+                self.layout.url_box,
+                self.dpi_scale,
+                self.is_private,
+                self.focused_shows_bookmark_star(),
+            );
             if edit_rect.is_empty() {
                 self.url_edit_active = false;
                 self.deferred_ops.push(DeferredWinOp::HideUrlEdit {
@@ -1068,13 +1215,33 @@ impl BrowserApp {
             )],
         };
         for (tab_id, bounds) in visible_pairs {
-            if let Some(tab) = self.session.tab(tab_id) {
-                let url = tab.url.clone();
-                let scroll_y = tab.scroll_y;
-                let zoom = tab.zoom_factor;
-                let muted = tab.muted;
-                let was_sleeping = tab.lifecycle == TabLifecycleState::Sleeping;
+            if let Some(tab_info) = self.session.tab(tab_id).map(|t| {
+                (
+                    t.url.clone(),
+                    t.scroll_y,
+                    t.zoom_factor,
+                    t.muted,
+                    t.lifecycle == TabLifecycleState::Sleeping,
+                )
+            }) {
+                let (url, scroll_y, mut zoom, muted, was_sleeping) = tab_info;
                 if was_sleeping {
+                    if !self.is_private {
+                        let default_zoom = self.settings.default_zoom_factor();
+                        if let Some(host) = normalize_site_zoom_host(&url) {
+                            let target_zoom = self
+                                .db
+                                .as_ref()
+                                .and_then(|db| db.get_site_zoom(&host))
+                                .unwrap_or(default_zoom);
+                            if (target_zoom - zoom).abs() >= 0.005 {
+                                zoom = target_zoom;
+                                if let Some(t) = self.session.tab_mut(tab_id) {
+                                    t.zoom_factor = zoom;
+                                }
+                            }
+                        }
+                    }
                     self.loaded_home_tabs.remove(&tab_id);
                 }
                 self.webview.create_or_wake_tab(
@@ -1259,6 +1426,7 @@ impl BrowserApp {
             url_display: &self.url_display,
             url_edit_active: self.url_edit_active,
             is_https,
+            is_bookmarked: self.cached_focused_bookmarked,
             shield_count,
             password_match_count: self.cached_password_match_count,
             adblock_paused_on_site,
@@ -1455,31 +1623,55 @@ impl BrowserApp {
         }
     }
 
+    pub(super) fn show_toast(&mut self, text: impl Into<String>) {
+        let msg = text.into();
+        if msg.trim().is_empty() {
+            return;
+        }
+        self.toast_status = Some((
+            msg,
+            Instant::now() + std::time::Duration::from_millis(u64::from(TOAST_HIDE_MS)),
+        ));
+        self.deferred_ops.push(DeferredWinOp::ArmToastTimer);
+        self.sync_status_pill();
+    }
+
     pub(super) fn sync_status_pill(&mut self) {
         let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
         if minimized || self.is_fullscreen() {
             self.deferred_ops.push(DeferredWinOp::HideStatusPill);
             return;
         }
+        let toast_active = self
+            .toast_status
+            .as_ref()
+            .filter(|(_, until)| Instant::now() < *until)
+            .map(|(msg, _)| msg.clone());
+        if toast_active.is_none() && self.toast_status.is_some() {
+            self.toast_status = None;
+            self.deferred_ops.push(DeferredWinOp::CancelToastTimer);
+        }
         let focused_id = self.session.focused_tab_id();
-        let text = self
-            .tab_status_text
-            .get(&focused_id)
-            .map(String::as_str)
-            .unwrap_or("")
-            .trim();
+        let text_owned = toast_active.unwrap_or_else(|| {
+            self.tab_status_text
+                .get(&focused_id)
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        });
         let target_vp = match self.session.active_workspace().split {
             Some(split) if split.focused == crate::session::SplitPane::Right => {
                 self.layout.secondary_webview.unwrap_or(self.layout.primary_webview)
             }
             _ => self.layout.primary_webview,
         };
-        if text.is_empty() || target_vp.is_empty() {
+        if text_owned.is_empty() || target_vp.is_empty() {
             self.deferred_ops.push(DeferredWinOp::HideStatusPill);
         } else {
             self.deferred_ops.push(DeferredWinOp::ShowStatusPill {
                 viewport_screen_rect: client_rect_to_screen(self.hwnd, target_vp),
-                text: text.to_string(),
+                text: text_owned,
                 theme_id: self.settings.theme,
                 dpi_scale: self.dpi_scale,
             });
@@ -1498,8 +1690,12 @@ impl BrowserApp {
         if self.is_fullscreen() {
             return;
         }
-        let edit_rect =
-            compute_url_edit_rect(self.layout.url_box, self.dpi_scale, self.is_private);
+        let edit_rect = compute_url_edit_rect(
+            self.layout.url_box,
+            self.dpi_scale,
+            self.is_private,
+            self.focused_shows_bookmark_star(),
+        );
         if edit_rect.is_empty() {
             return;
         }
@@ -1624,10 +1820,20 @@ impl BrowserApp {
                 PopupKind::ShieldMenu
                     | PopupKind::TabContextMenu(_)
                     | PopupKind::PasswordsPopover
+                    | PopupKind::BookmarkPopover(_)
+                    | PopupKind::PermissionPopover(_)
             )
         ) {
+            if let Some(active) = self.active_permission_request.take() {
+                let _ = self
+                    .webview
+                    .resolve_permission(active.request_id, PermissionDecision::Dismiss);
+            }
             self.last_popover_kind = None;
             self.deferred_ops.push(DeferredWinOp::HidePopover);
+            if !self.url_edit_active {
+                self.show_next_permission_popover();
+            }
         }
     }
 
@@ -1639,9 +1845,9 @@ impl BrowserApp {
         self.capture_visible_previews(&old_visible);
         let final_url = canonical_internal_url(&url).unwrap_or(url.as_str()).to_string();
         let new_id = self.session.open_tab(final_url.clone(), now_ms);
-        let default_zoom = self.settings.default_zoom_factor();
+        let initial_zoom = self.resolve_zoom_for_url(&final_url);
         if let Some(tab) = self.session.tab_mut(new_id) {
-            tab.zoom_factor = default_zoom;
+            tab.zoom_factor = initial_zoom;
             if let Some(route) = canonical_internal_url(&final_url) {
                 tab.title = Self::internal_page_title(route).to_string();
             }
@@ -1662,6 +1868,7 @@ impl BrowserApp {
         self.ensure_visible_tabs_mounted();
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.refresh_bookmark_state_cache();
         self.sync_status_pill();
         self.invalidate();
     }
@@ -1704,8 +1911,10 @@ impl BrowserApp {
         self.ensure_visible_tabs_mounted();
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.refresh_bookmark_state_cache();
         self.sync_status_pill();
         self.invalidate();
+        self.clear_pending_permissions_for_tabs(&[tab_id]);
     }
 
     pub(super) fn close_tabs_to_right(&mut self, tab_id: TabId) {
@@ -1798,6 +2007,7 @@ impl BrowserApp {
         self.ensure_visible_tabs_mounted();
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.refresh_bookmark_state_cache();
         self.sync_status_pill();
         self.invalidate();
     }
@@ -1828,6 +2038,7 @@ impl BrowserApp {
         self.reset_find_match_count_if_visible();
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.refresh_bookmark_state_cache();
         self.sync_status_pill();
         self.invalidate();
     }
@@ -1898,6 +2109,7 @@ impl BrowserApp {
         self.reset_find_match_count_if_visible();
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.refresh_bookmark_state_cache();
         self.sync_status_pill();
         self.invalidate();
     }
@@ -1958,6 +2170,11 @@ impl BrowserApp {
         let Some(route) = target_route else {
             return false;
         };
+        let old_url = self
+            .session
+            .tab(tab_id)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
         if let Some(tab) = self.session.tab_mut(tab_id) {
             let stepped = if dir < 0 {
                 tab.history.go_back()
@@ -1970,6 +2187,7 @@ impl BrowserApp {
                 tab.crashed = false;
             }
         }
+        let _ = self.apply_site_zoom_if_host_changed(tab_id, &old_url, route);
         self.pending_nav_dir.remove(&tab_id);
         self.loaded_home_tabs.insert(tab_id);
         self.tab_favicons.remove(&tab_id);
@@ -1979,6 +2197,8 @@ impl BrowserApp {
         }
         self.sync_url_display();
         self.refresh_password_match_cache();
+        self.refresh_bookmark_state_cache();
+        self.sync_layout_and_views();
         self.invalidate();
         true
     }
@@ -1996,6 +2216,11 @@ impl BrowserApp {
             self.pending_nav_dir.insert(tab_id, -1);
             return;
         }
+        let old_url = self
+            .session
+            .tab(tab_id)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
         let fallback = self.session.tab_mut(tab_id).and_then(|t| {
             let prev = t.history.go_back()?.to_string();
             t.url = prev.clone();
@@ -2005,6 +2230,7 @@ impl BrowserApp {
             Some(prev)
         });
         if let Some(url) = fallback {
+            let _ = self.apply_site_zoom_if_host_changed(tab_id, &old_url, &url);
             self.pending_nav_dir.remove(&tab_id);
             if let Some(route) = canonical_internal_url(&url) {
                 self.loaded_home_tabs.insert(tab_id);
@@ -2022,6 +2248,8 @@ impl BrowserApp {
             }
             self.sync_url_display();
             self.refresh_password_match_cache();
+            self.refresh_bookmark_state_cache();
+            self.sync_layout_and_views();
             self.invalidate();
         }
     }
@@ -2039,6 +2267,11 @@ impl BrowserApp {
             self.pending_nav_dir.insert(tab_id, 1);
             return;
         }
+        let old_url = self
+            .session
+            .tab(tab_id)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
         let fallback = self.session.tab_mut(tab_id).and_then(|t| {
             let next = t.history.go_forward()?.to_string();
             t.url = next.clone();
@@ -2048,6 +2281,7 @@ impl BrowserApp {
             Some(next)
         });
         if let Some(url) = fallback {
+            let _ = self.apply_site_zoom_if_host_changed(tab_id, &old_url, &url);
             self.pending_nav_dir.remove(&tab_id);
             if let Some(route) = canonical_internal_url(&url) {
                 self.loaded_home_tabs.insert(tab_id);
@@ -2065,6 +2299,8 @@ impl BrowserApp {
             }
             self.sync_url_display();
             self.refresh_password_match_cache();
+            self.refresh_bookmark_state_cache();
+            self.sync_layout_and_views();
             self.invalidate();
         }
     }
@@ -2104,17 +2340,49 @@ impl BrowserApp {
 
     pub(super) fn adjust_zoom(&mut self, delta: Option<f64>) {
         let tab_id = self.session.focused_tab_id();
-        let Some(tab) = self.session.tab_mut(tab_id) else {
+        let Some((new_zoom, tab_url)) = self.session.tab_mut(tab_id).map(|tab| {
+            let z = match delta {
+                Some(d) => (tab.zoom_factor + d).clamp(MIN_ZOOM, MAX_ZOOM),
+                None => 1.0,
+            };
+            tab.zoom_factor = z;
+            (z, tab.url.clone())
+        }) else {
             return;
         };
-        let new_zoom = match delta {
-            Some(d) => (tab.zoom_factor + d).clamp(MIN_ZOOM, MAX_ZOOM),
-            None => 1.0,
-        };
-        tab.zoom_factor = new_zoom;
+        let default_zoom = self.settings.default_zoom_factor();
+        if !self.is_private {
+            if let (Some(ref db), Some(host)) = (&self.db, normalize_site_zoom_host(&tab_url)) {
+                db.set_site_zoom_with_default(&host, new_zoom, default_zoom);
+            }
+        }
         self.webview.set_zoom(tab_id, new_zoom);
         self.sync_layout_and_views();
         self.invalidate();
+    }
+
+    pub(super) fn resolve_screenshot_dir(&self) -> PathBuf {
+        if let Some(custom) = self
+            .settings
+            .download_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pb = PathBuf::from(custom);
+            if pb.is_dir() {
+                return pb;
+            }
+        }
+        resolve_default_downloads_dir()
+    }
+
+    pub(super) fn take_screenshot(&mut self) {
+        let tab_id = self.session.focused_tab_id();
+        let dir = self.resolve_screenshot_dir();
+        let (y, m, d, hh, mm, ss) = local_timestamp_ymdhms();
+        let filename = format_screenshot_filename(y, m, d, hh, mm, ss);
+        self.webview.capture_screenshot_png(tab_id, dir, filename);
     }
 
     pub(super) fn toggle_bookmark_for_tab(&mut self, tab_id: TabId) {
@@ -2133,13 +2401,14 @@ impl BrowserApp {
             } else {
                 let _ = db.add_bookmark(&tab.url, &tab.title, now_epoch_ms() as i64);
             }
+            self.refresh_bookmark_state_cache();
             self.refresh_open_home_tabs();
+            self.invalidate();
         }
     }
 
     pub(super) fn toggle_bookmark(&mut self) {
-        let tab_id = self.session.focused_tab_id();
-        self.toggle_bookmark_for_tab(tab_id);
+        self.open_bookmark_popover_for_focused();
     }
 
     pub(super) fn spawn_normal_window(&self) {
@@ -2164,7 +2433,7 @@ impl BrowserApp {
             for tid in due {
                 let preview = self.preview_path_for(tid);
                 self.loaded_home_tabs.remove(&tid);
-                self.webview.prepare_and_sleep_tab(tid, preview);
+                self.webview.prepare_and_sleep_tab(tid, preview, true);
             }
             self.pending_hover = None;
             self.hovered_preview_tab = None;
@@ -2301,6 +2570,7 @@ impl BrowserApp {
                 let focused = self.session.focused_tab_id();
                 self.webview.save_page_as(focused);
             }
+            BrowserAction::TakeScreenshot => self.take_screenshot(),
             BrowserAction::ViewSource => {
                 let focused = self.session.focused_tab_id();
                 if let Some(url) = self.session.tab(focused).map(|t| t.url.clone()) {

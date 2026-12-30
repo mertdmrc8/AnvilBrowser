@@ -62,7 +62,13 @@ impl BrowserApp {
         let mut internal_messages: Vec<(TabId, &'static str, InternalPageMessage)> = Vec::new();
         let mut dl_dom_pushes: std::collections::HashMap<i64, (Option<u8>, u64, Option<u64>)> =
             std::collections::HashMap::new();
+        let mut incoming_permissions: Vec<(u64, TabId, String, String)> = Vec::new();
+        let mut expired_permissions: Vec<u64> = Vec::new();
+        let mut slept_tabs: Vec<TabId> = Vec::new();
+        let mut refresh_dl_popover = false;
+        let mut dl_popover_dirty = false;
         let mut refresh_pw_badge = false;
+        let mut browser_exited = false;
         let now_ms = now_epoch_ms();
 
         while let Ok(ev) = self.event_rx.try_recv() {
@@ -105,6 +111,8 @@ impl BrowserApp {
                             self.session.focus_split_pane(pane);
                             self.sync_url_display();
                             self.refresh_password_match_cache();
+                            self.refresh_bookmark_state_cache();
+                            self.sync_layout_and_views();
                             self.sync_status_pill();
                             needs_paint = true;
                         }
@@ -121,9 +129,11 @@ impl BrowserApp {
                 WebViewEvent::UrlChanged(tab_id, url) => {
                     let pending_dir = self.pending_nav_dir.get(&tab_id).copied();
                     let mut changed_url = None;
+                    let mut old_url = String::new();
                     let mut rerender_route: Option<&'static str> = None;
                     let mut consume_pending_dir = false;
                     if let Some(tab) = self.session.tab_mut(tab_id) {
+                        old_url = tab.url.clone();
                         let trimmed = url.trim();
                         if step_history_if_about_blank_home(
                             &mut tab.history,
@@ -134,10 +144,16 @@ impl BrowserApp {
                                 .unwrap_or(HOME_PAGE_URL);
                             tab.url = route.to_string();
                             tab.title = Self::internal_page_title(route).to_string();
+                            tab.form_dirty = false;
                             changed_url = Some(route.to_string());
                             rerender_route = Some(route);
                             consume_pending_dir = true;
                         } else if !is_about_blank_url(trimmed) {
+                            let old_base = old_url.split('#').next().unwrap_or(&old_url);
+                            let new_base = trimmed.split('#').next().unwrap_or(trimmed);
+                            if old_base != new_base {
+                                tab.form_dirty = false;
+                            }
                             tab.url = trimmed.to_string();
                             apply_pending_nav_direction(&mut tab.history, trimmed, pending_dir);
                             changed_url = Some(trimmed.to_string());
@@ -146,6 +162,9 @@ impl BrowserApp {
                     }
                     if consume_pending_dir {
                         self.pending_nav_dir.remove(&tab_id);
+                    }
+                    if let Some(ref u) = changed_url {
+                        let _ = self.apply_site_zoom_if_host_changed(tab_id, &old_url, u);
                     }
                     if let Some(route) = rerender_route {
                         self.loaded_home_tabs.insert(tab_id);
@@ -238,10 +257,10 @@ impl BrowserApp {
                         tab.url = CRASH_PAGE_URL.to_string();
                         tab.title = "Sekme Hata Verdi".to_string();
                     }
-                    self.loaded_home_tabs.insert(tab_id);
                     if kind == "browser" {
-                        self.ensure_visible_tabs_mounted();
+                        browser_exited = true;
                     } else {
+                        self.loaded_home_tabs.insert(tab_id);
                         let html = self.render_internal_page(CRASH_PAGE_URL, tab_id);
                         self.webview.navigate_to_html(tab_id, &html);
                     }
@@ -249,6 +268,9 @@ impl BrowserApp {
                         self.sync_url_display();
                     }
                     needs_paint = true;
+                }
+                WebViewEvent::BrowserProcessExited => {
+                    browser_exited = true;
                 }
                 WebViewEvent::StatusTextChanged(tab_id, text) => {
                     if text.trim().is_empty() {
@@ -268,6 +290,17 @@ impl BrowserApp {
                     // Track seen origin/permission transiently; do NOT auto-persist ALLOW before user choice.
                     self.seen_permissions.insert((origin, permission));
                 }
+                WebViewEvent::PermissionRequested {
+                    request_id,
+                    tab_id,
+                    origin,
+                    permission,
+                } => {
+                    incoming_permissions.push((request_id, tab_id, origin, permission));
+                }
+                WebViewEvent::PermissionExpired(request_id) => {
+                    expired_permissions.push(request_id);
+                }
                 WebViewEvent::DownloadProgress {
                     download_id,
                     bytes_received,
@@ -283,6 +316,7 @@ impl BrowserApp {
                             dl_dom_pushes.insert(db_id, (pct, track.bytes_received, track.total_bytes));
                         }
                     }
+                    dl_popover_dirty = true;
                     needs_paint = true;
                 }
                 WebViewEvent::AudioStateChanged(tab_id, playing) => {
@@ -371,6 +405,9 @@ impl BrowserApp {
                             DownloadTrack {
                                 tab_id,
                                 db_row_id,
+                                filename: filename.clone(),
+                                dest_path: dest_path.clone(),
+                                status: state.clone(),
                                 in_progress: true,
                                 bytes_received: prev.map(|p| p.bytes_received).unwrap_or(0),
                                 total_bytes: prev.and_then(|p| p.total_bytes),
@@ -378,6 +415,17 @@ impl BrowserApp {
                         );
                     } else {
                         self.download_rows.remove(&download_id);
+                        if self.is_private {
+                            super::app_popups::push_private_completed_download(
+                                &mut self.private_completed_downloads,
+                                PrivateDownloadRecord {
+                                    download_id,
+                                    filename,
+                                    dest_path,
+                                    status: state,
+                                },
+                            );
+                        }
                         self.has_any_downloads = true;
                     }
                     let any_active = self
@@ -387,6 +435,7 @@ impl BrowserApp {
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         tab.active_download = any_active;
                     }
+                    refresh_dl_popover = true;
                     self.sync_layout_and_views();
                     self.refresh_open_internal_tabs(Some(DOWNLOADS_PAGE_URL));
                     needs_paint = true;
@@ -394,6 +443,24 @@ impl BrowserApp {
                 WebViewEvent::PreviewCaptured(tab_id, path) => {
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         tab.preview_path = Some(path.to_string_lossy().to_string());
+                    }
+                }
+                WebViewEvent::ScreenshotCaptured {
+                    tab_id: _,
+                    path,
+                    ok,
+                    error,
+                } => {
+                    if ok {
+                        let name = std::path::Path::new(&path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("ekran-goruntusu.png");
+                        self.show_toast(format!("Ekran görüntüsü kaydedildi: {name}"));
+                    } else {
+                        let msg = error
+                            .unwrap_or_else(|| "Ekran görüntüsü alınamadı.".to_string());
+                        self.show_toast(msg);
                     }
                 }
                 WebViewEvent::FaviconCaptured {
@@ -460,6 +527,11 @@ impl BrowserApp {
                         tab.scroll_y = scroll_y;
                     }
                 }
+                WebViewEvent::TabSleepAbortedFormDirty(tab_id) => {
+                    if let Some(tab) = self.session.tab_mut(tab_id) {
+                        tab.form_dirty = true;
+                    }
+                }
                 WebViewEvent::TabSlept {
                     tab_id,
                     preview_path,
@@ -477,12 +549,20 @@ impl BrowserApp {
                                 tab.preview_path = Some(path.to_string_lossy().to_string());
                             }
                         }
+                        slept_tabs.push(tab_id);
                     }
                     needs_paint = true;
                 }
             }
         }
 
+        if browser_exited {
+            self.handle_browser_process_exited();
+            needs_paint = true;
+        }
+        if !slept_tabs.is_empty() {
+            self.clear_pending_permissions_for_tabs(&slept_tabs);
+        }
         if !dl_dom_pushes.is_empty() {
             let any_complete = dl_dom_pushes.values().any(|(pct, _, _)| *pct == Some(100));
             let should_push = self
@@ -526,6 +606,25 @@ impl BrowserApp {
         }
         if refresh_pw_badge {
             self.refresh_password_match_cache();
+            self.refresh_bookmark_state_cache();
+            if self.focused_shows_bookmark_star() != !self.layout.url_bookmark_btn.is_empty() {
+                self.sync_layout_and_views();
+            }
+        }
+        if refresh_dl_popover
+            || (dl_popover_dirty
+                && self
+                    .last_dl_popover_push
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(300)))
+        {
+            self.refresh_downloads_popover_if_open();
+            self.last_dl_popover_push = Some(Instant::now());
+        }
+        for req_id in expired_permissions {
+            self.handle_permission_expired(req_id);
+        }
+        for (req_id, tab_id, origin, permission) in incoming_permissions {
+            self.enqueue_permission_request(req_id, tab_id, origin, permission);
         }
         if let Some((_, entering)) = pending_fs {
             self.set_fullscreen_state(self.user_fullscreen, entering);
@@ -565,7 +664,11 @@ impl BrowserApp {
                             db.add_bookmark_in_group(&url, &title, &group_name, now_ms as i64)
                         });
                         match res {
-                            Some(Ok(())) => self.refresh_open_home_tabs(),
+                            Some(Ok(())) => {
+                                self.refresh_bookmark_state_cache();
+                                self.refresh_open_home_tabs();
+                                needs_paint = true;
+                            }
                             Some(Err(err)) => {
                                 self.push_home_error(
                                     tab_id,
@@ -582,7 +685,11 @@ impl BrowserApp {
                     if !self.is_private {
                         let res = self.db.as_ref().map(|db| db.remove_bookmark(&url));
                         match res {
-                            Some(Ok(_)) => self.refresh_open_home_tabs(),
+                            Some(Ok(_)) => {
+                                self.refresh_bookmark_state_cache();
+                                self.refresh_open_home_tabs();
+                                needs_paint = true;
+                            }
                             Some(Err(err)) => {
                                 self.push_home_error(
                                     tab_id,
@@ -602,7 +709,11 @@ impl BrowserApp {
                             .as_ref()
                             .map(|db| db.update_bookmark_group(&url, &group_name));
                         match res {
-                            Some(Ok(_)) => self.refresh_open_home_tabs(),
+                            Some(Ok(_)) => {
+                                self.refresh_bookmark_state_cache();
+                                self.refresh_open_home_tabs();
+                                needs_paint = true;
+                            }
                             Some(Err(err)) => {
                                 self.push_home_error(
                                     tab_id,
@@ -630,7 +741,11 @@ impl BrowserApp {
                             .as_ref()
                             .map(|db| db.update_bookmark(&old_url, &url, &title, &group_name));
                         match res {
-                            Some(Ok(true)) => self.refresh_open_home_tabs(),
+                            Some(Ok(true)) => {
+                                self.refresh_bookmark_state_cache();
+                                self.refresh_open_home_tabs();
+                                needs_paint = true;
+                            }
                             Some(Ok(false)) => {
                                 self.push_home_error(
                                     tab_id,
@@ -656,7 +771,11 @@ impl BrowserApp {
                             .as_ref()
                             .map(|db| db.reorder_bookmarks_in_group(&ordered_urls));
                         match res {
-                            Some(Ok(())) => self.refresh_open_home_tabs(),
+                            Some(Ok(())) => {
+                                self.refresh_bookmark_state_cache();
+                                self.refresh_open_home_tabs();
+                                needs_paint = true;
+                            }
                             Some(Err(err)) => {
                                 self.push_home_error(
                                     tab_id,
@@ -692,6 +811,50 @@ impl BrowserApp {
             }
         }
         self.ram_monitor.request(roots);
+    }
+
+    pub(super) fn handle_browser_process_exited(&mut self) {
+        if !self.is_private {
+            if let Some(ref db) = self.db {
+                for track in self.download_rows.values() {
+                    if track.in_progress {
+                        if let Some(row_id) = track.db_row_id {
+                            let _ = db.update_download_status(row_id, "interrupted");
+                        }
+                    }
+                }
+                let _ = db.mark_stale_downloads_interrupted();
+            }
+        }
+        self.download_rows.clear();
+        self.clear_all_pending_permissions();
+        let visible = self.session.visible_tab_ids();
+        for ws in self.session.workspaces().iter().map(|w| w.id).collect::<Vec<_>>() {
+            let tab_ids: Vec<TabId> = self
+                .session
+                .workspaces()
+                .iter()
+                .find(|w| w.id == ws)
+                .map(|w| w.tabs.iter().map(|t| t.id).collect())
+                .unwrap_or_default();
+            for tid in tab_ids {
+                if let Some(tab) = self.session.tab_mut(tid) {
+                    tab.active_download = false;
+                    tab.is_loading = false;
+                    if !visible.contains(&tid) && tab.lifecycle == TabLifecycleState::BackgroundLive
+                    {
+                        tab.lifecycle = TabLifecycleState::Sleeping;
+                    }
+                }
+            }
+        }
+        self.loaded_home_tabs.clear();
+        self.tab_loading_progress.clear();
+        self.pending_nav_dir.clear();
+        self.sync_layout_and_views();
+        self.ensure_visible_tabs_mounted();
+        self.refresh_open_internal_tabs(Some(DOWNLOADS_PAGE_URL));
+        self.invalidate();
     }
 
     pub(super) fn drain_ram_updates(&mut self) {
@@ -782,7 +945,7 @@ impl BrowserApp {
             .evaluate_due_sleeps(&self.session, &self.settings, now_ms);
         for tab_id in due {
             let preview = self.preview_path_for(tab_id);
-            self.webview.prepare_and_sleep_tab(tab_id, preview);
+            self.webview.prepare_and_sleep_tab(tab_id, preview, false);
             dirty = true;
         }
         if !self.is_private
@@ -804,6 +967,14 @@ impl BrowserApp {
             )
         {
             self.start_adblock_refresh_background();
+        }
+        if self.active_permission_request.is_none()
+            && !self.pending_permission_queue.is_empty()
+            && self.last_popover_kind.is_none()
+            && !self.popup_open_flag.get()
+            && !self.url_edit_active
+        {
+            self.show_next_permission_popover();
         }
         if dirty {
             self.invalidate();
@@ -929,7 +1100,9 @@ impl BrowserApp {
         let next_tip_target = match target {
             HitTarget::Workspace(_)
             | HitTarget::Home
+            | HitTarget::UrlBookmark
             | HitTarget::Passwords
+            | HitTarget::Downloads
             | HitTarget::Settings => target,
             _ => HitTarget::None,
         };
@@ -1011,11 +1184,12 @@ impl BrowserApp {
                     self.navigate_tab(focused, &target_url);
                 }
             }
+            HitTarget::UrlBookmark => self.on_bookmark_star_clicked(self.layout.url_bookmark_btn),
             HitTarget::UrlBox => self.focus_url_bar(),
             HitTarget::Shield => self.on_shield_clicked(self.layout.shield_btn),
             HitTarget::ZoomPill => self.adjust_zoom(None),
             HitTarget::Passwords => self.on_passwords_clicked(self.layout.passwords_btn),
-            HitTarget::Downloads => self.open_or_focus_internal_page(DOWNLOADS_PAGE_URL),
+            HitTarget::Downloads => self.on_downloads_clicked(self.layout.downloads_btn),
             HitTarget::GameMode => self.toggle_game_flow_mode(),
             HitTarget::SplitToggle => self.toggle_split_view(),
             HitTarget::RamPill => self.on_ram_pill_clicked(self.layout.ram_btn),
@@ -1084,6 +1258,7 @@ impl BrowserApp {
                     self.sync_layout_and_views();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
+                    self.refresh_bookmark_state_cache();
                     self.sync_status_pill();
                     self.invalidate();
                 }
@@ -1094,6 +1269,7 @@ impl BrowserApp {
                     self.sync_layout_and_views();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
+                    self.refresh_bookmark_state_cache();
                     self.sync_status_pill();
                     self.invalidate();
                 }
@@ -1225,11 +1401,15 @@ impl BrowserApp {
         self.window_alive.store(false, Ordering::Release);
         self.update_cancel.store(true, Ordering::Release);
         self.anim_timer_running = false;
+        self.active_permission_request = None;
+        self.pending_permission_queue.clear();
+        self.private_completed_downloads.clear();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_MAINTENANCE);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_HOVER_PREVIEW);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_ANIM);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_CLIPBOARD_CLEAR);
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_TOAST_HIDE);
         }
         self.webview.close_all();
     }

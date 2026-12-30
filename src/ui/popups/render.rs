@@ -784,6 +784,36 @@ pub(super) fn draw_single_region(
         RegionKind::Divider => {
             fill_rect(pm, intersect_rect(r, eff_clip), pop_border);
         }
+        RegionKind::CardBg => {
+            draw_rounded_rect(pm, r, ctrl_r, Some(input_bg), Some((pop_border, 1.0)));
+        }
+        RegionKind::DownloadProgressBar { percent, paused } => {
+            let track_r = (r.h as f32 * 0.5).max(1.5);
+            let track_bg = Color::rgba(pop_border.r, pop_border.g, pop_border.b, 0x99)
+                .opaque_over(input_bg);
+            draw_rounded_rect(pm, r, track_r, Some(track_bg), None);
+            let fill_color = if *paused {
+                theme.muted_fg
+            } else {
+                theme.accent
+            };
+            let fill_w = match *percent {
+                Some(pct) => ((r.w as f32) * (pct.min(100) as f32 / 100.0))
+                    .round()
+                    .clamp(if pct > 0 { 2.0 } else { 0.0 }, r.w as f32)
+                    as i32,
+                None => ((r.w as f32) * 0.35).round().clamp(4.0, r.w as f32) as i32,
+            };
+            if fill_w > 0 {
+                draw_rounded_rect(
+                    pm,
+                    Rect::new(r.x, r.y, fill_w, r.h),
+                    track_r,
+                    Some(fill_color),
+                    None,
+                );
+            }
+        }
         RegionKind::StaticLabel {
             text,
             font_logical,

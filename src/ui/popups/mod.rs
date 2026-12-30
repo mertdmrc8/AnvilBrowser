@@ -47,6 +47,8 @@ pub(super) const MAX_AUTOCOMPLETE_ITEMS: usize = 6;
 pub(super) const MAX_NEVER_SLEEP_CHIPS: usize = 16;
 pub(super) const MAX_SAVED_PASSWORD_ROWS: usize = 50;
 pub(super) const MAX_MATCHING_PASSWORD_ROWS: usize = 8;
+pub(super) const MAX_DOWNLOAD_FLYOUT_ITEMS: usize = 6;
+pub(super) const MAX_BOOKMARK_GROUPS_VISIBLE: usize = 6;
 pub(super) const SETTINGS_W_LOGICAL: i32 = 640;
 pub(super) const SETTINGS_H_LOGICAL: i32 = 560;
 pub(super) const SETTINGS_RAIL_W_LOGICAL: i32 = 152;
@@ -108,17 +110,108 @@ impl SettingsCategory {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookmarkPopoverModel {
+    pub url: String,
+    pub title: String,
+    pub domain: String,
+    pub current_group: String,
+    pub groups: Vec<String>,
+    pub just_added: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadFlyoutItem {
+    pub db_id: Option<i64>,
+    pub download_id: Option<u64>,
+    pub filename: String,
+    pub status: String,
+    pub progress_percent: Option<u8>,
+    pub bytes_received: u64,
+    pub total_bytes: Option<u64>,
+    pub dest_path: String,
+    pub file_exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadsPopoverModel {
+    pub items: Vec<DownloadFlyoutItem>,
+    pub active_count: usize,
+    pub is_private: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionPopoverModel {
+    pub request_id: u64,
+    pub origin: String,
+    pub permission: String,
+    pub permission_label: String,
+    pub is_private: bool,
+}
+
+pub fn permission_label_tr(perm: &str) -> &'static str {
+    match perm.trim().to_ascii_lowercase().as_str() {
+        "camera" => "Kamera",
+        "microphone" => "Mikrofon",
+        "geolocation" => "Konum",
+        "notifications" => "Bildirimler",
+        "clipboard_read" | "clipboard" => "Pano Okuma",
+        "autoplay" => "Otomatik Oynatma",
+        "local_fonts" => "Yerel Yazı Tipleri",
+        "window_management" => "Pencere Yönetimi",
+        "file_read_write" => "Dosya Erişimi",
+        "midi" => "MIDI Cihazları",
+        "multiple_automatic_downloads" => "Çoklu İndirme",
+        "other_sensors" => "Sensörler",
+        _ => "Site İzni",
+    }
+}
+
+pub fn format_bytes_tr(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupKind {
     ShieldMenu,
     RamMenu,
     MainMenu,
     SettingsDrawer(SettingsCategory),
     PasswordsPopover,
+    BookmarkPopover(BookmarkPopoverModel),
+    DownloadsPopover(DownloadsPopoverModel),
+    PermissionPopover(PermissionPopoverModel),
     LibraryDrawer(LibraryTab),
     Autocomplete,
     TabContextMenu(TabId),
     CommandPalette,
     FindBar,
+}
+
+impl PopupKind {
+    /// Returns `true` when two popovers occupy the same logical slot (ignoring dynamic model payloads
+    /// such as live download progress ticks or updated bookmark groups).
+    pub fn same_slot(&self, other: &PopupKind) -> bool {
+        match (self, other) {
+            (PopupKind::DownloadsPopover(_), PopupKind::DownloadsPopover(_)) => true,
+            (PopupKind::BookmarkPopover(a), PopupKind::BookmarkPopover(b)) => a.url == b.url,
+            (PopupKind::PermissionPopover(a), PopupKind::PermissionPopover(b)) => {
+                a.request_id == b.request_id
+            }
+            _ => self == other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,9 +289,44 @@ pub enum PopupAction {
     ToggleAutoCheckUpdates,
     OpenPrivateWindow,
     OpenDevTools,
+    TakeScreenshot,
     ToggleBookmark,
+    SetBookmarkGroup {
+        url: String,
+        group_name: String,
+    },
+    RemoveBookmarkByUrl(String),
+    OpenHomeFromBookmark,
     RemoveBookmark(String),
     OpenDownload(i64),
+    DownloadPause {
+        download_id: Option<u64>,
+        db_id: Option<i64>,
+    },
+    DownloadResume {
+        download_id: Option<u64>,
+        db_id: Option<i64>,
+    },
+    DownloadCancel {
+        download_id: Option<u64>,
+        db_id: Option<i64>,
+    },
+    DownloadOpen {
+        db_id: Option<i64>,
+        dest_path: String,
+    },
+    DownloadReveal {
+        db_id: Option<i64>,
+        dest_path: String,
+    },
+    OpenAllDownloads,
+    ResolvePermission {
+        request_id: u64,
+        allow: bool,
+        remember: bool,
+    },
+    PermissionDismissed(u64),
+    PopupHidden,
     FindQuery { query: String, forward: bool },
     FindToggleCase,
     CloseFindBar,
@@ -363,6 +491,11 @@ pub(super) enum RegionKind {
     StatBox {
         label: String,
         value: String,
+    },
+    CardBg,
+    DownloadProgressBar {
+        percent: Option<u8>,
+        paused: bool,
     },
     Divider,
 }

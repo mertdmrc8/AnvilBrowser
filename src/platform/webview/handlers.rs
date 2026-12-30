@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2_12,
     ICoreWebView2_14, ICoreWebView2_15, ICoreWebView2_2, ICoreWebView2_4, ICoreWebView2_8,
-    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, COREWEBVIEW2_DOWNLOAD_STATE,
+    COREWEBVIEW2_DOWNLOAD_STATE,
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
     COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
@@ -41,8 +41,9 @@ use crate::session::TabId;
 use super::helpers::{
     deduplicate_download_path, format_popup_title,
     is_allowed_external_protocol, is_allowed_home_message_source, is_certificate_error_status,
-    is_oauth_or_popup_request, is_safe_popup_or_tab_uri,
-    normalize_permission_origin, sanitize_download_filename, update_home_flag_on_nav_starting,
+    is_navigate_to_string_data_url, is_oauth_or_popup_request, is_safe_popup_or_tab_uri,
+    normalize_permission_origin, sanitize_download_filename, unwrap_verified_home_message,
+    update_home_flag_on_nav_starting,
 };
 
 const MAX_FAVICON_BYTES: usize = 1024 * 1024;
@@ -63,6 +64,7 @@ pub(super) fn wire_tab_handlers(
     download_dir: &Arc<RwLock<Option<PathBuf>>>,
     active_downloads: &SharedDownloads,
     site_permissions: &SharedPermissions,
+    pending_permissions: &SharedPendingPermissions,
     default_bg: &Rc<Cell<(u8, u8, u8, u8)>>,
     autofill_state: &Rc<Cell<(bool, bool)>>,
     event_tx: &Sender<WebViewEvent>,
@@ -72,9 +74,11 @@ pub(super) fn wire_tab_handlers(
     cancelled_popups: &SharedCancelledPopups,
     next_popup_id: &Rc<Cell<u64>>,
     next_download_id: &Rc<Cell<u64>>,
+    next_permission_id: &Rc<Cell<u64>>,
     pending_scroll_restore: Rc<Cell<Option<f64>>>,
     is_home_page: Rc<Cell<bool>>,
-    pending_home_load: Rc<Cell<bool>>,
+    pending_home_loads: Rc<Cell<u32>>,
+    home_bridge_nonce: Rc<RefCell<Option<String>>>,
 ) -> TabTokens {
     let mut accelerator_token = 0i64;
     {
@@ -167,7 +171,8 @@ pub(super) fn wire_tab_handlers(
     {
         let pending_nav = Rc::clone(&pending_main_nav);
         let is_home_for_nav = Rc::clone(&is_home_page);
-        let pending_home_for_nav = Rc::clone(&pending_home_load);
+        let pending_home_for_nav = Rc::clone(&pending_home_loads);
+        let nonce_for_nav = Rc::clone(&home_bridge_nonce);
         let cert_err_nav = Rc::clone(&cert_error_seen);
         let tx_nav = event_tx.clone();
         let wake_nav = Arc::clone(wake_ui);
@@ -196,10 +201,14 @@ pub(super) fn wire_tab_handlers(
                     );
                     is_home_for_nav.set(next_is_home);
                     pending_home_for_nav.set(next_pending);
+                    if !next_is_home {
+                        *nonce_for_nav.borrow_mut() = None;
+                    }
                     *pending_nav.borrow_mut() = Some(uri);
                 } else {
                     is_home_for_nav.set(false);
-                    pending_home_for_nav.set(false);
+                    pending_home_for_nav.set(0);
+                    *nonce_for_nav.borrow_mut() = None;
                 }
                 cert_err_nav.set(false);
                 let _ = tx_nav.send(WebViewEvent::LoadingChanged(tab_id, true));
@@ -232,9 +241,13 @@ pub(super) fn wire_tab_handlers(
     {
         let tx = event_tx.clone();
         let wake = Arc::clone(wake_ui);
+        let is_home_for_src = Rc::clone(&is_home_page);
         let handler = SourceChangedEventHandler::create(Box::new(move |sender, _| {
             if let Some(wv) = sender {
                 let url = read_webview_source(&wv);
+                if is_home_for_src.get() && is_navigate_to_string_data_url(&url) {
+                    return Ok(());
+                }
                 let _ = tx.send(WebViewEvent::UrlChanged(tab_id, url));
                 wake();
             }
@@ -356,6 +369,8 @@ pub(super) fn wire_tab_handlers(
         let tx = event_tx.clone();
         let wake = Arc::clone(wake_ui);
         let perms = Arc::clone(site_permissions);
+        let pending_perms = Rc::clone(pending_permissions);
+        let perm_counter = Rc::clone(next_permission_id);
         let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else {
                 return Ok(());
@@ -374,11 +389,19 @@ pub(super) fn wire_tab_handlers(
                 return Ok(());
             };
             let permission = map_permission_kind(kind);
-            let decision = perms
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&(origin.clone(), permission.to_string()))
-                .copied();
+            let decision = {
+                let guard = perms.read().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .get(&(origin.clone(), permission.to_string()))
+                    .copied()
+                    .or_else(|| {
+                        if permission == "clipboard_read" {
+                            guard.get(&(origin.clone(), "clipboard".to_string())).copied()
+                        } else {
+                            None
+                        }
+                    })
+            };
             match decision {
                 Some(true) => unsafe {
                     let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
@@ -386,14 +409,38 @@ pub(super) fn wire_tab_handlers(
                 Some(false) => unsafe {
                     let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
                 },
-                None => {
-                    let _ = tx.send(WebViewEvent::PermissionSeen {
-                        tab_id,
-                        origin,
-                        permission: permission.to_string(),
-                    });
-                    wake();
-                }
+                None => match unsafe { args.GetDeferral() } {
+                    Ok(deferral) => {
+                        let request_id = perm_counter.get();
+                        perm_counter.set(request_id.wrapping_add(1).max(1));
+                        pending_perms.borrow_mut().insert(
+                            request_id,
+                            PendingPermissionEntry {
+                                args: args.clone(),
+                                deferral,
+                                tab_id,
+                                origin: origin.clone(),
+                                permission: permission.to_string(),
+                                created_at: std::time::Instant::now(),
+                            },
+                        );
+                        let _ = tx.send(WebViewEvent::PermissionRequested {
+                            request_id,
+                            tab_id,
+                            origin,
+                            permission: permission.to_string(),
+                        });
+                        wake();
+                    }
+                    Err(_) => {
+                        let _ = tx.send(WebViewEvent::PermissionSeen {
+                            tab_id,
+                            origin,
+                            permission: permission.to_string(),
+                        });
+                        wake();
+                    }
+                },
             }
             Ok(())
         }));
@@ -589,8 +636,6 @@ pub(super) fn wire_tab_handlers(
                     return Ok(());
                 }
                 let (state_str, is_paused) = if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON(0);
-                    let _ = unsafe { dl_op.InterruptReason(&mut reason) };
                     let mut can_resume = BOOL::default();
                     let resumable = unsafe { dl_op.CanResume(&mut can_resume) }.is_ok()
                         && can_resume.as_bool();
@@ -698,8 +743,10 @@ pub(super) fn wire_tab_handlers(
         let tx = event_tx.clone();
         let wake = Arc::clone(wake_ui);
         let is_home_for_msg = Rc::clone(&is_home_page);
+        let nonce_for_msg = Rc::clone(&home_bridge_nonce);
         let handler = WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
-            // Security guard: accept WebMessage ONLY from NavigateToString anvil://home.
+            // Security guard: accept WebMessage ONLY from NavigateToString internal pages
+            // armed by navigate_to_html AND carrying the matching per-tab random bridge nonce.
             let Some(wv) = sender else {
                 return Ok(());
             };
@@ -719,11 +766,22 @@ pub(super) fn wire_tab_handlers(
             } else {
                 return Ok(());
             }
+            let max_envelope_bytes = MAX_WEB_MESSAGE_BYTES * 6 + 256;
             let mut msg_raw = PWSTR::null();
             if unsafe { args.TryGetWebMessageAsString(&mut msg_raw) }.is_ok() {
-                let json = take_pwstr(msg_raw);
-                if !json.is_empty() && json.len() <= MAX_WEB_MESSAGE_BYTES {
-                    let _ = tx.send(WebViewEvent::WebMessage(tab_id, json));
+                let raw_json = take_pwstr(msg_raw);
+                if raw_json.is_empty() || raw_json.len() > max_envelope_bytes {
+                    return Ok(());
+                }
+                let payload = {
+                    let expected = nonce_for_msg.borrow();
+                    unwrap_verified_home_message(&raw_json, expected.as_deref())
+                };
+                let Some(payload) = payload else {
+                    return Ok(());
+                };
+                if !payload.is_empty() && payload.len() <= MAX_WEB_MESSAGE_BYTES {
+                    let _ = tx.send(WebViewEvent::WebMessage(tab_id, payload));
                     wake();
                 }
             }
@@ -990,7 +1048,7 @@ pub(super) fn wire_tab_handlers(
                                     let _ = popup_wv
                                         .add_NavigationStarting(&popup_nav_handler, &mut nav_tok);
                                 }
-                                let cert_tok = popup_wv.cast::<ICoreWebView2_14>().ok().map(
+                                let cert_tok = popup_wv.cast::<ICoreWebView2_14>().ok().and_then(
                                     |wv14| {
                                         let mut tok = 0i64;
                                         let cert_handler =
@@ -1001,12 +1059,13 @@ pub(super) fn wire_tab_handlers(
                                                 }),
                                             );
                                         unsafe {
-                                            let _ = wv14.add_ServerCertificateErrorDetected(
+                                            wv14.add_ServerCertificateErrorDetected(
                                                 &cert_handler,
                                                 &mut tok,
-                                            );
+                                            )
                                         }
-                                        tok
+                                        .is_ok()
+                                        .then_some(tok)
                                     },
                                 );
                                 let weak_q_pf = weak_q_popup.clone();

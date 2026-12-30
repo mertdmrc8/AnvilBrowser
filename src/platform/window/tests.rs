@@ -223,39 +223,55 @@ fn shortcut_to_action_ignores_unmodified_edit_and_mismatched_modifiers() {
 fn compute_url_edit_rect_clears_lock_icon_and_private_badge() {
     let url_box = Rect::new(200, 5, 400, 26);
 
-    let normal = compute_url_edit_rect(url_box, 1.0, false);
+    let normal = compute_url_edit_rect(url_box, 1.0, false, false);
     assert_eq!(normal.x, 229);
     assert_eq!(normal.right(), 591);
     assert!(normal.y > url_box.y && normal.bottom() < url_box.bottom());
     assert_eq!(normal.h, 20);
 
-    let private = compute_url_edit_rect(url_box, 1.0, true);
+    let with_star = compute_url_edit_rect(url_box, 1.0, false, true);
+    assert_eq!(with_star.x, normal.x);
+    assert_eq!(with_star.right(), 572);
+    let star_btn = crate::ui::layout::compute_url_bookmark_btn(url_box, 1.0, true);
+    assert!(with_star.right() <= star_btn.x - 4);
+
+    let private = compute_url_edit_rect(url_box, 1.0, true, false);
     assert_eq!(private.x, normal.x);
     assert_eq!(private.right(), 543);
     assert_eq!(private.w, normal.w - 48);
 
     let hidpi_box = Rect::new(300, 8, 600, 39);
-    let hidpi_priv = compute_url_edit_rect(hidpi_box, 1.5, true);
+    let hidpi_priv = compute_url_edit_rect(hidpi_box, 1.5, true, false);
     assert_eq!(hidpi_priv.x, 300 + 14 + 20 + 11);
     assert_eq!(hidpi_priv.right(), 900 - 14 - 63 - 9);
     assert!(hidpi_priv.y > hidpi_box.y && hidpi_priv.bottom() < hidpi_box.bottom());
 
+    let hidpi_star = compute_url_edit_rect(hidpi_box, 1.5, false, true);
+    let hidpi_star_btn = crate::ui::layout::compute_url_bookmark_btn(hidpi_box, 1.5, true);
+    assert!(hidpi_star.right() <= hidpi_star_btn.x - 6);
+
     let narrow = Rect::new(100, 5, 160, 26);
     assert_eq!(
-        compute_url_edit_rect(narrow, 1.0, true),
-        compute_url_edit_rect(narrow, 1.0, false)
+        compute_url_edit_rect(narrow, 1.0, true, false),
+        compute_url_edit_rect(narrow, 1.0, false, false)
     );
 
-    assert_eq!(compute_url_edit_rect(Rect::ZERO, 1.0, false), Rect::ZERO);
+    let ultra_narrow = Rect::new(100, 5, 120, 26);
     assert_eq!(
-        compute_url_edit_rect(Rect::new(0, 0, 30, 26), 1.0, false),
+        compute_url_edit_rect(ultra_narrow, 1.0, false, true),
+        compute_url_edit_rect(ultra_narrow, 1.0, false, false)
+    );
+
+    assert_eq!(compute_url_edit_rect(Rect::ZERO, 1.0, false, false), Rect::ZERO);
+    assert_eq!(
+        compute_url_edit_rect(Rect::new(0, 0, 30, 26), 1.0, false, false),
         Rect::ZERO
     );
     assert_eq!(
-        compute_url_edit_rect(Rect::new(0, 0, 200, 1), 1.0, false),
+        compute_url_edit_rect(Rect::new(0, 0, 200, 1), 1.0, false, false),
         Rect::ZERO
     );
-    assert_eq!(compute_url_edit_rect(url_box, f32::NAN, false), normal);
+    assert_eq!(compute_url_edit_rect(url_box, f32::NAN, false, false), normal);
 }
 
 #[test]
@@ -580,4 +596,223 @@ fn load_home_favicon_data_uri_accepts_large_png_and_downscales() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn expanded_dangerous_download_extensions_are_flagged_case_insensitively() {
+    use super::internal_bridge::is_dangerous_download_ext;
+
+    for ext in [
+        "exe", "msi", "bat", "cmd", "ps1", "vbs", "scr", "com", "pif", "lnk", "hta", "js", "jse",
+        "wsf", "wsh", "reg", "jar", "msc", "cpl", "dll", "iso", "vhd", "vhdx", "appx", "msix",
+        "url", "scf", "vbe", "chm", "msp", "ps1xml", "psm1", "psd1", "inf", "diagcab",
+    ] {
+        assert!(
+            is_dangerous_download_ext(&format!("C:\\Downloads\\file.{ext}")),
+            "expected .{ext} to be dangerous"
+        );
+        assert!(
+            is_dangerous_download_ext(&format!("C:\\Downloads\\FILE.{}", ext.to_ascii_uppercase())),
+            "expected .{} to be dangerous",
+            ext.to_ascii_uppercase()
+        );
+    }
+
+    for safe in ["pdf", "png", "jpg", "txt", "zip", "docx", "mp4", "csv"] {
+        assert!(
+            !is_dangerous_download_ext(&format!("C:\\Downloads\\doc.{safe}")),
+            "expected .{safe} to be safe"
+        );
+    }
+    assert!(!is_dangerous_download_ext("C:\\Downloads\\README"));
+}
+
+#[test]
+fn take_screenshot_shortcut_and_zoom_domain_switch_logic_work() {
+    assert_eq!(
+        shortcut_to_action(VK_X, true, true, false),
+        Some(BrowserAction::TakeScreenshot)
+    );
+    // Ctrl+X remains native cut and AltGr suppresses Ctrl+Shift+X.
+    assert_eq!(shortcut_to_action(VK_X, true, false, false), None);
+    assert_eq!(
+        shortcut_to_action_with_char(VK_X, true, true, false, true, None),
+        None
+    );
+
+    let stored = |host: &str| match host {
+        "zoomed.example" => Some(1.4),
+        "other.example" => Some(0.8),
+        _ => None,
+    };
+
+    // Same-host sub-navigation does NOT overwrite manual zoom.
+    assert_eq!(
+        compute_zoom_on_url_change(
+            "https://www.zoomed.example/a",
+            "https://zoomed.example/b",
+            1.7,
+            1.0,
+            stored
+        ),
+        None
+    );
+
+    // Navigating from a zoomed domain to an unzoomed domain restores default 1.0.
+    assert_eq!(
+        compute_zoom_on_url_change(
+            "https://zoomed.example/a",
+            "https://plain.example/",
+            1.4,
+            1.0,
+            stored
+        ),
+        Some(1.0)
+    );
+
+    // Navigating to a domain with saved zoom applies it.
+    assert_eq!(
+        compute_zoom_on_url_change(
+            "https://plain.example/",
+            "https://other.example/home",
+            1.0,
+            1.0,
+            stored
+        ),
+        Some(0.8)
+    );
+
+    // Navigating from zoomed domain to internal page restores default.
+    assert_eq!(
+        compute_zoom_on_url_change(
+            "https://zoomed.example/",
+            "anvil://settings",
+            1.4,
+            1.0,
+            stored
+        ),
+        Some(1.0)
+    );
+
+    // Already at target zoom -> no redundant update.
+    assert_eq!(
+        compute_zoom_on_url_change(
+            "https://plain.example/",
+            "https://zoomed.example/",
+            1.4,
+            1.0,
+            stored
+        ),
+        None
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn permission_queue_pruning_and_live_skipping_work() {
+    use std::collections::VecDeque;
+    use super::app_core::PendingPermissionUi;
+    use super::app_popups::{pop_next_live_permission, prune_permissions_for_tabs};
+
+    let req = |request_id, tab_id| PendingPermissionUi {
+        request_id,
+        tab_id,
+        origin: format!("https://site{tab_id}.example"),
+        permission: "notifications".to_string(),
+    };
+
+    let mut active = Some(req(1, 10));
+    let mut queue = VecDeque::from([req(2, 10), req(3, 20), req(4, 30)]);
+
+    // Pruning an unrelated tab leaves active and queue intact.
+    assert!(prune_permissions_for_tabs(&mut active, &mut queue, &[99]).is_none());
+    assert_eq!(active.as_ref().map(|p| p.request_id), Some(1));
+    assert_eq!(queue.len(), 3);
+
+    // Pruning tab 10 clears active and removes queued prompt for tab 10.
+    let cleared = prune_permissions_for_tabs(&mut active, &mut queue, &[10]);
+    assert_eq!(cleared.map(|p| p.request_id), Some(1));
+    assert!(active.is_none());
+    assert_eq!(
+        queue.iter().map(|p| p.request_id).collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+
+    // pop_next_live_permission dismisses sleeping/closed tabs and returns the next live tab.
+    let (next, skipped) = pop_next_live_permission(&mut queue, |tid| tid == 30);
+    assert_eq!(skipped, vec![3]);
+    assert_eq!(next.map(|p| p.request_id), Some(4));
+    assert!(queue.is_empty());
+
+    // Multi-tab workspace deletion prunes all matching tabs at once.
+    let mut active2 = Some(req(10, 50));
+    let mut queue2 = VecDeque::from([req(11, 51), req(12, 52), req(13, 53)]);
+    let cleared2 = prune_permissions_for_tabs(&mut active2, &mut queue2, &[50, 52]);
+    assert_eq!(cleared2.map(|p| p.request_id), Some(10));
+    assert_eq!(
+        queue2.iter().map(|p| p.request_id).collect::<Vec<_>>(),
+        vec![11, 13]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn private_completed_downloads_cap_at_six_and_active_count_precedes_truncation() {
+    use std::collections::VecDeque;
+    use super::app_core::{PrivateDownloadRecord, MAX_PRIVATE_DOWNLOAD_RECORDS};
+    use super::app_popups::{finalize_downloads_popover_model, push_private_completed_download};
+    use crate::ui::popups::DownloadFlyoutItem;
+
+    let mut records = VecDeque::new();
+    for i in 1..=8u64 {
+        push_private_completed_download(
+            &mut records,
+            PrivateDownloadRecord {
+                download_id: i,
+                filename: format!("file-{i}.zip"),
+                dest_path: format!("C:\\Downloads\\file-{i}.zip"),
+                status: "completed".to_string(),
+            },
+        );
+    }
+    assert_eq!(records.len(), MAX_PRIVATE_DOWNLOAD_RECORDS);
+    assert_eq!(records.front().map(|r| r.download_id), Some(8));
+    assert_eq!(records.back().map(|r| r.download_id), Some(3));
+
+    // Re-emitting an existing download_id moves it to the front without duplicating.
+    push_private_completed_download(
+        &mut records,
+        PrivateDownloadRecord {
+            download_id: 5,
+            filename: "file-5.zip".to_string(),
+            dest_path: "C:\\Downloads\\file-5.zip".to_string(),
+            status: "completed".to_string(),
+        },
+    );
+    assert_eq!(records.len(), MAX_PRIVATE_DOWNLOAD_RECORDS);
+    assert_eq!(records.front().map(|r| r.download_id), Some(5));
+
+    // active_count counts active/paused items across all rows BEFORE truncating to 6.
+    let items: Vec<DownloadFlyoutItem> = (0..9u64)
+        .map(|i| DownloadFlyoutItem {
+            db_id: None,
+            download_id: Some(i),
+            filename: format!("dl-{i}.bin"),
+            status: if i == 7 {
+                "paused".to_string()
+            } else {
+                "in_progress".to_string()
+            },
+            progress_percent: Some(50),
+            bytes_received: 50,
+            total_bytes: Some(100),
+            dest_path: String::new(),
+            file_exists: false,
+        })
+        .collect();
+    let model = finalize_downloads_popover_model(items, true);
+    assert_eq!(model.items.len(), 6);
+    assert_eq!(model.active_count, 9);
+    assert!(model.is_private);
 }

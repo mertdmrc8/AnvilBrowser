@@ -76,6 +76,7 @@ impl<'a> ChromeRenderState<'a> {
             url_display: "https://example.com/istanbul/şekerleme",
             url_edit_active: false,
             is_https: true,
+            is_bookmarked: false,
             shield_count: 42,
             password_match_count: 0,
             adblock_paused_on_site: false,

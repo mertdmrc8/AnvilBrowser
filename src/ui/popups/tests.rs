@@ -436,7 +436,11 @@ fn popover_hit_testing_covers_all_six_settings_categories_passwords_and_menus() 
     priv_data.is_private = true;
     let priv_menu = collect_actions_for(&PopupKind::MainMenu, &priv_data, 1.0);
     assert!(!priv_menu.contains(&PopupAction::ToggleBookmark));
+    assert!(priv_menu.contains(&PopupAction::TakeScreenshot));
     assert!(priv_menu.contains(&PopupAction::OpenSettings));
+
+    let normal_menu = collect_actions_for(&PopupKind::MainMenu, &data, 1.0);
+    assert!(normal_menu.contains(&PopupAction::TakeScreenshot));
 
     let priv_perf = collect_actions_for(&PopupKind::SettingsDrawer(SettingsCategory::Performance), &priv_data, 1.0);
     assert!(
@@ -628,4 +632,218 @@ fn passwords_popover_scrolls_all_eight_matches_and_status_pill_and_tooltip_dpi_w
     let hidpi_btn = Rect::new(100, 400, 96, 60);
     let tip = compute_tooltip_rect_dpi(hidpi_btn, 220, 56, mon, 2.0);
     assert_eq!(tip.x, hidpi_btn.right() + 12);
+}
+
+#[test]
+fn bookmark_downloads_and_permission_popovers_hit_test_scroll_and_render_wcag_aa() {
+    use crate::theme::contrast_ratio;
+
+    let data = sample_popover_data();
+
+    // 1. BookmarkPopover (with scrollable > 6 groups)
+    let bm_model = BookmarkPopoverModel {
+        url: "https://example.com/article".to_string(),
+        title: "Örnek Makale".to_string(),
+        domain: "example.com".to_string(),
+        current_group: "İş".to_string(),
+        groups: vec![
+            "Genel".to_string(),
+            "İş".to_string(),
+            "Okuma".to_string(),
+            "Video".to_string(),
+            "Müzik".to_string(),
+            "Geliştirme".to_string(),
+            "Arşiv".to_string(),
+        ],
+        just_added: true,
+    };
+    let bm_kind = PopupKind::BookmarkPopover(bm_model.clone());
+    let bm_actions = collect_actions_for(&bm_kind, &data, 1.0);
+    assert!(bm_actions.contains(&PopupAction::SetBookmarkGroup {
+        url: bm_model.url.clone(),
+        group_name: "Genel".to_string(),
+    }));
+    assert!(bm_actions.contains(&PopupAction::SetBookmarkGroup {
+        url: bm_model.url.clone(),
+        group_name: "Arşiv".to_string(),
+    }));
+    assert!(bm_actions.contains(&PopupAction::RemoveBookmarkByUrl(bm_model.url.clone())));
+    assert!(bm_actions.contains(&PopupAction::OpenHomeFromBookmark));
+    assert!(bm_kind.same_slot(&PopupKind::BookmarkPopover(BookmarkPopoverModel {
+        just_added: false,
+        current_group: "Okuma".to_string(),
+        ..bm_model.clone()
+    })));
+    assert!(!bm_kind.same_slot(&PopupKind::BookmarkPopover(BookmarkPopoverModel {
+        url: "https://other.example/".to_string(),
+        ..bm_model.clone()
+    })));
+
+    // 2. DownloadsPopover (in_progress, paused, completed existing, completed missing, interrupted + empty)
+    let dl_model = DownloadsPopoverModel {
+        items: vec![
+            DownloadFlyoutItem {
+                db_id: Some(1),
+                download_id: Some(10),
+                filename: "video.mp4".to_string(),
+                status: "in_progress".to_string(),
+                progress_percent: Some(45),
+                bytes_received: 45 * 1024 * 1024,
+                total_bytes: Some(100 * 1024 * 1024),
+                dest_path: "C:\\Downloads\\video.mp4".to_string(),
+                file_exists: false,
+            },
+            DownloadFlyoutItem {
+                db_id: Some(2),
+                download_id: Some(11),
+                filename: "archive.zip".to_string(),
+                status: "paused".to_string(),
+                progress_percent: Some(20),
+                bytes_received: 2048,
+                total_bytes: Some(10240),
+                dest_path: "C:\\Downloads\\archive.zip".to_string(),
+                file_exists: false,
+            },
+            DownloadFlyoutItem {
+                db_id: Some(3),
+                download_id: None,
+                filename: "setup.exe".to_string(),
+                status: "completed".to_string(),
+                progress_percent: None,
+                bytes_received: 0,
+                total_bytes: None,
+                dest_path: "C:\\Downloads\\setup.exe".to_string(),
+                file_exists: true,
+            },
+            DownloadFlyoutItem {
+                db_id: Some(4),
+                download_id: None,
+                filename: "gone.pdf".to_string(),
+                status: "completed".to_string(),
+                progress_percent: None,
+                bytes_received: 0,
+                total_bytes: None,
+                dest_path: "C:\\Downloads\\gone.pdf".to_string(),
+                file_exists: false,
+            },
+        ],
+        active_count: 2,
+        is_private: false,
+    };
+    let dl_kind = PopupKind::DownloadsPopover(dl_model.clone());
+    let dl_actions = collect_actions_for(&dl_kind, &data, 1.0);
+    assert!(dl_actions.contains(&PopupAction::DownloadPause {
+        download_id: Some(10),
+        db_id: Some(1),
+    }));
+    assert!(dl_actions.contains(&PopupAction::DownloadCancel {
+        download_id: Some(10),
+        db_id: Some(1),
+    }));
+    assert!(dl_actions.contains(&PopupAction::DownloadResume {
+        download_id: Some(11),
+        db_id: Some(2),
+    }));
+    assert!(dl_actions.contains(&PopupAction::DownloadOpen {
+        db_id: Some(3),
+        dest_path: "C:\\Downloads\\setup.exe".to_string(),
+    }));
+    assert!(dl_actions.contains(&PopupAction::DownloadReveal {
+        db_id: Some(3),
+        dest_path: "C:\\Downloads\\setup.exe".to_string(),
+    }));
+    assert!(!dl_actions.contains(&PopupAction::DownloadOpen {
+        db_id: Some(4),
+        dest_path: "C:\\Downloads\\gone.pdf".to_string(),
+    }));
+    assert!(dl_actions.contains(&PopupAction::OpenAllDownloads));
+    assert!(dl_kind.same_slot(&PopupKind::DownloadsPopover(DownloadsPopoverModel {
+        items: Vec::new(),
+        active_count: 0,
+        is_private: true,
+    })));
+    assert_eq!(format_bytes_tr(512), "512 B");
+    assert_eq!(format_bytes_tr(2048), "2 KB");
+    assert_eq!(format_bytes_tr(5 * 1024 * 1024), "5.0 MB");
+    assert_eq!(format_bytes_tr(2 * 1024 * 1024 * 1024), "2.0 GB");
+
+    // 3. PermissionPopover (normal vs private) + permission_label_tr
+    assert_eq!(permission_label_tr("camera"), "Kamera");
+    assert_eq!(permission_label_tr("microphone"), "Mikrofon");
+    assert_eq!(permission_label_tr("geolocation"), "Konum");
+    assert_eq!(permission_label_tr("notifications"), "Bildirimler");
+    assert_eq!(permission_label_tr("clipboard_read"), "Pano Okuma");
+    assert_eq!(permission_label_tr("clipboard"), "Pano Okuma");
+    assert_eq!(permission_label_tr("autoplay"), "Otomatik Oynatma");
+    assert_eq!(permission_label_tr("local_fonts"), "Yerel Yazı Tipleri");
+    assert_eq!(permission_label_tr("window_management"), "Pencere Yönetimi");
+    assert_eq!(permission_label_tr("file_read_write"), "Dosya Erişimi");
+    assert_eq!(permission_label_tr("unknown_perm"), "Site İzni");
+
+    let perm_normal = PopupKind::PermissionPopover(PermissionPopoverModel {
+        request_id: 42,
+        origin: "https://meet.example.com".to_string(),
+        permission: "camera".to_string(),
+        permission_label: "Kamera".to_string(),
+        is_private: false,
+    });
+    let perm_actions = collect_actions_for(&perm_normal, &data, 1.0);
+    assert!(perm_actions.contains(&PopupAction::ResolvePermission {
+        request_id: 42,
+        allow: true,
+        remember: true,
+    }));
+    assert!(perm_actions.contains(&PopupAction::ResolvePermission {
+        request_id: 42,
+        allow: true,
+        remember: false,
+    }));
+    assert!(perm_actions.contains(&PopupAction::ResolvePermission {
+        request_id: 42,
+        allow: false,
+        remember: false,
+    }));
+
+    let perm_private = PopupKind::PermissionPopover(PermissionPopoverModel {
+        request_id: 43,
+        origin: "https://meet.example.com".to_string(),
+        permission: "microphone".to_string(),
+        permission_label: "Mikrofon".to_string(),
+        is_private: true,
+    });
+    let perm_priv_actions = collect_actions_for(&perm_private, &data, 1.0);
+    assert!(!perm_priv_actions.contains(&PopupAction::ResolvePermission {
+        request_id: 43,
+        allow: true,
+        remember: true,
+    }));
+    assert!(perm_priv_actions.contains(&PopupAction::ResolvePermission {
+        request_id: 43,
+        allow: true,
+        remember: false,
+    }));
+    assert!(perm_priv_actions.contains(&PopupAction::ResolvePermission {
+        request_id: 43,
+        allow: false,
+        remember: false,
+    }));
+
+    // Render all 3 new popovers across ALL 10 themes (including light FrostedGlass) & verify opaque + WCAG AA.
+    for theme in all_themes() {
+        for backdrop in [Color::hex(0x000000), Color::hex(0xFFFFFF)] {
+            let base = theme.bg.opaque_over(backdrop);
+            let pop_bg = theme.pop_bg.opaque_over(base);
+            let input_bg = theme.input_bg.opaque_over(pop_bg);
+            assert!(contrast_ratio(theme.fg, pop_bg) >= 4.5);
+            assert!(contrast_ratio(theme.fg, input_bg) >= 4.5);
+            assert!(contrast_ratio(theme.muted_fg, pop_bg) >= 4.5);
+            assert!(contrast_ratio(theme.muted_fg, input_bg) >= 4.5);
+        }
+        for kind in [&bm_kind, &dl_kind, &perm_normal, &perm_private] {
+            let (w, h) = popover_preferred_size(kind, &data, 1.0);
+            let buf = render_popover_bgra(kind, &data, theme, 1.0, w as u32, h as u32, None);
+            assert_eq!(buf.len(), (w * h * 4) as usize);
+            assert!(buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        }
+    }
 }

@@ -2,7 +2,7 @@
   <img src="assets/brand/anvilbrowser_banner.png" alt="AnvilBrowser Banner" width="100%" />
 </p>
 
-# AnvilBrowser v0.4.0
+# AnvilBrowser v0.5.0
 
 **Anvil Forge** ekosisteminin **Windows** için **Rust + Win32 + WebView2** ile geliştirilen, düşük bellek tüketimli, **Windows 11 Mica** cam efektli, dikey veya klasik üst sekmeli ve yerleşik reklam engelleyicili masaüstü web tarayıcısı.
 
@@ -17,10 +17,11 @@
 - **Gerçek Windows 11 Mica Cam & 10 Tema:** Gerçek Windows 11 Mica/backdrop cam efekti, 1px specular parlama, 60 FPS akıcı animasyonlar ve WCAG AA doğrulamalı **10 yerleşik tema** — boşta **%0 CPU**.
 - **`Ctrl+K` Komut Paleti & Tam Sayfa `anvil://` Uygulamaları:** Açık sekmeler, yer imleri, geçmiş ve hızlı eylemler için `Ctrl+K` Komut Paleti; ayrıca tam sayfa `anvil://settings`, `anvil://passwords`, `anvil://history` ve `anvil://downloads` görünümleri.
 - **Sol Kenar veya Klasik Üst Sekmeler:** Ayarlar'dan tek tıkla minimal sol dikey sekme rayı veya klasik Chrome tarzı üst yatay sekme şeridi arasında geçiş; gerçek site favicon'ları, çalışma alanı ipuçları ve yan yana bölünmüş görünüm (`Ctrl+Shift+S`).
-- **Gruplanmış Yer İmi Kartlı Anasayfa (`anvil://home`):** Aktif temayla tam uyumlu buzlu cam anasayfa, kategori grupları, kart ekleme/taşıma/silme ve üst çubuk Anasayfa düğmesi.
+- **Gruplanmış Yer İmi Kartlı Anasayfa (`anvil://home`) & URL Yıldızı:** Aktif temayla tam uyumlu buzlu cam anasayfa, kategori grupları, kart ekleme/taşıma/silme, üst çubuk Anasayfa düğmesi ve adres çubuğu içindeki tıklanabilir **Yer İmi Yıldızı** (`Ctrl+D`) ile hızlı klasör seçme popover'ı.
+- **Canlı İndirmeler Açılır Paneli & Site İzin İstemi:** Üst çubuktaki İndirmeler simgesine tıklandığında açılan canlı ilerleme/duraklatma/iptal flyout paneli (gizli moddaki aktif indirmeler dahil) ve kamera, mikrofon, konum, bildirim gibi istekler için engelleyici olmayan uygulama içi **Site İzin İstemi**.
 - **Chrome Yer İmleri & Şifre İçe/Dışa Aktarma + DPAPI Kasa:** Google/Chrome yer imlerini (Netscape HTML dışa aktarım dahil) ve şifre `.csv` dosyalarını tek tıkla içe/dışa aktarır; şifreleri **Windows DPAPI** ile şifreleyerek saklar ve eşleşen sitelerde adres çubuğu yanındaki anahtar menüsünden tek tıkla otomatik doldurma/kopyalama sunar.
-- **Oyun / Akış Odak Modu (`Ctrl+Alt+G`):** Dikkati dağıtan tarayıcı öğelerini azaltıp arka plan yükünü hafifleten tek tuş odak modu.
-- **Otomatik Sekme Uyutma (Memory Saver):** Pasif arka plan sekmelerini belirlenen süre sonunda otomatik uyutur; ses çalan, sabitlenen, aktif indirmesi olan veya "Asla Uyutma" listesindeki alan adlarını korur.
+- **Oyun / Akış Odak Modu (`Ctrl+Alt+G`), Ekran Görüntüsü & Alan Adı Bazlı Yakınlaştırma:** Dikkati dağıtan tarayıcı öğelerini azaltıp arka plan yükünü hafifleten tek tuş odak modu, `Ctrl+Shift+X` ile anında PNG ekran görüntüsü alma ve her alan adı için ayrı yakınlaştırma düzeyini hatırlama.
+- **Otomatik Sekme Uyutma (Memory Saver):** Pasif arka plan sekmelerini belirlenen süre sonunda otomatik uyutur; ses çalan, sabitlenen, aktif indirmesi olan, kaydedilmemiş form verisi (`form_dirty`) bulunan veya "Asla Uyutma" listesindeki alan adlarını korur.
 - **Yerleşik Kalkan & Reklam Engelleyici:** `adblock` motoruyla site bazlı ve genel engelleme kontrolü, arka planda çevrimiçi filtre listesi güncelleme; Google Auth & Flow uyumluluğu.
 - **SHA-256 Fail-Closed Otomatik Güncelleme:** GitHub `releases/latest` üzerinden sürüm denetimi, sıkı HTTPS alan adı doğrulaması, `SHA256SUMS.txt` ile **fail-closed** bütünlük doğrulaması, PE `MZ` + `Content-Length` kontrolü ve Inno Setup sessiz güncelleme.
 
@@ -43,7 +44,8 @@
 | `Ctrl+H` | Geçmiş (`anvil://history`) |
 | `Ctrl+J` | İndirmeler (`anvil://downloads`) |
 | `Ctrl+,` | Ayarlar (`anvil://settings`) |
-| `Ctrl+D` | Yer imi ekle/kaldır |
+| `Ctrl+D` | Yer imi ekle / düzenle (`BookmarkPopover`) |
+| `Ctrl+Shift+X` | Ekran Görüntüsü Al (PNG) |
 | `Ctrl+B` | Kenar çubuğunu aç/kapat |
 | `Ctrl+Shift+S` | Bölünmüş görünümü aç/kapat |
 | `Ctrl+M` | Aktif sekmeyi sessize al/aç |

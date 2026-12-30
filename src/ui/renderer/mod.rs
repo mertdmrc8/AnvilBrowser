@@ -59,6 +59,7 @@ pub struct ChromeRenderState<'a> {
     pub url_display: &'a str,
     pub url_edit_active: bool,
     pub is_https: bool,
+    pub is_bookmarked: bool,
     pub shield_count: u32,
     pub password_match_count: usize,
     pub adblock_paused_on_site: bool,
@@ -1425,6 +1426,51 @@ fn draw_url_box(
             badge_rect,
         );
         right_limit = badge_rect.x - scale_px(6, dpi);
+    }
+
+    let star_rect = state.layout.url_bookmark_btn;
+    if !star_rect.is_empty() {
+        let star_hovered = state.hovered_target == HitTarget::UrlBookmark;
+        let star_radius = (theme.ctrl_radius * dpi).min(star_rect.h as f32 * 0.5);
+        if star_hovered {
+            draw_rounded_rect(
+                pm,
+                star_rect,
+                star_radius,
+                Some(scale_alpha(pal.hover_eff, hover_a)),
+                None,
+            );
+        } else if state.is_bookmarked {
+            draw_rounded_rect(
+                pm,
+                star_rect,
+                star_radius,
+                Some(pal.accent_soft_eff),
+                None,
+            );
+        }
+        let star_tint = if state.is_bookmarked {
+            theme.accent
+        } else if star_hovered {
+            mix_color(theme.muted_fg, theme.fg, hover_a)
+        } else {
+            theme.muted_fg
+        };
+        let star_icon_sz = scale_px(13, dpi).max(1) as u32;
+        let sx = star_rect.x + (star_rect.w - star_icon_sz as i32) / 2;
+        let sy = star_rect.y + (star_rect.h - star_icon_sz as i32) / 2;
+        draw_icon(
+            pm,
+            icons,
+            IconId::Star,
+            star_icon_sz,
+            star_tint,
+            sx,
+            sy,
+            rect,
+            1.0,
+        );
+        right_limit = right_limit.min(star_rect.x - scale_px(4, dpi));
     }
 
     // When `url_edit_active == true`, native Win32 EDIT overlays inside `url_box`;

@@ -1013,7 +1013,20 @@ impl PopupHost {
         let slide_y = scale_px(7, dpi_scale);
 
         let palette_edit = with_state::<PopoverState, _>(self.popover_hwnd, |st| {
-            let kind_changed = st.kind.as_ref() != Some(&kind);
+            let kind_changed = st.kind.as_ref().is_none_or(|prev| !prev.same_slot(&kind));
+            if let Some(PopupKind::PermissionPopover(prev_perm)) = st.kind.as_ref() {
+                let same_perm = matches!(
+                    &kind,
+                    PopupKind::PermissionPopover(next_perm)
+                        if next_perm.request_id == prev_perm.request_id
+                );
+                if !same_perm {
+                    let _ = st
+                        .action_tx
+                        .send(PopupAction::PermissionDismissed(prev_perm.request_id));
+                    (st.wake_ui)();
+                }
+            }
             let style_dirty = st.theme_id != theme.id
                 || (dpi_scale - st.dpi_scale).abs() > 0.001
                 || st.palette_edit_style.font.get() == 0;
@@ -1135,12 +1148,25 @@ impl PopupHost {
             return;
         }
         let updated = with_state::<PopoverState, _>(self.popover_hwnd, |st| {
-            let kind = st.kind.as_ref()?;
+            let kind_slot_match = match (&st.kind, only_kind) {
+                (Some(cur), Some(expected)) => cur.same_slot(expected),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if !kind_slot_match {
+                return None;
+            }
             if let Some(expected) = only_kind {
-                if kind != expected {
-                    return None;
+                if matches!(
+                    expected,
+                    PopupKind::DownloadsPopover(_)
+                        | PopupKind::BookmarkPopover(_)
+                        | PopupKind::PermissionPopover(_)
+                ) {
+                    st.kind = Some(expected.clone());
                 }
             }
+            let kind = st.kind.as_ref()?;
             let is_auto = matches!(kind, PopupKind::Autocomplete);
             let is_palette = matches!(kind, PopupKind::CommandPalette);
             let (pref_w, pref_h) = if is_auto {
@@ -1215,10 +1241,20 @@ impl PopupHost {
             if resized && st.anim.active {
                 st.anim.target_rect = target;
             }
-            Some((resized, target, st.anim.active, is_palette, st.palette_edit_hwnd))
+            Some((
+                resized,
+                target,
+                st.anim.active,
+                is_palette,
+                st.palette_edit_hwnd,
+                st.kind.clone(),
+            ))
         })
         .flatten();
-        if let Some((resized, target, anim_active, is_palette, pe)) = updated {
+        if let Some((resized, target, anim_active, is_palette, pe, updated_kind)) = updated {
+            if let Some(k) = updated_kind {
+                *self.popover_kind.borrow_mut() = Some(k);
+            }
             apply_popup_dwm(self.popover_hwnd, theme);
             unsafe {
                 if !anim_active {
@@ -1263,7 +1299,16 @@ impl PopupHost {
         }
         stop_reveal_timer(self.popover_hwnd);
         with_state::<PopoverState, _>(self.popover_hwnd, |st| {
-            st.kind = None;
+            if let Some(prev_kind) = st.kind.take() {
+                let action = match prev_kind {
+                    PopupKind::PermissionPopover(prev_perm) => {
+                        PopupAction::PermissionDismissed(prev_perm.request_id)
+                    }
+                    _ => PopupAction::PopupHidden,
+                };
+                let _ = st.action_tx.send(action);
+                (st.wake_ui)();
+            }
             st.data = None;
             st.hovered_idx = None;
             st.selected_idx = None;
@@ -1566,7 +1611,7 @@ impl PopupHost {
         self.last_deactivated
             .borrow()
             .as_ref()
-            .is_some_and(|(k, ts)| k == kind && ts.elapsed().as_millis() < 220)
+            .is_some_and(|(k, ts)| k.same_slot(kind) && ts.elapsed().as_millis() < 220)
     }
 
     pub fn show_find_bar(&self, screen_rect: Rect, theme: &ThemeTokens, dpi_scale: f32) {

@@ -21,6 +21,7 @@ pub enum BrowserAction {
     OpenSettingsPage,
     PrintPage,
     SavePage,
+    TakeScreenshot,
     ViewSource,
     ToggleSidebar,
     ToggleSplitView,
@@ -70,6 +71,7 @@ pub(super) const VK_S: u16 = 0x53;
 pub(super) const VK_T: u16 = 0x54;
 pub(super) const VK_U: u16 = 0x55;
 pub(super) const VK_W: u16 = 0x57;
+pub(super) const VK_X: u16 = 0x58;
 pub(super) const VK_NUMPAD0: u16 = 0x60;
 pub(super) const VK_ADD: u16 = 0x6B;
 pub(super) const VK_SUBTRACT: u16 = 0x6D;
@@ -198,6 +200,7 @@ pub fn shortcut_to_action_with_char(
             VK_T => Some(BrowserAction::ReopenClosedTab),
             VK_TAB => Some(BrowserAction::PrevTab),
             VK_S => Some(BrowserAction::ToggleSplitView),
+            VK_X => Some(BrowserAction::TakeScreenshot),
             VK_N => Some(BrowserAction::OpenPrivateWindow),
             VK_R => Some(BrowserAction::HardReload),
             VK_G => Some(BrowserAction::FindPrev),
@@ -247,10 +250,15 @@ pub fn shortcut_to_action_with_char(
 }
 
 /// Computes the native child `EDIT` rectangle inset cleanly inside `url_box` so text
-/// never overlaps the left lock/globe icon or the right `"Gizli"` private badge.
+/// never overlaps the left lock/globe icon, bookmark star button, or the right `"Gizli"` badge.
 ///
-/// Mirrors `draw_url_box` geometry in `crate::ui::renderer`.
-pub fn compute_url_edit_rect(url_box: Rect, dpi_scale: f32, is_private: bool) -> Rect {
+/// Mirrors `draw_url_box` geometry in `crate::ui::renderer` and `compute_url_bookmark_btn`.
+pub fn compute_url_edit_rect(
+    url_box: Rect,
+    dpi_scale: f32,
+    is_private: bool,
+    show_bookmark_star: bool,
+) -> Rect {
     if url_box.is_empty() {
         return Rect::ZERO;
     }
@@ -266,6 +274,10 @@ pub fn compute_url_edit_rect(url_box: Rect, dpi_scale: f32, is_private: bool) ->
     if is_private && url_box.w >= scale_px(170, dpi) {
         let badge_w = scale_px(42, dpi);
         right_limit = right_limit - badge_w - scale_px(6, dpi);
+    }
+    let star_rect = crate::ui::layout::compute_url_bookmark_btn(url_box, dpi, show_bookmark_star);
+    if !star_rect.is_empty() {
+        right_limit = right_limit.min(star_rect.x - scale_px(4, dpi));
     }
     let text_w = right_limit - text_x;
     let v_inset = scale_px(3, dpi);
@@ -383,6 +395,32 @@ pub(crate) fn favicon_source_matches_tab(source_url: &str, tab_url: &str) -> boo
     ) {
         (Some(src_dom), Some(tab_dom)) => src_dom == tab_dom,
         _ => false,
+    }
+}
+
+/// Computes the zoom factor to apply when a tab transitions from `old_url` to `new_url`.
+/// Returns `None` when the normalized host did not change (so manual zoom is preserved across
+/// sub-navigations on the same domain) or when the target zoom already matches `current_zoom`.
+pub(crate) fn compute_zoom_on_url_change(
+    old_url: &str,
+    new_url: &str,
+    current_zoom: f64,
+    default_zoom: f64,
+    lookup_host_zoom: impl FnOnce(&str) -> Option<f64>,
+) -> Option<f64> {
+    let old_host = crate::storage::normalize_site_zoom_host(old_url);
+    let new_host = crate::storage::normalize_site_zoom_host(new_url);
+    if old_host == new_host {
+        return None;
+    }
+    let target = new_host
+        .as_deref()
+        .and_then(lookup_host_zoom)
+        .unwrap_or(default_zoom);
+    if (target - current_zoom).abs() < 0.005 {
+        None
+    } else {
+        Some(target)
     }
 }
 

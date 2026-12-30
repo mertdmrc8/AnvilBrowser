@@ -7,6 +7,14 @@ use rusqlite::{params, Connection};
 use crate::passwords::{self, ImportedCredential, SavedPasswordRecord};
 
 pub const DEFAULT_BOOKMARK_GROUP: &str = "Genel";
+pub const MIN_SITE_ZOOM: f64 = 0.25;
+pub const MAX_SITE_ZOOM: f64 = 5.0;
+
+/// Extracts a normalized lowercase host for per-domain zoom persistence,
+/// ignoring internal, blank, `data:`, and `file:` URLs. Preserves loopback ports.
+pub fn normalize_site_zoom_host(raw: &str) -> Option<String> {
+    passwords::normalize_credential_host(raw)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
@@ -139,7 +147,13 @@ impl BrowserDb {
                 UNIQUE(host, username)
             );
             CREATE INDEX IF NOT EXISTS idx_saved_passwords_host
-                ON saved_passwords(host);",
+                ON saved_passwords(host);
+
+            CREATE TABLE IF NOT EXISTS site_zoom (
+                host TEXT PRIMARY KEY,
+                zoom_factor REAL NOT NULL,
+                updated_ms INTEGER NOT NULL
+            );",
         )?;
         ensure_bookmarks_group_column(&conn)?;
         ensure_bookmarks_sort_order_column(&conn)?;
@@ -197,22 +211,25 @@ impl BrowserDb {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let scan_limit = limit.saturating_mul(50).clamp(200, 2000);
         let mut stmt = self.conn.prepare(
             "SELECT id, url, title, visit_count, last_visited_ms
              FROM history
              ORDER BY visit_count DESC, last_visited_ms DESC, id DESC
              LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![clamp_limit(limit)], |row| {
-            Ok(HistoryEntry {
-                id: row.get(0)?,
-                url: row.get(1)?,
-                title: row.get(2)?,
-                visit_count: row.get(3)?,
-                last_visited_ms: row.get(4)?,
-            })
-        })?;
-        rows.collect()
+        let rows = stmt
+            .query_map(params![clamp_limit(scan_limit)], |row| {
+                Ok(HistoryEntry {
+                    id: row.get(0)?,
+                    url: row.get(1)?,
+                    title: row.get(2)?,
+                    visit_count: row.get(3)?,
+                    last_visited_ms: row.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(select_speed_dial_sites(rows, limit))
     }
 
     pub fn delete_history_entry(&self, url: &str) -> Result<bool, rusqlite::Error> {
@@ -441,6 +458,18 @@ impl BrowserDb {
         )
     }
 
+    pub fn get_bookmark_group(&self, url: &str) -> Result<Option<String>, rusqlite::Error> {
+        match self.conn.query_row(
+            "SELECT group_name FROM bookmarks WHERE url = ?1",
+            params![url],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(group) => Ok(Some(normalize_bookmark_group(&group))),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn record_download(
         &self,
         url: &str,
@@ -495,9 +524,67 @@ impl BrowserDb {
 
     pub fn mark_stale_downloads_interrupted(&self) -> Result<usize, rusqlite::Error> {
         self.conn.execute(
-            "UPDATE downloads SET status = 'interrupted' WHERE status IN ('in_progress', 'downloading')",
+            "UPDATE downloads SET status = 'interrupted' WHERE status IN ('in_progress', 'downloading', 'paused')",
             [],
         )
+    }
+
+    pub fn get_site_zoom(&self, host: &str) -> Option<f64> {
+        let norm = normalize_site_zoom_host(host)?;
+        let raw: f64 = self
+            .conn
+            .query_row(
+                "SELECT zoom_factor FROM site_zoom WHERE host = ?1",
+                params![norm],
+                |row| row.get(0),
+            )
+            .ok()?;
+        raw.is_finite()
+            .then(|| raw.clamp(MIN_SITE_ZOOM, MAX_SITE_ZOOM))
+    }
+
+    pub fn set_site_zoom(&self, host: &str, zoom: f64) {
+        self.set_site_zoom_with_default(host, zoom, 1.0);
+    }
+
+    pub fn set_site_zoom_with_default(&self, host: &str, zoom: f64, default_zoom: f64) {
+        if !zoom.is_finite() {
+            return;
+        }
+        let Some(norm) = normalize_site_zoom_host(host) else {
+            return;
+        };
+        let clamped = zoom.clamp(MIN_SITE_ZOOM, MAX_SITE_ZOOM);
+        let default_clamped = if default_zoom.is_finite() {
+            default_zoom.clamp(MIN_SITE_ZOOM, MAX_SITE_ZOOM)
+        } else {
+            1.0
+        };
+        if (clamped - default_clamped).abs() < 0.005 {
+            self.clear_site_zoom(&norm);
+            return;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let _ = self.conn.execute(
+            "INSERT INTO site_zoom (host, zoom_factor, updated_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(host) DO UPDATE SET
+                zoom_factor = excluded.zoom_factor,
+                updated_ms = excluded.updated_ms",
+            params![norm, clamped, now_ms],
+        );
+    }
+
+    pub fn clear_site_zoom(&self, host: &str) {
+        let Some(norm) = normalize_site_zoom_host(host) else {
+            return;
+        };
+        let _ = self
+            .conn
+            .execute("DELETE FROM site_zoom WHERE host = ?1", params![norm]);
     }
 
     pub fn list_downloads(&self, limit: usize) -> Result<Vec<DownloadEntry>, rusqlite::Error> {
@@ -897,6 +984,197 @@ fn parse_http_url(raw: &str) -> Option<url::Url> {
         url::Url::parse(&format!("https://{trimmed}")).ok()?
     };
     matches!(parsed.scheme(), "http" | "https").then_some(parsed)
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn is_google_cc_host(host: &str) -> bool {
+    host == "google.com"
+        || host.ends_with(".google.com")
+        || host.starts_with("google.")
+        || host.contains(".google.")
+}
+
+fn is_yandex_host(host: &str) -> bool {
+    host == "yandex.com"
+        || host.ends_with(".yandex.com")
+        || host.starts_with("yandex.")
+        || host.contains(".yandex.")
+}
+
+fn has_non_empty_query_param(url: &url::Url, names: &[&str]) -> bool {
+    url.query_pairs()
+        .any(|(k, v)| names.contains(&k.as_ref()) && !v.trim().is_empty())
+}
+
+fn is_noisy_speed_dial_url(parsed: &url::Url) -> bool {
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return true;
+    }
+    let Some(raw_host) = parsed.host_str() else {
+        return true;
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return true;
+    }
+    let norm_host = host
+        .strip_prefix("www.")
+        .filter(|rest| rest.contains('.'))
+        .unwrap_or(&host);
+
+    const AUTH_HOSTS: &[&str] = &[
+        "accounts.google.com",
+        "myaccount.google.com",
+        "oauth2.googleapis.com",
+        "login.microsoftonline.com",
+        "login.live.com",
+        "appleid.apple.com",
+        "auth0.com",
+        "okta.com",
+        "login.yahoo.com",
+        "signin.aws.amazon.com",
+        "id.atlassian.com",
+    ];
+    if AUTH_HOSTS.iter().any(|&d| host_matches_domain(&host, d)) {
+        return true;
+    }
+
+    let path = parsed.path().to_ascii_lowercase();
+    if path == "/search"
+        || path.starts_with("/search/")
+        || path == "/sp/search"
+        || path == "/webhp"
+    {
+        return true;
+    }
+    if path == "/results" && has_non_empty_query_param(parsed, &["search_query"]) {
+        return true;
+    }
+    if (is_google_cc_host(norm_host)
+        || is_yandex_host(norm_host)
+        || host_matches_domain(norm_host, "bing.com")
+        || host_matches_domain(norm_host, "duckduckgo.com")
+        || norm_host == "search.brave.com"
+        || (norm_host == "brave.com" && path.starts_with("/search"))
+        || norm_host == "search.yahoo.com"
+        || host_matches_domain(norm_host, "ecosia.org")
+        || host_matches_domain(norm_host, "kagi.com")
+        || host_matches_domain(norm_host, "startpage.com")
+        || host_matches_domain(norm_host, "qwant.com"))
+        && has_non_empty_query_param(parsed, &["q", "p", "text", "query"])
+    {
+        return true;
+    }
+
+    const AUTH_SEGMENTS: &[&str] = &[
+        "login", "signin", "sign-in", "sign_in", "logout", "signout", "sign-out", "oauth",
+        "oauth2", "authorize", "sso",
+    ];
+    path.split('/')
+        .any(|seg| !seg.is_empty() && AUTH_SEGMENTS.contains(&seg))
+}
+
+fn normalize_speed_dial_domain(parsed: &url::Url) -> Option<String> {
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let stripped = host
+        .strip_prefix("www.")
+        .filter(|rest| rest.contains('.'))
+        .unwrap_or(&host);
+    Some(stripped.to_string())
+}
+
+fn speed_dial_entry_rank(entry: &HistoryEntry, parsed: &url::Url) -> (u8, u8, std::cmp::Reverse<usize>, i64, i64, i64) {
+    let is_root = u8::from(parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none());
+    let no_query = u8::from(parsed.query().is_none() && parsed.fragment().is_none());
+    (
+        is_root,
+        no_query,
+        std::cmp::Reverse(entry.url.len()),
+        entry.visit_count,
+        entry.last_visited_ms,
+        entry.id,
+    )
+}
+
+fn select_speed_dial_sites(rows: Vec<HistoryEntry>, limit: usize) -> Vec<HistoryEntry> {
+    struct DomainBucket {
+        best: HistoryEntry,
+        best_rank: (u8, u8, std::cmp::Reverse<usize>, i64, i64, i64),
+        total_visits: i64,
+        max_last_visited_ms: i64,
+    }
+
+    let mut buckets: std::collections::HashMap<String, DomainBucket> =
+        std::collections::HashMap::new();
+    for entry in rows {
+        let Ok(parsed) = url::Url::parse(entry.url.trim()) else {
+            continue;
+        };
+        if is_noisy_speed_dial_url(&parsed) {
+            continue;
+        }
+        let Some(domain) = normalize_speed_dial_domain(&parsed) else {
+            continue;
+        };
+        let rank = speed_dial_entry_rank(&entry, &parsed);
+        let visits = entry.visit_count.max(0);
+        let ts = entry.last_visited_ms;
+        match buckets.get_mut(&domain) {
+            Some(bucket) => {
+                bucket.total_visits = bucket.total_visits.saturating_add(visits);
+                if ts > bucket.max_last_visited_ms {
+                    bucket.max_last_visited_ms = ts;
+                }
+                if rank > bucket.best_rank {
+                    bucket.best_rank = rank;
+                    bucket.best = entry;
+                }
+            }
+            None => {
+                buckets.insert(
+                    domain,
+                    DomainBucket {
+                        best: entry,
+                        best_rank: rank,
+                        total_visits: visits,
+                        max_last_visited_ms: ts,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut ranked: Vec<DomainBucket> = buckets.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.total_visits
+            .cmp(&a.total_visits)
+            .then_with(|| b.max_last_visited_ms.cmp(&a.max_last_visited_ms))
+            .then_with(|| b.best.id.cmp(&a.best.id))
+    });
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|mut b| {
+            b.best.visit_count = b.total_visits;
+            b.best.last_visited_ms = b.max_last_visited_ms;
+            b.best
+        })
+        .collect()
 }
 
 fn zeroize_plain_rows(rows: &mut Vec<(String, String, String, String, String)>) {
@@ -1711,14 +1989,26 @@ mod tests {
         assert_eq!(db.prune_history(1).unwrap(), 1);
         assert_eq!(db.search_history("", 10).unwrap().len(), 1);
 
-        // Downloads details, stale interruption, delete, clear.
+        // Downloads details, stale interruption (including paused), delete, clear.
         let d1 = db
             .record_download("https://e/1.zip", "1.zip", "C:\\1.zip", "in_progress", 100)
+            .unwrap();
+        let d_paused = db
+            .record_download("https://e/p.zip", "p.zip", "C:\\p.zip", "paused", 150)
             .unwrap();
         let d2 = db
             .record_download("https://e/2.zip", "2.zip", "C:\\2.zip", "completed", 200)
             .unwrap();
-        assert_eq!(db.mark_stale_downloads_interrupted().unwrap(), 1);
+        assert_eq!(db.mark_stale_downloads_interrupted().unwrap(), 2);
+        let dlist_after_stale = db.list_downloads(10).unwrap();
+        assert_eq!(
+            dlist_after_stale
+                .iter()
+                .find(|d| d.id == d_paused)
+                .unwrap()
+                .status,
+            "interrupted"
+        );
         db.update_download_details(d1, "1-final.zip", "C:\\1-final.zip", "completed")
             .unwrap();
         let dlist = db.list_downloads(10).unwrap();
@@ -1726,7 +2016,141 @@ mod tests {
         assert_eq!(r1.filename, "1-final.zip");
         assert_eq!(r1.status, "completed");
         assert!(db.delete_download(d2).unwrap());
-        assert_eq!(db.clear_downloads().unwrap(), 1);
+        assert_eq!(db.clear_downloads().unwrap(), 2);
         assert!(db.list_downloads(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn site_zoom_crud_clamping_reset_deletion_and_host_normalization() {
+        assert_eq!(
+            normalize_site_zoom_host("https://WWW.Example.COM/page?a=1"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            normalize_site_zoom_host("http://localhost:3000/app"),
+            Some("localhost:3000".to_string())
+        );
+        assert_eq!(normalize_site_zoom_host("anvil://settings"), None);
+        assert_eq!(normalize_site_zoom_host("about:blank"), None);
+        assert_eq!(normalize_site_zoom_host("data:text/html,hi"), None);
+        assert_eq!(normalize_site_zoom_host("file:///C:/index.html"), None);
+        assert_eq!(normalize_site_zoom_host("   "), None);
+
+        let db = BrowserDb::open_in_memory().unwrap();
+        assert_eq!(db.get_site_zoom("example.com"), None);
+
+        db.set_site_zoom("WWW.Example.COM", 1.25);
+        assert_eq!(db.get_site_zoom("https://example.com/other"), Some(1.25));
+
+        // Clamps out-of-range zoom factors cleanly and ignores NaN/Inf.
+        db.set_site_zoom("example.com", 9.0);
+        assert_eq!(db.get_site_zoom("example.com"), Some(5.0));
+        db.set_site_zoom("example.com", 0.05);
+        assert_eq!(db.get_site_zoom("example.com"), Some(0.25));
+        db.set_site_zoom("example.com", f64::NAN);
+        assert_eq!(db.get_site_zoom("example.com"), Some(0.25));
+
+        // Resetting to ~100% deletes the row instead of storing default 1.0.
+        db.set_site_zoom("example.com", 1.002);
+        assert_eq!(db.get_site_zoom("example.com"), None);
+        let row_count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM site_zoom", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(row_count, 0);
+
+        // Custom default_zoom: setting a site to 100% persists 1.0 instead of deleting,
+        // while setting it to ~default_zoom deletes the row.
+        db.set_site_zoom_with_default("custom.example", 1.0, 1.2);
+        assert_eq!(db.get_site_zoom("custom.example"), Some(1.0));
+        db.set_site_zoom_with_default("custom.example", 1.202, 1.2);
+        assert_eq!(db.get_site_zoom("custom.example"), None);
+
+        // Internal/non-HTTP hosts are never persisted.
+        db.set_site_zoom("anvil://home", 1.5);
+        db.set_site_zoom("about:blank", 1.5);
+        let row_count_after: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM site_zoom", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(row_count_after, 0);
+
+        // Loopback ports stay isolated.
+        db.set_site_zoom("http://localhost:3000/", 1.4);
+        assert_eq!(db.get_site_zoom("http://localhost:3000/a"), Some(1.4));
+        assert_eq!(db.get_site_zoom("http://localhost:8080/a"), None);
+        db.clear_site_zoom("http://localhost:3000/");
+        assert_eq!(db.get_site_zoom("http://localhost:3000/a"), None);
+    }
+
+    #[test]
+    fn top_visited_sites_deduplicates_domains_and_filters_search_and_auth_urls() {
+        let db = BrowserDb::open_in_memory().unwrap();
+
+        // Duplicate YouTube entries across www/bare/video path collapse to one clean root card
+        // ranked by combined visit count.
+        db.add_history("https://www.youtube.com/", "YouTube", 100)
+            .unwrap();
+        db.add_history("https://youtube.com/", "YouTube", 120)
+            .unwrap();
+        for i in 0..5 {
+            db.add_history("https://www.youtube.com/watch?v=abc", "Video - YouTube", 200 + i)
+                .unwrap();
+        }
+        // Clean non-root site (no root visit in history).
+        for i in 0..4 {
+            db.add_history("https://docs.rs/tokio/latest/tokio/", "Tokio Docs", 300 + i)
+                .unwrap();
+        }
+        // Normal root site.
+        for i in 0..2 {
+            db.add_history("https://github.com/", "GitHub", 400 + i)
+                .unwrap();
+        }
+
+        // Noisy search result URLs must all be filtered out.
+        for (url, title) in [
+            ("https://www.google.com/search?q=x", "x - Google'da Ara"),
+            ("https://www.google.com.tr/search?q=rust", "rust - Google'da Ara"),
+            ("https://duckduckgo.com/?q=anvil", "anvil at DuckDuckGo"),
+            ("https://www.bing.com/search?q=browser", "browser - Search"),
+            ("https://yandex.com.tr/search/?text=haber", "haber — Yandex"),
+            ("https://search.brave.com/search?q=test", "test - Brave Search"),
+            ("https://www.youtube.com/results?search_query=music", "music - YouTube"),
+            ("https://www.google.com/webhp?q=test", "Google"),
+        ] {
+            for i in 0..10 {
+                db.add_history(url, title, 500 + i).unwrap();
+            }
+        }
+
+        // Auth / OAuth / sign-in URLs must all be filtered out.
+        for (url, title) in [
+            ("https://accounts.google.com/ServiceLogin", "Oturum açın"),
+            ("https://myaccount.google.com/", "Google Hesabı"),
+            ("https://login.microsoftonline.com/common/oauth2/authorize", "Sign in"),
+            ("https://login.live.com/", "Microsoft account"),
+            ("https://appleid.apple.com/sign-in", "Apple ID"),
+            ("https://tenant.auth0.com/u/login", "Log in"),
+            ("https://company.okta.com/", "Okta"),
+            ("https://example.com/login", "Login"),
+            ("https://example.org/signin?next=/", "Sign in"),
+            ("https://github.com/login/oauth/authorize?client_id=1", "Authorize"),
+            ("anvil://home", "Yeni Sekme"),
+            ("about:blank", "Blank"),
+        ] {
+            for i in 0..10 {
+                db.add_history(url, title, 600 + i).unwrap();
+            }
+        }
+
+        let top = db.top_visited_sites(8).unwrap();
+        assert_eq!(top.len(), 3, "got: {top:?}");
+        assert_eq!(top[0].url, "https://youtube.com/");
+        assert_eq!(top[0].visit_count, 7);
+        assert_eq!(top[1].url, "https://docs.rs/tokio/latest/tokio/");
+        assert_eq!(top[1].visit_count, 4);
+        assert_eq!(top[2].url, "https://github.com/");
+        assert_eq!(top[2].visit_count, 2);
     }
 }
