@@ -553,15 +553,19 @@ mod os_auth {
     use super::zeroize_bytes;
 
     const ERROR_SUCCESS: u32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     const ERROR_CANCELLED: u32 = 1223;
     const ERROR_LOGON_FAILURE: u32 = 1326;
-    const ERROR_ACCOUNT_RESTRICTION: u32 = 1327;
     const ERROR_LOGON_TYPE_NOT_GRANTED: u32 = 1385;
 
     const CREDUIWIN_ENUMERATE_CURRENT_USER: u32 = 0x0000_0200;
     const LOGON32_LOGON_INTERACTIVE: u32 = 2;
     const LOGON32_LOGON_NETWORK: u32 = 3;
     const LOGON32_PROVIDER_DEFAULT: u32 = 0;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_INFO_CLASS: u32 = 1;
+    const MAX_UNPACK_CHARS: u32 = 4096;
+    const MAX_TOKEN_INFO_BYTES: u32 = 64 * 1024;
     const MAX_AUTH_ATTEMPTS: u32 = 3;
 
     #[repr(C)]
@@ -610,17 +614,44 @@ mod os_auth {
             dw_logon_provider: u32,
             ph_token: *mut isize,
         ) -> i32;
+        fn OpenProcessToken(
+            process_handle: isize,
+            desired_access: u32,
+            token_handle: *mut isize,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: isize,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn EqualSid(p_sid1: *const c_void, p_sid2: *const c_void) -> i32;
     }
 
     #[link(name = "kernel32")]
     extern "system" {
         fn CloseHandle(h_object: isize) -> i32;
+        fn GetCurrentProcess() -> isize;
         fn GetLastError() -> u32;
     }
 
     #[link(name = "ole32")]
     extern "system" {
         fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    struct HandleGuard(isize);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+                self.0 = 0;
+            }
+        }
     }
 
     struct AuthBufferGuard {
@@ -655,6 +686,67 @@ mod os_auth {
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 
+    fn get_token_user_buf(token: isize) -> Option<Vec<u8>> {
+        if token == 0 {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        let _ = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_INFO_CLASS,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if needed < std::mem::size_of::<*const c_void>() as u32 || needed > MAX_TOKEN_INFO_BYTES {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let mut written: u32 = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_INFO_CLASS,
+                buf.as_mut_ptr() as *mut c_void,
+                needed,
+                &mut written,
+            )
+        };
+        if ok == 0 || (written as usize) < std::mem::size_of::<*const c_void>() {
+            return None;
+        }
+        Some(buf)
+    }
+
+    fn token_matches_current_user(logon_token: isize) -> bool {
+        if logon_token == 0 {
+            return false;
+        }
+        let mut current_token: isize = 0;
+        let opened =
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut current_token) };
+        if opened == 0 || current_token == 0 {
+            return false;
+        }
+        let _cur_guard = HandleGuard(current_token);
+        let Some(cur_buf) = get_token_user_buf(current_token) else {
+            return false;
+        };
+        let Some(logon_buf) = get_token_user_buf(logon_token) else {
+            return false;
+        };
+        // TOKEN_USER starts with SID_AND_ATTRIBUTES { Sid: PSID, Attributes: u32 }.
+        let cur_sid = unsafe { std::ptr::read_unaligned(cur_buf.as_ptr() as *const *const c_void) };
+        let logon_sid =
+            unsafe { std::ptr::read_unaligned(logon_buf.as_ptr() as *const *const c_void) };
+        if cur_sid.is_null() || logon_sid.is_null() {
+            return false;
+        }
+        unsafe { EqualSid(cur_sid, logon_sid) != 0 }
+    }
+
     fn try_logon_verify(user: &[u16], domain: &[u16], pass: &[u16]) -> Result<bool, u32> {
         let domain_ptr = if domain.first().copied().unwrap_or(0) == 0 {
             std::ptr::null()
@@ -673,12 +765,8 @@ mod os_auth {
             )
         };
         if ok != 0 {
-            if token != 0 {
-                unsafe {
-                    let _ = CloseHandle(token);
-                }
-            }
-            return Ok(true);
+            let _token_guard = HandleGuard(token);
+            return Ok(token_matches_current_user(token));
         }
         let err = unsafe { GetLastError() };
         if err == ERROR_LOGON_TYPE_NOT_GRANTED {
@@ -694,19 +782,10 @@ mod os_auth {
                 )
             };
             if net_ok != 0 {
-                if net_token != 0 {
-                    unsafe {
-                        let _ = CloseHandle(net_token);
-                    }
-                }
-                return Ok(true);
+                let _net_guard = HandleGuard(net_token);
+                return Ok(token_matches_current_user(net_token));
             }
             return Err(unsafe { GetLastError() });
-        }
-        // Local account with blank password policy restriction (blank password rejected by network
-        // logon policy, not a wrong password when pass is empty).
-        if err == ERROR_ACCOUNT_RESTRICTION && pass.first().copied().unwrap_or(0) == 0 {
-            return Ok(true);
         }
         Err(err)
     }
@@ -756,7 +835,7 @@ mod os_auth {
             match code {
                 ERROR_SUCCESS => {
                     if out_buf.is_null() || out_size == 0 {
-                        return Ok(true);
+                        return Ok(false);
                     }
                     let mut user_buf = vec![0u16; 512];
                     let mut domain_buf = vec![0u16; 512];
@@ -765,7 +844,7 @@ mod os_auth {
                     let mut domain_len = domain_buf.len() as u32;
                     let mut pass_len = pass_buf.len() as u32;
 
-                    let unpacked = unsafe {
+                    let mut unpacked = unsafe {
                         CredUnPackAuthenticationBufferW(
                             0,
                             out_buf,
@@ -779,14 +858,47 @@ mod os_auth {
                         )
                     };
 
-                    let verify_res = if unpacked != 0 && user_buf.first().copied().unwrap_or(0) != 0
-                    {
-                        try_logon_verify(&user_buf, &domain_buf, &pass_buf)
-                    } else {
-                        // Windows Hello / NGC / FIDO credentials return an opaque buffer already
-                        // verified by Windows Security during the prompt.
-                        Ok(true)
-                    };
+                    if unpacked == 0 && unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER {
+                        let req_u = user_len.max(user_buf.len() as u32);
+                        let req_d = domain_len.max(domain_buf.len() as u32);
+                        let req_p = pass_len.max(pass_buf.len() as u32);
+                        if req_u <= MAX_UNPACK_CHARS
+                            && req_d <= MAX_UNPACK_CHARS
+                            && req_p <= MAX_UNPACK_CHARS
+                        {
+                            zeroize_u16_buf(&mut user_buf);
+                            zeroize_u16_buf(&mut domain_buf);
+                            zeroize_u16_buf(&mut pass_buf);
+                            user_buf.resize(req_u as usize, 0);
+                            domain_buf.resize(req_d as usize, 0);
+                            pass_buf.resize(req_p as usize, 0);
+                            user_len = user_buf.len() as u32;
+                            domain_len = domain_buf.len() as u32;
+                            pass_len = pass_buf.len() as u32;
+                            unpacked = unsafe {
+                                CredUnPackAuthenticationBufferW(
+                                    0,
+                                    out_buf,
+                                    out_size,
+                                    user_buf.as_mut_ptr(),
+                                    &mut user_len,
+                                    domain_buf.as_mut_ptr(),
+                                    &mut domain_len,
+                                    pass_buf.as_mut_ptr(),
+                                    &mut pass_len,
+                                )
+                            };
+                        }
+                    }
+
+                    if unpacked == 0 || user_buf.first().copied().unwrap_or(0) == 0 {
+                        zeroize_u16_buf(&mut user_buf);
+                        zeroize_u16_buf(&mut domain_buf);
+                        zeroize_u16_buf(&mut pass_buf);
+                        return Ok(false);
+                    }
+
+                    let verify_res = try_logon_verify(&user_buf, &domain_buf, &pass_buf);
 
                     zeroize_u16_buf(&mut user_buf);
                     zeroize_u16_buf(&mut domain_buf);
@@ -794,16 +906,11 @@ mod os_auth {
 
                     match verify_res {
                         Ok(true) => return Ok(true),
-                        Ok(false) => {
-                            auth_error = ERROR_LOGON_FAILURE;
-                        }
-                        Err(ERROR_LOGON_FAILURE) => {
+                        Ok(false) | Err(ERROR_LOGON_FAILURE) => {
                             auth_error = ERROR_LOGON_FAILURE;
                         }
                         Err(_) => {
-                            // Unrecognized LogonUser error (e.g. Microsoft account cloud PIN/token);
-                            // prompt succeeded for the enumerated current user.
-                            return Ok(true);
+                            return Ok(false);
                         }
                     }
                 }

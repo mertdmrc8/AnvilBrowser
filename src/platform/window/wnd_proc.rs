@@ -466,6 +466,9 @@ pub(super) fn try_handle_shortcut(msg: &MSG, main_hwnd: HWND) -> bool {
     if !unsafe { IsWindow(Some(main_hwnd)).as_bool() } {
         return false;
     }
+    if with_ctx(main_hwnd, |ctx| ctx.shutting_down.get()).unwrap_or(false) {
+        return false;
+    }
     let target = msg.hwnd;
     let is_owned_target = target == main_hwnd
         || unsafe { IsChild(main_hwnd, target).as_bool() }
@@ -1246,6 +1249,20 @@ unsafe extern "system" fn main_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if matches!(
+        msg,
+        WM_TIMER
+            | WM_LBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_MBUTTONDOWN
+            | WM_KEYDOWN
+            | WM_SYSKEYDOWN
+            | WM_COMMAND
+            | WM_COPYDATA
+    ) && with_ctx(hwnd, |ctx| ctx.shutting_down.get()).unwrap_or(false)
+    {
+        return LRESULT(0);
+    }
     match msg {
         WM_NCACTIVATE => {
             if IsIconic(hwnd).as_bool() {
@@ -1737,7 +1754,12 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_APP_WEBVIEW_WAKE => {
             if let Some(ops) = with_ctx(hwnd, |ctx| {
+                let shutting_down = ctx.shutting_down.get();
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                    if shutting_down {
+                        app.webview.poll_internal();
+                        return Vec::new();
+                    }
                     app.drain_webview_events();
                     ctx.fullscreen_flag.set(app.is_fullscreen());
                     app.take_deferred_ops()
@@ -2219,11 +2241,14 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(done) = clear_done_flag {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
                 let mut pump_msg = MSG::default();
-                while !done.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                let mut quit_code: Option<i32> = None;
+                'wait: while !done.load(Ordering::Acquire)
+                    && std::time::Instant::now() < deadline
+                {
                     while PeekMessageW(&mut pump_msg, None, 0, 0, PM_REMOVE).as_bool() {
                         if pump_msg.message == WM_QUIT {
-                            PostQuitMessage(pump_msg.wParam.0 as i32);
-                            break;
+                            quit_code = Some(pump_msg.wParam.0 as i32);
+                            break 'wait;
                         }
                         let _ = TranslateMessage(&pump_msg);
                         DispatchMessageW(&pump_msg);
@@ -2231,6 +2256,9 @@ unsafe extern "system" fn main_wnd_proc(
                     if !done.load(Ordering::Acquire) {
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
+                }
+                if let Some(code) = quit_code {
+                    PostQuitMessage(code);
                 }
             }
             if let Some(ops) = with_ctx(hwnd, |ctx| {

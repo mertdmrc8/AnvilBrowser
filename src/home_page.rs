@@ -1298,7 +1298,7 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
       openLink(a.getAttribute("data-nav"),true);
     }});
     topWrap.addEventListener("keydown",(e)=>{{
-      if(!e.altKey||(e.key!=="ArrowLeft"&&e.key!=="ArrowRight"))return;
+      if(!e.ctrlKey||!e.shiftKey||e.altKey||e.metaKey||(e.key!=="ArrowLeft"&&e.key!=="ArrowRight"))return;
       const link=e.target.closest(".top-tile-link");
       if(!link)return;
       const tile=link.closest(".top-tile");
@@ -1476,7 +1476,7 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
       if(hdr&&(e.key==="Enter"||e.key===" ")){{
         e.preventDefault();hdr.click();return;
       }}
-      if(e.altKey&&(e.key==="ArrowLeft"||e.key==="ArrowRight")){{
+      if(e.ctrlKey&&e.shiftKey&&!e.altKey&&!e.metaKey&&(e.key==="ArrowLeft"||e.key==="ArrowRight")){{
         const link=e.target.closest(".card-link");
         if(!link)return;
         const card=link.closest(".card");

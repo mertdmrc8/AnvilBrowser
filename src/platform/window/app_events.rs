@@ -1158,7 +1158,8 @@ impl BrowserApp {
         }
         self.chrome_profile_scanning = true;
         if force {
-            self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+            let patch = self.build_chrome_profiles_patch_json();
+            self.patch_open_settings_tabs(patch);
         }
         let tx = self.bg_job_tx.clone();
         let alive = Arc::clone(&self.window_alive);
@@ -1195,11 +1196,12 @@ impl BrowserApp {
         if self.is_private {
             return;
         }
-        self.internal_status_msgs.insert(
-            SETTINGS_PAGE_URL,
-            "Yer imleri arka planda taranıyor ve içe aktarılıyor...".to_string(),
-        );
-        self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+        let start_msg = "Yer imleri arka planda taranıyor ve içe aktarılıyor...".to_string();
+        self.internal_status_msgs
+            .insert(SETTINGS_PAGE_URL, start_msg.clone());
+        self.patch_open_settings_tabs(serde_json::json!({
+            "status_message": start_msg,
+        }));
         let tx = self.bg_job_tx.clone();
         let alive = Arc::clone(&self.window_alive);
         let raw_hwnd = self.hwnd.0 as isize;
@@ -1225,16 +1227,18 @@ impl BrowserApp {
                 }
             });
         if let Err(err) = spawn_res {
-            self.internal_status_msgs.insert(
-                SETTINGS_PAGE_URL,
-                format!("Yer imi içe aktarma başlatılamadı: {err}"),
-            );
-            self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+            let err_msg = format!("Yer imi içe aktarma başlatılamadı: {err}");
+            self.internal_status_msgs
+                .insert(SETTINGS_PAGE_URL, err_msg.clone());
+            self.patch_open_settings_tabs(serde_json::json!({
+                "status_message": err_msg,
+            }));
         }
     }
 
     pub(super) fn drain_bg_jobs(&mut self) {
-        let mut refresh_settings = false;
+        let mut patch_chrome_profiles = false;
+        let mut patch_settings_status: Option<String> = None;
         let mut refresh_passwords = false;
         let mut refresh_home = false;
         let mut needs_paint = false;
@@ -1245,8 +1249,7 @@ impl BrowserApp {
                     self.cached_chrome_profiles = profiles;
                     self.chrome_profile_scan_done = true;
                     self.chrome_profile_scanning = false;
-                    refresh_settings = true;
-                    refresh_passwords = true;
+                    patch_chrome_profiles = true;
                 }
                 AsyncBgJobResult::BookmarksFileParsed(res) => match res {
                     Ok(items) => {
@@ -1369,7 +1372,9 @@ impl BrowserApp {
                             });
                         }
                     }
-                    refresh_settings = true;
+                    if let Some(msg) = self.internal_status_msgs.get(SETTINGS_PAGE_URL).cloned() {
+                        patch_settings_status = Some(msg);
+                    }
                 }
                 AsyncBgJobResult::PasswordsCsvExported(res) => match res {
                     Ok(()) => {
@@ -1408,8 +1413,14 @@ impl BrowserApp {
         if refresh_home {
             self.refresh_open_home_tabs();
         }
-        if refresh_settings {
-            self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+        if patch_chrome_profiles {
+            let patch = self.build_chrome_profiles_patch_json();
+            self.patch_open_settings_tabs(patch);
+        }
+        if let Some(status_msg) = patch_settings_status {
+            self.patch_open_settings_tabs(serde_json::json!({
+                "status_message": status_msg,
+            }));
         }
         if refresh_passwords {
             self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));

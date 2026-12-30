@@ -9,7 +9,7 @@ use crate::passwords::{self, ImportedCredential, SavedPasswordRecord};
 pub const DEFAULT_BOOKMARK_GROUP: &str = "Genel";
 pub const MIN_SITE_ZOOM: f64 = 0.25;
 pub const MAX_SITE_ZOOM: f64 = 5.0;
-const LATEST_SCHEMA_VERSION: i32 = 2;
+const LATEST_SCHEMA_VERSION: i32 = 3;
 
 pub type EncryptedExportRow = (String, String, String, Vec<u8>, String);
 
@@ -251,10 +251,10 @@ impl BrowserDb {
             ensure_folded_search_columns(&conn)?;
             backfill_folded_search_columns(&conn)?;
             conn.execute_batch(
-                "CREATE INDEX IF NOT EXISTS idx_history_url_folded ON history(url_folded);
-                 CREATE INDEX IF NOT EXISTS idx_history_title_folded ON history(title_folded);
-                 CREATE INDEX IF NOT EXISTS idx_bookmarks_url_folded ON bookmarks(url_folded);
-                 CREATE INDEX IF NOT EXISTS idx_bookmarks_title_folded ON bookmarks(title_folded);",
+                "DROP INDEX IF EXISTS idx_history_url_folded;
+                 DROP INDEX IF EXISTS idx_history_title_folded;
+                 DROP INDEX IF EXISTS idx_bookmarks_url_folded;
+                 DROP INDEX IF EXISTS idx_bookmarks_title_folded;",
             )?;
             conn.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
         }
@@ -329,7 +329,9 @@ impl BrowserDb {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM history", [])?;
         tx.commit()?;
-        let _ = self.conn.execute_batch("VACUUM;");
+        let _ = self
+            .conn
+            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
 
@@ -1166,7 +1168,9 @@ impl BrowserDb {
 
     pub fn clear_passwords(&self) -> Result<usize, rusqlite::Error> {
         let deleted = self.conn.execute("DELETE FROM saved_passwords", [])?;
-        let _ = self.conn.execute_batch("VACUUM;");
+        let _ = self
+            .conn
+            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(deleted)
     }
 

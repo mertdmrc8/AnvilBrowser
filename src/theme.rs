@@ -176,7 +176,7 @@ impl ThemeTokens {
     /// Returns a WCAG AA (`>= 4.5:1`) danger/error foreground color tuned for light vs dark themes.
     pub fn danger_fg(&self) -> Color {
         if self.is_dark {
-            Color::hex(0xF87171)
+            Color::hex(0xFCA5A5)
         } else {
             Color::hex(0xB91C1C)
         }
@@ -572,10 +572,12 @@ mod tests {
                 let pop_bg = t.pop_bg.opaque_over(base);
                 let hover_bg = t.hover.opaque_over(pop_bg);
                 let input_bg = t.input_bg.opaque_over(base);
+                let tab_active = t.tab_active.opaque_over(base);
                 for (name, bg) in [
                     ("pop_bg", pop_bg),
                     ("hover_over_pop_bg", hover_bg),
                     ("input_bg", input_bg),
+                    ("tab_active", tab_active),
                 ] {
                     let ratio = contrast_ratio(t.danger_fg(), bg);
                     assert!(

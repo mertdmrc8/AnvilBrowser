@@ -1596,10 +1596,10 @@ impl BrowserApp {
                 } else {
                     split.left
                 };
+                self.webview.set_tab_visible(other_tab, false, false);
                 self.webview
                     .set_tab_bounds(fs_tab, self.layout.primary_webview);
                 self.webview.set_tab_visible(fs_tab, true, false);
-                self.webview.set_tab_visible(other_tab, false, false);
             } else {
                 self.webview
                     .set_tab_bounds(split.left, self.layout.primary_webview);
@@ -1616,6 +1616,13 @@ impl BrowserApp {
     pub(super) fn ensure_visible_tabs_mounted(&mut self) {
         let parent = self.hwnd.0 as isize;
         let visible_pairs: Vec<(TabId, Rect)> = match self.session.active_workspace().split {
+            Some(split) if self.html_fullscreen => {
+                let fs_tab = self
+                    .html_fullscreen_tab
+                    .filter(|&tid| tid == split.left || tid == split.right)
+                    .unwrap_or_else(|| self.session.focused_tab_id());
+                vec![(fs_tab, self.layout.primary_webview)]
+            }
             Some(split) => {
                 let mut pairs = vec![(split.left, self.layout.primary_webview)];
                 if let Some(sec) = self.layout.secondary_webview {

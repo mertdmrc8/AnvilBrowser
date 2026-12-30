@@ -535,19 +535,13 @@ pub(crate) fn is_default_browser() -> bool {
 pub(super) fn ensure_default_browser_registration() {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
-    let already_registered = reg_read_sz(
+    if reg_read_sz(
         HKEY_LOCAL_MACHINE,
         r"Software\RegisteredApplications",
         "AnvilBrowser",
     )
     .is_some()
-        || reg_read_sz(
-            HKEY_CURRENT_USER,
-            r"Software\RegisteredApplications",
-            "AnvilBrowser",
-        )
-        .is_some();
-    if already_registered {
+    {
         return;
     }
     let Ok(exe_path) = std::env::current_exe() else {
@@ -557,9 +551,33 @@ pub(super) fn ensure_default_browser_registration() {
     if exe_str.trim().is_empty() {
         return;
     }
-    let icon_val = format!("{exe_str},0");
+    let icon_val = format!(r#""{exe_str}",0"#);
     let open_url_cmd = format!(r#""{exe_str}" -- "%1""#);
     let open_exe_cmd = format!(r#""{exe_str}""#);
+
+    if reg_read_sz(
+        HKEY_CURRENT_USER,
+        r"Software\RegisteredApplications",
+        "AnvilBrowser",
+    )
+    .is_some()
+    {
+        let existing_cmd = reg_read_sz(
+            HKEY_CURRENT_USER,
+            r"Software\Classes\AnvilBrowserURL\shell\open\command",
+            "",
+        );
+        let existing_icon = reg_read_sz(
+            HKEY_CURRENT_USER,
+            r"Software\Classes\AnvilBrowserURL\DefaultIcon",
+            "",
+        );
+        if existing_cmd.as_deref() == Some(open_url_cmd.as_str())
+            && existing_icon.as_deref() == Some(icon_val.as_str())
+        {
+            return;
+        }
+    }
 
     let _ = reg_write_hkcu_sz(r"Software\Classes\AnvilBrowserURL", None, "AnvilBrowser URL");
     let _ = reg_write_hkcu_sz(r"Software\Classes\AnvilBrowserURL", Some("URL Protocol"), "");

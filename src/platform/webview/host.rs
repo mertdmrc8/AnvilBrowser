@@ -54,11 +54,14 @@ use webview2_com::{
     CreateCoreWebView2EnvironmentCompletedHandler,
     ExecuteScriptCompletedHandler, WebResourceRequestedEventHandler,
 };
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HWND, POINT, RECT, STILL_ACTIVE};
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Shell::{SHCreateMemStream, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GetClassNameW, GetWindow, GetWindowRect, IsWindow, IsWindowVisible, GW_CHILD,
@@ -702,6 +705,8 @@ impl WebViewManager {
             if visible {
                 tab.active_sleep_op.store(0, Ordering::Release);
                 tab.sleep_op = None;
+            } else {
+                tab.child_hwnd = None;
             }
             set_controller_visibility_and_memory(
                 &tab.controller,
@@ -1037,8 +1042,8 @@ impl WebViewManager {
             cancel_and_cleanup_download_entry(entry);
         }
         while self.preview_rx.try_recv().is_ok() {}
-        if let Some(ref priv_dir) = self.private_user_data_dir {
-            let _ = std::fs::remove_dir_all(priv_dir);
+        if let Some(priv_dir) = self.private_user_data_dir.take() {
+            remove_private_dir_with_retry(&priv_dir);
         }
     }
 
@@ -1233,6 +1238,32 @@ impl WebViewManager {
         );
     }
 
+    pub fn clear_browsing_data_in_time_range(
+        &mut self,
+        include_cookies: bool,
+        include_cache: bool,
+        include_history: bool,
+        start_time_secs: f64,
+        end_time_secs: f64,
+    ) {
+        let mask = browsing_data_kinds_mask(include_cookies, include_cache, include_history);
+        if mask == 0 {
+            return;
+        }
+        if let Some(tab) = self.tabs.values().next() {
+            let _ = clear_profile_browsing_data_in_time_range(
+                &tab.webview,
+                mask,
+                start_time_secs,
+                end_time_secs,
+                None,
+            );
+        } else {
+            let prev = self.pending_clear_data.unwrap_or(0);
+            self.pending_clear_data = Some(prev | mask);
+        }
+    }
+
     pub fn clear_browsing_data_with_completion(
         &mut self,
         include_cookies: bool,
@@ -1240,23 +1271,7 @@ impl WebViewManager {
         include_history: bool,
         done: Option<Arc<AtomicBool>>,
     ) -> bool {
-        let mut mask = 0i32;
-        if include_cookies {
-            mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES.0;
-        }
-        if include_cache {
-            mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0
-                | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE.0;
-        }
-        if include_cookies || include_cache {
-            mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_LOCAL_STORAGE.0
-                | COREWEBVIEW2_BROWSING_DATA_KINDS_INDEXED_DB.0
-                | COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS.0;
-        }
-        if include_history {
-            mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0
-                | COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY.0;
-        }
+        let mask = browsing_data_kinds_mask(include_cookies, include_cache, include_history);
         if mask == 0 {
             if let Some(flag) = done {
                 flag.store(true, Ordering::Release);
@@ -2202,9 +2217,11 @@ fn find_tab_child_hwnd(parent_hwnd: HWND, bounds: Rect, cached: Option<isize>) -
         if !unsafe { IsWindowVisible(child).as_bool() } {
             return false;
         }
-        let mut cls = [0u16; 32];
+        let mut cls = [0u16; 64];
         let len = unsafe { GetClassNameW(child, &mut cls) } as usize;
-        if len > 0 && String::from_utf16_lossy(&cls[..len]).eq_ignore_ascii_case("edit") {
+        if len == 0
+            || !String::from_utf16_lossy(&cls[..len]).eq_ignore_ascii_case("Chrome_WidgetWin_0")
+        {
             return false;
         }
         let mut wrc = RECT::default();
@@ -2331,6 +2348,107 @@ pub(super) fn make_private_user_data_dir() -> PathBuf {
     ))
 }
 
+fn remove_private_dir_with_retry(dir: &Path) {
+    for attempt in 0..10 {
+        if !dir.exists() {
+            return;
+        }
+        if std::fs::remove_dir_all(dir).is_ok() {
+            return;
+        }
+        if attempt < 9 {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+}
+
+fn parse_private_temp_dir_pid(dir_name: &str) -> Option<u32> {
+    let rest = dir_name.strip_prefix("AnvilBrowser_Private_")?;
+    let (pid_str, suffix) = rest.split_once('_')?;
+    if pid_str.is_empty()
+        || suffix.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let pid = pid_str.parse::<u32>().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => {
+            let mut exit_code: u32 = 0;
+            let got = unsafe { GetExitCodeProcess(handle, &mut exit_code) }.is_ok();
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            got && exit_code == STILL_ACTIVE.0 as u32
+        }
+        Err(_) => (unsafe { GetLastError() }) == ERROR_ACCESS_DENIED,
+    }
+}
+
+fn sweep_orphaned_private_temp_dirs_in(
+    base_dir: &Path,
+    current_pid: u32,
+    mut is_alive: impl FnMut(u32) -> bool,
+) {
+    let Ok(entries) = std::fs::read_dir(base_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(pid) = parse_private_temp_dir_pid(name) else {
+            continue;
+        };
+        if pid == current_pid || is_alive(pid) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
+/// Best-effort startup cleanup of leftover `AnvilBrowser_Private_{pid}_*` temp folders
+/// belonging to dead processes (e.g. after a crash or locked WebView2 child exit).
+pub fn sweep_orphaned_private_temp_dirs() {
+    sweep_orphaned_private_temp_dirs_in(&std::env::temp_dir(), std::process::id(), is_pid_alive);
+}
+
+fn browsing_data_kinds_mask(
+    include_cookies: bool,
+    include_cache: bool,
+    include_history: bool,
+) -> i32 {
+    let mut mask = 0i32;
+    if include_cookies {
+        mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES.0;
+    }
+    if include_cache {
+        mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE.0;
+    }
+    if include_cookies || include_cache {
+        mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_LOCAL_STORAGE.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_INDEXED_DB.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS.0;
+    }
+    if include_history {
+        mask |= COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY.0;
+    }
+    mask
+}
+
 pub(super) fn clear_profile_browsing_data(
     webview: &ICoreWebView2,
     mask: i32,
@@ -2368,6 +2486,63 @@ pub(super) fn clear_profile_browsing_data(
         }
     } else {
         unsafe { profile2.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS(mask), None) }.is_ok()
+    }
+}
+
+pub(super) fn clear_profile_browsing_data_in_time_range(
+    webview: &ICoreWebView2,
+    mask: i32,
+    start_time_secs: f64,
+    end_time_secs: f64,
+    done: Option<Arc<AtomicBool>>,
+) -> bool {
+    let finish = |flag: &Option<Arc<AtomicBool>>| {
+        if let Some(ref f) = flag {
+            f.store(true, Ordering::Release);
+        }
+    };
+    let Ok(wv13) = webview.cast::<ICoreWebView2_13>() else {
+        finish(&done);
+        return false;
+    };
+    let Ok(profile) = (unsafe { wv13.Profile() }) else {
+        finish(&done);
+        return false;
+    };
+    let Ok(profile2) = profile.cast::<ICoreWebView2Profile2>() else {
+        finish(&done);
+        return false;
+    };
+    if let Some(flag) = done {
+        let flag_cb = Arc::clone(&flag);
+        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |_hr| {
+            flag_cb.store(true, Ordering::Release);
+            Ok(())
+        }));
+        match unsafe {
+            profile2.ClearBrowsingDataInTimeRange(
+                COREWEBVIEW2_BROWSING_DATA_KINDS(mask),
+                start_time_secs,
+                end_time_secs,
+                &handler,
+            )
+        } {
+            Ok(()) => true,
+            Err(_) => {
+                flag.store(true, Ordering::Release);
+                false
+            }
+        }
+    } else {
+        unsafe {
+            profile2.ClearBrowsingDataInTimeRange(
+                COREWEBVIEW2_BROWSING_DATA_KINDS(mask),
+                start_time_secs,
+                end_time_secs,
+                None,
+            )
+        }
+        .is_ok()
     }
 }
 
@@ -2673,9 +2848,13 @@ pub(super) fn attach_adblock_handler(
                 } else {
                     unsafe { SHCreateMemStream(Some(&redir.body)) }
                 };
+                let safe_ct = if redir.content_type.contains(['\r', '\n']) {
+                    "application/octet-stream"
+                } else {
+                    redir.content_type.as_str()
+                };
                 let headers = HSTRING::from(format!(
-                    "Content-Type: {}\r\nAccess-Control-Allow-Origin: *",
-                    redir.content_type
+                    "Content-Type: {safe_ct}\r\nAccess-Control-Allow-Origin: *"
                 ));
                 unsafe {
                     env_clone.CreateWebResourceResponse(
@@ -2961,4 +3140,54 @@ pub(super) fn extract_download_filename(dest_path: &str, url: &str) -> String {
         }
     }
     "download".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_temp_dir_pid_parsing_and_orphan_sweep_are_strict() {
+        assert_eq!(
+            parse_private_temp_dir_pid("AnvilBrowser_Private_12345_99999_1"),
+            Some(12345)
+        );
+        assert_eq!(
+            parse_private_temp_dir_pid("AnvilBrowser_Private_42_tag"),
+            Some(42)
+        );
+        assert_eq!(parse_private_temp_dir_pid("AnvilBrowser_Private_0_1"), None);
+        assert_eq!(parse_private_temp_dir_pid("AnvilBrowser_Private_12345"), None);
+        assert_eq!(parse_private_temp_dir_pid("AnvilBrowser_Private_12345_"), None);
+        assert_eq!(parse_private_temp_dir_pid("AnvilBrowser_Private_+12_1"), None);
+        assert_eq!(parse_private_temp_dir_pid("AnvilBrowser_Private_abc_1"), None);
+        assert_eq!(parse_private_temp_dir_pid("AnvilBrowser_Other_12345_1"), None);
+        assert_eq!(parse_private_temp_dir_pid("unrelated_folder"), None);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "anvil_private_sweep_test_{}_{nanos}",
+            std::process::id()
+        ));
+        let dead_dir = root.join("AnvilBrowser_Private_77777_100_1");
+        let alive_dir = root.join("AnvilBrowser_Private_88888_100_2");
+        let self_dir = root.join("AnvilBrowser_Private_99999_100_3");
+        let unrelated_dir = root.join("KeepMe_AnvilBrowser_77777");
+        std::fs::create_dir_all(&dead_dir).unwrap();
+        std::fs::create_dir_all(&alive_dir).unwrap();
+        std::fs::create_dir_all(&self_dir).unwrap();
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+
+        sweep_orphaned_private_temp_dirs_in(&root, 99999, |pid| pid == 88888);
+
+        assert!(!dead_dir.exists(), "dead-PID private dir must be removed");
+        assert!(alive_dir.exists(), "alive-PID private dir must be preserved");
+        assert!(self_dir.exists(), "current-PID private dir must be preserved");
+        assert!(unrelated_dir.exists(), "unrelated dir must never be deleted");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

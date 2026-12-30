@@ -316,6 +316,28 @@ pub enum InternalPageMessage {
     GoHome,
 }
 
+fn is_allowed_site_permission_key(key: &str) -> bool {
+    matches!(
+        key,
+        "microphone"
+            | "camera"
+            | "geolocation"
+            | "notifications"
+            | "clipboard_read"
+            | "clipboard"
+            | "autoplay"
+            | "media_autoplay"
+            | "auto_play"
+            | "midi"
+            | "sensors"
+            | "other_sensors"
+            | "file_read_write"
+            | "local_fonts"
+            | "window_management"
+            | "multiple_automatic_downloads"
+    )
+}
+
 pub fn parse_internal_message(raw_json: &str) -> Option<InternalPageMessage> {
     if raw_json.len() > MAX_INTERNAL_MESSAGE_BYTES {
         return None;
@@ -425,11 +447,14 @@ pub fn parse_internal_message(raw_json: &str) -> Option<InternalPageMessage> {
             permission,
             allowed,
         } => {
-            let origin = clean_short_text(&origin, 512)?;
-            let permission = clean_short_text(&permission, 64)?;
+            let origin = crate::platform::webview::normalize_permission_origin(&origin)?;
+            let perm_key = clean_short_text(&permission, 64)?.to_ascii_lowercase();
+            if !is_allowed_site_permission_key(&perm_key) {
+                return None;
+            }
             Some(InternalPageMessage::SetSitePermission {
                 origin,
-                permission,
+                permission: perm_key,
                 allowed,
             })
         }
@@ -1457,6 +1482,39 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     }}
     if(Array.isArray(patch.site_permissions)){{
       renderSitePerms(patch.site_permissions);
+    }}
+    if(Object.prototype.hasOwnProperty.call(patch,"chrome_profiles")||typeof patch.chrome_profiles_loading==="boolean"){{
+      const loading=Boolean(patch.chrome_profiles_loading);
+      const list=Array.isArray(patch.chrome_profiles)?patch.chrome_profiles:null;
+      const sel=document.getElementById("chromeProfileSelect");
+      if(sel){{
+        const prevVal=sel.value;
+        sel.textContent="";
+        if(loading&&(!list||list.length===0)){{
+          sel.disabled=true;
+          const o=document.createElement("option");o.value="";o.textContent="Profiller taranıyor...";sel.appendChild(o);
+        }}else if(!list||list.length===0){{
+          sel.disabled=true;
+          const o=document.createElement("option");o.value="";o.textContent="Profil bulunamadı (HTML / CSV kullanın)";sel.appendChild(o);
+        }}else{{
+          sel.disabled=IS_PRIVATE||Boolean(patch.chrome_all_importing);
+          list.forEach((p,idx)=>{{
+            const o=document.createElement("option");o.value=String(p.id||"");o.textContent=String(p.label||"");
+            if(idx===0)o.selected=true;
+            sel.appendChild(o);
+          }});
+          if(list.length>1){{
+            const allOpt=document.createElement("option");allOpt.value="__all__";allOpt.textContent="Tüm Profiller (Hepsini Birleştir)";
+            sel.appendChild(allOpt);
+          }}
+          if(prevVal&&Array.from(sel.options).some((o)=>o.value===prevVal))sel.value=prevVal;
+        }}
+      }}
+      const rbtn=document.getElementById("refreshChromeProfilesBtn");
+      if(rbtn){{
+        rbtn.disabled=IS_PRIVATE||loading;
+        rbtn.textContent=loading?"Taranıyor...":"Profilleri Yenile";
+      }}
     }}
     if(typeof patch.download_dir==="string"){{
       const d=document.getElementById("dlDirSub");
@@ -3616,6 +3674,27 @@ mod tests {
                 origin: "https://a.test".to_string(),
                 permission: "camera".to_string(),
                 allowed: false,
+            })
+        );
+        // Invalid origin or unknown permission key must be rejected for SetSitePermission.
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_site_permission","origin":"javascript:alert(1)","permission":"camera","allowed":true}"#),
+            None
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_site_permission","origin":"not-a-url","permission":"camera","allowed":true}"#),
+            None
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_site_permission","origin":"https://a.test","permission":"unknown_perm","allowed":true}"#),
+            None
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_site_permission","origin":"https://a.test/path?q=1","permission":"MEDIA_AUTOPLAY","allowed":true}"#),
+            Some(InternalPageMessage::SetSitePermission {
+                origin: "https://a.test".to_string(),
+                permission: "media_autoplay".to_string(),
+                allowed: true,
             })
         );
         assert_eq!(

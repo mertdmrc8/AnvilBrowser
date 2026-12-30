@@ -406,13 +406,50 @@ fn decode_punycode_body(input: &str) -> Option<String> {
     Some(output.into_iter().collect())
 }
 
-/// Formats a hostname safely for display: preserves ASCII/single-script Unicode IDN labels,
-/// but forces punycode (`xn--...`) for any label that mixes Latin with Cyrillic or Greek.
+fn has_cyrillic_or_greek(label: &str) -> bool {
+    label
+        .chars()
+        .any(|ch| is_cyrillic_char(ch) || is_greek_char(ch))
+}
+
+fn has_unsafe_idn_chars(label: &str) -> bool {
+    label.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || matches!(
+                ch,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '/'
+                    | '\\'
+                    | '@'
+                    | '.'
+                    | '?'
+                    | '#'
+                    | ':'
+            )
+    })
+}
+
+/// Formats a hostname safely for display: preserves ASCII and safe Latin/same-script Unicode IDN
+/// labels, but forces punycode (`xn--...`) for mixed-script labels, Cyrillic/Greek labels under an
+/// ASCII Latin TLD (single-script `.com` homographs such as `xn--80ak6aa92e.com`), and any decoded
+/// label containing control, bidi, zero-width, whitespace, or URL-separator characters.
 pub fn safe_display_host(host: &str) -> String {
     let trimmed = host.trim();
     if trimmed.is_empty() {
         return String::new();
     }
+    let tld = trimmed
+        .trim_end_matches('.')
+        .rsplit('.')
+        .next()
+        .unwrap_or("");
+    let tld_is_ascii_latin = !tld.is_empty()
+        && !(tld.len() > 4 && tld.as_bytes()[..4].eq_ignore_ascii_case(b"xn--"))
+        && tld.bytes().all(|b| b.is_ascii_alphabetic());
+
     trimmed
         .split('.')
         .map(|label| {
@@ -420,13 +457,17 @@ pub fn safe_display_host(host: &str) -> String {
                 if let Some(decoded) = decode_punycode_body(&label[4..]) {
                     if !decoded.is_empty()
                         && !is_mixed_script_homograph(&decoded)
-                        && !decoded.chars().any(char::is_control)
+                        && !has_unsafe_idn_chars(&decoded)
+                        && !(tld_is_ascii_latin && has_cyrillic_or_greek(&decoded))
                     {
                         return decoded;
                     }
                 }
                 label.to_ascii_lowercase()
-            } else if is_mixed_script_homograph(label) {
+            } else if is_mixed_script_homograph(label)
+                || has_unsafe_idn_chars(label)
+                || (tld_is_ascii_latin && has_cyrillic_or_greek(label))
+            {
                 url::Host::parse(label)
                     .map(|h| h.to_string())
                     .unwrap_or_else(|_| label.to_string())
@@ -912,5 +953,39 @@ mod tests {
         let tr_url = Url::parse("https://türkçe.example/sayfa").unwrap();
         let tr_display = format_display_url(tr_url.as_str());
         assert_eq!(tr_display, "https://türkçe.example/sayfa");
+
+        // Single-script Cyrillic homograph under ASCII Latin TLD (`xn--80ak6aa92e.com` = `аррӏе.com`)
+        // must stay punycode.
+        assert_eq!(
+            safe_display_host("xn--80ak6aa92e.com"),
+            "xn--80ak6aa92e.com"
+        );
+        assert_eq!(
+            format_display_url("https://xn--80ak6aa92e.com/signin"),
+            "https://xn--80ak6aa92e.com/signin"
+        );
+        // Single-script Greek label under `.com` also stays punycode.
+        let greek_host = url::Host::parse("αβγ.com").unwrap().to_string();
+        assert_eq!(safe_display_host(&greek_host), greek_host);
+        // Cyrillic label under non-ASCII Cyrillic TLD (`xn--80aswg.xn--p1ai` = `сайт.рф`) still displays.
+        assert_eq!(safe_display_host("xn--80aswg.xn--p1ai"), "сайт.рф");
+
+        // Decoded punycode containing bidi overrides, zero-width chars, or URL separators stays punycode.
+        assert!(has_unsafe_idn_chars("a\u{200B}b"));
+        assert!(has_unsafe_idn_chars("a\u{202E}b"));
+        assert!(has_unsafe_idn_chars("a\u{2066}b"));
+        assert!(has_unsafe_idn_chars("evil.com/x"));
+        assert!(has_unsafe_idn_chars("user@evil"));
+        assert!(has_unsafe_idn_chars("a b"));
+        // Punycode for "a\u{200B}" ("a-qgn"), "a\u{202E}" ("a-qin"), and "a/b\u{00E9}" ("a/b-dma")
+        // must decode to unsafe chars and stay punycode in safe_display_host.
+        assert_eq!(decode_punycode_body("a-qgn").as_deref(), Some("a\u{200B}"));
+        assert_eq!(decode_punycode_body("a-qin").as_deref(), Some("a\u{202E}"));
+        assert_eq!(safe_display_host("xn--a-qgn.example"), "xn--a-qgn.example");
+        assert_eq!(safe_display_host("xn--a-qin.example"), "xn--a-qin.example");
+        assert_eq!(
+            safe_display_host("xn--a/b-dma.example"),
+            "xn--a/b-dma.example"
+        );
     }
 }

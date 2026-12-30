@@ -23,6 +23,7 @@ const MAX_IMPORTED_PERMISSIONS: usize = 1_000;
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_CHROME_JSON_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_LOGIN_DATA_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_FIREFOX_PLACES_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_URL_CHARS: usize = 2048;
 const MAX_FOLDER_GROUP_CHARS: usize = 64;
 const FILE_READ_RETRY_ATTEMPTS: usize = 3;
@@ -1989,13 +1990,13 @@ fn read_chrome_login_data_sqlite_with_mode(
     Ok(outcome)
 }
 
-fn read_sqlite_via_shared_copy<T, F>(src: &Path, reader: F) -> Result<T, String>
+fn read_sqlite_via_shared_copy<T, F>(src: &Path, max_bytes: u64, reader: F) -> Result<T, String>
 where
     F: Fn(&Path, bool) -> Result<T, String>,
 {
     let tmp_path = unique_temp_login_data_path();
     let _tmp_guard = TempFileGuard(tmp_path.clone());
-    win_crypto::copy_file_shared_read(src, &tmp_path, MAX_LOGIN_DATA_BYTES)?;
+    win_crypto::copy_file_shared_read(src, &tmp_path, max_bytes)?;
 
     let src_wal_path = sqlite_sidecar_path(src, "-wal");
     let tmp_wal_path = sqlite_sidecar_path(&tmp_path, "-wal");
@@ -2003,9 +2004,7 @@ where
     let mut has_wal = false;
     if src_wal_path.is_file() {
         // Gracefully ignore WAL copy failure (source browser may checkpoint/remove it mid-read).
-        if win_crypto::copy_file_shared_read(&src_wal_path, &tmp_wal_path, MAX_LOGIN_DATA_BYTES)
-            .is_ok()
-        {
+        if win_crypto::copy_file_shared_read(&src_wal_path, &tmp_wal_path, max_bytes).is_ok() {
             has_wal = true;
         } else {
             let _ = std::fs::remove_file(&tmp_wal_path);
@@ -2025,7 +2024,7 @@ fn read_login_db_via_shared_copy(
     src: &Path,
     master_key: Option<&[u8]>,
 ) -> Result<ChromePasswordImportOutcome, String> {
-    read_sqlite_via_shared_copy(src, |tmp, wal| {
+    read_sqlite_via_shared_copy(src, MAX_LOGIN_DATA_BYTES, |tmp, wal| {
         read_chrome_login_data_sqlite_with_mode(tmp, master_key, wal)
     })
 }
@@ -2090,7 +2089,7 @@ fn read_firefox_bookmarks_sqlite_with_mode(
 
     let mut stmt = conn
         .prepare(
-            "SELECT p.url, COALESCE(b.title, p.title, ''), b.parent
+            "SELECT p.url, COALESCE(NULLIF(b.title, ''), NULLIF(p.title, ''), ''), b.parent
              FROM moz_bookmarks b
              JOIN moz_places p ON b.fk = p.id
              WHERE b.type = 1
@@ -2154,7 +2153,11 @@ fn is_firefox_root_folder(raw: &str) -> bool {
 }
 
 fn read_firefox_bookmarks_via_shared_copy(src: &Path) -> Result<Vec<ImportedBookmark>, String> {
-    read_sqlite_via_shared_copy(src, read_firefox_bookmarks_sqlite_with_mode)
+    read_sqlite_via_shared_copy(
+        src,
+        MAX_FIREFOX_PLACES_BYTES,
+        read_firefox_bookmarks_sqlite_with_mode,
+    )
 }
 
 fn merge_bookmarks_dedup(

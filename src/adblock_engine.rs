@@ -898,13 +898,49 @@ fn decode_base64_simple(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Extracts a clean hostname from a custom `@@` allow rule (e.g. `||example.com^`,
-/// `||example.com/$document`, `https://example.com/`) for the early document-start skip list.
+/// Extracts a clean hostname from a custom `@@` whole-page allow rule (e.g. `||example.com^`,
+/// `||example.com/$document`, `||example.com^$generichide`, `https://example.com/`) for the early
+/// document-start skip list. Subresource or path/domain-scoped exceptions return `None`.
 fn extract_allowlist_domain_from_rule(rule_without_at: &str) -> Option<String> {
-    let body = rule_without_at.split('$').next()?.trim();
+    let trimmed = rule_without_at.trim();
+    let (body, opts_opt) = match trimmed.split_once('$') {
+        Some((b, o)) => (b.trim(), Some(o.trim())),
+        None => (trimmed, None),
+    };
+    if let Some(opts) = opts_opt {
+        let mut has_page_level_opt = false;
+        for raw_opt in opts.split(',') {
+            let opt = raw_opt.trim().to_ascii_lowercase();
+            if opt.is_empty() {
+                continue;
+            }
+            if opt.starts_with("domain=") || opt.starts_with("from=") {
+                return None;
+            }
+            if matches!(opt.as_str(), "document" | "elemhide" | "generichide") {
+                has_page_level_opt = true;
+            }
+        }
+        if !has_page_level_opt {
+            return None;
+        }
+    }
     let candidate = if let Some(rest) = body.strip_prefix("||") {
-        rest.split(['^', '/', '?', '#']).next().unwrap_or("")
+        let host_end = rest.find(['^', '/', '?', '#']).unwrap_or(rest.len());
+        let host = &rest[..host_end];
+        let suffix = &rest[host_end..];
+        if !matches!(suffix, "" | "^" | "/" | "^/") {
+            return None;
+        }
+        host
     } else if body.starts_with("http://") || body.starts_with("https://") {
+        let parsed = url::Url::parse(body).ok()?;
+        if !matches!(parsed.path(), "" | "/")
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return None;
+        }
         return extract_normalized_host(body);
     } else {
         return None;
@@ -1155,20 +1191,24 @@ fn extract_ascii_host_slice(url_str: &str, allow_ws: bool) -> Option<&str> {
     }
     let host_part = match authority.split_once(':') {
         Some((h, port)) => {
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().is_err()
+            {
                 return None;
             }
             h
         }
         None => authority,
     };
-    let host = host_part.trim_end_matches('.');
+    let host = host_part.strip_suffix('.').unwrap_or(host_part);
     is_fast_ascii_dns_host(host).then_some(host)
 }
 
 fn is_fast_ascii_dns_host(host: &str) -> bool {
     if host.is_empty()
         || host.starts_with('.')
+        || host.ends_with('.')
         || host.contains("..")
         || !host
             .bytes()
@@ -2241,5 +2281,57 @@ mod tests {
         let mut ip_paused = BTreeSet::new();
         ip_paused.insert("127.0.0.1".to_string());
         assert!(AdblockService::is_page_paused("http://127.0.0.1:8080/app", &ip_paused));
+
+        // Out-of-range port and double trailing dot must not pass the fast-path slice extractor.
+        assert_eq!(extract_ascii_host_slice("https://example.com:99999/a", false), None);
+        assert_eq!(extract_ascii_host_slice("https://example.com../a", false), None);
+        assert_eq!(
+            extract_ascii_host_slice("https://example.com.:443/a", false),
+            Some("example.com")
+        );
+    }
+
+    #[test]
+    fn allowlist_domain_extraction_only_accepts_whole_page_exceptions() {
+        assert_eq!(
+            extract_allowlist_domain_from_rule("||example.com^"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            extract_allowlist_domain_from_rule("||example.com^$generichide"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            extract_allowlist_domain_from_rule("||example.com/$document"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            extract_allowlist_domain_from_rule("||example.com^$elemhide"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            extract_allowlist_domain_from_rule("https://example.com/"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            extract_allowlist_domain_from_rule("||youtube.com/api/stats/atr$xmlhttprequest"),
+            None
+        );
+        assert_eq!(
+            extract_allowlist_domain_from_rule("||youtube.com/api/stats/atr$document"),
+            None
+        );
+        assert_eq!(
+            extract_allowlist_domain_from_rule("||example.com^$xmlhttprequest"),
+            None
+        );
+        assert_eq!(
+            extract_allowlist_domain_from_rule("||example.com^$document,domain=other.example"),
+            None
+        );
+        assert_eq!(
+            extract_allowlist_domain_from_rule("https://example.com/api/beacon"),
+            None
+        );
     }
 }

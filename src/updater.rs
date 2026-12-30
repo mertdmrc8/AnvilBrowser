@@ -386,7 +386,10 @@ pub(crate) fn is_trusted_release_api_url(url: &str) -> bool {
         return false;
     }
     let prefix = format!("/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tags/");
-    path.starts_with(&prefix) && path.len() > prefix.len()
+    let Some(tag) = path.strip_prefix(&prefix) else {
+        return false;
+    };
+    !tag.is_empty() && !tag.contains('/')
 }
 
 /// Yönlendirme sonundaki URL'nin gerçekten hedef deponun `/releases/tag/<tag>` sayfası olduğunu doğrular.
@@ -705,14 +708,23 @@ pub fn sanitize_release_notes(raw: &str, max_chars: usize) -> String {
 
 fn strip_simple_html_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && i + 1 < bytes.len()
+            && (bytes[i + 1].is_ascii_alphabetic() || matches!(bytes[i + 1], b'/' | b'!'))
+        {
+            if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>' || b == b'<') {
+                if bytes[i + 1 + rel_end] == b'>' {
+                    i = i + 2 + rel_end;
+                    continue;
+                }
+            }
         }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -2070,12 +2082,16 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  AnvilBrowser-S
         assert!(!is_trusted_release_api_url(
             "https://evil.example/repos/mertdmrc8/AnvilBrowser/releases/tags/v0.7.0"
         ));
+        assert!(!is_trusted_release_api_url(
+            "https://api.github.com/repos/mertdmrc8/AnvilBrowser/releases/tags/v0.7.0/extra"
+        ));
 
-        // Release notes sanitizer strips markdown & HTML and enforces char cap.
-        let raw_md = "## Yenilikler\n- **Hız** iyileştirmesi [detay](https://example.com)\n- `adblock` & <b>güvenlik</b>\n";
+        // Release notes sanitizer strips markdown & HTML, preserves comparisons like "< 10ms", and enforces char cap.
+        let raw_md = "## Yenilikler\n- **Hız** iyileştirmesi (latency < 10ms) [detay](https://example.com)\n- `adblock` & <b>güvenlik</b>\n";
         let sanitized = sanitize_release_notes(raw_md, 1200);
         assert!(sanitized.contains("Yenilikler"));
-        assert!(sanitized.contains("Hız iyileştirmesi detay"));
+        assert!(sanitized.contains("latency < 10ms"));
+        assert!(sanitized.contains("Hız iyileştirmesi (latency < 10ms) detay"));
         assert!(!sanitized.contains("https://example.com"));
         assert!(!sanitized.contains("<b>"));
         let clipped = sanitize_release_notes(&"a".repeat(2000), 120);

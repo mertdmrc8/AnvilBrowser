@@ -390,6 +390,27 @@ impl BrowserApp {
         serde_json::json!({ "site_permissions": perms })
     }
 
+    pub(super) fn build_chrome_profiles_patch_json(&self) -> serde_json::Value {
+        let profiles: Vec<serde_json::Value> = if self.is_private {
+            Vec::new()
+        } else {
+            self.cached_chrome_profiles
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "id": p.id,
+                        "label": p.display_label(),
+                    })
+                })
+                .collect()
+        };
+        serde_json::json!({
+            "chrome_profiles": profiles,
+            "chrome_profiles_loading": !self.is_private && self.chrome_profile_scanning,
+            "chrome_all_importing": self.chrome_all_importing,
+        })
+    }
+
     pub(super) fn patch_open_settings_tabs(&mut self, patch: serde_json::Value) {
         let targets: Vec<TabId> = self
             .loaded_home_tabs
@@ -855,6 +876,12 @@ impl BrowserApp {
                         "homepage_url": clean_url,
                         "status_message": "Anasayfa adresi kaydedildi.",
                     }));
+                } else {
+                    let restored = self.settings.homepage_url.clone();
+                    self.patch_open_settings_tabs(serde_json::json!({
+                        "homepage_url": restored,
+                        "status_message": "Geçersiz anasayfa adresi (http://, https://, about:blank veya anvil:// kullanın).",
+                    }));
                 }
             }
             InternalPageMessage::SetSearchEngine { engine } => {
@@ -1090,18 +1117,21 @@ impl BrowserApp {
                 }
             }
             InternalPageMessage::ResetSitePermission { origin, permission } => {
-                if let Some(map) = self.settings.site_permissions.get_mut(&origin) {
-                    map.remove(&permission);
-                    if map.is_empty() {
-                        self.settings.site_permissions.remove(&origin);
+                if !self.is_private {
+                    if let Some(map) = self.settings.site_permissions.get_mut(&origin) {
+                        map.remove(&permission);
+                        if map.is_empty() {
+                            self.settings.site_permissions.remove(&origin);
+                        }
                     }
+                    self.seen_permissions
+                        .remove(&(origin.clone(), permission.clone()));
+                    self.webview.set_site_permission(&origin, &permission, None);
+                    self.webview.reset_profile_permission(&origin, &permission);
+                    self.save_settings_if_normal();
+                    let patch = self.build_site_permissions_patch_json();
+                    self.patch_open_settings_tabs(patch);
                 }
-                self.seen_permissions.remove(&(origin.clone(), permission.clone()));
-                self.webview.set_site_permission(&origin, &permission, None);
-                self.webview.reset_profile_permission(&origin, &permission);
-                self.save_settings_if_normal();
-                let patch = self.build_site_permissions_patch_json();
-                self.patch_open_settings_tabs(patch);
             }
             InternalPageMessage::OpenDefaultAppsSettings => {
                 self.deferred_ops.push(DeferredWinOp::OpenDefaultAppsSettings);
@@ -1318,7 +1348,23 @@ impl BrowserApp {
                         }
                     }
                 }
-                self.webview.clear_browsing_data(cookies, cache, history);
+                if cache && !self.is_private {
+                    self.clear_disk_caches_best_effort();
+                    self.home_favicon_cache.borrow_mut().clear();
+                }
+                if let Some(hours) = range_hours {
+                    let end_secs = (now_ms as f64) / 1000.0;
+                    let start_secs = (end_secs - (hours as f64) * 3600.0).max(0.0);
+                    self.webview.clear_browsing_data_in_time_range(
+                        cookies,
+                        cache,
+                        history,
+                        start_secs,
+                        end_secs,
+                    );
+                } else {
+                    self.webview.clear_browsing_data(cookies, cache, history);
+                }
                 self.internal_status_msgs.insert(
                     HISTORY_PAGE_URL,
                     "Seçili tarama verileri temizlendi.".to_string(),

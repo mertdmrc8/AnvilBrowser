@@ -430,7 +430,7 @@ pub(super) fn draw_top_tab_strip(
                     full_compact_mute_sz,
                 )
             } else {
-                let mx = if show_close {
+                let mx = if !close_rect.is_empty() {
                     unclipped_close.x - scale_px(2, dpi) - full_mute_sz
                 } else {
                     unclipped_tab.right() - scale_px(6, dpi) - full_mute_sz
@@ -1117,7 +1117,7 @@ pub(super) fn draw_left_rail(
                     full_close_sz,
                 );
                 let unclipped_mute = Rect::new(
-                    if show_close {
+                    if !close_rect.is_empty() {
                         unclipped_close.x - scale_px(2, dpi) - full_mute_sz
                     } else {
                         unclipped_tab.right() - scale_px(6, dpi) - full_mute_sz
