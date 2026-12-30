@@ -82,6 +82,25 @@ const TIMER_ID_MAINTENANCE: usize = 1;
 use super::app_core::*;
 use super::win32_helpers::*;
 
+pub(super) fn count_meaningful_open_tabs(session: &crate::session::BrowserSession) -> usize {
+    let active_ws_id = session.active_workspace_id();
+    let mut total = 0usize;
+    for ws in session.workspaces() {
+        if ws.id == active_ws_id || ws.tabs.len() > 1 {
+            total += ws.tabs.len();
+        } else if let Some(tab) = ws.tabs.first() {
+            let trimmed = tab.url.trim();
+            let is_placeholder = trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("about:blank")
+                || trimmed.eq_ignore_ascii_case(crate::config::HOME_PAGE_URL);
+            if !is_placeholder {
+                total += 1;
+            }
+        }
+    }
+    total
+}
+
 pub(super) fn build_close_confirm_prompt(
     total_tabs: usize,
     has_active_dl: bool,
@@ -1933,8 +1952,7 @@ unsafe extern "system" fn main_wnd_proc(
                 ctx.app
                     .try_borrow()
                     .map(|app| {
-                        let total_tabs: usize =
-                            app.session.workspaces().iter().map(|w| w.tabs.len()).sum();
+                        let total_tabs = count_meaningful_open_tabs(&app.session);
                         let has_active_dl = app.download_rows.values().any(|d| d.in_progress);
                         (
                             total_tabs,

@@ -827,7 +827,23 @@ fn private_completed_downloads_cap_at_six_and_active_count_precedes_truncation()
 
 #[test]
 fn close_confirm_prompt_warns_on_multiple_tabs_and_active_downloads_and_skips_update_shutdown() {
-    use super::wnd_proc::build_close_confirm_prompt;
+    use super::wnd_proc::{build_close_confirm_prompt, count_meaningful_open_tabs};
+
+    // Default fresh session (3 workspaces, each with 1 untouched anvil://home placeholder)
+    // counts as 1 tab so closing a fresh window never prompts unexpectedly.
+    let mut session = crate::session::BrowserSession::new_default(1000);
+    assert_eq!(count_meaningful_open_tabs(&session), 1);
+
+    // Opening a second tab in the active workspace raises count to 2 -> triggers confirmation.
+    session.open_tab("https://example.com".to_string(), 1001);
+    assert_eq!(count_meaningful_open_tabs(&session), 2);
+
+    // Navigating an inactive workspace's single tab to a real URL also counts it.
+    let ws2_id = session.workspaces()[1].id;
+    let ws2_tab = session.workspaces()[1].tabs[0].id;
+    session.record_navigation(ws2_tab, "https://www.youtube.com/", "YouTube".to_string());
+    assert_eq!(session.workspaces()[1].id, ws2_id);
+    assert_eq!(count_meaningful_open_tabs(&session), 3);
 
     // Single tab without active downloads closes immediately (also keeps smoke test non-blocking).
     assert!(build_close_confirm_prompt(1, false, true, false).is_none());
