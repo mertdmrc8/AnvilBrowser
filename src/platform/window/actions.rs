@@ -14,6 +14,11 @@ pub enum BrowserAction {
     PrevTab,
     /// 0-based tab index (`Ctrl+1` -> `0`, ..., `Ctrl+9` -> `8`).
     JumpToTab(usize),
+    /// 0-based workspace index (`Ctrl+Alt+1` -> `0`, ..., `Ctrl+Alt+9` -> `8`).
+    SwitchWorkspace(usize),
+    PrevWorkspace,
+    NextWorkspace,
+    ClearBrowsingData,
     FocusUrlBar,
     OpenCommandPalette,
     OpenHistory,
@@ -54,6 +59,7 @@ pub(super) const VK_NEXT: u16 = 0x22;
 pub(super) const VK_HOME: u16 = 0x24;
 pub(super) const VK_LEFT: u16 = 0x25;
 pub(super) const VK_RIGHT: u16 = 0x27;
+pub(super) const VK_DELETE: u16 = 0x2E;
 pub(super) const VK_0: u16 = 0x30;
 pub(super) const VK_1: u16 = 0x31;
 pub(super) const VK_9: u16 = 0x39;
@@ -206,8 +212,16 @@ pub fn shortcut_to_action_with_char(
             VK_N => Some(BrowserAction::OpenPrivateWindow),
             VK_R => Some(BrowserAction::HardReload),
             VK_G => Some(BrowserAction::FindPrev),
+            VK_DELETE => Some(BrowserAction::ClearBrowsingData),
             // Allow Ctrl+Shift+= on US/Turkish layouts where '+' sits on the shifted '=' key.
             VK_OEM_PLUS => Some(BrowserAction::ZoomIn),
+            _ => None,
+        };
+    }
+
+    if ctrl && shift && alt {
+        return match vk {
+            VK_1..=VK_9 => Some(BrowserAction::SwitchWorkspace((vk - VK_1) as usize)),
             _ => None,
         };
     }
@@ -215,6 +229,9 @@ pub fn shortcut_to_action_with_char(
     if ctrl && alt && !shift {
         return match vk {
             VK_G => Some(BrowserAction::ToggleGameFlowMode),
+            VK_1..=VK_9 => Some(BrowserAction::SwitchWorkspace((vk - VK_1) as usize)),
+            VK_LEFT => Some(BrowserAction::PrevWorkspace),
+            VK_RIGHT => Some(BrowserAction::NextWorkspace),
             _ => None,
         };
     }
@@ -252,6 +269,23 @@ pub fn shortcut_to_action_with_char(
     }
 
     None
+}
+
+/// Expands a bare single-label token on `Ctrl+Enter` into `https://www.<token>.com/`.
+/// Leaves strings that contain URL/host delimiters, whitespace, control characters,
+/// or leading/trailing `-` unchanged for normal omnibox resolution.
+pub fn expand_ctrl_enter_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && !trimmed.ends_with('-')
+        && !trimmed.contains(['.', ':', '/', '\\', '?', '#', '@'])
+        && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        format!("https://www.{trimmed}.com/")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Computes the native child `EDIT` rectangle inset cleanly inside `url_box` so text
@@ -322,6 +356,34 @@ fn nav_urls_equivalent(a: &str, b: &str) -> bool {
         (Ok(ua), Ok(ub)) => ua == ub,
         _ => false,
     }
+}
+
+/// Returns `true` when the main Win32 message loop should let the active popover window
+/// (or its child edit control) handle the key directly instead of intercepting it globally.
+pub(crate) fn should_let_popover_handle_key(
+    action: BrowserAction,
+    is_popover_target: bool,
+) -> bool {
+    action == BrowserAction::Escape && is_popover_target
+}
+
+/// Updates `history` for a `UrlChanged` notification, preserving in-place index and forward
+/// history when a programmatic `JumpTabHistory` (or desynced Back/Forward) navigation is active
+/// (including redirects), or stepping Back/Forward on native WebView2 history navigation.
+pub(crate) fn apply_history_url_change(
+    history: &mut NavHistory,
+    new_url: &str,
+    pending_dir: Option<i8>,
+    pending_jump_idx: Option<usize>,
+) {
+    if let Some(idx) = pending_jump_idx {
+        if let Some(slot) = history.entries.get_mut(idx) {
+            *slot = new_url.to_string();
+            history.index = idx;
+            return;
+        }
+    }
+    apply_pending_nav_direction(history, new_url, pending_dir);
 }
 
 /// Updates `history` for a `UrlChanged` notification, stepping Back/Forward instead of

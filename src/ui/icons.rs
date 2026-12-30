@@ -38,10 +38,12 @@ pub enum IconId {
     WsGeneral,
     WsVideo,
     WsGame,
+    Folder,
+    ChevronDown,
 }
 
 impl IconId {
-    pub const ALL: [IconId; 32] = [
+    pub const ALL: [IconId; 34] = [
         IconId::Sidebar,
         IconId::Back,
         IconId::Forward,
@@ -74,6 +76,8 @@ impl IconId {
         IconId::WsGeneral,
         IconId::WsVideo,
         IconId::WsGame,
+        IconId::Folder,
+        IconId::ChevronDown,
     ];
 
     pub fn svg_source(self) -> &'static str {
@@ -110,6 +114,8 @@ impl IconId {
             IconId::WsGeneral => include_str!("../../assets/icons/ws_general.svg"),
             IconId::WsVideo => include_str!("../../assets/icons/ws_video.svg"),
             IconId::WsGame => include_str!("../../assets/icons/ws_game.svg"),
+            IconId::Folder => include_str!("../../assets/icons/folder.svg"),
+            IconId::ChevronDown => include_str!("../../assets/icons/chevron_down.svg"),
         }
     }
 }
@@ -235,7 +241,7 @@ mod tests {
 
     #[test]
     fn svg_assets_have_no_emojis_and_use_1_8_stroke() {
-        assert_eq!(IconId::ALL.len(), 32);
+        assert_eq!(IconId::ALL.len(), 34);
         for id in IconId::ALL {
             let src = id.svg_source();
             assert!(

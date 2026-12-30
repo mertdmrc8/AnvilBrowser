@@ -16,6 +16,61 @@ pub(super) fn is_split_active(layout: &ChromeLayout) -> bool {
     layout.secondary_webview.is_some_and(|r| !r.is_empty())
 }
 
+/// Resolves the clamped pixel coordinate (`x` for top tabs, `y` for left rail) of the tab drag
+/// insertion bar for `slot`, safely handling off-screen (`Rect::ZERO`) scrolled tabs by falling
+/// back to the adjacent visible tab or clamping to the appropriate start/end edge of `clip`.
+pub(super) fn resolve_drag_insert_pos(
+    tab_rects: &[(crate::session::TabId, Rect, Rect)],
+    slot: usize,
+    clip: Rect,
+    bar_thickness: i32,
+    is_horizontal: bool,
+) -> Option<i32> {
+    if tab_rects.is_empty() || clip.is_empty() {
+        return None;
+    }
+    let start = |r: Rect| if is_horizontal { r.x } else { r.y };
+    let end = |r: Rect| if is_horizontal { r.right() } else { r.bottom() };
+    let clip_start = start(clip);
+    let clip_end = end(clip);
+    let max_pos = (clip_end - bar_thickness).max(clip_start);
+
+    let raw = if let Some((_, r, _)) = tab_rects.get(slot).filter(|(_, r, _)| !r.is_empty()) {
+        start(*r) - bar_thickness / 2 - 1
+    } else if slot > 0 {
+        if let Some((_, prev_r, _)) = tab_rects
+            .get(slot - 1)
+            .filter(|(_, r, _)| !r.is_empty())
+        {
+            end(*prev_r) + 1
+        } else {
+            let first_vis = tab_rects.iter().position(|(_, r, _)| !r.is_empty())?;
+            let last_vis = tab_rects.iter().rposition(|(_, r, _)| !r.is_empty())?;
+            if slot <= first_vis {
+                clip_start
+            } else if slot > last_vis {
+                max_pos
+            } else if let Some((_, r, _)) = tab_rects[..slot]
+                .iter()
+                .rev()
+                .find(|(_, r, _)| !r.is_empty())
+            {
+                end(*r) + 1
+            } else {
+                start(tab_rects[first_vis].1) - bar_thickness / 2 - 1
+            }
+        }
+    } else {
+        let first_vis = tab_rects.iter().position(|(_, r, _)| !r.is_empty())?;
+        if slot <= first_vis {
+            clip_start
+        } else {
+            start(tab_rects[first_vis].1) - bar_thickness / 2 - 1
+        }
+    };
+    Some(raw.clamp(clip_start, max_pos))
+}
+
 
 pub(super) fn draw_top_tab_strip(
     pm: &mut tiny_skia::PixmapMut<'_>,
@@ -112,6 +167,7 @@ pub(super) fn draw_top_tab_strip(
             let is_hovered = state.hovered_target == HitTarget::Tab(tab_id)
                 || is_close_hovered
                 || is_mute_hovered;
+            let is_dragged = state.dragging_tab_id == Some(tab_id);
 
             if is_active {
                 let border = if is_primary_active {
@@ -259,6 +315,30 @@ pub(super) fn draw_top_tab_strip(
                         clip,
                     );
                 }
+            }
+            if is_dragged {
+                let halo = Rect::new(
+                    unclipped_tab.x - 1,
+                    unclipped_tab.y - 1,
+                    unclipped_tab.w + 2,
+                    unclipped_tab.h + 2,
+                );
+                draw_rounded_rect_clipped(
+                    pm,
+                    halo,
+                    ctrl_r + 1.0,
+                    None,
+                    Some((scale_alpha(theme.accent, 0.34), (2.0 * dpi).max(2.0))),
+                    clip,
+                );
+                draw_rounded_rect_clipped(
+                    pm,
+                    unclipped_tab,
+                    ctrl_r,
+                    Some(scale_alpha(theme.accent, 0.14)),
+                    Some((theme.accent, (1.5 * dpi).max(1.5))),
+                    clip,
+                );
             }
 
             let is_home_tab = tab.is_some_and(|t| t.url.eq_ignore_ascii_case(HOME_PAGE_URL));
@@ -592,6 +672,34 @@ pub(super) fn draw_top_tab_strip(
                 }
             }
         }
+        // Crisp 2px glowing vertical accent insertion bar during tab drag in Top Tab Strip.
+        if let Some(slot) = state.drag_insert_slot {
+            let bar_w = scale_px(2, dpi).max(2);
+            if let Some(ins_x) =
+                resolve_drag_insert_pos(&layout.tab_rects, slot, clip, bar_w, true)
+            {
+                let pad_y = scale_px(4, dpi);
+                let ins_h = (clip.h - 2 * pad_y).max(6);
+                let ins_y = clip.y + pad_y;
+                let glow_rect = Rect::new(ins_x - 1, ins_y - 1, bar_w + 2, ins_h + 2);
+                draw_rounded_rect_clipped(
+                    pm,
+                    glow_rect,
+                    (bar_w as f32 + 2.0) * 0.5,
+                    Some(scale_alpha(theme.accent, 0.32)),
+                    None,
+                    clip,
+                );
+                draw_rounded_rect_clipped(
+                    pm,
+                    Rect::new(ins_x, ins_y, bar_w, ins_h),
+                    bar_w as f32 * 0.5,
+                    Some(theme.accent),
+                    None,
+                    clip,
+                );
+            }
+        }
         // Horizontal overflow fade masks + thin scroll thumb indicator for Top Tabs.
         if layout.max_tab_scroll > 0 {
             let fade_w = scale_px(22, dpi).min(clip.w / 3);
@@ -784,6 +892,7 @@ pub(super) fn draw_left_rail(
             let is_hovered = state.hovered_target == HitTarget::Tab(tab_id)
                 || is_close_hovered
                 || is_mute_hovered;
+            let is_dragged = state.dragging_tab_id == Some(tab_id);
 
             if is_active {
                 let border = if is_primary_active {
@@ -919,6 +1028,30 @@ pub(super) fn draw_left_rail(
                         clip,
                     );
                 }
+            }
+            if is_dragged {
+                let halo = Rect::new(
+                    unclipped_tab.x - 1,
+                    unclipped_tab.y - 1,
+                    unclipped_tab.w + 2,
+                    unclipped_tab.h + 2,
+                );
+                draw_rounded_rect_clipped(
+                    pm,
+                    halo,
+                    ctrl_r + 1.0,
+                    None,
+                    Some((scale_alpha(theme.accent, 0.34), (2.0 * dpi).max(2.0))),
+                    clip,
+                );
+                draw_rounded_rect_clipped(
+                    pm,
+                    unclipped_tab,
+                    ctrl_r,
+                    Some(scale_alpha(theme.accent, 0.14)),
+                    Some((theme.accent, (1.5 * dpi).max(1.5))),
+                    clip,
+                );
             }
 
             let is_home_tab = tab.is_some_and(|t| t.url.eq_ignore_ascii_case(HOME_PAGE_URL));
@@ -1346,6 +1479,35 @@ pub(super) fn draw_left_rail(
             }
         }
 
+        // Crisp 2px glowing horizontal accent insertion bar during tab drag in Left Rail.
+        if let Some(slot) = state.drag_insert_slot {
+            let bar_h = scale_px(2, dpi).max(2);
+            if let Some(ins_y) =
+                resolve_drag_insert_pos(&layout.tab_rects, slot, clip, bar_h, false)
+            {
+                let pad_x = scale_px(4, dpi);
+                let ins_w = (clip.w - 2 * pad_x).max(8);
+                let ins_x = clip.x + pad_x;
+                let glow_rect = Rect::new(ins_x - 1, ins_y - 1, ins_w + 2, bar_h + 2);
+                draw_rounded_rect_clipped(
+                    pm,
+                    glow_rect,
+                    (bar_h as f32 + 2.0) * 0.5,
+                    Some(scale_alpha(theme.accent, 0.32)),
+                    None,
+                    clip,
+                );
+                draw_rounded_rect_clipped(
+                    pm,
+                    Rect::new(ins_x, ins_y, ins_w, bar_h),
+                    bar_h as f32 * 0.5,
+                    Some(theme.accent),
+                    None,
+                    clip,
+                );
+            }
+        }
+
         // Subtle vertical overflow fade masks + thin scroll thumb along rail right gutter.
         if layout.max_tab_scroll > 0 {
             let fade_h = scale_px(18, dpi).min(clip.h / 3);
@@ -1463,8 +1625,16 @@ pub(super) fn draw_left_rail(
             continue;
         }
         let is_active = ws_id == state.active_workspace_id;
+        let is_drop_target = state.drag_hover_workspace == Some(ws_id);
         let is_hovered = state.hovered_target == HitTarget::Workspace(ws_id);
-        let (fill, border, icon_tint, fg) = if is_active {
+        let (fill, border, icon_tint, fg) = if is_drop_target {
+            (
+                pal.accent_soft_eff,
+                theme.accent,
+                theme.accent,
+                theme.fg,
+            )
+        } else if is_active {
             (
                 pal.accent_soft_eff,
                 pal.accent_border_eff,
@@ -1489,7 +1659,7 @@ pub(super) fn draw_left_rail(
         let (fill_top, fill_bot) = pill_sheen(
             fill,
             pal,
-            if is_active {
+            if is_active || is_drop_target {
                 0.095
             } else if is_hovered {
                 0.04 + 0.02 * hover_a
@@ -1499,7 +1669,7 @@ pub(super) fn draw_left_rail(
         );
         let spec = scale_alpha(
             pal.specular_top,
-            if is_active {
+            if is_active || is_drop_target {
                 1.0
             } else if is_hovered {
                 0.45 + (0.78 - 0.45) * hover_a
@@ -1507,7 +1677,28 @@ pub(super) fn draw_left_rail(
                 0.45
             },
         );
-        draw_glass_pill(pm, ws_rect, ctrl_r, fill_top, fill_bot, spec, border, 1.0);
+        if is_drop_target {
+            let halo = Rect::new(
+                ws_rect.x - 1,
+                ws_rect.y - 1,
+                ws_rect.w + 2,
+                ws_rect.h + 2,
+            );
+            draw_rounded_rect_clipped(
+                pm,
+                halo,
+                ctrl_r + 1.0,
+                None,
+                Some((scale_alpha(theme.accent, 0.38), (2.2 * dpi).max(2.0))),
+                rail,
+            );
+        }
+        let stroke_w = if is_drop_target {
+            (1.6 * dpi).max(1.5)
+        } else {
+            1.0
+        };
+        draw_glass_pill(pm, ws_rect, ctrl_r, fill_top, fill_bot, spec, border, stroke_w);
 
         let ws_name = state
             .workspaces

@@ -1,6 +1,9 @@
 use std::cell::{Cell, RefCell};
-use std::mem::size_of;
+use std::ffi::OsString;
 use std::io::Read as _;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStringExt as _;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self};
@@ -17,7 +20,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, RemoveWindowSubclass,
+    SetWindowSubclass, HDROP,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -66,7 +72,8 @@ use crate::ui::popups::{
 use crate::updater::{self};
 
 use super::actions::{
-    compute_restored_window_rect, shortcut_to_action_with_char, BrowserAction,
+    compute_restored_window_rect, should_let_popover_handle_key, shortcut_to_action_with_char,
+    BrowserAction,
 };
 
 const WM_PRINTCLIENT: u32 = 0x0318;
@@ -76,7 +83,9 @@ const PRF_ERASEBKGND: usize = 0x0008;
 const PRF_CLIENT: usize = 0x0004;
 const MK_LBUTTON: usize = 0x0001;
 const WM_SETFOCUS: u32 = 0x0007;
+const WM_SYSCHAR: u32 = 0x0106;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_DROPFILES: u32 = 0x0233;
 const WM_CUT: u32 = 0x0300;
 const WM_PASTE: u32 = 0x0302;
 const WM_CLEAR: u32 = 0x0303;
@@ -90,6 +99,131 @@ const TIMER_ID_MAINTENANCE: usize = 1;
 
 use super::app_core::*;
 use super::win32_helpers::*;
+
+/// Sanitizes multiline clipboard paste text for the single-line omnibox `EDIT` control.
+///
+/// Line-wrapped URLs (starting with `http://`, `https://`, `anvil://`, `file://`, `www.`, or
+/// containing `://`, with no interior spaces/tabs) have `\r` and `\n` stripped so wrapped URLs
+/// from PDF/email/terminal join seamlessly. All other multiline text collapses consecutive
+/// whitespace/newlines into single spaces. Strips NULs and caps length to 8192 characters.
+pub(crate) fn sanitize_url_bar_paste(raw: &str) -> String {
+    const MAX_PASTE_CHARS: usize = 8192;
+    let no_nul: String = raw.chars().filter(|&c| c != '\0').collect();
+    let trimmed = no_nul.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_like_url = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("anvil://")
+        || lower.starts_with("file://")
+        || lower.starts_with("www.")
+        || lower.contains("://");
+    let has_interior_spaces = trimmed
+        .chars()
+        .any(|c| c.is_whitespace() && c != '\r' && c != '\n');
+    if looks_like_url && !has_interior_spaces {
+        trimmed
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .take(MAX_PASTE_CHARS)
+            .collect()
+    } else {
+        let mut out = String::with_capacity(trimmed.len().min(MAX_PASTE_CHARS));
+        let mut in_ws = false;
+        let mut count = 0usize;
+        for ch in trimmed.chars() {
+            if count >= MAX_PASTE_CHARS {
+                break;
+            }
+            if ch == '\r' || ch == '\n' || ch.is_whitespace() {
+                if !in_ws {
+                    out.push(' ');
+                    count += 1;
+                    in_ws = true;
+                }
+            } else {
+                out.push(ch);
+                count += 1;
+                in_ws = false;
+            }
+        }
+        out
+    }
+}
+
+/// Resolves a dropped OS file path into a safe navigable URL.
+///
+/// - Rejects UNC/SMB paths (`\\server\share`, `//server/share`).
+/// - Parses Windows `.url` InternetShortcut INI files (up to 16 KB) and accepts only valid
+///   `http://` / `https://` targets.
+/// - Converts local files via `Url::from_file_path` and validates with
+///   [`crate::url_input::is_safe_local_file_url`].
+pub(crate) fn resolve_dropped_path_to_url(path: &Path) -> Option<String> {
+    const MAX_URL_SHORTCUT_BYTES: u64 = 16 * 1024;
+    let raw_str = path.to_string_lossy();
+    if is_unc_or_network_path(&raw_str) {
+        return None;
+    }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("url"))
+    {
+        // Reject symlinks, directories, pipes, and devices so a local `.url` symlink
+        // cannot redirect reads to UNC/SMB shares or special files.
+        let is_regular = std::fs::symlink_metadata(path)
+            .ok()
+            .is_some_and(|m| m.file_type().is_file());
+        if !is_regular {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let mut buf = Vec::new();
+        file.take(MAX_URL_SHORTCUT_BYTES)
+            .read_to_end(&mut buf)
+            .ok()?;
+        let decoded = if buf.starts_with(&[0xFF, 0xFE]) {
+            let units: Vec<u16> = buf[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        let text = decoded.strip_prefix('\u{FEFF}').unwrap_or(&decoded);
+        let mut in_shortcut_section = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_shortcut_section = trimmed.eq_ignore_ascii_case("[InternetShortcut]");
+                continue;
+            }
+            if in_shortcut_section {
+                if let Some((key, val)) = trimmed.split_once('=') {
+                    if key.trim().eq_ignore_ascii_case("url") {
+                        return crate::url_input::validate_http_url(val);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    let file_url = url::Url::from_file_path(path).ok()?;
+    let url_str = file_url.as_str();
+    if crate::url_input::is_safe_local_file_url(url_str) {
+        Some(url_str.to_string())
+    } else {
+        None
+    }
+}
 
 fn dialog_context(hwnd: HWND) -> (&'static ThemeTokens, f32, bool) {
     with_ctx(hwnd, |ctx| {
@@ -474,6 +608,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
     });
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ctx) as isize);
+        DragAcceptFiles(hwnd, true);
         SetTimer(Some(hwnd), TIMER_ID_MAINTENANCE, MAINTENANCE_INTERVAL_MS, None);
         let _ = ShowWindow(hwnd, show_cmd);
         let _ = UpdateWindow(hwnd);
@@ -544,20 +679,23 @@ pub(super) fn try_handle_shortcut(msg: &MSG, main_hwnd: HWND) -> bool {
         return false;
     }
     let target = msg.hwnd;
+    let (is_popover_target, is_find_target) = with_ctx(main_hwnd, |ctx| {
+        let raw = target.0 as isize;
+        let popover_raw = ctx.popup_host.popover_hwnd_raw();
+        let find_raw = ctx.popup_host.find_hwnd_raw();
+        let in_popover = popover_raw != 0
+            && (raw == popover_raw
+                || unsafe { IsChild(HWND(popover_raw as *mut _), target).as_bool() });
+        let in_find = find_raw != 0
+            && (raw == find_raw
+                || unsafe { IsChild(HWND(find_raw as *mut _), target).as_bool() });
+        (in_popover, in_find)
+    })
+    .unwrap_or((false, false));
     let is_owned_target = target == main_hwnd
         || unsafe { IsChild(main_hwnd, target).as_bool() }
-        || with_ctx(main_hwnd, |ctx| {
-            let raw = target.0 as isize;
-            let popover_raw = ctx.popup_host.popover_hwnd_raw();
-            let find_raw = ctx.popup_host.find_hwnd_raw();
-            (popover_raw != 0
-                && (raw == popover_raw
-                    || unsafe { IsChild(HWND(popover_raw as *mut _), target).as_bool() }))
-                || (find_raw != 0
-                    && (raw == find_raw
-                        || unsafe { IsChild(HWND(find_raw as *mut _), target).as_bool() }))
-        })
-        .unwrap_or(false);
+        || is_popover_target
+        || is_find_target;
     if !is_owned_target {
         return false;
     }
@@ -567,10 +705,10 @@ pub(super) fn try_handle_shortcut(msg: &MSG, main_hwnd: HWND) -> bool {
     let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
     let alt_gr = unsafe { GetKeyState(VK_RMENU.0 as i32) } < 0
         && unsafe { GetKeyState(VK_LCONTROL.0 as i32) } < 0;
-    if alt_gr {
+    let vk = msg.wParam.0 as u16;
+    if alt_gr || (ctrl && alt && !shift && ctrl_alt_produces_char(u32::from(vk))) {
         return false;
     }
-    let vk = msg.wParam.0 as u16;
     let mapped_char = if ctrl && !alt {
         let ch_bits = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_CHAR) };
         if ch_bits == 0 || (ch_bits & 0x8000_0000) != 0 {
@@ -586,6 +724,10 @@ pub(super) fn try_handle_shortcut(msg: &MSG, main_hwnd: HWND) -> bool {
     else {
         return false;
     };
+
+    if should_let_popover_handle_key(action, is_popover_target) {
+        return false;
+    }
 
     if action == BrowserAction::Escape {
         let consume = with_ctx(main_hwnd, |ctx| {
@@ -1260,6 +1402,45 @@ pub(super) fn exec_deferred_ops(
                     }
                 }
             }
+            DeferredWinOp::ConfirmDeleteWorkspace {
+                workspace_id,
+                name,
+                tab_count,
+            } => {
+                let (theme, dpi, anims) = dialog_context(hwnd);
+                let msg = format!(
+                    "'{name}' çalışma alanında {tab_count} açık sekme bulunuyor.\n\nÇalışma alanını silerseniz içindeki tüm sekmeler kapanacak. Devam etmek istiyor musunuz?"
+                );
+                let confirmed = show_tracked_modal_dialog(
+                    hwnd,
+                    &DialogSpec {
+                        title: "Çalışma Alanını Sil",
+                        message: &msg,
+                        tone: DialogTone::Danger,
+                        primary_label: "Alanı Sil",
+                        secondary_label: Some("İptal"),
+                        default_secondary: true,
+                        checkbox_label: None,
+                        animations_enabled: anims,
+                    },
+                    theme,
+                    dpi,
+                )
+                .confirmed;
+                if confirmed {
+                    let next_ops = with_ctx(hwnd, |ctx| {
+                        if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                            app.delete_workspace_by_id(workspace_id);
+                            app.take_deferred_ops()
+                        } else {
+                            Vec::new()
+                        }
+                    });
+                    if let Some(nops) = next_ops {
+                        exec_deferred_ops(hwnd, url_edit, popup_host, nops);
+                    }
+                }
+            }
             DeferredWinOp::OpenDownloadConfirmed {
                 path,
                 warn_dangerous,
@@ -1660,6 +1841,7 @@ unsafe extern "system" fn main_wnd_proc(
                             | HitTarget::Forward
                             | HitTarget::Reload
                             | HitTarget::Home
+                            | HitTarget::UrlSecurity
                             | HitTarget::UrlBookmark
                             | HitTarget::Shield
                             | HitTarget::Passwords
@@ -1923,9 +2105,9 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_APP_URL_SUBMIT => {
             if let Some(ops) = with_ctx(hwnd, |ctx| {
-                let pending_text = ctx.pending_url_submit.borrow_mut().take();
+                let pending = ctx.pending_url_submit.borrow_mut().take();
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                    app.submit_url_edit_with_text(pending_text);
+                    app.submit_url_edit_with_text(pending);
                     app.take_deferred_ops()
                 } else {
                     Vec::new()
@@ -2119,6 +2301,49 @@ unsafe extern "system" fn main_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut _);
+            let blocked = with_ctx(hwnd, |ctx| {
+                ctx.shutting_down.get() || ctx.modal_depth.get() > 0
+            })
+            .unwrap_or(true);
+            let mut urls = Vec::new();
+            if !blocked {
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                let limit = count.min(10);
+                for idx in 0..limit {
+                    let len = DragQueryFileW(hdrop, idx, None);
+                    if len == 0 || len > 32_768 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (len as usize) + 1];
+                    let copied = DragQueryFileW(hdrop, idx, Some(&mut buf));
+                    if copied > 0 {
+                        let os = OsString::from_wide(&buf[..copied as usize]);
+                        let path = PathBuf::from(os);
+                        if let Some(url) = resolve_dropped_path_to_url(&path) {
+                            urls.push(url);
+                        }
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if !urls.is_empty() {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        for url in urls {
+                            app.open_new_tab(url);
+                        }
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
+                    }
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
+            }
+            LRESULT(0)
+        }
         WM_COPYDATA => {
             if lparam.0 != 0 {
                 let cds = &*(lparam.0 as *const COPYDATASTRUCT);
@@ -2273,12 +2498,18 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
-            let _ = with_ctx(hwnd, |ctx| {
+            let canceled = msg == WM_CAPTURECHANGED;
+            let ops = with_ctx(hwnd, |ctx| {
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
                     app.win_max_pressed = false;
-                    app.on_left_button_up();
+                    app.on_left_button_up(canceled);
+                    app.take_deferred_ops()
+                } else {
+                    Vec::new()
                 }
-            });
+            })
+            .unwrap_or_default();
+            run_deferred_ops(hwnd, ops);
             LRESULT(0)
         }
         WM_ACTIVATEAPP => {
@@ -2614,11 +2845,14 @@ unsafe extern "system" fn url_edit_subclass_proc(
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam.0 as u16;
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let alt = GetKeyState(VK_MENU.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            if msg == WM_SYSKEYDOWN && vk != 0x0D {
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
             if (vk == 0x26 || vk == 0x28) && !ctrl && !alt && !shift {
                 let is_auto = with_ctx(main_hwnd, |ctx| {
                     matches!(
@@ -2646,7 +2880,11 @@ unsafe extern "system" fn url_edit_subclass_proc(
                 if let Some(action) = auto_action {
                     let ops = with_ctx(main_hwnd, |ctx| {
                         if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                            app.handle_popup_action(action);
+                            if alt {
+                                app.open_autocomplete_action_in_new_tab(action);
+                            } else {
+                                app.handle_popup_action(action);
+                            }
                             app.take_deferred_ops()
                         } else {
                             Vec::new()
@@ -2657,10 +2895,10 @@ unsafe extern "system" fn url_edit_subclass_proc(
                     }
                     return LRESULT(0);
                 }
-                // VK_RETURN: snapshot text before EN_KILLFOCUS can clear/hide url_edit.
+                // VK_RETURN: snapshot text & modifiers before EN_KILLFOCUS can clear/hide url_edit.
                 let raw = read_window_text(hwnd);
                 let _ = with_ctx(main_hwnd, |ctx| {
-                    *ctx.pending_url_submit.borrow_mut() = Some(raw);
+                    *ctx.pending_url_submit.borrow_mut() = Some((raw, ctrl, alt));
                 });
                 let _ = PostMessageW(
                     Some(main_hwnd),
@@ -2703,10 +2941,27 @@ unsafe extern "system" fn url_edit_subclass_proc(
             }
             res
         }
+        WM_PASTE => {
+            if let Some(raw) = read_clipboard_unicode_text(hwnd) {
+                let sanitized = sanitize_url_bar_paste(&raw);
+                if !sanitized.is_empty() {
+                    let wide = HSTRING::from(sanitized.as_str());
+                    let _ = SendMessageW(
+                        hwnd,
+                        EM_REPLACESEL,
+                        Some(WPARAM(1)),
+                        Some(LPARAM(wide.as_ptr() as isize)),
+                    );
+                }
+            }
+            if with_ctx(main_hwnd, |ctx| ctx.glass_active.get()).unwrap_or(false) {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN
         | WM_LBUTTONUP
         | WM_LBUTTONDBLCLK
-        | WM_PASTE
         | WM_CUT
         | WM_CLEAR
         | WM_UNDO
@@ -2727,8 +2982,8 @@ unsafe extern "system" fn url_edit_subclass_proc(
             }
             res
         }
-        WM_CHAR => {
-            // Suppress system ding beep for handled Enter, Escape, Ctrl+A, and Ctrl+Backspace keys.
+        WM_CHAR | WM_SYSCHAR => {
+            // Suppress system ding beep for handled Enter, Alt+Enter, Escape, Ctrl+A, and Ctrl+Backspace keys.
             let ch = wparam.0 as u32;
             if ch == 0x0D || ch == 0x0A || ch == 0x1B || ch == 0x01 || ch == 0x7F {
                 return LRESULT(0);

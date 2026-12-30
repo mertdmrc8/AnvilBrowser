@@ -1107,8 +1107,12 @@ impl BrowserApp {
                 self.sync_layout_and_views();
                 self.invalidate();
                 self.refresh_settings_popover();
+                let effective_value = match key.as_str() {
+                    "show_bookmarks_bar" => !self.is_private && self.settings.show_bookmarks_bar,
+                    _ => value,
+                };
                 self.patch_open_settings_tabs(serde_json::json!({
-                    "toggles": { key: value },
+                    "toggles": { key: effective_value },
                 }));
             }
             InternalPageMessage::AddWorkspace { name } => {
@@ -1125,62 +1129,7 @@ impl BrowserApp {
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
             }
             InternalPageMessage::DeleteWorkspace { id } => {
-                let deleted_tabs: Vec<(TabId, Option<String>)> = self
-                    .session
-                    .workspaces()
-                    .iter()
-                    .find(|w| w.id == id)
-                    .map(|w| {
-                        w.tabs
-                            .iter()
-                            .map(|t| (t.id, t.preview_path.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let deleted_tab_ids: Vec<TabId> = deleted_tabs.iter().map(|(tid, _)| *tid).collect();
-                if self.session.delete_workspace(id, now_ms) {
-                    let mut interrupted_any = false;
-                    for (tid, preview_path) in &deleted_tabs {
-                        let tid = *tid;
-                        for track in self.download_rows.values() {
-                            if track.tab_id == tid && track.in_progress {
-                                interrupted_any = true;
-                                if !self.is_private {
-                                    if let (Some(ref db), Some(row_id)) = (&self.db, track.db_row_id) {
-                                        let _ = db.update_download_progress(
-                                            row_id,
-                                            track.bytes_received as i64,
-                                            track.total_bytes.map(|t| t as i64),
-                                        );
-                                        let _ = db.update_download_status(row_id, "interrupted");
-                                    }
-                                }
-                            }
-                        }
-                        self.sleep.cancel_grace(tid);
-                        self.webview.cancel_downloads_for_tab(tid);
-                        self.webview.close_tab(tid);
-                        self.loaded_home_tabs.remove(&tid);
-                        self.tab_favicons.remove(&tid);
-                        self.crashed_tab_info.remove(&tid);
-                        self.tab_status_text.remove(&tid);
-                        self.tab_loading_progress.remove(&tid);
-                        self.last_preview_capture.remove(&tid);
-                        self.pending_nav_dir.remove(&tid);
-                        self.download_rows.retain(|_, track| track.tab_id != tid);
-                        if let Some(path) = preview_path {
-                            let _ = std::fs::remove_file(path);
-                        }
-                    }
-                    self.session_dirty = true;
-                    self.clear_pending_permissions_for_tabs(&deleted_tab_ids);
-                    self.sync_after_workspace_change();
-                    if interrupted_any {
-                        self.refresh_downloads_popover_if_open();
-                        self.refresh_open_internal_tabs(Some(DOWNLOADS_PAGE_URL));
-                    }
-                }
-                self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+                self.delete_workspace_by_id(id);
             }
             InternalPageMessage::RefreshAdblockLists => self.start_adblock_refresh_background(),
             InternalPageMessage::SetCustomAdblockRules { rules } => {

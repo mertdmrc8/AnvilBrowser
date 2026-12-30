@@ -7,10 +7,11 @@ mod host;
 mod host_procs;
 
 pub use self::layout::{
-    compute_anchored_popup_rect, compute_find_bar_buttons, compute_find_bar_controls,
-    compute_find_bar_edit_rect, compute_hover_preview_rect, compute_hover_preview_rect_at,
-    compute_palette_edit_rect, compute_screenshot_preview_anchor, compute_status_pill_rect,
-    compute_tooltip_rect, compute_tooltip_rect_dpi, find_bar_size, popover_preferred_size,
+    compute_anchored_popup_rect, compute_bookmark_edit_rect, compute_find_bar_buttons,
+    compute_find_bar_controls, compute_find_bar_edit_rect, compute_hover_preview_rect,
+    compute_hover_preview_rect_at, compute_palette_edit_rect, compute_screenshot_preview_anchor,
+    compute_status_pill_rect, compute_tooltip_rect, compute_tooltip_rect_dpi,
+    compute_workspace_rename_edit_rect, find_bar_size, popover_preferred_size,
     status_pill_preferred_size, tooltip_preferred_size,
 };
 pub(crate) use self::layout::hit_test_popover_scrolled;
@@ -51,6 +52,8 @@ pub(super) const MAX_SAVED_PASSWORD_ROWS: usize = 50;
 pub(super) const MAX_MATCHING_PASSWORD_ROWS: usize = 8;
 pub(super) const MAX_DOWNLOAD_FLYOUT_ITEMS: usize = 6;
 pub(super) const MAX_BOOKMARK_GROUPS_VISIBLE: usize = 6;
+pub(super) const MAX_RAM_MENU_TABS: usize = 12;
+pub(super) const MAX_FOLDER_POPOVER_VISIBLE: usize = 8;
 pub(super) const SETTINGS_W_LOGICAL: i32 = 640;
 pub(super) const SETTINGS_H_LOGICAL: i32 = 560;
 pub(super) const SETTINGS_RAIL_W_LOGICAL: i32 = 152;
@@ -119,6 +122,17 @@ pub struct BookmarkPopoverModel {
     pub current_group: String,
     pub groups: Vec<String>,
     pub just_added: bool,
+    pub creating_folder: bool,
+    pub new_folder_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RamTabEntry {
+    pub id: TabId,
+    pub title: String,
+    pub domain: String,
+    pub is_sleeping: bool,
+    pub is_protected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,17 +211,33 @@ pub fn format_bytes_tr(bytes: u64) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupKind {
     ShieldMenu,
+    SiteInfoPopover,
+    ZoomPopover,
     RamMenu,
     MainMenu,
     SettingsDrawer(SettingsCategory),
     PasswordsPopover,
     BookmarkPopover(BookmarkPopoverModel),
+    BookmarkFolderPopover {
+        title: String,
+        items: Vec<Bookmark>,
+    },
+    BookmarkContextMenu(Bookmark),
     DownloadsPopover(DownloadsPopoverModel),
     PermissionPopover(PermissionPopoverModel),
     ScreenshotPreview(ScreenshotPreviewModel),
     LibraryDrawer(LibraryTab),
     Autocomplete,
     TabContextMenu(TabId),
+    NavHistoryMenu {
+        forward: bool,
+        entries: Vec<(usize, String)>,
+    },
+    WorkspaceContextMenu {
+        workspace_id: WorkspaceId,
+        renaming: bool,
+        name_draft: String,
+    },
     CommandPalette,
     FindBar,
 }
@@ -219,10 +249,25 @@ impl PopupKind {
         match (self, other) {
             (PopupKind::DownloadsPopover(_), PopupKind::DownloadsPopover(_)) => true,
             (PopupKind::BookmarkPopover(a), PopupKind::BookmarkPopover(b)) => a.url == b.url,
+            (
+                PopupKind::BookmarkFolderPopover { title: a, .. },
+                PopupKind::BookmarkFolderPopover { title: b, .. },
+            ) => a == b,
+            (PopupKind::BookmarkContextMenu(a), PopupKind::BookmarkContextMenu(b)) => {
+                a.url == b.url
+            }
             (PopupKind::PermissionPopover(a), PopupKind::PermissionPopover(b)) => {
                 a.request_id == b.request_id
             }
             (PopupKind::ScreenshotPreview(_), PopupKind::ScreenshotPreview(_)) => true,
+            (
+                PopupKind::NavHistoryMenu { forward: a, .. },
+                PopupKind::NavHistoryMenu { forward: b, .. },
+            ) => a == b,
+            (
+                PopupKind::WorkspaceContextMenu { workspace_id: a, .. },
+                PopupKind::WorkspaceContextMenu { workspace_id: b, .. },
+            ) => a == b,
             _ => self == other,
         }
     }
@@ -251,6 +296,15 @@ pub enum PopupAction {
     ToggleAdblockSite(String),
     ToggleAdblockGlobal,
     RefreshAdblockLists,
+    ClearSiteCookies(String),
+    ToggleForceDarkDomain(String),
+    SetSitePermission {
+        origin: String,
+        permission: String,
+        state: Option<bool>,
+    },
+    ZoomStep(i16),
+    ZoomReset,
     CheckForUpdates,
     InstallUpdate,
     RestartBrowser,
@@ -263,6 +317,18 @@ pub enum PopupAction {
     SleepTabNow(TabId),
     OpenTabInSplit(TabId),
     MoveTabWorkspace(TabId, WorkspaceId),
+    SwitchWorkspace(WorkspaceId),
+    SleepWorkspaceInactiveTabs(WorkspaceId),
+    CreateWorkspaceQuick,
+    BeginRenameWorkspace(WorkspaceId),
+    WorkspaceRenameInput(String),
+    RenameWorkspace(WorkspaceId, String),
+    DeleteWorkspaceFromMenu(WorkspaceId),
+    JumpTabHistory(usize),
+    ToggleSplitView,
+    ToggleSidebar,
+    ToggleGameFlowMode,
+    ClearBrowsingData,
     DuplicateTab(TabId),
     CloseTabsToRight(TabId),
     CloseOtherTabs(TabId),
@@ -316,6 +382,19 @@ pub enum PopupAction {
         url: String,
         group_name: String,
     },
+    BookmarkEditInput(String),
+    BookmarkToggleNewFolder(bool),
+    BookmarkCreateFolder(String),
+    UpdateBookmarkMeta {
+        url: String,
+        title: String,
+        group_name: String,
+    },
+    OpenBookmarkInNewTab(String),
+    OpenBookmarkInSplit(String),
+    OpenBookmarksInNewTabs(Vec<String>),
+    CopyText(String),
+    EditBookmark(Bookmark),
     RemoveBookmarkByUrl(String),
     OpenHomeFromBookmark,
     RemoveBookmark(String),
@@ -384,7 +463,11 @@ pub struct AutocompleteEntry {
 pub struct PopoverData {
     pub is_private: bool,
     pub current_url: String,
+    pub current_origin: String,
     pub current_domain: String,
+    pub current_tls_valid: Option<bool>,
+    pub current_is_insecure_http: bool,
+    pub current_zoom_percent: u16,
     pub current_tab_blocked: u32,
     pub total_blocked: u32,
     pub adblock_enabled: bool,
@@ -397,6 +480,8 @@ pub struct PopoverData {
     pub update_restart_ready: bool,
     pub is_bookmarked: bool,
     pub ram_mb: u64,
+    pub ram_breakdown: crate::memory::RamBreakdown,
+    pub ram_tabs: Vec<RamTabEntry>,
     pub active_tab_count: usize,
     pub live_bg_tab_count: usize,
     pub sleeping_tab_count: usize,

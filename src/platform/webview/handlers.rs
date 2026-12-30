@@ -78,6 +78,7 @@ pub(super) fn wire_tab_handlers(
     is_home_page: Rc<Cell<bool>>,
     pending_home_loads: Rc<Cell<u32>>,
     home_bridge_nonce: Rc<RefCell<Option<String>>>,
+    cached_source_url: Rc<RefCell<String>>,
 ) -> TabTokens {
     let mut accelerator_token = 0i64;
     {
@@ -106,7 +107,12 @@ pub(super) fn wire_tab_handlers(
             let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
             let alt_gr = unsafe { GetKeyState(VK_RMENU.0 as i32) } < 0
                 && unsafe { GetKeyState(VK_LCONTROL.0 as i32) } < 0;
-            if alt_gr {
+            if alt_gr
+                || (ctrl
+                    && alt
+                    && !shift
+                    && crate::platform::window::ctrl_alt_produces_char(vk_raw))
+            {
                 return Ok(());
             }
             let mapped_char = if ctrl && !alt {
@@ -164,13 +170,13 @@ pub(super) fn wire_tab_handlers(
     }
 
     let pending_main_nav: PendingMainNav = Rc::new(RefCell::new(None));
-    let cached_source_url: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
     let last_injected_url: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let cert_error_seen = Rc::new(Cell::new(false));
 
     let mut nav_starting_token = 0i64;
     {
         let pending_nav = Rc::clone(&pending_main_nav);
+        let cached_src_nav = Rc::clone(&cached_source_url);
         let last_inj_nav = Rc::clone(&last_injected_url);
         let is_home_for_nav = Rc::clone(&is_home_page);
         let pending_home_for_nav = Rc::clone(&pending_home_loads);
@@ -203,7 +209,9 @@ pub(super) fn wire_tab_handlers(
                     );
                     is_home_for_nav.set(next_is_home);
                     pending_home_for_nav.set(next_pending);
-                    if !next_is_home {
+                    if next_is_home {
+                        *cached_src_nav.borrow_mut() = String::new();
+                    } else {
                         *nonce_for_nav.borrow_mut() = None;
                     }
                     *pending_nav.borrow_mut() = Some(uri);
@@ -266,9 +274,13 @@ pub(super) fn wire_tab_handlers(
     let dom_loaded_token = webview.cast::<ICoreWebView2_2>().ok().map(|wv2| {
         let ctx = adblock_ctx.clone();
         let cached_src_dom = Rc::clone(&cached_source_url);
+        let is_home_dom = Rc::clone(&is_home_page);
         let last_inj_dom = Rc::clone(&last_injected_url);
         let mut token = 0i64;
         let handler = DOMContentLoadedEventHandler::create(Box::new(move |sender, _| {
+            if is_home_dom.get() {
+                return Ok(());
+            }
             if let Some(wv) = sender {
                 let cached = cached_src_dom.borrow().clone();
                 let page_url = if cached.is_empty() {
@@ -314,21 +326,25 @@ pub(super) fn wire_tab_handlers(
                 (false, 0)
             };
             if let Some(wv) = sender {
-                if nav_ok {
+                let is_home = is_home_done.get();
+                if nav_ok && !is_home {
                     let live_url = read_webview_source(&wv);
-                    if !live_url.is_empty()
-                        && !(is_home_done.get() && is_navigate_to_string_data_url(&live_url))
-                    {
+                    if !live_url.is_empty() && !is_navigate_to_string_data_url(&live_url) {
                         *cached_src_done.borrow_mut() = live_url;
                     }
                 }
-                let cached = cached_src_done.borrow().clone();
-                let page_url = if cached.is_empty() {
-                    read_webview_source(&wv)
+                let page_url = if is_home {
+                    String::new()
                 } else {
-                    cached
+                    let cached = cached_src_done.borrow().clone();
+                    if cached.is_empty() {
+                        read_webview_source(&wv)
+                    } else {
+                        cached
+                    }
                 };
-                if !page_url.is_empty()
+                if !is_home
+                    && !page_url.is_empty()
                     && last_inj_done.borrow().as_deref() != Some(page_url.as_str())
                 {
                     inject_page_scripts(&wv, &page_url, &ctx);
@@ -348,21 +364,24 @@ pub(super) fn wire_tab_handlers(
                     ok: nav_ok,
                     error_status,
                 });
-                if !nav_ok && is_certificate_error_status(error_status) {
-                    cert_err_done.set(true);
-                    let _ = tx.send(WebViewEvent::SecurityStateChanged {
-                        tab_id,
-                        tls_valid: false,
-                    });
-                } else if nav_ok && !cert_err_done.get()
-                    && page_url
-                        .get(..8)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-                {
-                    let _ = tx.send(WebViewEvent::SecurityStateChanged {
-                        tab_id,
-                        tls_valid: true,
-                    });
+                if !is_home {
+                    if !nav_ok && is_certificate_error_status(error_status) {
+                        cert_err_done.set(true);
+                        let _ = tx.send(WebViewEvent::SecurityStateChanged {
+                            tab_id,
+                            tls_valid: false,
+                        });
+                    } else if nav_ok
+                        && !cert_err_done.get()
+                        && page_url
+                            .get(..8)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                    {
+                        let _ = tx.send(WebViewEvent::SecurityStateChanged {
+                            tab_id,
+                            tls_valid: true,
+                        });
+                    }
                 }
                 wake();
             }

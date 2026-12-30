@@ -575,6 +575,9 @@ mod os_auth {
 
     use windows::Win32::Foundation::{HMODULE, HWND};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        EnableWindow, IsWindowEnabled, SetActiveWindow,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, IsWindow, MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage,
         TranslateMessage, MSG, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
@@ -769,13 +772,73 @@ mod os_auth {
         }
     }
 
-    enum WinRtConsentOutcome {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum WinRtConsentOutcome {
         Verified,
         Denied,
         Unavailable,
+        FallbackToCredUi,
     }
 
-    unsafe fn await_async_op_i32(async_op: &ComPtr, timeout_ms: Option<u64>) -> Result<i32, i32> {
+    pub(super) fn map_winrt_verification_result(res: Result<i32, i32>) -> WinRtConsentOutcome {
+        // UserConsentVerificationResult:
+        // 0 = Verified, 1 = DeviceNotPresent, 2 = NotConfiguredForUser,
+        // 3 = DisabledByPolicy, 4 = DeviceBusy, 5 = RetriesExhausted, 6 = Canceled
+        match res {
+            Ok(0) => WinRtConsentOutcome::Verified,
+            Ok(1..=3) => WinRtConsentOutcome::Unavailable,
+            Ok(4) => WinRtConsentOutcome::FallbackToCredUi,
+            Ok(_) | Err(_) => WinRtConsentOutcome::Denied,
+        }
+    }
+
+    struct OwnerWindowDisableGuard {
+        hwnd: HWND,
+        reenable: bool,
+    }
+
+    impl OwnerWindowDisableGuard {
+        unsafe fn new(owner_hwnd: isize) -> Self {
+            if owner_hwnd == 0 {
+                return Self {
+                    hwnd: HWND(std::ptr::null_mut()),
+                    reenable: false,
+                };
+            }
+            let hwnd = HWND(owner_hwnd as *mut c_void);
+            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowEnabled(hwnd).as_bool() {
+                return Self {
+                    hwnd,
+                    reenable: false,
+                };
+            }
+            let _ = EnableWindow(hwnd, false);
+            Self {
+                hwnd,
+                reenable: true,
+            }
+        }
+    }
+
+    impl Drop for OwnerWindowDisableGuard {
+        fn drop(&mut self) {
+            if self.reenable && !self.hwnd.0.is_null() {
+                unsafe {
+                    if IsWindow(Some(self.hwnd)).as_bool() {
+                        let _ = EnableWindow(self.hwnd, true);
+                        let _ = SetActiveWindow(self.hwnd);
+                    }
+                }
+                self.reenable = false;
+            }
+        }
+    }
+
+    unsafe fn await_async_op_i32(
+        async_op: &ComPtr,
+        owner_hwnd: isize,
+        timeout_ms: Option<u64>,
+    ) -> Result<i32, i32> {
         let async_info = async_op.query_interface(&IID_IASYNC_INFO)?;
         let info_vtbl = *(async_info.as_ptr() as *const *const *const c_void);
         let get_status: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
@@ -799,6 +862,11 @@ mod os_auth {
             if status != 0 {
                 break;
             }
+            if owner_hwnd != 0 && !IsWindow(Some(HWND(owner_hwnd as *mut c_void))).as_bool() {
+                let _ = cancel(async_info.as_ptr());
+                let _ = close(async_info.as_ptr());
+                return Err(HRESULT_CANCELLED);
+            }
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 let _ = cancel(async_info.as_ptr());
                 let _ = close(async_info.as_ptr());
@@ -817,6 +885,11 @@ mod os_auth {
                 let _ = cancel(async_info.as_ptr());
                 let _ = close(async_info.as_ptr());
                 PostQuitMessage(code);
+                return Err(HRESULT_CANCELLED);
+            }
+            if owner_hwnd != 0 && !IsWindow(Some(HWND(owner_hwnd as *mut c_void))).as_bool() {
+                let _ = cancel(async_info.as_ptr());
+                let _ = close(async_info.as_ptr());
                 return Err(HRESULT_CANCELLED);
             }
             let wait_ms = deadline
@@ -909,7 +982,7 @@ mod os_auth {
             }
             let avail_op = ComPtr(avail_op_raw);
             // UserConsentVerifierAvailability::Available == 0
-            match await_async_op_i32(&avail_op, Some(5_000)) {
+            match await_async_op_i32(&avail_op, owner_hwnd, Some(5_000)) {
                 Ok(0) => {}
                 Err(hr) if hr == HRESULT_CANCELLED => return WinRtConsentOutcome::Denied,
                 _ => return WinRtConsentOutcome::Unavailable,
@@ -979,14 +1052,8 @@ mod os_auth {
             }
 
             let req_op = ComPtr(req_op_raw);
-            // UserConsentVerificationResult:
-            // 0 = Verified, 1 = DeviceNotPresent, 2 = NotConfiguredForUser,
-            // 3 = DisabledByPolicy, 4 = DeviceBusy, 5 = RetriesExhausted, 6 = Canceled
-            match await_async_op_i32(&req_op, None) {
-                Ok(0) => WinRtConsentOutcome::Verified,
-                Ok(1..=3) => WinRtConsentOutcome::Unavailable,
-                Ok(_) | Err(_) => WinRtConsentOutcome::Denied,
-            }
+            let _owner_disable_guard = OwnerWindowDisableGuard::new(owner_hwnd);
+            map_winrt_verification_result(await_async_op_i32(&req_op, owner_hwnd, None))
         }
     }
 
@@ -1232,7 +1299,7 @@ mod os_auth {
         match try_winrt_user_consent(owner_hwnd, message) {
             WinRtConsentOutcome::Verified => return Ok(true),
             WinRtConsentOutcome::Denied => return Ok(false),
-            WinRtConsentOutcome::Unavailable => {}
+            WinRtConsentOutcome::Unavailable | WinRtConsentOutcome::FallbackToCredUi => {}
         }
         verify_via_credui_fallback(owner_hwnd, caption, message)
     }
@@ -2050,6 +2117,46 @@ mod tests {
         assert_eq!(
             split_domain_and_username("\\OnlyUser", ""),
             ("OnlyUser".to_string(), None)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winrt_verification_result_maps_device_busy_to_credui_fallback() {
+        use super::os_auth::{map_winrt_verification_result, WinRtConsentOutcome};
+
+        assert_eq!(
+            map_winrt_verification_result(Ok(0)),
+            WinRtConsentOutcome::Verified
+        );
+        assert_eq!(
+            map_winrt_verification_result(Ok(1)),
+            WinRtConsentOutcome::Unavailable
+        );
+        assert_eq!(
+            map_winrt_verification_result(Ok(2)),
+            WinRtConsentOutcome::Unavailable
+        );
+        assert_eq!(
+            map_winrt_verification_result(Ok(3)),
+            WinRtConsentOutcome::Unavailable
+        );
+        // DeviceBusy (4) must fall back cleanly to CredUI password auth instead of Denied.
+        assert_eq!(
+            map_winrt_verification_result(Ok(4)),
+            WinRtConsentOutcome::FallbackToCredUi
+        );
+        assert_eq!(
+            map_winrt_verification_result(Ok(5)),
+            WinRtConsentOutcome::Denied
+        );
+        assert_eq!(
+            map_winrt_verification_result(Ok(6)),
+            WinRtConsentOutcome::Denied
+        );
+        assert_eq!(
+            map_winrt_verification_result(Err(-1)),
+            WinRtConsentOutcome::Denied
         );
     }
 }

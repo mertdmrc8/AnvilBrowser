@@ -20,7 +20,6 @@ use std::sync::OnceLock;
 use crate::session::{
     NavHistory, SplitPane, TabId, TabLifecycleState, TabState, Workspace, WorkspaceId,
 };
-use crate::storage::Bookmark;
 use crate::theme::{Color, ThemeTokens};
 use crate::url_input::extract_domain;
 use crate::ui::anim::ChromeMotionSnapshot;
@@ -28,6 +27,7 @@ use crate::ui::icons::{IconCache, IconId};
 use crate::ui::layout::{
     scale_px, ChromeLayout, HitTarget, Rect,
 };
+use crate::ui::BookmarkBarSlot;
 
 pub const URL_PLACEHOLDER_DISPLAY: &str = "Arama yap veya adres yaz...";
 
@@ -63,8 +63,13 @@ pub struct ChromeRenderState<'a> {
     pub workspaces: &'a [Workspace],
     pub active_workspace_id: WorkspaceId,
     pub active_tab_id: TabId,
+    pub dragging_tab_id: Option<TabId>,
+    pub drag_insert_slot: Option<usize>,
+    pub drag_hover_workspace: Option<WorkspaceId>,
     pub tab_favicons: &'a HashMap<TabId, tiny_skia::Pixmap>,
-    pub bookmark_bar_entries: &'a [Bookmark],
+    pub bookmark_bar_entries: &'a [BookmarkBarSlot],
+    pub bookmark_drag_source_idx: Option<usize>,
+    pub bookmark_drag_insert_x: Option<i32>,
     pub domain_favicons: &'a HashMap<String, Option<tiny_skia::Pixmap>>,
     pub split_focused_pane: Option<SplitPane>,
     pub url_display: &'a str,
@@ -90,8 +95,12 @@ pub struct ChromeRenderState<'a> {
     pub is_maximized: bool,
     pub status_text: &'a str,
     pub zoom_percent: u16,
+    pub default_zoom_percent: u16,
     pub active_downloads_count: usize,
     pub download_progress_pct: Option<u8>,
+    pub downloads_indeterminate: bool,
+    pub downloads_completed_dot: bool,
+    pub downloads_anim_phase: f32,
     pub game_flow_mode: bool,
     pub split_titles: Option<(&'a str, &'a str)>,
     pub tab_scroll_offset: i32,
@@ -442,6 +451,7 @@ impl ChromeRenderer {
                 state,
                 &palette,
                 dpi,
+                &mut self.icons,
                 &mut text_guard,
             );
         }
@@ -1151,8 +1161,11 @@ fn draw_top_bar(
                 continue;
             }
             let is_active = ws_id == state.active_workspace_id;
+            let is_drop_target = state.drag_hover_workspace == Some(ws_id);
             let is_hovered = state.hovered_target == HitTarget::Workspace(ws_id);
-            let (fill, border, icon_tint) = if is_active {
+            let (fill, border, icon_tint) = if is_drop_target {
+                (pal.accent_soft_eff, theme.accent, theme.accent)
+            } else if is_active {
                 (pal.accent_soft_eff, pal.accent_border_eff, theme.accent)
             } else if is_hovered {
                 (
@@ -1163,10 +1176,11 @@ fn draw_top_bar(
             } else {
                 (pal.input_bg_eff, pal.border_eff, theme.muted_fg)
             };
-            let (fill_top, fill_bot) = pill_sheen(fill, pal, if is_active { 0.09 } else { 0.05 });
+            let (fill_top, fill_bot) =
+                pill_sheen(fill, pal, if is_active || is_drop_target { 0.09 } else { 0.05 });
             let spec = scale_alpha(
                 pal.specular_top,
-                if is_active {
+                if is_active || is_drop_target {
                     1.0
                 } else if is_hovered {
                     0.45 + (0.78 - 0.45) * hover_a
@@ -1174,7 +1188,28 @@ fn draw_top_bar(
                     0.45
                 },
             );
-            draw_glass_pill(pm, ws_rect, ctrl_r, fill_top, fill_bot, spec, border, 1.0);
+            if is_drop_target {
+                let halo = Rect::new(
+                    ws_rect.x - 1,
+                    ws_rect.y - 1,
+                    ws_rect.w + 2,
+                    ws_rect.h + 2,
+                );
+                draw_rounded_rect_clipped(
+                    pm,
+                    halo,
+                    ctrl_r + 1.0,
+                    None,
+                    Some((scale_alpha(theme.accent, 0.38), (2.2 * dpi).max(2.0))),
+                    top,
+                );
+            }
+            let stroke_w = if is_drop_target {
+                (1.6 * dpi).max(1.5)
+            } else {
+                1.0
+            };
+            draw_glass_pill(pm, ws_rect, ctrl_r, fill_top, fill_bot, spec, border, stroke_w);
             let ws_name = state
                 .workspaces
                 .iter()
@@ -1341,6 +1376,7 @@ fn draw_bookmarks_bar(
     state: &ChromeRenderState<'_>,
     pal: &ChromePalette,
     dpi: f32,
+    icons: &mut IconCache,
     text: &mut TextPainter,
 ) {
     let layout = state.layout;
@@ -1387,20 +1423,44 @@ fn draw_bookmarks_bar(
     }
 
     let base_icon_sz = scale_px(14, dpi).max(10);
+    let chev_sz = scale_px(10, dpi).max(8) as u32;
     let pad_l = scale_px(6, dpi);
     let pad_r = scale_px(6, dpi);
     let ico_gap = scale_px(5, dpi);
 
     for &(idx, chip_rect) in &layout.bookmark_bar_items {
-        let Some(bm) = state.bookmark_bar_entries.get(idx) else {
+        let Some(slot) = state.bookmark_bar_entries.get(idx) else {
             continue;
         };
         if chip_rect.is_empty() {
             continue;
         }
         let icon_sz = base_icon_sz.min(chip_rect.h.max(1)) as u32;
+        let is_dragged = state.bookmark_drag_source_idx == Some(idx);
         let hovered = state.hovered_target == HitTarget::BookmarkBarItem(idx);
-        if hovered {
+        if is_dragged {
+            let (ft, fb) = pill_sheen(pal.accent_soft_eff, pal, 0.08);
+            if pal.is_glass {
+                draw_glass_pill(
+                    pm,
+                    chip_rect,
+                    chip_r,
+                    ft,
+                    fb,
+                    scale_alpha(pal.specular_top, 0.9),
+                    pal.accent_border_eff,
+                    1.0,
+                );
+            } else {
+                draw_rounded_rect(
+                    pm,
+                    chip_rect,
+                    chip_r,
+                    Some(pal.accent_soft_eff),
+                    Some((pal.accent_border_eff, 1.0)),
+                );
+            }
+        } else if hovered {
             if pal.is_glass {
                 let (ft, fb) = pill_sheen(pal.hover_eff, pal, 0.065);
                 draw_glass_pill(
@@ -1426,82 +1486,143 @@ fn draw_bookmarks_bar(
 
         let ix = chip_rect.x + pad_l;
         let iy = chip_rect.y + (chip_rect.h - icon_sz as i32) / 2;
-        let domain_opt = extract_domain(&bm.url).map(|d| d.to_ascii_lowercase());
-        let fav_pm = domain_opt.as_deref().and_then(|dom| {
-            state
-                .domain_favicons
-                .get(dom)
-                .and_then(|opt| opt.as_ref())
-                .or_else(|| {
-                    state.tabs.iter().find_map(|t| {
-                        extract_domain(&t.url)
-                            .filter(|td| td.eq_ignore_ascii_case(dom))
-                            .and_then(|_| state.tab_favicons.get(&t.id))
-                    })
-                })
-        });
 
-        let title_str = if !bm.title.trim().is_empty() {
-            bm.title.trim()
-        } else if let Some(ref dom) = domain_opt {
-            dom.as_str()
-        } else {
-            bm.url.trim()
-        };
+        match slot {
+            BookmarkBarSlot::Folder { group_name, .. } => {
+                let folder_tint = if hovered { theme.accent } else { theme.muted_fg };
+                draw_icon(
+                    pm,
+                    icons,
+                    IconId::Folder,
+                    icon_sz,
+                    folder_tint,
+                    ix,
+                    iy,
+                    chip_rect,
+                    1.0,
+                );
+                let cx = (chip_rect.right() - pad_r - chev_sz as i32).max(ix + icon_sz as i32);
+                let cy = chip_rect.y + (chip_rect.h - chev_sz as i32) / 2;
+                let tx = ix + icon_sz as i32 + ico_gap;
+                let tw = (cx - scale_px(3, dpi) - tx).max(0);
+                if tw > 0 {
+                    let text_rect = Rect::new(tx, chip_rect.y, tw, chip_rect.h);
+                    text.draw_line(
+                        pm,
+                        group_name,
+                        text_rect,
+                        11.0 * dpi,
+                        theme.fg,
+                        false,
+                        false,
+                        TextAlign::Left,
+                        text_rect,
+                    );
+                }
+                if cx + chev_sz as i32 <= chip_rect.right() {
+                    draw_icon(
+                        pm,
+                        icons,
+                        IconId::ChevronDown,
+                        chev_sz,
+                        theme.muted_fg,
+                        cx,
+                        cy,
+                        chip_rect,
+                        0.85,
+                    );
+                }
+            }
+            BookmarkBarSlot::Item(bm) => {
+                let domain_opt = extract_domain(&bm.url).map(|d| d.to_ascii_lowercase());
+                let fav_pm = domain_opt.as_deref().and_then(|dom| {
+                    state
+                        .domain_favicons
+                        .get(dom)
+                        .and_then(|opt| opt.as_ref())
+                        .or_else(|| {
+                            state.tabs.iter().find_map(|t| {
+                                extract_domain(&t.url)
+                                    .filter(|td| td.eq_ignore_ascii_case(dom))
+                                    .and_then(|_| state.tab_favicons.get(&t.id))
+                            })
+                        })
+                });
 
-        if let Some(fav) = fav_pm {
-            blit_favicon_clipped(pm, fav, ix, iy, icon_sz, chip_rect, 1.0);
-        } else {
-            let badge_rect = Rect::new(ix, iy, icon_sz as i32, icon_sz as i32);
-            let badge_r = (theme.ctrl_radius * dpi * 0.5).clamp(2.0, 4.0 * dpi);
-            draw_rounded_rect_clipped(
-                pm,
-                badge_rect,
-                badge_r,
-                Some(pal.input_bg_eff),
-                Some((pal.border_eff, 1.0)),
-                bar,
-            );
-            let letter = title_str
-                .chars()
-                .next()
-                .map(|c| {
-                    if c == 'i' {
-                        "İ".to_string()
-                    } else {
-                        c.to_uppercase().collect()
-                    }
-                })
-                .unwrap_or_else(|| "★".to_string());
-            text.draw_line(
-                pm,
-                &letter,
-                badge_rect,
-                8.5 * dpi,
-                theme.fg,
-                false,
-                true,
-                TextAlign::Center,
-                badge_rect,
-            );
+                let title_str = if !bm.title.trim().is_empty() {
+                    bm.title.trim()
+                } else if let Some(ref dom) = domain_opt {
+                    dom.as_str()
+                } else {
+                    bm.url.trim()
+                };
+
+                if let Some(fav) = fav_pm {
+                    blit_favicon_clipped(pm, fav, ix, iy, icon_sz, chip_rect, 1.0);
+                } else {
+                    let badge_rect = Rect::new(ix, iy, icon_sz as i32, icon_sz as i32);
+                    let badge_r = (theme.ctrl_radius * dpi * 0.5).clamp(2.0, 4.0 * dpi);
+                    draw_rounded_rect_clipped(
+                        pm,
+                        badge_rect,
+                        badge_r,
+                        Some(pal.input_bg_eff),
+                        Some((pal.border_eff, 1.0)),
+                        bar,
+                    );
+                    let letter = title_str
+                        .chars()
+                        .next()
+                        .map(|c| {
+                            if c == 'i' {
+                                "İ".to_string()
+                            } else {
+                                c.to_uppercase().collect()
+                            }
+                        })
+                        .unwrap_or_else(|| "B".to_string());
+                    text.draw_line(
+                        pm,
+                        &letter,
+                        badge_rect,
+                        8.5 * dpi,
+                        theme.fg,
+                        false,
+                        true,
+                        TextAlign::Center,
+                        badge_rect,
+                    );
+                }
+
+                let tx = ix + icon_sz as i32 + ico_gap;
+                let tw = (chip_rect.right() - pad_r - tx).max(0);
+                if tw > 0 {
+                    let text_rect = Rect::new(tx, chip_rect.y, tw, chip_rect.h);
+                    text.draw_line(
+                        pm,
+                        title_str,
+                        text_rect,
+                        11.0 * dpi,
+                        theme.fg,
+                        false,
+                        false,
+                        TextAlign::Left,
+                        text_rect,
+                    );
+                }
+            }
         }
+    }
 
-        let tx = ix + icon_sz as i32 + ico_gap;
-        let tw = (chip_rect.right() - pad_r - tx).max(0);
-        if tw > 0 {
-            let text_rect = Rect::new(tx, chip_rect.y, tw, chip_rect.h);
-            text.draw_line(
-                pm,
-                title_str,
-                text_rect,
-                11.0 * dpi,
-                theme.fg,
-                false,
-                false,
-                TextAlign::Left,
-                text_rect,
-            );
-        }
+    if let Some(ins_x) = state.bookmark_drag_insert_x {
+        let bar_w = scale_px(2, dpi).max(2);
+        let pad_y = scale_px(3, dpi);
+        let ins_h = (bar.h - 2 * pad_y - 1).max(4);
+        let min_x = bar.x + scale_px(2, dpi);
+        let max_x = (bar.right() - scale_px(2, dpi) - bar_w).max(min_x);
+        let clamped_x = (ins_x - bar_w / 2).clamp(min_x, max_x);
+        let ins_rect = Rect::new(clamped_x, bar.y + pad_y, bar_w, ins_h);
+        draw_rounded_rect(pm, ins_rect, bar_w as f32 * 0.5, Some(theme.accent), None);
     }
 
     if !layout.bookmarks_bar_overflow.is_empty() {
@@ -1547,7 +1668,7 @@ fn draw_zoom_pill(
     let rect = state.layout.zoom_btn;
     let theme = state.theme;
     let hovered = state.hovered_target == HitTarget::ZoomPill;
-    let is_custom = state.zoom_percent != 100;
+    let is_custom = state.zoom_percent != state.default_zoom_percent;
     let hover_a = state.motion.hover_alpha.clamp(0.0, 1.0);
     let fill = if is_custom {
         pal.accent_soft_eff
@@ -1609,17 +1730,31 @@ fn draw_downloads_button(
         icons,
     );
     if active {
+        let pad = scale_px(4, dpi);
+        let track_w = (rect.w - 2 * pad).max(4);
+        let track_h = scale_px(2, dpi).max(2);
+        let track_y = (rect.bottom() - pad).max(rect.y);
+        let track = Rect::new(rect.x + pad, track_y, track_w, track_h);
         if let Some(pct) = state.download_progress_pct {
-            let pad = scale_px(4, dpi);
-            let track_w = (rect.w - 2 * pad).max(4);
-            let track_h = scale_px(2, dpi).max(2);
-            let track_y = (rect.bottom() - pad).max(rect.y);
-            let track = Rect::new(rect.x + pad, track_y, track_w, track_h);
             fill_rect(pm, track, pal.border_eff);
             let fill_w = ((track_w as f32) * (pct.min(100) as f32 / 100.0))
                 .round()
                 .clamp(1.0, track_w as f32) as i32;
             fill_rect(pm, Rect::new(track.x, track.y, fill_w, track.h), theme.accent);
+        } else if state.downloads_indeterminate {
+            fill_rect(pm, track, pal.border_eff);
+            let seg_w = ((track_w as f32) * 0.42).round().clamp(4.0, track_w as f32) as i32;
+            let phase = if state.downloads_anim_phase.is_finite() {
+                state.downloads_anim_phase.rem_euclid(1.0)
+            } else {
+                0.0
+            };
+            let travel = track_w + seg_w;
+            let seg_x = track.x - seg_w + ((travel as f32) * phase).round() as i32;
+            let seg = intersect_rect(Rect::new(seg_x, track.y, seg_w, track.h), track);
+            if !seg.is_empty() {
+                fill_rect(pm, seg, theme.accent);
+            }
         }
         let label = if state.active_downloads_count > 9 {
             "9+".to_string()
@@ -1649,6 +1784,19 @@ fn draw_downloads_button(
             true,
             TextAlign::Center,
             rect,
+        );
+    } else if state.downloads_completed_dot {
+        let dot_sz = scale_px(6, dpi).max(5);
+        let inset = scale_px(3, dpi);
+        let dx = (rect.right() - inset - dot_sz).max(rect.x);
+        let dy = rect.y + inset;
+        let dot_r = Rect::new(dx, dy, dot_sz, dot_sz);
+        draw_rounded_rect(
+            pm,
+            dot_r,
+            dot_sz as f32 * 0.5,
+            Some(theme.accent),
+            Some((pal.surface_eff, 1.0)),
         );
     }
 }
@@ -1800,6 +1948,21 @@ fn draw_url_box(
             scale_alpha(pal.specular_top, rest_spec_alpha),
             rest_border,
             1.0,
+        );
+    }
+
+    let sec_rect = state.layout.url_security_btn;
+    if !sec_rect.is_empty()
+        && !state.url_edit_active
+        && state.hovered_target == HitTarget::UrlSecurity
+    {
+        let sec_r = (theme.ctrl_radius * dpi).min(sec_rect.h as f32 * 0.5);
+        draw_rounded_rect(
+            pm,
+            sec_rect,
+            sec_r,
+            Some(scale_alpha(pal.hover_eff, hover_a)),
+            None,
         );
     }
 

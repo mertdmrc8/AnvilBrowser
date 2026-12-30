@@ -929,12 +929,21 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
         "Üst araç çubuğunda Ana Sayfa simgesini göster",
         s.show_home_button,
     );
-    write_toggle_row(
+    write_toggle_row_ex(
         &mut html,
         "show_bookmarks_bar",
         "Yer İmleri Çubuğu",
-        "Adres çubuğunun altında yer imleri şeridini göster (Ctrl+Shift+B)",
-        s.show_bookmarks_bar,
+        if data.is_private {
+            "Gizli pencerede yer işaretleri çubuğu devre dışıdır"
+        } else {
+            "Adres çubuğunun altında yer imleri şeridini göster (Ctrl+Shift+B)"
+        },
+        if data.is_private {
+            false
+        } else {
+            s.show_bookmarks_bar
+        },
+        data.is_private,
     );
     write_toggle_row(
         &mut html,
@@ -1679,6 +1688,7 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     post({{type:"set_default_zoom_percent",percent:pct}});
   }}));
   document.querySelectorAll("[data-toggle]").forEach((b)=>b.addEventListener("click",()=>{{
+    if(b.disabled)return;
     const on=b.getAttribute("aria-checked")==="true";
     post({{type:"set_toggle",key:b.getAttribute("data-toggle"),value:!on}});
   }}));
@@ -2812,13 +2822,26 @@ pub fn render_crash_html_with_options(
 }
 
 fn write_toggle_row(html: &mut String, key: &str, title: &str, sub: &str, on: bool) {
-    let checked = if on { "true" } else { "false" };
-    let cls = if on { "toggle on" } else { "toggle" };
+    write_toggle_row_ex(html, key, title, sub, on, false);
+}
+
+fn write_toggle_row_ex(
+    html: &mut String,
+    key: &str,
+    title: &str,
+    sub: &str,
+    on: bool,
+    disabled: bool,
+) {
+    let effective_on = on && !disabled;
+    let checked = if effective_on { "true" } else { "false" };
+    let cls = if effective_on { "toggle on" } else { "toggle" };
+    let dis_attr = if disabled { " disabled" } else { "" };
     let _ = write!(
         html,
         r#"      <div class="row">
         <div class="row-meta"><div class="row-title">{}</div><div class="row-sub">{}</div></div>
-        <button type="button" class="{cls}" role="switch" aria-checked="{checked}" data-toggle="{key}"><span class="knob"></span></button>
+        <button type="button" class="{cls}" role="switch" aria-checked="{checked}" data-toggle="{key}"{dis_attr}><span class="knob"></span></button>
       </div>
 "#,
         escape_html(title),
@@ -3009,6 +3032,7 @@ const SETTINGS_CSS: &str = r#"
 .seg-btn:active{transform:scale(.95);}
 .seg-btn.active{background:var(--accent-soft);color:var(--fg);font-weight:600;}
 .toggle{width:42px;height:24px;border-radius:999px;border:1px solid var(--border);background:var(--input-bg);padding:2px;cursor:pointer;display:flex;align-items:center;transition:background calc(180ms * var(--anim-scale)) ease,border-color calc(180ms * var(--anim-scale)) ease;}
+.toggle:disabled{opacity:.5;cursor:not-allowed;}
 .toggle.on{background:var(--accent);border-color:var(--accent);}
 .knob{width:18px;height:18px;border-radius:999px;background:var(--muted);box-shadow:0 1px 3px rgba(0,0,0,.22);transform:translateX(0);transition:transform calc(210ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1),background calc(160ms * var(--anim-scale)) ease;}
 .toggle.on .knob{transform:translateX(18px);background:var(--accent-fg);}
@@ -4041,5 +4065,31 @@ mod tests {
         assert!(!pw_html.contains(r#"data-pw-open="javascript:"#));
         assert!(pw_html.contains("open_password_site"));
         assert!(!pw_html.contains("innerHTML"));
+    }
+
+    #[test]
+    fn private_mode_settings_disables_show_bookmarks_bar_toggle() {
+        let html = render_settings_html(&SettingsPageData {
+            theme: theme_by_id(ThemeId::SunsetGlass),
+            settings: &Settings {
+                show_bookmarks_bar: true,
+                ..Settings::default()
+            },
+            workspaces: &[],
+            site_permissions: &[],
+            adblock_refresh_status: None,
+            adblock_refreshing: false,
+            update: UpdateBannerState::default(),
+            is_private: true,
+            chrome_all_importing: false,
+            chrome_profiles_loading: false,
+            chrome_profiles: &[],
+            is_default_browser: false,
+            status_message: None,
+        });
+        assert!(html.contains(
+            r#"class="toggle" role="switch" aria-checked="false" data-toggle="show_bookmarks_bar" disabled"#
+        ));
+        assert!(html.contains("Gizli pencerede yer işaretleri çubuğu devre dışıdır"));
     }
 }

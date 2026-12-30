@@ -108,6 +108,14 @@ impl NavHistory {
         self.entries.get(self.index).map(String::as_str)
     }
 
+    pub fn jump_to(&mut self, index: usize) -> Option<&str> {
+        if index >= self.entries.len() {
+            return None;
+        }
+        self.index = index;
+        self.entries.get(self.index).map(String::as_str)
+    }
+
     pub fn current(&self) -> &str {
         self.entries
             .get(self.index)
@@ -332,6 +340,16 @@ impl BrowserSession {
         tab.history.push_url(url);
     }
 
+    pub fn jump_history(&mut self, tab_id: TabId, target_index: usize) -> Option<String> {
+        let tab = self.tab_mut(tab_id)?;
+        let url = tab.history.jump_to(target_index)?.to_string();
+        if tab.url != url {
+            tab.url = url.clone();
+            tab.title = resolve_title(&url, "");
+        }
+        Some(url)
+    }
+
     pub fn close_tab(&mut self, tab_id: TabId, now_ms: u64) -> Option<CloseTabOutcome> {
         let (ws_idx, tab_idx) = self.find_tab_location(tab_id)?;
         let is_active_ws = self.workspaces[ws_idx].id == self.active_workspace;
@@ -552,8 +570,10 @@ impl BrowserSession {
         if from_idx != clamped_to {
             let tab = ws.tabs.remove(from_idx);
             ws.tabs.insert(clamped_to, tab);
+            true
+        } else {
+            false
         }
-        true
     }
 
     /// Toggles Split View on the active workspace. Returns `true` if Split View is now active.
@@ -1666,12 +1686,14 @@ mod tests {
         }
         assert_eq!(reopened_count, 15);
 
-        // Reorder tabs & reject out-of-bounds.
+        // Reorder tabs & reject out-of-bounds or clamped no-op moves.
         let t3 = session.open_tab("https://three.example", 1_600);
         let count = session.active_workspace().tabs.len();
         assert!(!session.reorder_tab(0, count));
         assert!(!session.reorder_tab(count, 0));
-        assert!(session.reorder_tab(0, count - 1));
+        // Sole pinned tab at index 0 clamps back to 0 (no actual movement).
+        assert!(!session.reorder_tab(0, count - 1));
+        assert!(session.reorder_tab(1, count - 1));
         assert_ne!(
             session.active_workspace().tabs[0].id,
             session.active_workspace().tabs[count - 1].id
@@ -2403,5 +2425,64 @@ mod tests {
         assert!(!w2.tabs[0].pinned);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reorder_tab_returns_false_when_clamped_at_pinned_boundary() {
+        let mut s = BrowserSession::new_default(100);
+        let t1 = s.focused_tab_id();
+        let t2 = s.open_tab("https://two.example/", 110);
+        let t3 = s.open_tab("https://three.example/", 120);
+        assert!(s.toggle_pin(t2));
+        // Order: [t2(P), t1, t3]
+        assert!(!s.reorder_tab(0, 2));
+        assert!(!s.reorder_tab(1, 0));
+        assert!(!s.reorder_tab(1, 1));
+        // Real moves still return true.
+        assert!(s.reorder_tab(2, 1));
+        let ids: Vec<TabId> = s.active_workspace().tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![t2, t3, t1]);
+    }
+
+    #[test]
+    fn nav_history_jump_to_and_session_jump_history_work() {
+        let mut hist = NavHistory::new("https://one.example/");
+        hist.push_url("https://two.example/");
+        hist.push_url("https://three.example/");
+        assert_eq!(hist.index, 2);
+
+        assert_eq!(hist.jump_to(0), Some("https://one.example/"));
+        assert_eq!(hist.index, 0);
+        assert_eq!(hist.current(), "https://one.example/");
+        assert_eq!(hist.jump_to(2), Some("https://three.example/"));
+        assert_eq!(hist.index, 2);
+        assert_eq!(hist.jump_to(3), None);
+        assert_eq!(hist.index, 2);
+
+        let mut session = BrowserSession::new_default(100);
+        let tid = session.focused_tab_id();
+        session.record_navigation(tid, "https://a.example/", "A");
+        session.record_navigation(tid, "https://b.example/", "B");
+        session.record_navigation(tid, "https://c.example/", "C");
+
+        // Entries: [anvil://home, https://a.example/, https://b.example/, https://c.example/]
+        assert_eq!(
+            session.jump_history(tid, 1),
+            Some("https://a.example/".to_string())
+        );
+        assert_eq!(session.tab(tid).unwrap().url, "https://a.example/");
+        assert_eq!(session.tab(tid).unwrap().history.index, 1);
+
+        assert_eq!(
+            session.jump_history(tid, 3),
+            Some("https://c.example/".to_string())
+        );
+        assert_eq!(session.tab(tid).unwrap().url, "https://c.example/");
+        assert_eq!(session.tab(tid).unwrap().history.index, 3);
+
+        // Out-of-bounds index and missing tab return None without mutating state.
+        assert_eq!(session.jump_history(tid, 99), None);
+        assert_eq!(session.tab(tid).unwrap().history.index, 3);
+        assert_eq!(session.jump_history(999_999, 0), None);
     }
 }

@@ -327,12 +327,14 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
             let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
             if ctrl_id == PALETTE_EDIT_CTRL_ID && notify == EN_CHANGE {
                 let _ = with_state::<PopoverState, _>(hwnd, |st| {
-                    if !st.palette_suppress_en_change
-                        && matches!(st.kind, Some(PopupKind::CommandPalette))
-                    {
-                        let query = read_hwnd_text(st.palette_edit_hwnd);
-                        let _ = st.action_tx.send(PopupAction::CommandPaletteQuery(query));
-                        (st.wake_ui)();
+                    if !st.palette_suppress_en_change {
+                        if let Some(ref mut kind) = st.kind {
+                            let text = read_hwnd_text(st.palette_edit_hwnd);
+                            if let Some(action) = sync_popover_edit_input(kind, text) {
+                                let _ = st.action_tx.send(action);
+                                (st.wake_ui)();
+                            }
+                        }
                     }
                 });
             }
@@ -936,7 +938,17 @@ pub(super) unsafe extern "system" fn palette_edit_subclass_proc(
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let alt = GetKeyState(VK_MENU.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-            if vk == 0x26 || vk == 0x28 || vk == 0x09 {
+            let is_form_input = with_state::<PopoverState, _>(pop_hwnd, |st| {
+                matches!(
+                    st.kind,
+                    Some(
+                        PopupKind::BookmarkPopover(_)
+                            | PopupKind::WorkspaceContextMenu { renaming: true, .. }
+                    )
+                )
+            })
+            .unwrap_or(false);
+            if !is_form_input && (vk == 0x26 || vk == 0x28 || vk == 0x09) {
                 let delta = if vk == 0x26 || (vk == 0x09 && shift) {
                     -1
                 } else {
@@ -953,13 +965,45 @@ pub(super) unsafe extern "system" fn palette_edit_subclass_proc(
             }
             if vk == 0x0D {
                 let _ = with_state::<PopoverState, _>(pop_hwnd, |st| {
-                    trigger_selected_popover_state(st, true);
+                    if let Some(PopupKind::BookmarkPopover(ref bm)) = st.kind {
+                        let text = read_hwnd_text(hwnd);
+                        let action = if bm.creating_folder {
+                            PopupAction::BookmarkCreateFolder(text)
+                        } else {
+                            PopupAction::UpdateBookmarkMeta {
+                                url: bm.url.clone(),
+                                title: text,
+                                group_name: bm.current_group.clone(),
+                            }
+                        };
+                        let _ = st.action_tx.send(action);
+                        (st.wake_ui)();
+                    } else if let Some(PopupKind::WorkspaceContextMenu {
+                        workspace_id,
+                        renaming: true,
+                        ..
+                    }) = st.kind
+                    {
+                        let text = read_hwnd_text(hwnd);
+                        let _ = st
+                            .action_tx
+                            .send(PopupAction::RenameWorkspace(workspace_id, text));
+                        (st.wake_ui)();
+                    } else {
+                        trigger_selected_popover_state(st, true);
+                    }
                 });
                 return LRESULT(0);
             }
             if vk == 0x1B {
                 let _ = with_state::<PopoverState, _>(pop_hwnd, |st| {
-                    let _ = st.action_tx.send(PopupAction::Dismiss);
+                    let action = match &st.kind {
+                        Some(PopupKind::BookmarkPopover(bm)) if bm.creating_folder => {
+                            PopupAction::BookmarkToggleNewFolder(false)
+                        }
+                        _ => PopupAction::Dismiss,
+                    };
+                    let _ = st.action_tx.send(action);
                     (st.wake_ui)();
                 });
                 return LRESULT(0);
@@ -1067,6 +1111,32 @@ pub(super) fn read_hwnd_text(hwnd: HWND) -> String {
         return String::new();
     }
     String::from_utf16_lossy(&buf[..copied as usize])
+}
+
+/// Synchronizes `PopupHost`'s in-memory `PopupKind` with live `EN_CHANGE` text from the native
+/// child `EDIT` control so click hit-tests (`Kaydet`, `Klasör Ekle`, workspace rename) emit the
+/// latest typed value immediately without waiting for a full redraw.
+pub(super) fn sync_popover_edit_input(kind: &mut PopupKind, text: String) -> Option<PopupAction> {
+    match kind {
+        PopupKind::CommandPalette => Some(PopupAction::CommandPaletteQuery(text)),
+        PopupKind::BookmarkPopover(bm) => {
+            if bm.creating_folder {
+                bm.new_folder_name = text.clone();
+            } else {
+                bm.title = text.clone();
+            }
+            Some(PopupAction::BookmarkEditInput(text))
+        }
+        PopupKind::WorkspaceContextMenu {
+            renaming: true,
+            name_draft,
+            ..
+        } => {
+            *name_draft = text.clone();
+            Some(PopupAction::WorkspaceRenameInput(text))
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn color_to_colorref(c: Color) -> COLORREF {

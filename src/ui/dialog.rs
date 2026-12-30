@@ -9,8 +9,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
-    MonitorFromWindow, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HGDIOBJ, MONITORINFO,
+    MonitorFromRect, MonitorFromWindow, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HGDIOBJ, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -26,9 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, UpdateLayeredWindow, GWLP_USERDATA, HTCLIENT, HWND_TOP, IDC_ARROW, IDC_HAND,
     MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, ULW_ALPHA, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows_core::{w, PCWSTR};
 
@@ -386,9 +386,9 @@ pub(crate) fn resolve_dialog_palette(
     };
 
     let scroll_thumb = if theme.is_dark {
-        Color::rgba(0xFF, 0xFF, 0xFF, 0x55)
+        Color::rgba(0xFF, 0xFF, 0xFF, 0x99)
     } else {
-        Color::rgba(0x14, 0x14, 0x13, 0x48)
+        Color::rgba(0x14, 0x14, 0x13, 0x99)
     };
 
     let checkbox_border = match theme.id {
@@ -1487,6 +1487,7 @@ struct ModalDialogState {
     win_x: i32,
     win_y: i32,
     render_state: DialogRenderState,
+    cached_bgra: Option<(i32, i32, Vec<u8>)>,
     tracking_leave: bool,
     dragging: bool,
     drag_start_cursor: POINT,
@@ -1498,8 +1499,8 @@ struct ModalDialogState {
 }
 
 impl ModalDialogState {
-    fn render_and_present(&mut self, hwnd: HWND) {
-        let spec = DialogSpec {
+    fn as_spec(&self) -> DialogSpec<'_> {
+        DialogSpec {
             title: &self.title,
             message: &self.message,
             tone: self.tone,
@@ -1508,23 +1509,93 @@ impl ModalDialogState {
             default_secondary: self.default_secondary,
             checkbox_label: self.checkbox_label.as_deref(),
             animations_enabled: self.anim_start.is_some(),
+        }
+    }
+
+    fn has_checkbox(&self) -> bool {
+        self.checkbox_label.is_some()
+    }
+
+    fn invalidate_cache(&mut self) {
+        self.cached_bgra = None;
+    }
+
+    fn toggle_checkbox(&mut self) {
+        self.render_state.checkbox_checked = !self.render_state.checkbox_checked;
+        self.invalidate_cache();
+    }
+
+    fn ensure_cached_bgra(&mut self) -> (u32, u32, &[u8]) {
+        let target_w = self.layout.win_w as i32;
+        let target_h = self.layout.win_h as i32;
+        let expected_len = (self.layout.win_w as usize)
+            .saturating_mul(self.layout.win_h as usize)
+            .saturating_mul(4);
+        let needs_render = match self.cached_bgra {
+            Some((cw, ch, ref buf)) => {
+                cw != target_w || ch != target_h || buf.len() != expected_len
+            }
+            None => true,
         };
-        let bgra = render_dialog_bgra(
-            &spec,
-            &self.theme,
-            &self.layout,
-            self.render_state,
-            self.dpi_scale,
-        );
-        present_layered_bgra(
-            hwnd,
-            self.win_x,
-            self.win_y,
-            self.layout.win_w,
-            self.layout.win_h,
-            &bgra,
-            self.current_alpha,
-        );
+        if needs_render {
+            let spec = self.as_spec();
+            let bgra = render_dialog_bgra(
+                &spec,
+                &self.theme,
+                &self.layout,
+                self.render_state,
+                self.dpi_scale,
+            );
+            self.cached_bgra = Some((target_w, target_h, bgra));
+        }
+        let Some((cw, ch, ref buf)) = self.cached_bgra else {
+            return (0, 0, &[]);
+        };
+        (cw.max(0) as u32, ch.max(0) as u32, buf.as_slice())
+    }
+
+    fn render_and_present(&mut self, hwnd: HWND) {
+        let win_x = self.win_x;
+        let win_y = self.win_y;
+        let alpha = self.current_alpha;
+        let (w, h, bgra) = self.ensure_cached_bgra();
+        present_layered_bgra(hwnd, win_x, win_y, w, h, bgra, alpha);
+    }
+
+    fn apply_dpi_change(&mut self, new_dpi_scale: f32, suggested: Option<RECT>, work: RECT) {
+        let dpi = safe_dpi(new_dpi_scale);
+        let work_w = (work.right - work.left).max(400);
+        let work_h = (work.bottom - work.top).max(320);
+        let spec = self.as_spec();
+        let new_layout = compute_dialog_layout(&spec, &self.theme, dpi, work_w, work_h);
+
+        let (center_x, center_y) = match suggested {
+            Some(s) if s.right > s.left && s.bottom > s.top => (
+                s.left + (s.right - s.left) / 2,
+                s.top + (s.bottom - s.top) / 2,
+            ),
+            _ => (
+                self.win_x + (self.layout.win_w as i32) / 2,
+                self.win_y + (self.layout.win_h as i32) / 2,
+            ),
+        };
+        let raw_win_x = center_x - (new_layout.win_w as i32) / 2;
+        let raw_win_y = center_y - (new_layout.win_h as i32) / 2;
+        let margin = scale_px(8, dpi);
+        let max_card_x = (work.right - margin - new_layout.card_rect.w).max(work.left + margin);
+        let max_card_y = (work.bottom - margin - new_layout.card_rect.h).max(work.top + margin);
+        let card_x = (raw_win_x + new_layout.card_rect.x).clamp(work.left + margin, max_card_x);
+        let card_y = (raw_win_y + new_layout.card_rect.y).clamp(work.top + margin, max_card_y);
+
+        self.dpi_scale = dpi;
+        self.layout = new_layout;
+        self.render_state.scroll_offset = self
+            .render_state
+            .scroll_offset
+            .clamp(0, self.layout.max_scroll);
+        self.win_x = card_x - self.layout.card_rect.x;
+        self.win_y = card_y - self.layout.card_rect.y;
+        self.invalidate_cache();
     }
 
     fn finish(&mut self, confirmed: bool) {
@@ -1535,16 +1606,33 @@ impl ModalDialogState {
         self.done = true;
     }
 
-    fn activate_focused(&mut self) {
+    fn activate_focused(&mut self) -> Option<DialogResult> {
         match self.render_state.focus {
-            DialogFocus::Primary => self.finish(true),
-            DialogFocus::Secondary => self.finish(false),
+            DialogFocus::Primary => {
+                self.finish(true);
+                Some(self.result)
+            }
+            DialogFocus::Secondary => {
+                self.finish(false);
+                Some(self.result)
+            }
             DialogFocus::Checkbox => {
-                let confirm_default = !(self.default_secondary && self.secondary_label.is_some());
-                self.finish(confirm_default);
+                if self.has_checkbox() {
+                    self.toggle_checkbox();
+                    None
+                } else {
+                    let confirm_default =
+                        !(self.default_secondary && self.secondary_label.is_some());
+                    self.finish(confirm_default);
+                    Some(self.result)
+                }
             }
         }
     }
+}
+
+fn is_select_object_error(obj: HGDIOBJ) -> bool {
+    obj.is_invalid() || obj.0 as isize == -1
 }
 
 fn present_layered_bgra(
@@ -1586,9 +1674,15 @@ fn present_layered_bgra(
         };
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
         if let Ok(hbmp) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            if !bits.is_null() {
+            if !hbmp.is_invalid() && !bits.is_null() {
                 std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
                 let old_obj = SelectObject(mem_dc, HGDIOBJ(hbmp.0));
+                if is_select_object_error(old_obj) {
+                    let _ = DeleteObject(HGDIOBJ(hbmp.0));
+                    let _ = DeleteDC(mem_dc);
+                    let _ = ReleaseDC(None, screen_dc);
+                    return;
+                }
                 let pt_dst = POINT { x: win_x, y: win_y };
                 let pt_src = POINT { x: 0, y: 0 };
                 let sz = SIZE {
@@ -1614,7 +1708,9 @@ fn present_layered_bgra(
                 );
                 let _ = SelectObject(mem_dc, old_obj);
             }
-            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            if !hbmp.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            }
         }
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(None, screen_dc);
@@ -1672,6 +1768,28 @@ unsafe extern "system" fn dialog_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            let new_scale = safe_dpi(new_dpi / 96.0);
+            let suggested = (lparam.0 != 0).then(|| *(lparam.0 as *const RECT));
+            let work = suggested
+                .map_or_else(|| monitor_work_area_for(hwnd), monitor_work_area_for_rect);
+            let _ = with_dialog_state(hwnd, |st| {
+                st.apply_dpi_change(new_scale, suggested, work);
+                if st.dragging {
+                    st.drag_start_win = POINT {
+                        x: st.win_x,
+                        y: st.win_y,
+                    };
+                    let mut cur = POINT::default();
+                    if GetCursorPos(&mut cur).is_ok() {
+                        st.drag_start_cursor = cur;
+                    }
+                }
+                st.render_and_present(hwnd);
+            });
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let (x, y) = cursor_xy_from_lparam(lparam);
             let mut need_track = false;
@@ -1704,6 +1822,7 @@ unsafe extern "system" fn dialog_wnd_proc(
                 let hit = hit_test_dialog(&st.layout, x, y);
                 if hit != st.render_state.hovered {
                     st.render_state.hovered = hit;
+                    st.invalidate_cache();
                     st.render_and_present(hwnd);
                 }
             });
@@ -1723,6 +1842,7 @@ unsafe extern "system" fn dialog_wnd_proc(
                 st.tracking_leave = false;
                 if st.render_state.hovered != DialogHitTarget::None {
                     st.render_state.hovered = DialogHitTarget::None;
+                    st.invalidate_cache();
                     st.render_and_present(hwnd);
                 }
             });
@@ -1754,7 +1874,10 @@ unsafe extern "system" fn dialog_wnd_proc(
             let _ = SetFocus(Some(hwnd));
             let _ = with_dialog_state(hwnd, |st| {
                 let hit = hit_test_dialog(&st.layout, x, y);
-                st.render_state.hovered = hit;
+                if hit != st.render_state.hovered {
+                    st.render_state.hovered = hit;
+                    st.invalidate_cache();
+                }
                 if hit == DialogHitTarget::HeaderDrag {
                     let mut cur = POINT::default();
                     if GetCursorPos(&mut cur).is_ok() {
@@ -1784,6 +1907,7 @@ unsafe extern "system" fn dialog_wnd_proc(
                         DialogHitTarget::Primary => st.render_state.focus = DialogFocus::Primary,
                         _ => {}
                     }
+                    st.invalidate_cache();
                     let _ = SetCapture(hwnd);
                     st.render_and_present(hwnd);
                 }
@@ -1816,12 +1940,12 @@ unsafe extern "system" fn dialog_wnd_proc(
                                 return;
                             }
                             DialogHitTarget::Checkbox => {
-                                st.render_state.checkbox_checked =
-                                    !st.render_state.checkbox_checked;
+                                st.toggle_checkbox();
                             }
                             _ => {}
                         }
                     }
+                    st.invalidate_cache();
                     st.render_and_present(hwnd);
                 }
             });
@@ -1835,6 +1959,7 @@ unsafe extern "system" fn dialog_wnd_proc(
                 st.dragging = false;
                 if st.render_state.pressed != DialogHitTarget::None {
                     st.render_state.pressed = DialogHitTarget::None;
+                    st.invalidate_cache();
                     st.render_and_present(hwnd);
                 }
             });
@@ -1852,6 +1977,7 @@ unsafe extern "system" fn dialog_wnd_proc(
                     .clamp(0, st.layout.max_scroll);
                 if next != st.render_state.scroll_offset {
                     st.render_state.scroll_offset = next;
+                    st.invalidate_cache();
                     st.render_and_present(hwnd);
                 }
             });
@@ -1864,38 +1990,40 @@ unsafe extern "system" fn dialog_wnd_proc(
                     st.finish(false);
                     return;
                 }
-                if vk == VK_RETURN.0 {
-                    st.activate_focused();
-                    return;
-                }
-                if vk == VK_SPACE.0 {
-                    if st.render_state.focus == DialogFocus::Checkbox {
-                        st.render_state.checkbox_checked = !st.render_state.checkbox_checked;
+                if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                    if st.activate_focused().is_none() {
                         st.render_and_present(hwnd);
-                    } else {
-                        st.activate_focused();
                     }
                     return;
                 }
-                let has_cb = st.checkbox_label.is_some();
+                let has_cb = st.has_checkbox();
                 let has_sec = st.secondary_label.is_some();
                 if vk == VK_TAB.0 {
                     let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                    st.render_state.focus =
-                        cycle_focus(st.render_state.focus, has_cb, has_sec, shift_down);
-                    st.render_and_present(hwnd);
+                    let next = cycle_focus(st.render_state.focus, has_cb, has_sec, shift_down);
+                    if next != st.render_state.focus {
+                        st.render_state.focus = next;
+                        st.invalidate_cache();
+                        st.render_and_present(hwnd);
+                    }
                     return;
                 }
                 if vk == VK_LEFT.0 {
-                    st.render_state.focus =
-                        cycle_focus(st.render_state.focus, has_cb, has_sec, true);
-                    st.render_and_present(hwnd);
+                    let next = cycle_focus(st.render_state.focus, has_cb, has_sec, true);
+                    if next != st.render_state.focus {
+                        st.render_state.focus = next;
+                        st.invalidate_cache();
+                        st.render_and_present(hwnd);
+                    }
                     return;
                 }
                 if vk == VK_RIGHT.0 {
-                    st.render_state.focus =
-                        cycle_focus(st.render_state.focus, has_cb, has_sec, false);
-                    st.render_and_present(hwnd);
+                    let next = cycle_focus(st.render_state.focus, has_cb, has_sec, false);
+                    if next != st.render_state.focus {
+                        st.render_state.focus = next;
+                        st.invalidate_cache();
+                        st.render_and_present(hwnd);
+                    }
                     return;
                 }
                 if (vk == VK_UP.0 || vk == VK_DOWN.0) && st.layout.max_scroll > 0 {
@@ -1905,6 +2033,7 @@ unsafe extern "system" fn dialog_wnd_proc(
                         .clamp(0, st.layout.max_scroll);
                     if next != st.render_state.scroll_offset {
                         st.render_state.scroll_offset = next;
+                        st.invalidate_cache();
                         st.render_and_present(hwnd);
                     }
                 }
@@ -1950,6 +2079,24 @@ fn ensure_dialog_class_registered(hinst: HINSTANCE) {
 
 fn monitor_work_area_for(owner: HWND) -> RECT {
     let mon = unsafe { MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(mon, &mut mi).as_bool() } {
+        mi.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 800,
+        }
+    }
+}
+
+fn monitor_work_area_for_rect(rect: RECT) -> RECT {
+    let mon = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -2062,6 +2209,7 @@ pub fn show_modal_dialog(
             checkbox_checked: false,
             scroll_offset: 0,
         },
+        cached_bgra: None,
         tracking_leave: false,
         dragging: false,
         drag_start_cursor: POINT::default(),
@@ -2484,5 +2632,225 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn make_test_modal_state(spec: &DialogSpec<'_>, theme: &ThemeTokens, dpi: f32) -> ModalDialogState {
+        let layout = compute_dialog_layout(spec, theme, dpi, 1280, 800);
+        ModalDialogState {
+            title: spec.title.to_string(),
+            message: spec.message.to_string(),
+            tone: spec.tone,
+            primary_label: spec.primary_label.to_string(),
+            secondary_label: spec.secondary_label.map(str::to_string),
+            default_secondary: spec.default_secondary,
+            checkbox_label: spec.checkbox_label.map(str::to_string),
+            theme: *theme,
+            dpi_scale: dpi,
+            layout,
+            win_x: 100,
+            win_y: 120,
+            render_state: DialogRenderState {
+                hovered: DialogHitTarget::None,
+                pressed: DialogHitTarget::None,
+                focus: initial_focus(spec),
+                checkbox_checked: false,
+                scroll_offset: 0,
+            },
+            cached_bgra: None,
+            tracking_leave: false,
+            dragging: false,
+            drag_start_cursor: POINT::default(),
+            drag_start_win: POINT { x: 100, y: 120 },
+            anim_start: spec.animations_enabled.then(Instant::now),
+            current_alpha: if spec.animations_enabled { 0 } else { 255 },
+            done: false,
+            result: DialogResult {
+                confirmed: false,
+                checkbox_checked: false,
+            },
+        }
+    }
+
+    #[test]
+    fn select_object_error_guard_detects_null_and_hgdi_error() {
+        assert!(is_select_object_error(HGDIOBJ(std::ptr::null_mut())));
+        assert!(is_select_object_error(HGDIOBJ((-1isize) as *mut _)));
+        assert!(!is_select_object_error(HGDIOBJ(0x5678usize as *mut _)));
+    }
+
+    #[test]
+    fn scroll_thumb_meets_wcag_3_to_1_contrast_across_all_8_themes() {
+        let themes = all_themes();
+        assert_eq!(themes.len(), 8);
+        for theme in themes {
+            let fallback = if theme.is_dark {
+                Color::hex(0x000000)
+            } else {
+                Color::hex(0xFFFFFF)
+            };
+            let base_bg = theme.bg.opaque_over(fallback);
+            for tone in [DialogTone::Info, DialogTone::Warning, DialogTone::Danger] {
+                let pal = resolve_dialog_palette(theme, tone, 1.0);
+                let card_opaque = pal.card_bg.opaque_over(base_bg);
+                let thumb_eff = pal.scroll_thumb.opaque_over(card_opaque);
+                let ratio = contrast_ratio(thumb_eff, card_opaque);
+                assert!(
+                    ratio >= 3.0,
+                    "{} ({tone:?}) scroll_thumb contrast {:.2} < 3.0 against card_opaque {}",
+                    theme.code,
+                    ratio,
+                    card_opaque.to_hex_rgb()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn activate_focused_on_checkbox_toggles_without_closing() {
+        let theme = theme_by_id(ThemeId::SunsetGlass);
+        let spec = sample_confirm_spec();
+        assert!(spec.default_secondary);
+        let mut st = make_test_modal_state(&spec, theme, 1.0);
+        st.render_state.focus = DialogFocus::Checkbox;
+        let _ = st.ensure_cached_bgra();
+        assert!(st.cached_bgra.is_some());
+
+        // First Enter toggles checkbox to true, invalidates cache, and does NOT close.
+        let res1 = st.activate_focused();
+        assert_eq!(res1, None);
+        assert!(st.render_state.checkbox_checked);
+        assert!(!st.done);
+        assert!(st.cached_bgra.is_none());
+
+        // Second Enter toggles checkbox back to false without closing.
+        let res2 = st.activate_focused();
+        assert_eq!(res2, None);
+        assert!(!st.render_state.checkbox_checked);
+        assert!(!st.done);
+
+        // Toggle back on, then move focus to Primary and activate -> confirms with checkbox=true.
+        assert_eq!(st.activate_focused(), None);
+        assert!(st.render_state.checkbox_checked);
+        st.render_state.focus = DialogFocus::Primary;
+        let res3 = st.activate_focused();
+        assert_eq!(
+            res3,
+            Some(DialogResult {
+                confirmed: true,
+                checkbox_checked: true,
+            })
+        );
+        assert!(st.done);
+    }
+
+    #[test]
+    fn cached_bgra_reused_across_fade_ticks_and_invalidated_on_state_change() {
+        let theme = theme_by_id(ThemeId::SwissInk);
+        let spec = sample_confirm_spec();
+        let mut st = make_test_modal_state(&spec, theme, 1.0);
+        assert!(st.cached_bgra.is_none());
+
+        let (w1, h1, ptr1) = {
+            let (w, h, buf) = st.ensure_cached_bgra();
+            (w, h, buf.as_ptr())
+        };
+        assert_eq!(w1, st.layout.win_w);
+        assert_eq!(h1, st.layout.win_h);
+
+        // Simulate multiple 16ms fade-in alpha updates without visual state mutation:
+        // buffer pointer must remain identical (zero re-render / zero reallocation).
+        for alpha in [42u8, 128, 210, 255] {
+            st.current_alpha = alpha;
+            let (w2, h2, ptr2) = {
+                let (w, h, buf) = st.ensure_cached_bgra();
+                (w, h, buf.as_ptr())
+            };
+            assert_eq!((w2, h2), (w1, h1));
+            assert_eq!(ptr2, ptr1, "fade-in tick must reuse cached BGRA buffer");
+        }
+
+        // Visual state change invalidates the cache and produces a fresh render.
+        st.render_state.hovered = DialogHitTarget::Primary;
+        st.invalidate_cache();
+        assert!(st.cached_bgra.is_none());
+        let (w3, h3, len3) = {
+            let (w, h, buf) = st.ensure_cached_bgra();
+            (w, h, buf.len())
+        };
+        assert_eq!((w3, h3), (w1, h1));
+        assert_eq!(len3, (w3 as usize) * (h3 as usize) * 4);
+    }
+
+    #[test]
+    fn apply_dpi_change_rescales_layout_syncs_position_and_invalidates_cache() {
+        let theme = theme_by_id(ThemeId::SwissBlueprint);
+        let long_msg = (1..=35)
+            .map(|i| format!("Satır {i}: DPI değişikliği sırasında kaydırma ve yerleşim testi."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let spec = DialogSpec {
+            title: "DPI Testi",
+            message: &long_msg,
+            tone: DialogTone::Info,
+            primary_label: "Tamam",
+            secondary_label: Some("İptal"),
+            default_secondary: false,
+            checkbox_label: Some("Hatırla"),
+            animations_enabled: false,
+        };
+        let mut st = make_test_modal_state(&spec, theme, 1.0);
+        let old_w = st.layout.win_w;
+        let old_h = st.layout.win_h;
+        st.render_state.scroll_offset = st.layout.max_scroll;
+        let _ = st.ensure_cached_bgra();
+        assert!(st.cached_bgra.is_some());
+
+        // Move to a 200% HiDPI monitor (3840x2160) with a suggested RECT.
+        let hidpi_work = RECT {
+            left: 1920,
+            top: 0,
+            right: 5760,
+            bottom: 2100,
+        };
+        let suggested = RECT {
+            left: 2500,
+            top: 400,
+            right: 3400,
+            bottom: 1200,
+        };
+        st.apply_dpi_change(2.0, Some(suggested), hidpi_work);
+
+        assert!((st.dpi_scale - 2.0).abs() < f32::EPSILON);
+        assert!(st.cached_bgra.is_none(), "DPI change must invalidate BGRA cache");
+        assert!(
+            st.layout.win_w > old_w && st.layout.win_h > old_h,
+            "200% DPI layout ({}x{}) must scale above 100% ({}x{})",
+            st.layout.win_w,
+            st.layout.win_h,
+            old_w,
+            old_h
+        );
+        assert!(st.render_state.scroll_offset <= st.layout.max_scroll);
+
+        // Card must remain cleanly inside the target monitor work area.
+        let card_left = st.win_x + st.layout.card_rect.x;
+        let card_top = st.win_y + st.layout.card_rect.y;
+        assert!(card_left >= hidpi_work.left);
+        assert!(card_top >= hidpi_work.top);
+        assert!(card_left + st.layout.card_rect.w <= hidpi_work.right);
+        assert!(card_top + st.layout.card_rect.h <= hidpi_work.bottom);
+
+        // Suggested rect protruding off-screen gets clamped back inside work area.
+        let offscreen = RECT {
+            left: 5700,
+            top: 2050,
+            right: 6500,
+            bottom: 2800,
+        };
+        st.apply_dpi_change(1.5, Some(offscreen), hidpi_work);
+        let card_right = st.win_x + st.layout.card_rect.x + st.layout.card_rect.w;
+        let card_bottom = st.win_y + st.layout.card_rect.y + st.layout.card_rect.h;
+        assert!(card_right <= hidpi_work.right);
+        assert!(card_bottom <= hidpi_work.bottom);
     }
 }

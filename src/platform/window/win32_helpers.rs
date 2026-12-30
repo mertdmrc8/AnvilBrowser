@@ -1,8 +1,8 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI8, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{
@@ -57,6 +57,10 @@ impl Drop for ComGuard {
     }
 }
 
+fn is_select_object_error(obj: HGDIOBJ) -> bool {
+    obj.is_invalid() || obj.0 as isize == -1
+}
+
 pub(super) struct EditScratchDib {
     mem_dc: HDC,
     hbmp: HBITMAP,
@@ -69,7 +73,7 @@ pub(super) struct EditScratchDib {
 impl Drop for EditScratchDib {
     fn drop(&mut self) {
         unsafe {
-            if !self.mem_dc.is_invalid() {
+            if !self.mem_dc.is_invalid() && !is_select_object_error(self.old_obj) {
                 let _ = SelectObject(self.mem_dc, self.old_obj);
             }
             if !self.hbmp.is_invalid() {
@@ -164,6 +168,13 @@ impl EditStyle {
                 }
             };
             let old_obj = unsafe { SelectObject(mem_dc, hbmp.into()) };
+            if is_select_object_error(old_obj) {
+                unsafe {
+                    let _ = DeleteObject(hbmp.into());
+                    let _ = DeleteDC(mem_dc);
+                }
+                return false;
+            }
             *slot = Some(EditScratchDib {
                 mem_dc,
                 hbmp,
@@ -358,6 +369,37 @@ pub(crate) fn load_app_icon(hinst: HINSTANCE, cx: i32, cy: i32) -> HICON {
     .unwrap_or_default()
 }
 
+/// Returns `true` when pressing `Ctrl+Alt+<vk>` on the current thread's keyboard layout
+/// translates to a printable character or dead key (e.g., Turkish Q/F `LCtrl+LAlt+1..9`
+/// producing `>`, `£`, `#`, `$`, `½`, `{`, `[`, `]`, `}`).
+///
+/// Uses `ToUnicodeEx` with flag `0x4` (`MENU_DONOTCHANGE_KEYSTATE`) so dead-key state is
+/// never mutated.
+pub(crate) fn ctrl_alt_produces_char(vk: u32) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MapVirtualKeyExW, ToUnicodeEx, MAPVK_VK_TO_VSC, VK_CONTROL, VK_MENU,
+    };
+
+    const DO_NOT_CHANGE_KEYSTATE: u32 = 0x4;
+    let hkl = unsafe { GetKeyboardLayout(0) };
+    let scan_code = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, Some(hkl)) };
+    let mut key_state = [0u8; 256];
+    key_state[VK_CONTROL.0 as usize] = 0x80;
+    key_state[VK_MENU.0 as usize] = 0x80;
+    let mut buf = [0u16; 8];
+    let res = unsafe {
+        ToUnicodeEx(
+            vk,
+            scan_code,
+            &key_state,
+            &mut buf,
+            DO_NOT_CHANGE_KEYSTATE,
+            Some(hkl),
+        )
+    };
+    res != 0
+}
+
 
 pub(super) fn read_window_text(hwnd: HWND) -> String {
     let len = unsafe { GetWindowTextLengthW(hwnd) };
@@ -493,40 +535,32 @@ pub(super) fn delete_prev_word_in_edit(hwnd: HWND) {
     }
 }
 
-/// Cached autohide taskbar edge: `-1` = uncached, `0..=3` = ABE edge, `4` = not autohidden.
-static AUTOHIDE_TASKBAR_CACHE: AtomicI8 = AtomicI8::new(-1);
+type MonitorRectKey = (i32, i32, i32, i32);
 
-pub(super) fn invalidate_autohide_taskbar_cache() {
-    AUTOHIDE_TASKBAR_CACHE.store(-1, Ordering::Release);
+/// Per-monitor cached autohide taskbar edge: `0..=3` = `ABE_*` edge, `-1` = no autohide taskbar
+/// on that monitor.
+static AUTOHIDE_TASKBAR_CACHE: OnceLock<Mutex<HashMap<MonitorRectKey, i8>>> = OnceLock::new();
+
+fn autohide_taskbar_cache() -> &'static Mutex<HashMap<MonitorRectKey, i8>> {
+    AUTOHIDE_TASKBAR_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(super) fn adjust_maximized_rect_for_autohide_taskbar(work: &mut RECT, monitor: RECT) {
-    // Fast path: when the taskbar is docked (not autohidden), `rcWork` is already smaller than
-    // `rcMonitor`, so return immediately with ZERO cross-process `SHAppBarMessage` IPCs.
-    if *work != monitor {
-        return;
-    }
+fn monitor_rect_key(monitor: RECT) -> MonitorRectKey {
+    (monitor.left, monitor.top, monitor.right, monitor.bottom)
+}
 
-    let apply_edge = |rc: &mut RECT, edge: i8| match edge {
-        0 => rc.left = rc.left.saturating_add(1),
-        1 => rc.top = rc.top.saturating_add(1),
-        2 => rc.right = rc.right.saturating_sub(1),
-        3 => rc.bottom = rc.bottom.saturating_sub(1),
-        _ => {}
-    };
-
-    let cached = AUTOHIDE_TASKBAR_CACHE.load(Ordering::Acquire);
-    if cached == 4 {
-        return;
+pub(super) fn invalidate_autohide_taskbar_cache() {
+    if let Ok(mut map) = autohide_taskbar_cache().lock() {
+        map.clear();
     }
-    if (0..=3).contains(&cached) {
-        apply_edge(work, cached);
-        return;
-    }
+}
 
-    const ABM_GETSTATE: u32 = 0x0000_0004;
-    const ABM_GETTASKBARPOS: u32 = 0x0000_0005;
-    const ABS_AUTOHIDE: usize = 0x1;
+fn query_autohide_taskbar_edge(monitor: RECT) -> Option<u32> {
+    const ABM_GETAUTOHIDEBAREX: u32 = 0x0000_000B;
+    const ABE_LEFT: u32 = 0;
+    const ABE_TOP: u32 = 1;
+    const ABE_RIGHT: u32 = 2;
+    const ABE_BOTTOM: u32 = 3;
     #[repr(C)]
     #[allow(clippy::upper_case_acronyms)]
     struct APPBARDATA {
@@ -541,27 +575,78 @@ pub(super) fn adjust_maximized_rect_for_autohide_taskbar(work: &mut RECT, monito
     extern "system" {
         fn SHAppBarMessage(dw_message: u32, p_data: *mut APPBARDATA) -> usize;
     }
-    let mut abd = APPBARDATA {
-        cb_size: size_of::<APPBARDATA>() as u32,
-        hwnd: 0,
-        u_callback_message: 0,
-        u_edge: 0,
-        rc: RECT::default(),
-        l_param: 0,
-    };
-    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
-    if (state & ABS_AUTOHIDE) == 0 {
-        AUTOHIDE_TASKBAR_CACHE.store(4, Ordering::Release);
+
+    for edge in [ABE_BOTTOM, ABE_TOP, ABE_LEFT, ABE_RIGHT] {
+        let mut abd = APPBARDATA {
+            cb_size: size_of::<APPBARDATA>() as u32,
+            hwnd: 0,
+            u_callback_message: 0,
+            u_edge: edge,
+            rc: monitor,
+            l_param: 0,
+        };
+        let hwnd = unsafe { SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut abd) };
+        if hwnd != 0 {
+            return Some(edge);
+        }
+    }
+    None
+}
+
+fn apply_autohide_edge(rc: &mut RECT, edge: i8) {
+    match edge {
+        0 => rc.left = rc.left.saturating_add(1),
+        1 => rc.top = rc.top.saturating_add(1),
+        2 => rc.right = rc.right.saturating_sub(1),
+        3 => rc.bottom = rc.bottom.saturating_sub(1),
+        _ => {}
+    }
+}
+
+fn adjust_maximized_rect_with_query(
+    work: &mut RECT,
+    monitor: RECT,
+    cache: &Mutex<HashMap<MonitorRectKey, i8>>,
+    query_edge: impl FnOnce(RECT) -> Option<u32>,
+) {
+    // Fast path: when the taskbar is docked (not autohidden), `rcWork` is already smaller than
+    // `rcMonitor`, so return immediately with ZERO cross-process `SHAppBarMessage` IPCs.
+    if *work != monitor {
         return;
     }
-    let ok = unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &mut abd) };
-    let edge: i8 = if ok != 0 && abd.u_edge <= 3 {
-        abd.u_edge as i8
-    } else {
-        3
+
+    let key = monitor_rect_key(monitor);
+    if let Ok(map) = cache.lock() {
+        if let Some(&cached) = map.get(&key) {
+            if (0..=3).contains(&cached) {
+                apply_autohide_edge(work, cached);
+            }
+            return;
+        }
+    }
+
+    let cached: i8 = match query_edge(monitor) {
+        Some(edge) if edge <= 3 => edge as i8,
+        _ => -1,
     };
-    AUTOHIDE_TASKBAR_CACHE.store(edge, Ordering::Release);
-    apply_edge(work, edge);
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= 32 {
+            map.clear();
+        }
+        map.insert(key, cached);
+    }
+    if (0..=3).contains(&cached) {
+        apply_autohide_edge(work, cached);
+    }
+}
+
+pub(super) fn adjust_maximized_rect_for_autohide_taskbar(work: &mut RECT, monitor: RECT) {
+    adjust_maximized_rect_with_query(
+        work,
+        monitor,
+        autohide_taskbar_cache(),
+        query_autohide_taskbar_edge,
+    );
 }
 
 pub(super) fn is_unc_or_network_path(path: &str) -> bool {
@@ -873,6 +958,53 @@ pub(super) fn shell_reveal_in_explorer(path: &str) -> bool {
         )
     };
     res > 32
+}
+
+pub(super) fn read_clipboard_unicode_text(hwnd: HWND) -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_CLIPBOARD_UNITS: usize = 64 * 1024;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(h_wnd_new_owner: isize) -> i32;
+        fn GetClipboardData(u_format: u32) -> isize;
+        fn CloseClipboard() -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(h_mem: isize) -> *mut u8;
+        fn GlobalUnlock(h_mem: isize) -> i32;
+        fn GlobalSize(h_mem: isize) -> usize;
+    }
+    unsafe {
+        if OpenClipboard(hwnd.0 as isize) == 0 {
+            return None;
+        }
+        let mut out = None;
+        let hdata = GetClipboardData(CF_UNICODETEXT);
+        if hdata != 0 {
+            let bytes = GlobalSize(hdata);
+            let max_units = (bytes / 2).min(MAX_CLIPBOARD_UNITS);
+            let ptr = GlobalLock(hdata);
+            if !ptr.is_null() && max_units > 0 {
+                let mut units = Vec::with_capacity(max_units.min(1024));
+                for i in 0..max_units {
+                    let lo = *ptr.add(i * 2);
+                    let hi = *ptr.add(i * 2 + 1);
+                    let u = u16::from_le_bytes([lo, hi]);
+                    if u == 0 {
+                        break;
+                    }
+                    units.push(u);
+                }
+                let _ = GlobalUnlock(hdata);
+                out = Some(String::from_utf16_lossy(&units));
+            } else if !ptr.is_null() {
+                let _ = GlobalUnlock(hdata);
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
 }
 
 pub(super) fn copy_text_to_clipboard_plain(hwnd: HWND, text: &str) -> bool {
@@ -1413,5 +1545,128 @@ pub(super) fn write_cf_dib_to_clipboard(hwnd: HWND, dib: &[u8]) -> Result<(), St
         } else {
             Err("Görsel panoya yazılamadı.".to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn select_object_error_detects_null_and_hgdi_error() {
+        assert!(is_select_object_error(HGDIOBJ(std::ptr::null_mut())));
+        assert!(is_select_object_error(HGDIOBJ((-1isize) as *mut _)));
+        assert!(!is_select_object_error(HGDIOBJ(0x1234usize as *mut _)));
+    }
+
+    #[test]
+    fn autohide_taskbar_cache_isolates_monitors_and_invalidates() {
+        let cache = Mutex::new(HashMap::new());
+        let primary = make_rect(0, 0, 1920, 1080);
+        let secondary = make_rect(1920, 0, 3840, 1080);
+        let tertiary = make_rect(-1920, 0, 0, 1080);
+
+        // Docked taskbar fast-path: work != monitor must never query or trim.
+        let mut docked_work = make_rect(0, 0, 1920, 1040);
+        let mut query_calls = 0usize;
+        adjust_maximized_rect_with_query(&mut docked_work, primary, &cache, |_| {
+            query_calls += 1;
+            Some(3)
+        });
+        assert_eq!(query_calls, 0);
+        assert_eq!(docked_work, make_rect(0, 0, 1920, 1040));
+
+        // Primary monitor has a bottom autohide taskbar (edge 3) -> trims bottom by 1px.
+        let mut p_work = primary;
+        adjust_maximized_rect_with_query(&mut p_work, primary, &cache, |m| {
+            query_calls += 1;
+            assert_eq!(m, primary);
+            Some(3)
+        });
+        assert_eq!(query_calls, 1);
+        assert_eq!(p_work, make_rect(0, 0, 1920, 1079));
+
+        // Secondary monitor has NO autohide taskbar -> must NEVER be trimmed.
+        let mut s_work = secondary;
+        adjust_maximized_rect_with_query(&mut s_work, secondary, &cache, |m| {
+            query_calls += 1;
+            assert_eq!(m, secondary);
+            None
+        });
+        assert_eq!(query_calls, 2);
+        assert_eq!(s_work, secondary);
+
+        // Tertiary monitor has a left autohide taskbar (edge 0) -> trims left by 1px.
+        let mut t_work = tertiary;
+        adjust_maximized_rect_with_query(&mut t_work, tertiary, &cache, |m| {
+            query_calls += 1;
+            assert_eq!(m, tertiary);
+            Some(0)
+        });
+        assert_eq!(query_calls, 3);
+        assert_eq!(t_work, make_rect(-1919, 0, 0, 1080));
+
+        // Repeat queries hit the per-monitor cache without invoking query_edge.
+        let mut p_work2 = primary;
+        let mut s_work2 = secondary;
+        let mut t_work2 = tertiary;
+        adjust_maximized_rect_with_query(&mut p_work2, primary, &cache, |_| {
+            query_calls += 1;
+            None
+        });
+        adjust_maximized_rect_with_query(&mut s_work2, secondary, &cache, |_| {
+            query_calls += 1;
+            Some(3)
+        });
+        adjust_maximized_rect_with_query(&mut t_work2, tertiary, &cache, |_| {
+            query_calls += 1;
+            Some(2)
+        });
+        assert_eq!(query_calls, 3);
+        assert_eq!(p_work2, make_rect(0, 0, 1920, 1079));
+        assert_eq!(s_work2, secondary);
+        assert_eq!(t_work2, make_rect(-1919, 0, 0, 1080));
+
+        // Clearing the cache re-queries and picks up the updated edge (top = 1).
+        cache.lock().unwrap().clear();
+        let mut p_work3 = primary;
+        adjust_maximized_rect_with_query(&mut p_work3, primary, &cache, |_| {
+            query_calls += 1;
+            Some(1)
+        });
+        assert_eq!(query_calls, 4);
+        assert_eq!(p_work3, make_rect(0, 1, 1920, 1080));
+
+        // Right edge (2) trims right by 1px.
+        let mut s_work3 = secondary;
+        adjust_maximized_rect_with_query(&mut s_work3, secondary, &cache, |_| {
+            query_calls += 1;
+            Some(2)
+        });
+        assert_eq!(query_calls, 5);
+        assert_eq!(s_work3, make_rect(1920, 0, 3839, 1080));
+    }
+
+    #[test]
+    fn invalidate_global_autohide_taskbar_cache_clears_entries() {
+        let mon = make_rect(10_000, 10_000, 11_920, 11_080);
+        let key = monitor_rect_key(mon);
+        {
+            let mut map = autohide_taskbar_cache().lock().unwrap();
+            map.insert(key, 3);
+            assert_eq!(map.get(&key), Some(&3));
+        }
+        invalidate_autohide_taskbar_cache();
+        let map = autohide_taskbar_cache().lock().unwrap();
+        assert!(!map.contains_key(&key));
     }
 }

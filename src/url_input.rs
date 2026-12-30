@@ -58,7 +58,7 @@ pub fn resolve_omnibox_with_custom(
         {
             if let Ok(parsed) = Url::parse(trimmed) {
                 if scheme.eq_ignore_ascii_case("file") {
-                    if is_safe_local_file_url(&parsed) {
+                    if is_safe_local_file_parsed(&parsed) {
                         return parsed.into();
                     }
                 } else if parsed.host_str().is_some() {
@@ -211,7 +211,7 @@ pub fn extract_domain(url_str: &str) -> Option<String> {
 }
 
 /// Returns `true` only for local `file://` URLs (empty host or `localhost`, never remote SMB/UNC).
-fn is_safe_local_file_url(parsed: &Url) -> bool {
+fn is_safe_local_file_parsed(parsed: &Url) -> bool {
     if parsed.scheme() != "file" {
         return false;
     }
@@ -230,6 +230,28 @@ fn is_safe_local_file_url(parsed: &Url) -> bool {
         return false;
     }
     true
+}
+
+/// Returns `true` only for local `file://` URL strings (never remote SMB/UNC paths).
+pub fn is_safe_local_file_url(raw: &str) -> bool {
+    Url::parse(raw.trim())
+        .map(|parsed| is_safe_local_file_parsed(&parsed))
+        .unwrap_or(false)
+}
+
+/// Validates and normalizes an `http://` or `https://` URL with a non-empty host.
+pub fn validate_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some_and(|h| !h.is_empty())
+    {
+        Some(parsed.into())
+    } else {
+        None
+    }
 }
 
 fn should_guard_bare_userinfo(userinfo: &str, host_part: &str, rest: &str) -> bool {

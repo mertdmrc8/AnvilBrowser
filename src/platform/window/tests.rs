@@ -997,3 +997,455 @@ fn encode_rgba_as_cf_dib_emits_valid_bottom_up_32bit_header_and_pixels() {
     assert!(!is_screenshot_png_path(""));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(windows)]
+#[test]
+fn wave2_aggregate_download_progress_bookmark_slots_reorder_and_pinned_tab_guards() {
+    use super::app_core::{compute_aggregate_download_progress, compute_bookmark_reorder_urls};
+    use crate::storage::Bookmark;
+    use crate::ui::{build_bookmark_bar_slots, BookmarkBarSlot};
+
+    // 1. Mixed known + unknown totals still report percentage for known downloads.
+    assert_eq!(compute_aggregate_download_progress(&[]), (0, None, false));
+    assert_eq!(
+        compute_aggregate_download_progress(&[(500, None)]),
+        (1, None, true)
+    );
+    assert_eq!(
+        compute_aggregate_download_progress(&[(500, None), (250, Some(500))]),
+        (2, Some(50), false)
+    );
+    assert_eq!(
+        compute_aggregate_download_progress(&[(300, Some(1000)), (700, Some(1000))]),
+        (2, Some(50), false)
+    );
+
+    // 2. Bookmarks bar slots group top-level "Genel" / empty items first, then deterministic folders.
+    let raw = vec![
+        Bookmark {
+            id: 1,
+            url: "https://a.example/".to_string(),
+            title: "A".to_string(),
+            group_name: "Genel".to_string(),
+            created_ms: 1,
+        },
+        Bookmark {
+            id: 2,
+            url: "https://f1.example/".to_string(),
+            title: "F1".to_string(),
+            group_name: "İş".to_string(),
+            created_ms: 2,
+        },
+        Bookmark {
+            id: 3,
+            url: "https://b.example/".to_string(),
+            title: "B".to_string(),
+            group_name: "".to_string(),
+            created_ms: 3,
+        },
+        Bookmark {
+            id: 4,
+            url: "https://f2.example/".to_string(),
+            title: "F2".to_string(),
+            group_name: "İş".to_string(),
+            created_ms: 4,
+        },
+        Bookmark {
+            id: 5,
+            url: "https://c.example/".to_string(),
+            title: "C".to_string(),
+            group_name: "Genel".to_string(),
+            created_ms: 5,
+        },
+    ];
+    let slots = build_bookmark_bar_slots(&raw);
+    assert_eq!(slots.len(), 4);
+    assert!(matches!(&slots[0], BookmarkBarSlot::Item(b) if b.url == "https://a.example/"));
+    assert!(matches!(&slots[1], BookmarkBarSlot::Item(b) if b.url == "https://b.example/"));
+    assert!(matches!(&slots[2], BookmarkBarSlot::Item(b) if b.url == "https://c.example/"));
+    assert!(matches!(
+        &slots[3],
+        BookmarkBarSlot::Folder { group_name, items } if group_name == "İş" && items.len() == 2
+    ));
+
+    // Reorder top-level items cleanly using insertion-gap semantics (0..=top_level_count);
+    // folder slot index beyond top-level count is rejected.
+    // [A(0), B(1), C(2)]:
+    // Drag A before C (insert_before=2) -> [B, A, C]
+    assert_eq!(
+        compute_bookmark_reorder_urls(&slots, 0, 2),
+        Some(vec![
+            "https://b.example/".to_string(),
+            "https://a.example/".to_string(),
+            "https://c.example/".to_string(),
+        ])
+    );
+    // Drag A after C (insert_before=3) -> [B, C, A]
+    assert_eq!(
+        compute_bookmark_reorder_urls(&slots, 0, 3),
+        Some(vec![
+            "https://b.example/".to_string(),
+            "https://c.example/".to_string(),
+            "https://a.example/".to_string(),
+        ])
+    );
+    // Drag A before B (insert_before=1) -> no-op (None)
+    assert_eq!(compute_bookmark_reorder_urls(&slots, 0, 1), None);
+    // Drag A before A (insert_before=0) -> no-op (None)
+    assert_eq!(compute_bookmark_reorder_urls(&slots, 0, 0), None);
+    // Drag C before A (insert_before=0) -> [C, A, B]
+    assert_eq!(
+        compute_bookmark_reorder_urls(&slots, 2, 0),
+        Some(vec![
+            "https://c.example/".to_string(),
+            "https://a.example/".to_string(),
+            "https://b.example/".to_string(),
+        ])
+    );
+    // Out-of-bounds insertion gap past top-level items (4 > 3) or dragging folder slot (3) -> None
+    assert_eq!(compute_bookmark_reorder_urls(&slots, 0, 4), None);
+    assert_eq!(compute_bookmark_reorder_urls(&slots, 3, 0), None);
+
+    // 3. Pinned tabs are excluded from "Close tabs to right" / "Close other tabs" eligibility.
+    let mut sess = crate::session::BrowserSession::new_default(1000);
+    let t1 = sess.focused_tab_id();
+    let t2 = sess.open_tab("https://two.example/".to_string(), 1001);
+    let _ = sess.toggle_pin(t2);
+    let tabs = &sess.active_workspace().tabs;
+    let pos_t1 = tabs.iter().position(|t| t.id == t1).unwrap();
+    let has_right_for_t1 = tabs[pos_t1 + 1..].iter().any(|t| !t.pinned);
+    let has_other_for_t1 = tabs.iter().any(|t| t.id != t1 && !t.pinned);
+    assert!(!has_right_for_t1, "pinned tab to the right must not enable close-right");
+    assert!(!has_other_for_t1, "only pinned other tab must not enable close-others");
+    let t3 = sess.open_tab("https://three.example/".to_string(), 1002);
+    let tabs2 = &sess.active_workspace().tabs;
+    let pos_t1_after = tabs2.iter().position(|t| t.id == t1).unwrap();
+    assert!(tabs2[pos_t1_after + 1..].iter().any(|t| !t.pinned));
+    assert!(tabs2.iter().any(|t| t.id != t3 && !t.pinned));
+}
+
+#[test]
+fn wave3_expand_ctrl_enter_url_and_shortcuts() {
+    // 1. Ctrl+Enter bare-token expansion.
+    assert_eq!(expand_ctrl_enter_url("github"), "https://www.github.com/");
+    assert_eq!(expand_ctrl_enter_url("  reddit  "), "https://www.reddit.com/");
+    assert_eq!(expand_ctrl_enter_url("my-site"), "https://www.my-site.com/");
+    assert_eq!(expand_ctrl_enter_url("example.org"), "example.org");
+    assert_eq!(expand_ctrl_enter_url("https://foo"), "https://foo");
+    assert_eq!(expand_ctrl_enter_url("foo/bar"), "foo/bar");
+    assert_eq!(expand_ctrl_enter_url("foo\\bar"), "foo\\bar");
+    assert_eq!(expand_ctrl_enter_url("foo@evil"), "foo@evil");
+    assert_eq!(expand_ctrl_enter_url("foo?x"), "foo?x");
+    assert_eq!(expand_ctrl_enter_url("foo#frag"), "foo#frag");
+    assert_eq!(expand_ctrl_enter_url("-foo"), "-foo");
+    assert_eq!(expand_ctrl_enter_url("foo-"), "foo-");
+    assert_eq!(expand_ctrl_enter_url("foo\x07bar"), "foo\x07bar");
+    assert_eq!(expand_ctrl_enter_url("rust lang"), "rust lang");
+    assert_eq!(expand_ctrl_enter_url("   "), "");
+
+    // 2. Ctrl+Shift+Del -> ClearBrowsingData.
+    assert_eq!(
+        shortcut_to_action(VK_DELETE, true, true, false),
+        Some(BrowserAction::ClearBrowsingData)
+    );
+    assert_eq!(shortcut_to_action(VK_DELETE, true, false, false), None);
+
+    // 3. Ctrl+Alt+1..9 and AltGr-safe Ctrl+Shift+Alt+1..9 -> SwitchWorkspace(0..=8),
+    // Ctrl+Alt+Left/Right -> Prev/NextWorkspace.
+    for digit in 0..9u16 {
+        assert_eq!(
+            shortcut_to_action(VK_1 + digit, true, false, true),
+            Some(BrowserAction::SwitchWorkspace(digit as usize))
+        );
+        assert_eq!(
+            shortcut_to_action(VK_1 + digit, true, true, true),
+            Some(BrowserAction::SwitchWorkspace(digit as usize))
+        );
+        // AltGr chords must NEVER fire workspace switching.
+        assert_eq!(
+            shortcut_to_action_with_char(VK_1 + digit, true, false, true, true, None),
+            None
+        );
+        assert_eq!(
+            shortcut_to_action_with_char(VK_1 + digit, true, true, true, true, None),
+            None
+        );
+    }
+    assert_eq!(
+        shortcut_to_action(VK_LEFT, true, false, true),
+        Some(BrowserAction::PrevWorkspace)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_RIGHT, true, false, true),
+        Some(BrowserAction::NextWorkspace)
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(VK_LEFT, true, false, true, true, None),
+        None
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(VK_RIGHT, true, false, true, true, None),
+        None
+    );
+    // Existing Ctrl+Alt+G Game Mode shortcut stays intact.
+    assert_eq!(
+        shortcut_to_action(VK_G, true, false, true),
+        Some(BrowserAction::ToggleGameFlowMode)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn wave3_sanitize_url_bar_paste_handles_wrapped_urls_queries_nuls_and_length_cap() {
+    use super::wnd_proc::sanitize_url_bar_paste;
+
+    // Wrapped URLs join cleanly without inserting spaces.
+    assert_eq!(
+        sanitize_url_bar_paste("  https://example.com/very/long/\r\npath?a=1&\nb=2  "),
+        "https://example.com/very/long/path?a=1&b=2"
+    );
+    assert_eq!(
+        sanitize_url_bar_paste("HTTP://example.org/\npage"),
+        "HTTP://example.org/page"
+    );
+    assert_eq!(
+        sanitize_url_bar_paste("anvil://settings\r\n#gizlilik"),
+        "anvil://settings#gizlilik"
+    );
+    assert_eq!(
+        sanitize_url_bar_paste("www.example.com/\nfoo\r\n/bar"),
+        "www.example.com/foo/bar"
+    );
+    assert_eq!(
+        sanitize_url_bar_paste("file:///C:/Users/\ntest.html"),
+        "file:///C:/Users/test.html"
+    );
+
+    // Multiline search queries collapse whitespace/newlines into single spaces.
+    assert_eq!(
+        sanitize_url_bar_paste("  rust\r\n   borrow\n\tchecker  "),
+        "rust borrow checker"
+    );
+    // URL prefix followed by prose spaces collapses whitespace instead of merging words.
+    assert_eq!(
+        sanitize_url_bar_paste("https://example.com is great\nsecond line"),
+        "https://example.com is great second line"
+    );
+
+    // Strips NUL bytes and caps at 8192 characters.
+    assert_eq!(sanitize_url_bar_paste("abc\0def\0"), "abcdef");
+    assert_eq!(sanitize_url_bar_paste("  \r\n\0\t  "), "");
+    let oversized = "a".repeat(10_000);
+    assert_eq!(sanitize_url_bar_paste(&oversized).chars().count(), 8192);
+}
+
+#[cfg(windows)]
+#[test]
+fn wave3_resolve_dropped_path_to_url_validates_local_files_url_shortcuts_and_rejects_unc() {
+    use std::path::Path;
+    use super::wnd_proc::resolve_dropped_path_to_url;
+
+    // Reject UNC / SMB paths unconditionally.
+    assert_eq!(
+        resolve_dropped_path_to_url(Path::new(r"\\server\share\doc.pdf")),
+        None
+    );
+    assert_eq!(
+        resolve_dropped_path_to_url(Path::new("//server/share/index.html")),
+        None
+    );
+
+    let dir = std::env::temp_dir().join(format!("anvil_drop_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Local .html and .pdf files convert to safe file:// URLs.
+    let html_path = dir.join("sample.html");
+    let pdf_path = dir.join("report.pdf");
+    std::fs::write(&html_path, b"<html></html>").unwrap();
+    std::fs::write(&pdf_path, b"%PDF-1.4").unwrap();
+    let html_url = resolve_dropped_path_to_url(&html_path).expect("local html resolves");
+    assert!(html_url.starts_with("file:///"));
+    assert!(html_url.ends_with("sample.html"));
+    let pdf_url = resolve_dropped_path_to_url(&pdf_path).expect("local pdf resolves");
+    assert!(pdf_url.starts_with("file:///"));
+    assert!(pdf_url.ends_with("report.pdf"));
+
+    // Valid .url shortcut INI resolves to http/https target.
+    let good_url = dir.join("site.URL");
+    std::fs::write(
+        &good_url,
+        b"[DEFAULT]\r\nBASEURL=https://ignored.example/\r\n[InternetShortcut]\r\nURL=https://example.com/docs\r\n",
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_dropped_path_to_url(&good_url).as_deref(),
+        Some("https://example.com/docs")
+    );
+
+    // Unsafe schemes inside .url shortcuts must be rejected.
+    let js_url = dir.join("xss.url");
+    std::fs::write(&js_url, b"[InternetShortcut]\r\nURL=javascript:alert(1)\r\n").unwrap();
+    assert_eq!(resolve_dropped_path_to_url(&js_url), None);
+
+    let file_url = dir.join("local.url");
+    std::fs::write(
+        &file_url,
+        b"[InternetShortcut]\r\nURL=file:///C:/Windows/win.ini\r\n",
+    )
+    .unwrap();
+    assert_eq!(resolve_dropped_path_to_url(&file_url), None);
+
+    let no_section = dir.join("nosec.url");
+    std::fs::write(&no_section, b"URL=https://example.com/\r\n").unwrap();
+    assert_eq!(resolve_dropped_path_to_url(&no_section), None);
+
+    // UTF-8 BOM `.url` file resolves cleanly.
+    let utf8_bom_url = dir.join("utf8_bom.url");
+    let mut utf8_bytes = vec![0xEF, 0xBB, 0xBF];
+    utf8_bytes.extend_from_slice(b"[InternetShortcut]\r\nURL=https://bom.example/utf8\r\n");
+    std::fs::write(&utf8_bom_url, &utf8_bytes).unwrap();
+    assert_eq!(
+        resolve_dropped_path_to_url(&utf8_bom_url).as_deref(),
+        Some("https://bom.example/utf8")
+    );
+
+    // UTF-16LE BOM `.url` file resolves cleanly.
+    let utf16_bom_url = dir.join("utf16_bom.url");
+    let mut utf16_bytes = vec![0xFF, 0xFE];
+    for unit in "[InternetShortcut]\r\nURL=https://bom.example/utf16\r\n".encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    std::fs::write(&utf16_bom_url, &utf16_bytes).unwrap();
+    assert_eq!(
+        resolve_dropped_path_to_url(&utf16_bom_url).as_deref(),
+        Some("https://bom.example/utf16")
+    );
+
+    // Directory masquerading with `.url` extension is rejected by regular-file check.
+    let dir_url = dir.join("fake.url");
+    std::fs::create_dir_all(&dir_url).unwrap();
+    assert_eq!(resolve_dropped_path_to_url(&dir_url), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jump_history_redirect_preserves_forward_and_back_navigation() {
+    // A -> B -> C, jump to B (index 1), B redirects to B2 -> forward C preserved, then Back -> A.
+    let mut hist = NavHistory::new("https://a.example/");
+    hist.push_url("https://b.example/");
+    hist.push_url("https://c.example/");
+    assert_eq!(hist.index, 2);
+
+    assert_eq!(hist.jump_to(1), Some("https://b.example/"));
+    assert_eq!(hist.index, 1);
+
+    // Initial UrlChanged for jumped URL updates slot 1 in place.
+    apply_history_url_change(&mut hist, "https://b.example/", None, Some(1));
+    assert_eq!(hist.index, 1);
+    assert_eq!(hist.entries.len(), 3);
+    assert!(hist.can_go_forward());
+
+    // Server redirect during the jump updates slot 1 in place without truncating C!
+    apply_history_url_change(&mut hist, "https://b.example/redirected", None, Some(1));
+    assert_eq!(hist.index, 1);
+    assert_eq!(hist.entries.len(), 3);
+    assert_eq!(hist.current(), "https://b.example/redirected");
+    assert!(hist.can_go_forward());
+    assert_eq!(hist.entries[2], "https://c.example/");
+
+    // Now step Back (desynced path sets pending_jump_idx = 0) -> lands on A, Forward still has B2 & C.
+    assert_eq!(hist.go_back(), Some("https://a.example/"));
+    assert_eq!(hist.index, 0);
+    apply_history_url_change(&mut hist, "https://a.example/", None, Some(0));
+    assert_eq!(hist.index, 0);
+    assert_eq!(hist.entries.len(), 3);
+    assert_eq!(hist.current(), "https://a.example/");
+    assert_eq!(hist.go_forward(), Some("https://b.example/redirected"));
+    assert_eq!(hist.go_forward(), Some("https://c.example/"));
+}
+
+#[test]
+fn popover_escape_passthrough_and_paused_indeterminate_download_anim_guards() {
+    // Popover targets receive VK_ESCAPE directly; non-popover or other actions do not.
+    assert!(should_let_popover_handle_key(BrowserAction::Escape, true));
+    assert!(!should_let_popover_handle_key(BrowserAction::Escape, false));
+    assert!(!should_let_popover_handle_key(BrowserAction::NewTab, true));
+
+    // Paused indeterminate downloads must stop TIMER_ID_ANIM.
+    #[cfg(windows)]
+    {
+        use super::app_core::compute_indeterminate_download_anim;
+        assert!(!compute_indeterminate_download_anim(&[]));
+        assert!(compute_indeterminate_download_anim(&[(true, "in_progress", 512, None)]));
+        assert!(!compute_indeterminate_download_anim(&[(true, "paused", 512, None)]));
+        assert!(!compute_indeterminate_download_anim(&[(true, "in_progress", 50, Some(100))]));
+        assert!(!compute_indeterminate_download_anim(&[
+            (true, "paused", 50, Some(100)),
+            (true, "in_progress", 512, None),
+        ]));
+
+        // Non-character navigation keys never produce a Ctrl+Alt character under any layout.
+        assert!(!super::win32_helpers::ctrl_alt_produces_char(u32::from(VK_LEFT)));
+        assert!(!super::win32_helpers::ctrl_alt_produces_char(u32::from(VK_RIGHT)));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn wave3_command_palette_parity_includes_workspaces_all_themes_and_core_commands() {
+    use super::app_popups::build_palette_parity_entries;
+    use crate::theme::{all_themes, ThemeId};
+    use crate::ui::popups::PopupAction;
+
+    let workspaces = vec![
+        (1, "Genel".to_string(), 3),
+        (2, "Video / Flow".to_string(), 2),
+        (3, "Oyun".to_string(), 1),
+    ];
+    let all = build_palette_parity_entries(&workspaces, ThemeId::SunsetGlass, "");
+
+    assert!(all.iter().any(|e| {
+        e.title == "Bölünmüş Görünüm"
+            && e.badge.as_deref() == Some("Ctrl+Shift+S")
+            && e.action == PopupAction::ToggleSplitView
+    }));
+    assert!(all.iter().any(|e| {
+        e.title == "Kenar Çubuğunu Aç/Kapat"
+            && e.badge.as_deref() == Some("Alt+S")
+            && e.action == PopupAction::ToggleSidebar
+    }));
+    assert!(all.iter().any(|e| {
+        e.title == "Oyun / Akış Modu"
+            && e.badge.as_deref() == Some("Ctrl+Alt+G")
+            && e.action == PopupAction::ToggleGameFlowMode
+    }));
+    assert!(all.iter().any(|e| {
+        e.title == "Tarama Verilerini Temizle"
+            && e.badge.as_deref() == Some("Ctrl+Shift+Del")
+            && e.action == PopupAction::ClearBrowsingData
+    }));
+
+    for (ws_id, ws_name, _) in &workspaces {
+        assert!(all.iter().any(|e| {
+            e.title == format!("Çalışma Alanı: {ws_name}")
+                && e.action == PopupAction::SwitchWorkspace(*ws_id)
+        }));
+    }
+
+    for theme in all_themes() {
+        assert!(all.iter().any(|e| {
+            e.title == format!("Tema: {}", theme.name)
+                && e.action == PopupAction::SelectTheme(theme.id)
+        }));
+    }
+
+    // Query filtering narrows cleanly (including Turkish case folding).
+    let theme_filtered = build_palette_parity_entries(&workspaces, ThemeId::SwissInk, "tema");
+    assert_eq!(theme_filtered.len(), all_themes().len());
+    let clear_filtered =
+        build_palette_parity_entries(&workspaces, ThemeId::SwissInk, "temizle");
+    assert!(clear_filtered
+        .iter()
+        .any(|e| e.action == PopupAction::ClearBrowsingData));
+}

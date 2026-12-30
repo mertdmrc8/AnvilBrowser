@@ -37,7 +37,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS,
     COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT, COREWEBVIEW2_PERMISSION_STATE,
     COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
-    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER,
+    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER,
     COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
@@ -53,7 +54,9 @@ use webview2_com::{
     ClearBrowsingDataCompletedHandler,
     CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler,
-    ExecuteScriptCompletedHandler, WebResourceRequestedEventHandler,
+    ExecuteScriptCompletedHandler,
+    GetCookiesCompletedHandler,
+    WebResourceRequestedEventHandler,
 };
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HWND, POINT, RECT, STILL_ACTIVE};
 use windows::Win32::Graphics::Gdi::{
@@ -78,12 +81,12 @@ use crate::ui::layout::Rect;
 use super::helpers::{
     build_cosmetic_inject_js, build_dirty_edit_tracker_doc_created_js,
     build_early_adblock_doc_created_js, build_find_count_js, build_find_js,
-    build_remove_all_cosmetic_js, build_remove_early_cosmetic_js, build_screenshot_preview_rgba,
-    build_sleep_probe_js, classify_document_request, generate_home_bridge_nonce,
-    inject_home_bridge_nonce_script, map_resource_context, normalize_permission_origin,
-    parse_find_match_count_json, parse_sleep_probe_json, percent_decode_utf8, resize_preview_jpeg,
-    sanitize_download_filename, should_abort_sleep_for_dirty_form, should_navigate_on_wake,
-    write_screenshot_unique,
+    build_force_dark_css_js, build_remove_all_cosmetic_js, build_remove_early_cosmetic_js,
+    build_screenshot_preview_rgba, build_sleep_probe_js, classify_document_request,
+    generate_home_bridge_nonce, inject_home_bridge_nonce_script, is_exact_or_subdomain,
+    map_resource_context, normalize_permission_origin, parse_find_match_count_json,
+    parse_sleep_probe_json, percent_decode_utf8, resize_preview_jpeg, sanitize_download_filename,
+    should_abort_sleep_for_dirty_form, should_navigate_on_wake, write_screenshot_unique,
 };
 
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -314,6 +317,7 @@ pub(super) struct SharedAdblockContext {
     pub(super) adblock: Arc<RwLock<Arc<AdblockService>>>,
     pub(super) paused_domains: Arc<RwLock<Arc<BTreeSet<String>>>>,
     pub(super) adblock_enabled: Arc<AtomicBool>,
+    pub(super) force_dark_domains: Arc<RwLock<Arc<BTreeSet<String>>>>,
 }
 
 pub(super) struct PendingTabRequest {
@@ -376,6 +380,7 @@ pub(super) struct LiveTab {
     pub(super) is_home_page: Rc<Cell<bool>>,
     pub(super) pending_home_loads: Rc<Cell<u32>>,
     pub(super) home_bridge_nonce: Rc<RefCell<Option<String>>>,
+    pub(super) cached_source_url: Rc<RefCell<String>>,
     pub(super) pending_scroll_restore: Rc<Cell<Option<f64>>>,
     pub(super) visible: bool,
     pub(super) active_sleep_op: Arc<AtomicU64>,
@@ -449,7 +454,8 @@ pub struct WebViewManager {
     pub(super) pending_permissions: SharedPendingPermissions,
     pub(super) default_bg: Rc<Cell<(u8, u8, u8, u8)>>,
     pub(super) autofill_state: Rc<Cell<(bool, bool)>>,
-    pub(super) pending_clear_data: Option<i32>,
+    pub(super) preferred_color_scheme_dark: bool,
+    pub(super) pending_clear_data: Vec<(i32, Option<(f64, f64)>)>,
     pub(super) download_dir: Arc<RwLock<Option<PathBuf>>>,
     pub(super) viewport_corner_radius: i32,
     pub(super) defer_corner_rgn: bool,
@@ -475,6 +481,7 @@ impl WebViewManager {
                 adblock,
                 paused_domains,
                 adblock_enabled,
+                force_dark_domains: Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
             },
             event_tx,
             wake_ui,
@@ -501,7 +508,8 @@ impl WebViewManager {
             pending_permissions: Rc::new(RefCell::new(HashMap::new())),
             default_bg: Rc::new(Cell::new((18, 18, 22, 255))),
             autofill_state: Rc::new(Cell::new((true, true))),
-            pending_clear_data: None,
+            preferred_color_scheme_dark: true,
+            pending_clear_data: Vec::new(),
             download_dir: Arc::new(RwLock::new(None)),
             viewport_corner_radius: 0,
             defer_corner_rgn: false,
@@ -1103,6 +1111,7 @@ impl WebViewManager {
             tab.pending_home_loads
                 .set(tab.pending_home_loads.get().saturating_add(1));
             *tab.home_bridge_nonce.borrow_mut() = Some(nonce.clone());
+            tab.cached_source_url.borrow_mut().clear();
             tab.pending_scroll_restore.set(None);
             navigate_webview_html(&tab.webview, html, &nonce);
         } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
@@ -1294,8 +1303,8 @@ impl WebViewManager {
                 None,
             );
         } else {
-            let prev = self.pending_clear_data.unwrap_or(0);
-            self.pending_clear_data = Some(prev | mask);
+            self.pending_clear_data
+                .push((mask, Some((start_time_secs, end_time_secs))));
         }
     }
 
@@ -1316,12 +1325,85 @@ impl WebViewManager {
         if let Some(tab) = self.tabs.values().next() {
             clear_profile_browsing_data(&tab.webview, mask, done)
         } else {
-            let prev = self.pending_clear_data.unwrap_or(0);
-            self.pending_clear_data = Some(prev | mask);
+            self.pending_clear_data.push((mask, None));
             if let Some(flag) = done {
                 flag.store(true, Ordering::Release);
             }
             false
+        }
+    }
+
+    pub fn clear_cookies_for_host(&mut self, host: &str) -> bool {
+        let Some(clean_host) = normalize_cookie_host(host) else {
+            return false;
+        };
+        let Some(tab) = self.tabs.values().next() else {
+            return false;
+        };
+        let Ok(wv2) = tab.webview.cast::<ICoreWebView2_2>() else {
+            return false;
+        };
+        let Ok(cookie_mgr) = (unsafe { wv2.CookieManager() }) else {
+            return false;
+        };
+        // Pass an empty URI so WebView2 returns ALL cookies in the current profile
+        // (preserving normal vs InPrivate isolation AND catching subpath cookies like Path=/app).
+        let uri = HSTRING::new();
+        let mgr_cb = cookie_mgr.clone();
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
+            if hr.is_ok() {
+                if let Some(cookies) = list {
+                    let mut count = 0u32;
+                    if unsafe { cookies.Count(&mut count) }.is_ok() {
+                        for idx in 0..count {
+                            if let Ok(cookie) = unsafe { cookies.GetValueAtIndex(idx) } {
+                                let mut raw_domain = PWSTR::null();
+                                if unsafe { cookie.Domain(&mut raw_domain) }.is_ok() {
+                                    let domain = take_pwstr(raw_domain);
+                                    if cookie_domain_matches_host(&domain, &clean_host) {
+                                        unsafe {
+                                            let _ = mgr_cb.DeleteCookie(&cookie);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }));
+        unsafe { cookie_mgr.GetCookies(&uri, &handler) }.is_ok()
+    }
+
+    pub fn set_preferred_color_scheme(&mut self, is_dark: bool) {
+        self.preferred_color_scheme_dark = is_dark;
+        for tab in self.tabs.values() {
+            apply_preferred_color_scheme(&tab.webview, is_dark);
+        }
+    }
+
+    pub fn set_force_dark_domains(&mut self, domains: BTreeSet<String>) {
+        let normalized: BTreeSet<String> = domains
+            .into_iter()
+            .filter_map(|d| crate::config::Settings::normalize_domain_key(&d))
+            .collect();
+        *self
+            .adblock_ctx
+            .force_dark_domains
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::new(normalized);
+    }
+
+    pub fn apply_force_dark_to_tab(&self, tab_id: TabId, enable: bool) {
+        if let Some(tab) = self.tabs.get(&tab_id) {
+            if enable && tab.is_home_page.get() {
+                return;
+            }
+            let js = HSTRING::from(build_force_dark_css_js(enable));
+            unsafe {
+                let _ = tab.webview.ExecuteScript(&js, None);
+            }
         }
     }
 
@@ -1972,15 +2054,25 @@ impl WebViewManager {
         let is_home_cell = Rc::new(Cell::new(false));
         let pending_home_cell = Rc::new(Cell::new(0u32));
         let home_nonce_cell = Rc::new(RefCell::new(None::<String>));
+        let cached_source_url = Rc::new(RefCell::new(String::new()));
         let doc_created_script_id = Rc::new(RefCell::new(None));
         let doc_created_script_gen = Rc::new(Cell::new(0u64));
 
         apply_default_background_color(&controller, self.default_bg.get());
         let (pw_auto, gen_auto) = self.autofill_state.get();
         apply_autofill_to_webview(&webview, pw_auto, gen_auto);
+        apply_preferred_color_scheme(&webview, self.preferred_color_scheme_dark);
         apply_muted(&webview, req.muted);
-        if let Some(mask) = self.pending_clear_data.take() {
-            let _ = clear_profile_browsing_data(&webview, mask, None);
+        for (mask, range) in self.pending_clear_data.drain(..) {
+            match range {
+                Some((start, end)) => {
+                    let _ =
+                        clear_profile_browsing_data_in_time_range(&webview, mask, start, end, None);
+                }
+                None => {
+                    let _ = clear_profile_browsing_data(&webview, mask, None);
+                }
+            }
         }
         refresh_doc_created_adblock_script(
             &webview,
@@ -2021,6 +2113,7 @@ impl WebViewManager {
             Rc::clone(&is_home_cell),
             Rc::clone(&pending_home_cell),
             Rc::clone(&home_nonce_cell),
+            Rc::clone(&cached_source_url),
         );
 
         apply_bounds(&controller, req.bounds);
@@ -2042,6 +2135,7 @@ impl WebViewManager {
                 is_home_page: is_home_cell,
                 pending_home_loads: pending_home_cell,
                 home_bridge_nonce: home_nonce_cell,
+                cached_source_url,
                 pending_scroll_restore: scroll_cell,
                 visible: req.visible,
                 active_sleep_op: Arc::new(AtomicU64::new(0)),
@@ -2964,13 +3058,114 @@ pub(super) fn attach_adblock_handler(
     token
 }
 
+pub(super) fn apply_preferred_color_scheme(webview: &ICoreWebView2, is_dark: bool) {
+    let Ok(wv13) = webview.cast::<ICoreWebView2_13>() else {
+        return;
+    };
+    let Ok(profile) = (unsafe { wv13.Profile() }) else {
+        return;
+    };
+    let scheme = if is_dark {
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
+    } else {
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT
+    };
+    unsafe {
+        let _ = profile.SetPreferredColorScheme(scheme);
+    }
+}
+
+fn normalize_cookie_host(host: &str) -> Option<String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    // Reject explicit ports (including default :443) and unbracketed IPv6 literals.
+    if trimmed.starts_with('[') {
+        if !trimmed.ends_with(']') {
+            return None;
+        }
+    } else if trimmed.contains(':') {
+        return None;
+    }
+    let parsed = url::Url::parse(&format!("https://{trimmed}/")).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+}
+
+fn cookie_domain_matches_host(raw_cookie_domain: &str, target_host: &str) -> bool {
+    let raw_trimmed = raw_cookie_domain.trim();
+    let dom = raw_trimmed
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let clean_host = target_host
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if dom.is_empty() || clean_host.is_empty() {
+        return false;
+    }
+    dom == clean_host
+        || (raw_trimmed.starts_with('.') && is_exact_or_subdomain(&clean_host, &dom))
+        || is_exact_or_subdomain(&dom, &clean_host)
+}
+
+pub(super) fn should_apply_force_dark_for_url(page_url: &str, domains: &BTreeSet<String>) -> bool {
+    if domains.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(page_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let Some(key) = crate::config::Settings::normalize_domain_key(host) else {
+        return false;
+    };
+    domains.contains(&key) || domains.contains(&format!("www.{key}"))
+}
+
 pub(super) fn inject_page_scripts(
     webview: &ICoreWebView2,
     page_url: &str,
     adblock_ctx: &SharedAdblockContext,
 ) {
+    if page_url.is_empty() {
+        return;
+    }
+    let force_dark_domains = Arc::clone(
+        &adblock_ctx
+            .force_dark_domains
+            .read()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    if should_apply_force_dark_for_url(page_url, &force_dark_domains) {
+        let fd_js = HSTRING::from(build_force_dark_css_js(true));
+        unsafe {
+            let _ = webview.ExecuteScript(&fd_js, None);
+        }
+    }
     let enabled = adblock_ctx.adblock_enabled.load(Ordering::Relaxed);
-    if !enabled || page_url.is_empty() {
+    if !enabled {
         return;
     }
     let (paused, engine) = {
@@ -3268,5 +3463,126 @@ mod tests {
         assert!(unrelated_dir.exists(), "unrelated dir must never be deleted");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_clear_data_preserves_time_range_and_all_time_entries() {
+        let (tx, _rx) = mpsc::channel();
+        let mut mgr = WebViewManager::new(
+            AppPaths::from_base(std::env::temp_dir().join("anvil_clear_range_test")),
+            false,
+            Arc::new(RwLock::new(Arc::new(AdblockService::new_empty()))),
+            Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
+            Arc::new(AtomicBool::new(true)),
+            tx,
+            Arc::new(|| {}),
+        );
+
+        mgr.clear_browsing_data_in_time_range(true, false, true, 1000.0, 4600.0);
+        mgr.clear_browsing_data(false, true, false);
+        assert_eq!(mgr.pending_clear_data.len(), 2);
+        assert_eq!(mgr.pending_clear_data[0].1, Some((1000.0, 4600.0)));
+        assert_eq!(mgr.pending_clear_data[1].1, None);
+        assert_ne!(mgr.pending_clear_data[0].0, 0);
+        assert_ne!(mgr.pending_clear_data[1].0, 0);
+    }
+
+    #[test]
+    fn cookie_host_validation_color_scheme_cache_and_force_dark_matching() {
+        assert_eq!(
+            normalize_cookie_host("  Example.COM.  "),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            normalize_cookie_host("[::1]"),
+            Some("[::1]".to_string())
+        );
+        assert_eq!(normalize_cookie_host(""), None);
+        assert_eq!(normalize_cookie_host("   "), None);
+        assert_eq!(normalize_cookie_host("..."), None);
+        assert_eq!(normalize_cookie_host("evil.com/path"), None);
+        assert_eq!(normalize_cookie_host("bad host"), None);
+        assert_eq!(normalize_cookie_host("user@example.com"), None);
+        assert_eq!(normalize_cookie_host("user:pass@example.com"), None);
+        assert_eq!(normalize_cookie_host("example.com:8080"), None);
+        assert_eq!(normalize_cookie_host("example.com:443"), None);
+        assert_eq!(normalize_cookie_host("[::1]:443"), None);
+        assert_eq!(normalize_cookie_host("::1"), None);
+        assert_eq!(normalize_cookie_host("example.com?q=1"), None);
+        assert_eq!(normalize_cookie_host("example.com#frag"), None);
+
+        // cookie_domain_matches_host covers exact, leading-dot parent, subdomain, and rejects unrelated hosts.
+        assert!(cookie_domain_matches_host("example.com", "example.com"));
+        assert!(cookie_domain_matches_host(".example.com", "example.com"));
+        assert!(cookie_domain_matches_host(".example.com", "www.example.com"));
+        assert!(cookie_domain_matches_host(".example.com", "app.sub.example.com"));
+        assert!(cookie_domain_matches_host("sub.example.com", "example.com"));
+        assert!(cookie_domain_matches_host(".sub.example.com", "example.com"));
+        assert!(!cookie_domain_matches_host("example.com", "sub.example.com"));
+        assert!(!cookie_domain_matches_host("evil-example.com", "example.com"));
+        assert!(!cookie_domain_matches_host(".evil-example.com", "example.com"));
+        assert!(!cookie_domain_matches_host("other.org", "example.com"));
+        assert!(!cookie_domain_matches_host("", "example.com"));
+        assert!(!cookie_domain_matches_host(".example.com", ""));
+
+        let mut domains = BTreeSet::new();
+        domains.insert("example.com".to_string());
+        domains.insert("sub.site.org".to_string());
+        assert!(should_apply_force_dark_for_url(
+            "https://example.com/page",
+            &domains
+        ));
+        assert!(should_apply_force_dark_for_url(
+            "https://www.example.com/page",
+            &domains
+        ));
+        assert!(should_apply_force_dark_for_url(
+            "http://sub.site.org/",
+            &domains
+        ));
+        assert!(!should_apply_force_dark_for_url(
+            "https://other.com/",
+            &domains
+        ));
+        assert!(!should_apply_force_dark_for_url("about:blank", &domains));
+
+        let (tx, _rx) = mpsc::channel();
+        let mut mgr = WebViewManager::new(
+            AppPaths::from_base(std::env::temp_dir().join("anvil_ux_host_test")),
+            false,
+            Arc::new(RwLock::new(Arc::new(AdblockService::new_empty()))),
+            Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
+            Arc::new(AtomicBool::new(true)),
+            tx,
+            Arc::new(|| {}),
+        );
+        assert!(mgr.preferred_color_scheme_dark);
+        mgr.set_preferred_color_scheme(false);
+        assert!(!mgr.preferred_color_scheme_dark);
+        mgr.set_preferred_color_scheme(true);
+        assert!(mgr.preferred_color_scheme_dark);
+
+        assert!(!mgr.clear_cookies_for_host(""));
+        assert!(!mgr.clear_cookies_for_host("example.com")); // no live tabs
+
+        let mut fd = BTreeSet::new();
+        fd.insert("  WWW.DOCS.EXAMPLE.ORG. ".to_string());
+        mgr.set_force_dark_domains(fd);
+        let stored = mgr
+            .adblock_ctx
+            .force_dark_domains
+            .read()
+            .unwrap()
+            .clone();
+        assert!(stored.contains("docs.example.org"));
+        assert!(!stored.contains("www.docs.example.org"));
+        assert!(should_apply_force_dark_for_url(
+            "https://docs.example.org/guide",
+            &stored
+        ));
+        assert!(should_apply_force_dark_for_url(
+            "https://www.docs.example.org/guide",
+            &stored
+        ));
     }
 }

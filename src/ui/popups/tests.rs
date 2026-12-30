@@ -8,7 +8,11 @@ fn sample_popover_data() -> PopoverData {
     PopoverData {
         is_private: false,
         current_url: "https://example.com/article".to_string(),
+        current_origin: "https://example.com".to_string(),
         current_domain: "example.com".to_string(),
+        current_tls_valid: Some(true),
+        current_is_insecure_http: false,
+        current_zoom_percent: 100,
         current_tab_blocked: 12,
         total_blocked: 84,
         adblock_enabled: true,
@@ -21,6 +25,28 @@ fn sample_popover_data() -> PopoverData {
         update_restart_ready: false,
         is_bookmarked: false,
         ram_mb: 152,
+        ram_breakdown: crate::memory::RamBreakdown {
+            total_mb: 152,
+            main_mb: 34,
+            webview_mb: 118,
+            process_count: 6,
+        },
+        ram_tabs: vec![
+            RamTabEntry {
+                id: 10,
+                title: "Rust Docs".to_string(),
+                domain: "doc.rust-lang.org".to_string(),
+                is_sleeping: false,
+                is_protected: false,
+            },
+            RamTabEntry {
+                id: 11,
+                title: "Uyuyan Haber".to_string(),
+                domain: "news.example.com".to_string(),
+                is_sleeping: true,
+                is_protected: false,
+            },
+        ],
         active_tab_count: 1,
         live_bg_tab_count: 2,
         sleeping_tab_count: 5,
@@ -697,6 +723,8 @@ fn bookmark_downloads_and_permission_popovers_hit_test_scroll_and_render_wcag_aa
             "Arşiv".to_string(),
         ],
         just_added: true,
+        creating_folder: false,
+        new_folder_name: String::new(),
     };
     let bm_kind = PopupKind::BookmarkPopover(bm_model.clone());
     let bm_actions = collect_actions_for(&bm_kind, &data, 1.0);
@@ -1172,4 +1200,376 @@ fn screenshot_preview_popover_hit_tests_anchors_and_renders_all_eight_themes() {
             distinct.len()
         );
     }
+}
+
+#[test]
+fn wave2_site_info_zoom_bookmark_folder_context_ram_and_tab_context_popovers() {
+    use crate::theme::contrast_ratio;
+
+    let mut data = sample_popover_data();
+    data.current_zoom_percent = 120;
+    data.settings
+        .site_permissions
+        .entry("https://example.com".to_string())
+        .or_default()
+        .insert("camera".to_string(), true);
+    data.settings
+        .site_permissions
+        .entry("https://example.com".to_string())
+        .or_default()
+        .insert("notifications".to_string(), false);
+
+    // 1. SiteInfoPopover: HTTPS, permissions cycling, force dark, zoom reset, clear cookies.
+    let site_actions = collect_actions_for(&PopupKind::SiteInfoPopover, &data, 1.0);
+    assert!(site_actions.contains(&PopupAction::SetSitePermission {
+        origin: "https://example.com".to_string(),
+        permission: "camera".to_string(),
+        state: Some(false), // Allow -> Deny
+    }));
+    assert!(site_actions.contains(&PopupAction::SetSitePermission {
+        origin: "https://example.com".to_string(),
+        permission: "microphone".to_string(),
+        state: Some(true), // Ask -> Allow
+    }));
+    assert!(site_actions.contains(&PopupAction::SetSitePermission {
+        origin: "https://example.com".to_string(),
+        permission: "notifications".to_string(),
+        state: None, // Deny -> Ask
+    }));
+    assert!(site_actions.contains(&PopupAction::ToggleForceDarkDomain(
+        "example.com".to_string()
+    )));
+    assert!(site_actions.contains(&PopupAction::ZoomReset));
+    assert!(site_actions.contains(&PopupAction::ClearSiteCookies("example.com".to_string())));
+
+    // Internal page SiteInfoPopover omits web permissions/cookies and shows "Anvil Dahili Sayfa".
+    let mut internal_data = data.clone();
+    internal_data.current_url = crate::config::HOME_PAGE_URL.to_string();
+    internal_data.current_origin.clear();
+    internal_data.current_domain.clear();
+    internal_data.current_zoom_percent = 100;
+    let (int_w, int_h) = popover_preferred_size(&PopupKind::SiteInfoPopover, &internal_data, 1.0);
+    let (int_regs, _, _) = build_popover_regions_with_scroll(
+        &PopupKind::SiteInfoPopover,
+        &internal_data,
+        int_w,
+        int_h,
+        1.0,
+        0,
+    );
+    assert!(int_regs.iter().any(|r| matches!(
+        &r.kind,
+        RegionKind::StaticLabel { text, .. } if text == "Anvil Dahili Sayfa"
+    )));
+    assert!(!int_regs
+        .iter()
+        .any(|r| matches!(r.action, Some(PopupAction::ClearSiteCookies(_)))));
+
+    // 2. ZoomPopover (~224x88 logical px)
+    let (zw, zh) = popover_preferred_size(&PopupKind::ZoomPopover, &data, 1.0);
+    assert_eq!((zw, zh), (224, 88));
+    let zoom_actions = collect_actions_for(&PopupKind::ZoomPopover, &data, 1.0);
+    assert!(zoom_actions.contains(&PopupAction::ZoomStep(-10)));
+    assert!(zoom_actions.contains(&PopupAction::ZoomStep(10)));
+    assert!(zoom_actions.contains(&PopupAction::ZoomReset));
+    let mut default_zoom_data = data.clone();
+    default_zoom_data.current_zoom_percent = default_zoom_data.settings.default_zoom_percent;
+    let def_zoom_actions = collect_actions_for(&PopupKind::ZoomPopover, &default_zoom_data, 1.0);
+    assert!(!def_zoom_actions.contains(&PopupAction::ZoomReset));
+
+    // 3. BookmarkFolderPopover (with overflow group tags + open all) & BookmarkContextMenu
+    let folder_items = vec![
+        Bookmark {
+            id: 1,
+            url: "https://rust-lang.org/".to_string(),
+            title: "Rust".to_string(),
+            group_name: "Geliştirme".to_string(),
+            created_ms: 1000,
+        },
+        Bookmark {
+            id: 2,
+            url: "https://docs.rs/".to_string(),
+            title: "Docs.rs".to_string(),
+            group_name: "Genel".to_string(),
+            created_ms: 2000,
+        },
+    ];
+    let folder_kind = PopupKind::BookmarkFolderPopover {
+        title: "Diğer Yer İmleri".to_string(),
+        items: folder_items.clone(),
+    };
+    let (fw, fh) = popover_preferred_size(&folder_kind, &data, 1.0);
+    let (f_regs, _, _) =
+        build_popover_regions_with_scroll(&folder_kind, &data, fw, fh, 1.0, 0);
+    assert!(f_regs.iter().any(|r| matches!(
+        &r.kind,
+        RegionKind::ListRow { badge: Some(b), .. } if b == "Geliştirme"
+    )));
+    let folder_actions = collect_actions_for(&folder_kind, &data, 1.0);
+    assert!(folder_actions.contains(&PopupAction::Navigate("https://rust-lang.org/".to_string())));
+    assert!(folder_actions.contains(&PopupAction::OpenBookmarksInNewTabs(vec![
+        "https://rust-lang.org/".to_string(),
+        "https://docs.rs/".to_string(),
+    ])));
+
+    let bm_ctx_kind = PopupKind::BookmarkContextMenu(folder_items[0].clone());
+    let bm_ctx_actions = collect_actions_for(&bm_ctx_kind, &data, 1.0);
+    assert!(bm_ctx_actions.contains(&PopupAction::OpenBookmarkInNewTab(
+        "https://rust-lang.org/".to_string()
+    )));
+    assert!(bm_ctx_actions.contains(&PopupAction::OpenBookmarkInSplit(
+        "https://rust-lang.org/".to_string()
+    )));
+    assert!(bm_ctx_actions.contains(&PopupAction::CopyText("https://rust-lang.org/".to_string())));
+    assert!(bm_ctx_actions.contains(&PopupAction::EditBookmark(folder_items[0].clone())));
+    assert!(bm_ctx_actions.contains(&PopupAction::RemoveBookmarkByUrl(
+        "https://rust-lang.org/".to_string()
+    )));
+
+    // 4. Editable BookmarkPopover (+ Yeni Klasör & UpdateBookmarkMeta)
+    let bm_edit_kind = PopupKind::BookmarkPopover(BookmarkPopoverModel {
+        url: "https://example.com/article".to_string(),
+        title: "Örnek Başlık".to_string(),
+        domain: "example.com".to_string(),
+        current_group: "Genel".to_string(),
+        groups: vec!["Genel".to_string(), "Okuma".to_string()],
+        just_added: false,
+        creating_folder: false,
+        new_folder_name: String::new(),
+    });
+    let bm_edit_actions = collect_actions_for(&bm_edit_kind, &data, 1.0);
+    assert!(bm_edit_actions.contains(&PopupAction::BookmarkToggleNewFolder(true)));
+    assert!(bm_edit_actions.contains(&PopupAction::UpdateBookmarkMeta {
+        url: "https://example.com/article".to_string(),
+        title: "Örnek Başlık".to_string(),
+        group_name: "Genel".to_string(),
+    }));
+    let (bw, _bh) = popover_preferred_size(&bm_edit_kind, &data, 1.0);
+    let edit_r = compute_bookmark_edit_rect(bw, 1.0);
+    assert!(!edit_r.is_empty() && edit_r.right() < bw);
+
+    // 5. Rich RamMenu (breakdown subtitle, estimated saved pill, SleepTabNow, AddNeverSleepDomain, SwitchToTab)
+    let (rw, rh) = popover_preferred_size(&PopupKind::RamMenu, &data, 1.0);
+    let (ram_regs, _, _) =
+        build_popover_regions_with_scroll(&PopupKind::RamMenu, &data, rw, rh, 1.0, 0);
+    assert!(ram_regs.iter().any(|r| matches!(
+        &r.kind,
+        RegionKind::StaticLabel { text, .. } if text == "Ana: 34 MB · WebView2: 118 MB · 6 süreç"
+    )));
+    assert!(ram_regs.iter().any(|r| matches!(
+        &r.kind,
+        RegionKind::Chip { label, .. } if label == "~325 MB tasarruf"
+    )));
+    let ram_actions = collect_actions_for(&PopupKind::RamMenu, &data, 1.0);
+    assert!(ram_actions.contains(&PopupAction::SleepAllInactive));
+    assert!(ram_actions.contains(&PopupAction::SleepTabNow(10)));
+    assert!(ram_actions.contains(&PopupAction::AddNeverSleepDomain(
+        "doc.rust-lang.org".to_string()
+    )));
+    assert!(ram_actions.contains(&PopupAction::SwitchToTab(11)));
+
+    // 6. TabContextMenu polish: Alt+P gated on target_is_focused + vertical label "Alttakileri Kapat"
+    let mut left_unfocused = data.clone();
+    left_unfocused.target_is_focused = false;
+    left_unfocused.settings.tab_bar_position = TabBarPosition::Left;
+    let (cw, ch) = popover_preferred_size(&PopupKind::TabContextMenu(7), &left_unfocused, 1.0);
+    let (left_regs, _, _) = build_popover_regions_with_scroll(
+        &PopupKind::TabContextMenu(7),
+        &left_unfocused,
+        cw,
+        ch,
+        1.0,
+        0,
+    );
+    assert!(left_regs.iter().any(|r| matches!(
+        &r.kind,
+        RegionKind::MenuRow { label, shortcut, .. } if label == "Sabitle" && shortcut.is_empty()
+    )));
+    assert!(left_regs.iter().any(|r| matches!(
+        &r.kind,
+        RegionKind::MenuRow { label, .. } if label == "Alttakileri Kapat"
+    )));
+
+    let mut top_focused = data.clone();
+    top_focused.target_is_focused = true;
+    top_focused.settings.tab_bar_position = TabBarPosition::Top;
+    let (top_regs, _, _) = build_popover_regions_with_scroll(
+        &PopupKind::TabContextMenu(7),
+        &top_focused,
+        cw,
+        ch,
+        1.0,
+        0,
+    );
+    assert!(top_regs.iter().any(|r| matches!(
+        &r.kind,
+        RegionKind::MenuRow { label, shortcut, .. } if label == "Sabitle" && shortcut == "Alt+P"
+    )));
+    assert!(top_regs.iter().any(|r| matches!(
+        &r.kind,
+        RegionKind::MenuRow { label, .. } if label == "Sağdakileri Kapat"
+    )));
+
+    // 7. Render all new popovers across ALL 8 themes (including D1c) with opaque BGRA & WCAG AA.
+    for kind in [
+        PopupKind::SiteInfoPopover,
+        PopupKind::ZoomPopover,
+        folder_kind,
+        bm_ctx_kind,
+        bm_edit_kind,
+        PopupKind::RamMenu,
+    ] {
+        let (pw, ph) = popover_preferred_size(&kind, &data, 1.0);
+        for theme in all_themes() {
+            assert!(contrast_ratio(theme.fg, theme.pop_bg.opaque_over(theme.bg.opaque_over(if theme.is_dark { Color::hex(0x000000) } else { Color::hex(0xFFFFFF) }))) >= 4.5);
+            let buf = render_popover_bgra(&kind, &data, theme, 1.0, pw as u32, ph as u32, None);
+            assert_eq!(buf.len(), (pw * ph * 4) as usize);
+            assert!(buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        }
+    }
+}
+
+#[test]
+fn wave3_nav_history_and_workspace_context_menu_layouts_and_rendering() {
+    let mut data = sample_popover_data();
+    data.workspaces = vec![
+        (1, "Genel".to_string(), "GN".to_string()),
+        (2, "Oyun".to_string(), "OY".to_string()),
+    ];
+
+    // 1. NavHistoryMenu (Back & Forward) hit-tests JumpTabHistory entries and renders cleanly.
+    let nav_back = PopupKind::NavHistoryMenu {
+        forward: false,
+        entries: vec![
+            (2, "https://docs.rs/".to_string()),
+            (1, "https://example.com/".to_string()),
+            (0, "anvil://home".to_string()),
+        ],
+    };
+    let (nw, nh) = popover_preferred_size(&nav_back, &data, 1.0);
+    assert!(nw > 200 && nh > 100);
+    let back_actions = collect_actions_for(&nav_back, &data, 1.0);
+    assert!(back_actions.contains(&PopupAction::JumpTabHistory(2)));
+    assert!(back_actions.contains(&PopupAction::JumpTabHistory(1)));
+    assert!(back_actions.contains(&PopupAction::JumpTabHistory(0)));
+
+    let nav_fwd = PopupKind::NavHistoryMenu {
+        forward: true,
+        entries: vec![(4, "https://rust-lang.org/".to_string())],
+    };
+    let fwd_actions = collect_actions_for(&nav_fwd, &data, 1.0);
+    assert!(fwd_actions.contains(&PopupAction::JumpTabHistory(4)));
+
+    // 2. WorkspaceContextMenu (menu mode): all 4 actions present when >1 workspace.
+    let ws_menu = PopupKind::WorkspaceContextMenu {
+        workspace_id: 2,
+        renaming: false,
+        name_draft: "Oyun".to_string(),
+    };
+    let ws_actions = collect_actions_for(&ws_menu, &data, 1.0);
+    assert!(ws_actions.contains(&PopupAction::SleepWorkspaceInactiveTabs(2)));
+    assert!(ws_actions.contains(&PopupAction::CreateWorkspaceQuick));
+    assert!(ws_actions.contains(&PopupAction::BeginRenameWorkspace(2)));
+    assert!(ws_actions.contains(&PopupAction::DeleteWorkspaceFromMenu(2)));
+
+    // When only 1 workspace exists, DeleteWorkspaceFromMenu must be disabled.
+    let mut single_ws_data = data.clone();
+    single_ws_data.workspaces = vec![(1, "Genel".to_string(), "GN".to_string())];
+    let single_ws_actions = collect_actions_for(
+        &PopupKind::WorkspaceContextMenu {
+            workspace_id: 1,
+            renaming: false,
+            name_draft: "Genel".to_string(),
+        },
+        &single_ws_data,
+        1.0,
+    );
+    assert!(!single_ws_actions.contains(&PopupAction::DeleteWorkspaceFromMenu(1)));
+
+    // 3. WorkspaceContextMenu (inline rename mode): edit rect fits cleanly and Save gates on non-empty.
+    let ws_rename = PopupKind::WorkspaceContextMenu {
+        workspace_id: 2,
+        renaming: true,
+        name_draft: "Tasarım".to_string(),
+    };
+    let (rw, rh) = popover_preferred_size(&ws_rename, &data, 1.0);
+    let er = compute_workspace_rename_edit_rect(rw, 1.0);
+    assert!(er.x > 0 && er.y > 0 && er.right() < rw && er.bottom() < rh);
+    let rename_actions = collect_actions_for(&ws_rename, &data, 1.0);
+    assert!(rename_actions.contains(&PopupAction::Dismiss));
+    assert!(rename_actions.contains(&PopupAction::RenameWorkspace(2, "Tasarım".to_string())));
+
+    let ws_rename_empty = PopupKind::WorkspaceContextMenu {
+        workspace_id: 2,
+        renaming: true,
+        name_draft: "   ".to_string(),
+    };
+    let empty_actions = collect_actions_for(&ws_rename_empty, &data, 1.0);
+    assert!(!empty_actions
+        .iter()
+        .any(|a| matches!(a, PopupAction::RenameWorkspace(..))));
+
+    // 4. Render all Wave 3 popovers across all 8 themes with fully opaque BGRA pixels.
+    for kind in [nav_back, nav_fwd, ws_menu, ws_rename] {
+        let (pw, ph) = popover_preferred_size(&kind, &data, 1.0);
+        for theme in all_themes() {
+            let buf = render_popover_bgra(&kind, &data, theme, 1.0, pw as u32, ph as u32, None);
+            assert_eq!(buf.len(), (pw * ph * 4) as usize);
+            assert!(buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn popover_edit_input_syncs_st_kind_for_bookmark_and_workspace_actions() {
+    use super::host_procs::sync_popover_edit_input;
+
+    let data = sample_popover_data();
+
+    // 1. BookmarkPopover title edit updates st.kind so clicking Kaydet emits the updated title.
+    let mut bm_kind = PopupKind::BookmarkPopover(BookmarkPopoverModel {
+        url: "https://example.com/docs".to_string(),
+        title: "Original Title".to_string(),
+        domain: "example.com".to_string(),
+        current_group: "Genel".to_string(),
+        groups: vec!["Genel".to_string(), "İş".to_string()],
+        just_added: false,
+        creating_folder: false,
+        new_folder_name: String::new(),
+    });
+    assert_eq!(
+        sync_popover_edit_input(&mut bm_kind, "Edited Bookmark".to_string()),
+        Some(PopupAction::BookmarkEditInput("Edited Bookmark".to_string()))
+    );
+    let actions = collect_actions_for(&bm_kind, &data, 1.0);
+    assert!(actions.contains(&PopupAction::UpdateBookmarkMeta {
+        url: "https://example.com/docs".to_string(),
+        title: "Edited Bookmark".to_string(),
+        group_name: "Genel".to_string(),
+    }));
+
+    // 2. BookmarkPopover new-folder mode updates new_folder_name so Klasör Ekle emits it.
+    if let PopupKind::BookmarkPopover(ref mut m) = bm_kind {
+        m.creating_folder = true;
+    }
+    assert_eq!(
+        sync_popover_edit_input(&mut bm_kind, "Araştırma".to_string()),
+        Some(PopupAction::BookmarkEditInput("Araştırma".to_string()))
+    );
+    let folder_actions = collect_actions_for(&bm_kind, &data, 1.0);
+    assert!(folder_actions.contains(&PopupAction::BookmarkCreateFolder("Araştırma".to_string())));
+
+    // 3. WorkspaceContextMenu rename mode updates name_draft so Kaydet emits the new name.
+    let mut ws_kind = PopupKind::WorkspaceContextMenu {
+        workspace_id: 2,
+        renaming: true,
+        name_draft: "Oyun".to_string(),
+    };
+    assert_eq!(
+        sync_popover_edit_input(&mut ws_kind, "Geliştirme".to_string()),
+        Some(PopupAction::WorkspaceRenameInput("Geliştirme".to_string()))
+    );
+    let ws_actions = collect_actions_for(&ws_kind, &data, 1.0);
+    assert!(ws_actions.contains(&PopupAction::RenameWorkspace(2, "Geliştirme".to_string())));
 }

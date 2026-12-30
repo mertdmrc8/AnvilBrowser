@@ -376,12 +376,69 @@ pub fn compute_palette_edit_rect(width: i32, dpi_scale: f32) -> Rect {
     Rect::new(x, scale_px(14, dpi), w, scale_px(26, dpi))
 }
 
+pub fn compute_bookmark_edit_rect(width: i32, dpi_scale: f32) -> Rect {
+    let dpi = safe_dpi(dpi_scale);
+    let pad = scale_px(12, dpi);
+    let inner_w = (width - 2 * pad).max(60);
+    let inset_x = scale_px(8, dpi);
+    Rect::new(
+        pad + inset_x,
+        scale_px(46, dpi),
+        (inner_w - 2 * inset_x).max(40),
+        scale_px(22, dpi),
+    )
+}
+
+pub fn compute_workspace_rename_edit_rect(width: i32, dpi_scale: f32) -> Rect {
+    let dpi = safe_dpi(dpi_scale);
+    let pad = scale_px(12, dpi);
+    let inner_w = (width - 2 * pad).max(60);
+    let inset_x = scale_px(8, dpi);
+    Rect::new(
+        pad + inset_x,
+        scale_px(46, dpi),
+        (inner_w - 2 * inset_x).max(40),
+        scale_px(22, dpi),
+    )
+}
+
 pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f32) -> (i32, i32) {
     let dpi = safe_dpi(dpi_scale);
     let s = |v: i32| scale_px(v, dpi);
     match kind {
         PopupKind::ShieldMenu => (s(276), s(212)),
-        PopupKind::RamMenu => (s(272), s(188)),
+        PopupKind::SiteInfoPopover => {
+            let is_web = !data.current_origin.is_empty() && !data.current_domain.is_empty();
+            if is_web {
+                // Header(30) + TLS card(52) + Perms hdr(20) + 4*30(120) + div(10) + ForceDark(34) + Zoom(28) + div(10) + ClearCookies(32) + pads(38)
+                (s(316), s(386))
+            } else {
+                let zoom_pct = if data.current_zoom_percent == 0 {
+                    data.settings.default_zoom_percent
+                } else {
+                    data.current_zoom_percent
+                };
+                let extra = if zoom_pct != data.settings.default_zoom_percent {
+                    34
+                } else {
+                    0
+                };
+                (s(300), s(142 + extra))
+            }
+        }
+        PopupKind::ZoomPopover => (s(224), s(88)),
+        PopupKind::RamMenu => {
+            let saved_extra = if data.sleeping_tab_count > 0 { 28 } else { 0 };
+            let tab_rows = data.ram_tabs.len().min(5) as i32;
+            let tabs_extra = if tab_rows > 0 {
+                10 + 18 + tab_rows * 42 + 6
+            } else {
+                26
+            };
+            let h = (12 + 24 + 18 + 8 + 50 + 10 + saved_extra + 34 + 10 + tabs_extra + 10)
+                .min(460);
+            (s(328), s(h))
+        }
         PopupKind::MainMenu => {
             let rows = if data.is_private { 9 } else { 12 };
             (s(264), s(16 + rows * 32 + 27))
@@ -400,8 +457,19 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
         PopupKind::BookmarkPopover(model) => {
             let group_count = model.groups.len().clamp(1, MAX_BOOKMARK_GROUPS_VISIBLE) as i32;
             let list_h = group_count * 32 + (group_count - 1).max(0) * 4;
-            let h = 12 + 24 + 8 + 44 + 10 + 18 + 4 + list_h + 10 + 1 + 8 + 30 + 12;
-            (s(300), s(h))
+            let folder_bar_extra = if model.creating_folder { 34 } else { 0 };
+            let h = 12 + 24 + 6 + 30 + 4 + 16 + folder_bar_extra + 10 + 22 + 4 + list_h + 10 + 1 + 8 + 30 + 12;
+            (s(310), s(h.min(470)))
+        }
+        PopupKind::BookmarkFolderPopover { items, .. } => {
+            let visible = items.len().clamp(1, MAX_FOLDER_POPOVER_VISIBLE) as i32;
+            let footer_h = if items.len() > 1 { 42 } else { 0 };
+            let h = (12 + 24 + 8 + 1 + 6 + visible * 38 + 8 + footer_h + 6).min(440);
+            (s(296), s(h))
+        }
+        PopupKind::BookmarkContextMenu(_) => {
+            // 5 rows * 30 + 2 dividers * 9 + 16 pad = 184
+            (s(224), s(186))
         }
         PopupKind::DownloadsPopover(model) => {
             let body_h = download_flyout_content_height(&model.items);
@@ -438,6 +506,18 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
                 0
             };
             (s(252), s(16 + 8 * 30 + ws_section + 20 + 4 * 30 + 8))
+        }
+        PopupKind::NavHistoryMenu { entries, .. } => {
+            let count = entries.len().clamp(1, 12) as i32;
+            (s(320), s((12 + 24 + 8 + 1 + 6 + count * 36 + 8).min(460)))
+        }
+        PopupKind::WorkspaceContextMenu { renaming, .. } => {
+            if *renaming {
+                (s(264), s(126))
+            } else {
+                // Header(24) + divider(9) + 3 rows(90) + divider(9) + 1 danger row(30) + pads(16)
+                (s(244), s(178))
+            }
         }
         PopupKind::FindBar => find_bar_size(dpi),
     }
@@ -572,11 +652,384 @@ pub(super) fn build_popover_regions_with_scroll(
             });
         }
 
-        PopupKind::RamMenu => {
-            let y0 = pad;
+        PopupKind::SiteInfoPopover => {
+            let mut y = s(12);
+            let close_sz = s(24);
             regions.push(HitRegion {
                 clip: None,
-                rect: Rect::new(pad, y0, inner_w - s(76), s(24)),
+                rect: Rect::new(pad, y, inner_w - close_sz - s(6), s(24)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: "Site Bilgisi".to_string(),
+                    font_logical: 13,
+                    bold: true,
+                    mono: false,
+                    muted: false,
+                    align: TextAlign::Left,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + inner_w - close_sz, y, close_sz, close_sz),
+                action: Some(PopupAction::Dismiss),
+                kind: RegionKind::IconButton {
+                    icon: IconId::Close,
+                },
+            });
+            y += s(30);
+
+            let is_web = !data.current_origin.is_empty() && !data.current_domain.is_empty();
+            let (status_icon, status_title, status_sub) = if !is_web {
+                (
+                    IconId::Globe,
+                    "Anvil Dahili Sayfa",
+                    if data.current_url.is_empty() {
+                        "about:blank".to_string()
+                    } else {
+                        data.current_url.clone()
+                    },
+                )
+            } else if data.current_tls_valid == Some(false) {
+                (IconId::LockWarn, "Sertifika Hatası", data.current_origin.clone())
+            } else if data.current_is_insecure_http
+                || data
+                    .current_url
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            {
+                (IconId::LockWarn, "HTTP (Şifresiz)", data.current_origin.clone())
+            } else {
+                (IconId::Lock, "HTTPS Güvenli", data.current_origin.clone())
+            };
+
+            let card_h = s(50);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, card_h),
+                action: None,
+                kind: RegionKind::CardBg,
+            });
+            let ico_sz = s(22);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + s(8), y + (card_h - ico_sz) / 2, ico_sz, ico_sz),
+                action: None,
+                kind: RegionKind::IconButton { icon: status_icon },
+            });
+            let tx = pad + s(34);
+            let tw = (pad + inner_w - s(10) - tx).max(20);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(tx, y + s(7), tw, s(18)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: status_title.to_string(),
+                    font_logical: 11,
+                    bold: true,
+                    mono: false,
+                    muted: false,
+                    align: TextAlign::Left,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(tx, y + s(26), tw, s(16)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: status_sub,
+                    font_logical: 9,
+                    bold: false,
+                    mono: true,
+                    muted: true,
+                    align: TextAlign::Left,
+                },
+            });
+            y += card_h + s(10);
+
+            let zoom_pct = if data.current_zoom_percent == 0 {
+                data.settings.default_zoom_percent
+            } else {
+                data.current_zoom_percent
+            };
+            let zoom_is_custom = zoom_pct != data.settings.default_zoom_percent;
+
+            if is_web {
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, inner_w, s(16)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: "SİTE İZİNLERİ".to_string(),
+                        font_logical: 9,
+                        bold: true,
+                        mono: false,
+                        muted: true,
+                        align: TextAlign::Left,
+                    },
+                });
+                y += s(20);
+
+                let origin_perms = data.settings.site_permissions.get(&data.current_origin);
+                let btn_w = s(86);
+                let row_h = s(28);
+                for (perm_key, perm_label) in [
+                    ("camera", "Kamera"),
+                    ("microphone", "Mikrofon"),
+                    ("geolocation", "Konum"),
+                    ("notifications", "Bildirim"),
+                ] {
+                    let cur = origin_perms.and_then(|m| m.get(perm_key)).copied();
+                    let (state_lbl, next_state, is_active) = match cur {
+                        None => ("Sor", Some(true), false),
+                        Some(true) => ("İzin Ver", Some(false), true),
+                        Some(false) => ("Reddet", None, false),
+                    };
+                    regions.push(HitRegion {
+                        clip: None,
+                        rect: Rect::new(pad, y, (inner_w - btn_w - s(8)).max(40), row_h),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: perm_label.to_string(),
+                            font_logical: 11,
+                            bold: false,
+                            mono: false,
+                            muted: false,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    regions.push(HitRegion {
+                        clip: None,
+                        rect: Rect::new(pad + inner_w - btn_w, y + s(2), btn_w, row_h - s(4)),
+                        action: Some(PopupAction::SetSitePermission {
+                            origin: data.current_origin.clone(),
+                            permission: perm_key.to_string(),
+                            state: next_state,
+                        }),
+                        kind: RegionKind::PillButton {
+                            label: state_lbl.to_string(),
+                            active: is_active,
+                            primary: false,
+                            disabled: false,
+                        },
+                    });
+                    y += s(30);
+                }
+
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y + s(3), inner_w, 1),
+                    action: None,
+                    kind: RegionKind::Divider,
+                });
+                y += s(10);
+
+                let dark_on = data.settings.is_force_dark_domain(&data.current_domain);
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, inner_w, s(32)),
+                    action: Some(PopupAction::ToggleForceDarkDomain(
+                        data.current_domain.clone(),
+                    )),
+                    kind: RegionKind::ToggleRow {
+                        label: "Zorunlu Karanlık Mod".to_string(),
+                        on: dark_on,
+                    },
+                });
+                y += s(38);
+
+                let reset_w = if zoom_is_custom { s(68) } else { 0 };
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, (inner_w - reset_w - s(6)).max(40), s(26)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: format!("Yakınlaştırma: %{zoom_pct}"),
+                        font_logical: 11,
+                        bold: false,
+                        mono: false,
+                        muted: !zoom_is_custom,
+                        align: TextAlign::Left,
+                    },
+                });
+                if zoom_is_custom {
+                    regions.push(HitRegion {
+                        clip: None,
+                        rect: Rect::new(pad + inner_w - reset_w, y + s(1), reset_w, s(24)),
+                        action: Some(PopupAction::ZoomReset),
+                        kind: RegionKind::PillButton {
+                            label: "Sıfırla".to_string(),
+                            active: false,
+                            primary: true,
+                            disabled: false,
+                        },
+                    });
+                }
+                y += s(30);
+
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y + s(2), inner_w, 1),
+                    action: None,
+                    kind: RegionKind::Divider,
+                });
+                y += s(10);
+
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, inner_w, s(32)),
+                    action: Some(PopupAction::ClearSiteCookies(data.current_domain.clone())),
+                    kind: RegionKind::PillButton {
+                        label: "Bu sitenin çerezlerini temizle".to_string(),
+                        active: false,
+                        primary: false,
+                        disabled: false,
+                    },
+                });
+            } else {
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, inner_w, s(26)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: "Dahili Anvil sayfası — site izni gerekmez.".to_string(),
+                        font_logical: 10,
+                        bold: false,
+                        mono: false,
+                        muted: true,
+                        align: TextAlign::Left,
+                    },
+                });
+                if zoom_is_custom {
+                    y += s(30);
+                    let reset_w = s(68);
+                    regions.push(HitRegion {
+                        clip: None,
+                        rect: Rect::new(pad, y, (inner_w - reset_w - s(6)).max(40), s(26)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: format!("Yakınlaştırma: %{zoom_pct}"),
+                            font_logical: 11,
+                            bold: false,
+                            mono: false,
+                            muted: false,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    regions.push(HitRegion {
+                        clip: None,
+                        rect: Rect::new(pad + inner_w - reset_w, y + s(1), reset_w, s(24)),
+                        action: Some(PopupAction::ZoomReset),
+                        kind: RegionKind::PillButton {
+                            label: "Sıfırla".to_string(),
+                            active: false,
+                            primary: true,
+                            disabled: false,
+                        },
+                    });
+                }
+            }
+        }
+
+        PopupKind::ZoomPopover => {
+            let zoom_pct = if data.current_zoom_percent == 0 {
+                data.settings.default_zoom_percent
+            } else {
+                data.current_zoom_percent
+            };
+            let is_default = zoom_pct == data.settings.default_zoom_percent;
+            let row_y = pad;
+            let row_h = s(30);
+            let step_w = s(30);
+            let gap = s(4);
+            let pct_w = s(50);
+            let reset_gap = s(8);
+            let minus_x = pad;
+            let pct_x = minus_x + step_w + gap;
+            let plus_x = pct_x + pct_w + gap;
+            let reset_x = plus_x + step_w + reset_gap;
+            let reset_w = (pad + inner_w - reset_x).max(s(48));
+
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(minus_x, row_y, step_w, row_h),
+                action: (zoom_pct > 25).then_some(PopupAction::ZoomStep(-10)),
+                kind: RegionKind::PillButton {
+                    label: "-".to_string(),
+                    active: false,
+                    primary: false,
+                    disabled: zoom_pct <= 25,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pct_x, row_y, pct_w, row_h),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: format!("{zoom_pct}%"),
+                    font_logical: 12,
+                    bold: true,
+                    mono: true,
+                    muted: false,
+                    align: TextAlign::Center,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(plus_x, row_y, step_w, row_h),
+                action: (zoom_pct < 500).then_some(PopupAction::ZoomStep(10)),
+                kind: RegionKind::PillButton {
+                    label: "+".to_string(),
+                    active: false,
+                    primary: false,
+                    disabled: zoom_pct >= 500,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(reset_x, row_y, reset_w, row_h),
+                action: (!is_default).then_some(PopupAction::ZoomReset),
+                kind: RegionKind::PillButton {
+                    label: "Sıfırla".to_string(),
+                    active: false,
+                    primary: !is_default,
+                    disabled: is_default,
+                },
+            });
+
+            let div_y = row_y + row_h + s(8);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, div_y, inner_w, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            let cap_text = if data.is_private {
+                "Gizli oturum"
+            } else if !data.current_domain.is_empty() {
+                "Bu site için kaydedildi"
+            } else {
+                "Varsayılan yakınlaştırma"
+            };
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, div_y + s(7), inner_w, s(18)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: cap_text.to_string(),
+                    font_logical: 10,
+                    bold: false,
+                    mono: false,
+                    muted: true,
+                    align: TextAlign::Left,
+                },
+            });
+        }
+
+        PopupKind::RamMenu => {
+            let mut y = pad;
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w - s(76), s(24)),
                 action: None,
                 kind: RegionKind::StaticLabel {
                     text: "Bellek Yönetimi".to_string(),
@@ -589,15 +1042,34 @@ pub(super) fn build_popover_regions_with_scroll(
             });
             regions.push(HitRegion {
                 clip: None,
-                rect: Rect::new(pad + inner_w - s(72), y0 + s(1), s(72), s(22)),
+                rect: Rect::new(pad + inner_w - s(72), y + s(1), s(72), s(22)),
                 action: None,
                 kind: RegionKind::Chip {
                     label: format!("{} MB", data.ram_mb),
                     removable: false,
                 },
             });
+            y += s(24);
 
-            let stat_y = y0 + s(34);
+            let br = data.ram_breakdown;
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, s(18)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: format!(
+                        "Ana: {} MB · WebView2: {} MB · {} süreç",
+                        br.main_mb, br.webview_mb, br.process_count
+                    ),
+                    font_logical: 10,
+                    bold: false,
+                    mono: true,
+                    muted: true,
+                    align: TextAlign::Left,
+                },
+            });
+            y += s(24);
+
             let gap = s(6);
             let col_w = (inner_w - 2 * gap) / 3;
             for (idx, (label, val)) in [
@@ -610,8 +1082,8 @@ pub(super) fn build_popover_regions_with_scroll(
             {
                 let x = pad + idx as i32 * (col_w + gap);
                 regions.push(HitRegion {
-                clip: None,
-                    rect: Rect::new(x, stat_y, col_w, s(50)),
+                    clip: None,
+                    rect: Rect::new(x, y, col_w, s(50)),
                     action: None,
                     kind: RegionKind::StatBox {
                         label: label.to_string(),
@@ -619,11 +1091,25 @@ pub(super) fn build_popover_regions_with_scroll(
                     },
                 });
             }
+            y += s(58);
 
-            let btn_y = stat_y + s(62);
+            if data.sleeping_tab_count > 0 {
+                let saved_mb = data.sleeping_tab_count.saturating_mul(65);
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, inner_w, s(22)),
+                    action: None,
+                    kind: RegionKind::Chip {
+                        label: format!("~{saved_mb} MB tasarruf"),
+                        removable: false,
+                    },
+                });
+                y += s(28);
+            }
+
             regions.push(HitRegion {
                 clip: None,
-                rect: Rect::new(pad, btn_y, inner_w, s(34)),
+                rect: Rect::new(pad, y, inner_w, s(34)),
                 action: Some(PopupAction::SleepAllInactive),
                 kind: RegionKind::PillButton {
                     label: "Tüm Pasif Sekmeleri Uyut".to_string(),
@@ -632,20 +1118,188 @@ pub(super) fn build_popover_regions_with_scroll(
                     disabled: false,
                 },
             });
+            y += s(42);
 
-            regions.push(HitRegion {
-                clip: None,
-                rect: Rect::new(pad, btn_y + s(42), inner_w, s(22)),
-                action: None,
-                kind: RegionKind::StaticLabel {
-                    text: "Sabitlenen, ses çalan ve korumalı siteler uyutulmaz.".to_string(),
-                    font_logical: 10,
-                    bold: false,
-                    mono: false,
-                    muted: true,
-                    align: TextAlign::Left,
-                },
-            });
+            if data.ram_tabs.is_empty() {
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, inner_w, s(22)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: "Sabitlenen, ses çalan ve korumalı siteler uyutulmaz.".to_string(),
+                        font_logical: 10,
+                        bold: false,
+                        mono: false,
+                        muted: true,
+                        align: TextAlign::Left,
+                    },
+                });
+            } else {
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, inner_w, 1),
+                    action: None,
+                    kind: RegionKind::Divider,
+                });
+                y += s(8);
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, inner_w, s(16)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: "SEKMELER".to_string(),
+                        font_logical: 9,
+                        bold: true,
+                        mono: false,
+                        muted: true,
+                        align: TextAlign::Left,
+                    },
+                });
+                y += s(18);
+
+                let list_clip = Rect::new(0, y, width, (height - y - s(8)).max(s(40)));
+                content_clip = Some(list_clip);
+                let row_h = s(38);
+                let row_gap = s(4);
+                let btn_h = s(24);
+                let mut list_regions = Vec::new();
+                let mut cur_y = y;
+
+                for entry in data.ram_tabs.iter().take(MAX_RAM_MENU_TABS) {
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(pad, cur_y, inner_w, row_h),
+                        action: None,
+                        kind: RegionKind::CardBg,
+                    });
+                    let title_str = if entry.title.trim().is_empty() {
+                        if entry.domain.is_empty() {
+                            "Sekme"
+                        } else {
+                            entry.domain.as_str()
+                        }
+                    } else {
+                        entry.title.as_str()
+                    };
+                    let sub_str = if entry.is_sleeping {
+                        if entry.domain.is_empty() {
+                            "Uykuda".to_string()
+                        } else {
+                            format!("{} · Uykuda", entry.domain)
+                        }
+                    } else if entry.is_protected {
+                        if entry.domain.is_empty() {
+                            "Korumalı".to_string()
+                        } else {
+                            format!("{} · Korumalı", entry.domain)
+                        }
+                    } else if entry.domain.is_empty() {
+                        "Arka Plan".to_string()
+                    } else {
+                        entry.domain.clone()
+                    };
+
+                    let right_edge = pad + inner_w - s(6);
+                    let by = cur_y + (row_h - btn_h) / 2;
+                    let actions_left = if entry.is_sleeping {
+                        let wake_w = s(64);
+                        let wx = right_edge - wake_w;
+                        list_regions.push(HitRegion {
+                            clip: Some(list_clip),
+                            rect: Rect::new(wx, by, wake_w, btn_h),
+                            action: Some(PopupAction::SwitchToTab(entry.id)),
+                            kind: RegionKind::PillButton {
+                                label: "Uyandır".to_string(),
+                                active: false,
+                                primary: true,
+                                disabled: false,
+                            },
+                        });
+                        wx - s(6)
+                    } else {
+                        let sleep_w = s(48);
+                        let protect_w = if !entry.domain.is_empty()
+                            && !entry.is_protected
+                            && !data.is_private
+                        {
+                            s(46)
+                        } else {
+                            0
+                        };
+                        let mut cur_right = right_edge;
+                        if protect_w > 0 {
+                            cur_right -= protect_w;
+                            list_regions.push(HitRegion {
+                                clip: Some(list_clip),
+                                rect: Rect::new(cur_right, by, protect_w, btn_h),
+                                action: Some(PopupAction::AddNeverSleepDomain(
+                                    entry.domain.clone(),
+                                )),
+                                kind: RegionKind::PillButton {
+                                    label: "Koru".to_string(),
+                                    active: false,
+                                    primary: false,
+                                    disabled: false,
+                                },
+                            });
+                            cur_right -= s(4);
+                        }
+                        cur_right -= sleep_w;
+                        list_regions.push(HitRegion {
+                            clip: Some(list_clip),
+                            rect: Rect::new(cur_right, by, sleep_w, btn_h),
+                            action: (!entry.is_protected)
+                                .then_some(PopupAction::SleepTabNow(entry.id)),
+                            kind: RegionKind::PillButton {
+                                label: "Uyut".to_string(),
+                                active: false,
+                                primary: false,
+                                disabled: entry.is_protected,
+                            },
+                        });
+                        cur_right - s(6)
+                    };
+
+                    let tx = pad + s(8);
+                    let tw = (actions_left - tx).max(20);
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(tx, cur_y + s(4), tw, s(16)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: title_str.to_string(),
+                            font_logical: 10,
+                            bold: true,
+                            mono: false,
+                            muted: entry.is_sleeping,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(tx, cur_y + s(20), tw, s(14)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: sub_str,
+                            font_logical: 9,
+                            bold: false,
+                            mono: true,
+                            muted: true,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    cur_y += row_h + row_gap;
+                }
+
+                let total_h = (cur_y - row_gap) - list_clip.y;
+                let calc_max = (total_h - list_clip.h).max(0);
+                let clamped = scroll_offset.clamp(0, calc_max);
+                for r in &mut list_regions {
+                    r.rect.y -= clamped;
+                }
+                regions.extend(list_regions);
+                max_scroll = calc_max;
+            }
         }
 
         PopupKind::MainMenu => {
@@ -963,7 +1617,9 @@ pub(super) fn build_popover_regions_with_scroll(
         PopupKind::BookmarkPopover(model) => {
             let mut y = s(12);
             let close_sz = s(24);
-            let heading = if model.just_added {
+            let heading = if model.creating_folder {
+                "Yeni Klasör Oluştur"
+            } else if model.just_added {
                 "Yer İmi Eklendi"
             } else {
                 "Yer İmini Düzenle"
@@ -989,60 +1645,79 @@ pub(super) fn build_popover_regions_with_scroll(
                     icon: IconId::Close,
                 },
             });
-            y += s(32);
+            y += s(30);
 
-            let card_h = s(44);
+            // Native child EDIT sits cleanly inside this input box (`compute_bookmark_edit_rect`).
+            let input_h = s(30);
             regions.push(HitRegion {
                 clip: None,
-                rect: Rect::new(pad, y, inner_w, card_h),
+                rect: Rect::new(pad, y, inner_w, input_h),
                 action: None,
-                kind: RegionKind::CardBg,
+                kind: RegionKind::InfoBox {
+                    text: String::new(),
+                    mono: false,
+                },
             });
-            let bm_title = if model.title.trim().is_empty() {
-                if model.domain.is_empty() {
-                    model.url.clone()
-                } else {
-                    model.domain.clone()
-                }
-            } else {
-                model.title.clone()
-            };
-            let bm_sub = if model.domain.is_empty() {
+            y += input_h + s(4);
+
+            let bm_sub = if model.creating_folder {
+                "Klasör adını yazıp Enter veya Ekle'ye basın".to_string()
+            } else if model.domain.is_empty() {
                 model.url.clone()
             } else {
                 model.domain.clone()
             };
             regions.push(HitRegion {
                 clip: None,
-                rect: Rect::new(pad + s(10), y + s(5), (inner_w - s(20)).max(20), s(18)),
-                action: None,
-                kind: RegionKind::StaticLabel {
-                    text: bm_title,
-                    font_logical: 11,
-                    bold: true,
-                    mono: false,
-                    muted: false,
-                    align: TextAlign::Left,
-                },
-            });
-            regions.push(HitRegion {
-                clip: None,
-                rect: Rect::new(pad + s(10), y + s(23), (inner_w - s(20)).max(20), s(16)),
+                rect: Rect::new(pad + s(2), y, (inner_w - s(4)).max(20), s(16)),
                 action: None,
                 kind: RegionKind::StaticLabel {
                     text: bm_sub,
                     font_logical: 9,
                     bold: false,
-                    mono: true,
+                    mono: !model.creating_folder,
                     muted: true,
                     align: TextAlign::Left,
                 },
             });
-            y += card_h + s(10);
+            y += s(18);
 
+            if model.creating_folder {
+                let gap = s(6);
+                let add_w = (inner_w - gap) / 2;
+                let can_add = !model.new_folder_name.trim().is_empty();
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y + s(2), add_w, s(26)),
+                    action: can_add.then(|| {
+                        PopupAction::BookmarkCreateFolder(model.new_folder_name.clone())
+                    }),
+                    kind: RegionKind::PillButton {
+                        label: "Klasör Ekle".to_string(),
+                        active: false,
+                        primary: can_add,
+                        disabled: !can_add,
+                    },
+                });
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad + add_w + gap, y + s(2), inner_w - add_w - gap, s(26)),
+                    action: Some(PopupAction::BookmarkToggleNewFolder(false)),
+                    kind: RegionKind::PillButton {
+                        label: "Vazgeç".to_string(),
+                        active: false,
+                        primary: false,
+                        disabled: false,
+                    },
+                });
+                y += s(34);
+            }
+
+            y += s(8);
+            let new_btn_w = s(96);
             regions.push(HitRegion {
                 clip: None,
-                rect: Rect::new(pad, y, inner_w, s(18)),
+                rect: Rect::new(pad, y, (inner_w - new_btn_w - s(6)).max(40), s(22)),
                 action: None,
                 kind: RegionKind::StaticLabel {
                     text: "KLASÖR / GRUP".to_string(),
@@ -1053,7 +1728,20 @@ pub(super) fn build_popover_regions_with_scroll(
                     align: TextAlign::Left,
                 },
             });
-            y += s(22);
+            if !model.creating_folder {
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad + inner_w - new_btn_w, y, new_btn_w, s(22)),
+                    action: Some(PopupAction::BookmarkToggleNewFolder(true)),
+                    kind: RegionKind::PillButton {
+                        label: "+ Yeni Klasör".to_string(),
+                        active: false,
+                        primary: false,
+                        disabled: false,
+                    },
+                });
+            }
+            y += s(26);
 
             let footer_h = s(30) + s(12);
             let footer_div_y = height - footer_h - s(8) - 1;
@@ -1078,7 +1766,11 @@ pub(super) fn build_popover_regions_with_scroll(
                         group_name: grp.clone(),
                     }),
                     kind: RegionKind::CategoryRow {
-                        icon: IconId::Star,
+                        icon: if grp == crate::storage::DEFAULT_BOOKMARK_GROUP {
+                            IconId::Star
+                        } else {
+                            IconId::Folder
+                        },
                         label: grp.clone(),
                         active: *grp == model.current_group,
                     },
@@ -1101,8 +1793,10 @@ pub(super) fn build_popover_regions_with_scroll(
                 kind: RegionKind::Divider,
             });
             let btn_y = footer_div_y + 1 + s(8);
-            let gap = s(8);
-            let rm_w = (inner_w - gap) * 2 / 5;
+            let gap = s(6);
+            let rm_w = s(68);
+            let home_w = s(84);
+            let save_w = (inner_w - rm_w - home_w - 2 * gap).max(s(64));
             regions.push(HitRegion {
                 clip: None,
                 rect: Rect::new(pad, btn_y, rm_w, s(30)),
@@ -1116,15 +1810,237 @@ pub(super) fn build_popover_regions_with_scroll(
             });
             regions.push(HitRegion {
                 clip: None,
-                rect: Rect::new(pad + rm_w + gap, btn_y, inner_w - rm_w - gap, s(30)),
+                rect: Rect::new(pad + rm_w + gap, btn_y, home_w, s(30)),
                 action: Some(PopupAction::OpenHomeFromBookmark),
                 kind: RegionKind::PillButton {
-                    label: "Anasayfada Aç".to_string(),
-                    active: true,
-                    primary: true,
+                    label: "Anasayfa".to_string(),
+                    active: false,
+                    primary: false,
                     disabled: false,
                 },
             });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + rm_w + home_w + 2 * gap, btn_y, save_w, s(30)),
+                action: Some(PopupAction::UpdateBookmarkMeta {
+                    url: model.url.clone(),
+                    title: model.title.clone(),
+                    group_name: model.current_group.clone(),
+                }),
+                kind: RegionKind::PrimaryPill {
+                    label: "Kaydet".to_string(),
+                },
+            });
+        }
+
+        PopupKind::BookmarkFolderPopover { title, items } => {
+            let mut y = s(12);
+            let close_sz = s(24);
+            let ico_sz = s(18);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y + s(3), ico_sz, ico_sz),
+                action: None,
+                kind: RegionKind::IconButton {
+                    icon: IconId::Folder,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(
+                    pad + ico_sz + s(6),
+                    y,
+                    (inner_w - ico_sz - close_sz - s(12)).max(40),
+                    s(24),
+                ),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: title.clone(),
+                    font_logical: 13,
+                    bold: true,
+                    mono: false,
+                    muted: false,
+                    align: TextAlign::Left,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + inner_w - close_sz, y, close_sz, close_sz),
+                action: Some(PopupAction::Dismiss),
+                kind: RegionKind::IconButton {
+                    icon: IconId::Close,
+                },
+            });
+            y += s(32);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            y += 1 + s(6);
+
+            let has_footer = items.len() > 1;
+            let footer_h = if has_footer { s(42) } else { s(6) };
+            let list_clip = Rect::new(0, y, width, (height - y - footer_h).max(s(38)));
+            content_clip = Some(list_clip);
+
+            if items.is_empty() {
+                regions.push(HitRegion {
+                    clip: Some(list_clip),
+                    rect: Rect::new(pad, y + s(6), inner_w, s(26)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: "Bu klasörde yer imi yok.".to_string(),
+                        font_logical: 11,
+                        bold: false,
+                        mono: false,
+                        muted: true,
+                        align: TextAlign::Center,
+                    },
+                });
+            } else {
+                let row_h = s(38);
+                let mut list_regions = Vec::with_capacity(items.len());
+                let mut cur_y = y;
+                for bm in items {
+                    let dom = extract_domain(&bm.url).unwrap_or_else(|| bm.url.clone());
+                    let display_title = if bm.title.trim().is_empty() {
+                        dom.clone()
+                    } else {
+                        bm.title.clone()
+                    };
+                    let badge = if bm.group_name != *title
+                        && bm.group_name != crate::storage::DEFAULT_BOOKMARK_GROUP
+                        && !bm.group_name.trim().is_empty()
+                    {
+                        Some(bm.group_name.clone())
+                    } else {
+                        None
+                    };
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(s(6), cur_y, width - s(12), row_h),
+                        action: Some(PopupAction::Navigate(bm.url.clone())),
+                        kind: RegionKind::ListRow {
+                            icon: IconId::Star,
+                            title: display_title,
+                            subtitle: dom,
+                            badge,
+                        },
+                    });
+                    cur_y += row_h;
+                }
+                let total_h = (cur_y + s(4)) - list_clip.y;
+                let calc_max = (total_h - list_clip.h).max(0);
+                let clamped = scroll_offset.clamp(0, calc_max);
+                for r in &mut list_regions {
+                    r.rect.y -= clamped;
+                }
+                regions.extend(list_regions);
+                max_scroll = calc_max;
+            }
+
+            if has_footer {
+                let div_y = height - footer_h;
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, div_y, inner_w, 1),
+                    action: None,
+                    kind: RegionKind::Divider,
+                });
+                let urls: Vec<String> = items.iter().map(|b| b.url.clone()).collect();
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, div_y + s(6), inner_w, s(28)),
+                    action: Some(PopupAction::OpenBookmarksInNewTabs(urls)),
+                    kind: RegionKind::PillButton {
+                        label: "Tümünü Yeni Sekmelerde Aç".to_string(),
+                        active: false,
+                        primary: false,
+                        disabled: false,
+                    },
+                });
+            }
+        }
+
+        PopupKind::BookmarkContextMenu(bm) => {
+            let mut y = s(8);
+            let row_h = s(30);
+            let push_bm_row = |regions: &mut Vec<HitRegion>,
+                               y: &mut i32,
+                               icon: IconId,
+                               label: &str,
+                               action: PopupAction,
+                               danger: bool| {
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(s(6), *y, width - s(12), row_h),
+                    action: Some(action),
+                    kind: RegionKind::MenuRow {
+                        icon,
+                        label: label.to_string(),
+                        shortcut: String::new(),
+                        disabled: false,
+                        danger,
+                    },
+                });
+                *y += row_h;
+            };
+            push_bm_row(
+                &mut regions,
+                &mut y,
+                IconId::Plus,
+                "Yeni Sekmede Aç",
+                PopupAction::OpenBookmarkInNewTab(bm.url.clone()),
+                false,
+            );
+            push_bm_row(
+                &mut regions,
+                &mut y,
+                IconId::Split,
+                "Yan Yana Aç",
+                PopupAction::OpenBookmarkInSplit(bm.url.clone()),
+                false,
+            );
+            push_bm_row(
+                &mut regions,
+                &mut y,
+                IconId::Globe,
+                "Adresi Kopyala",
+                PopupAction::CopyText(bm.url.clone()),
+                false,
+            );
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y + s(4), inner_w, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            y += s(9);
+            push_bm_row(
+                &mut regions,
+                &mut y,
+                IconId::Star,
+                "Düzenle...",
+                PopupAction::EditBookmark(bm.clone()),
+                false,
+            );
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y + s(4), inner_w, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            y += s(9);
+            push_bm_row(
+                &mut regions,
+                &mut y,
+                IconId::Close,
+                "Kaldır",
+                PopupAction::RemoveBookmarkByUrl(bm.url.clone()),
+                true,
+            );
         }
 
         PopupKind::DownloadsPopover(model) => {
@@ -2070,7 +2986,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 &mut y,
                 IconId::Pin,
                 pin_label,
-                "Alt+P",
+                if data.target_is_focused { "Alt+P" } else { "" },
                 Some(PopupAction::TogglePinTab(tid)),
                 false,
             );
@@ -2144,11 +3060,16 @@ pub(super) fn build_popover_regions_with_scroll(
             });
             y += s(10);
 
+            let close_after_label = if data.settings.tab_bar_position == TabBarPosition::Left {
+                "Alttakileri Kapat"
+            } else {
+                "Sağdakileri Kapat"
+            };
             push_ctx(
                 &mut regions,
                 &mut y,
                 IconId::Close,
-                "Sağdakileri Kapat",
+                close_after_label,
                 "",
                 data.target_has_right_tabs
                     .then_some(PopupAction::CloseTabsToRight(tid)),
@@ -2192,6 +3113,252 @@ pub(super) fn build_popover_regions_with_scroll(
                 Some(PopupAction::CloseTab(tid)),
                 true,
             );
+        }
+
+        PopupKind::NavHistoryMenu { forward, entries } => {
+            let mut y = s(10);
+            let close_sz = s(22);
+            let header = if *forward {
+                "İleri Geçmişi"
+            } else {
+                "Geri Geçmişi"
+            };
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, (inner_w - close_sz - s(6)).max(40), s(24)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: header.to_string(),
+                    font_logical: 12,
+                    bold: true,
+                    mono: false,
+                    muted: false,
+                    align: TextAlign::Left,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + inner_w - close_sz, y + s(1), close_sz, close_sz),
+                action: Some(PopupAction::Dismiss),
+                kind: RegionKind::IconButton {
+                    icon: IconId::Close,
+                },
+            });
+            y += s(28);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            y += 1 + s(6);
+
+            let list_clip = Rect::new(0, y, width, (height - y - s(6)).max(s(36)));
+            content_clip = Some(list_clip);
+
+            let row_h = s(36);
+            let mut list_regions = Vec::with_capacity(entries.len());
+            let mut cur_y = y;
+            for (hist_idx, url) in entries.iter().take(12) {
+                let icon = if url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+                    IconId::Lock
+                } else if crate::config::canonical_internal_url(url).is_some() {
+                    IconId::Home
+                } else {
+                    IconId::Globe
+                };
+                let display_url = crate::url_input::format_display_url(url);
+                let title = match crate::config::canonical_internal_url(url) {
+                    Some(crate::config::HOME_PAGE_URL) => "Yeni Sekme".to_string(),
+                    Some(crate::config::SETTINGS_PAGE_URL) => "Ayarlar".to_string(),
+                    Some(crate::config::HISTORY_PAGE_URL) => "Geçmiş".to_string(),
+                    Some(crate::config::DOWNLOADS_PAGE_URL) => "İndirmeler".to_string(),
+                    Some(crate::config::PASSWORDS_PAGE_URL) => "Şifre Kasası".to_string(),
+                    _ => extract_domain(url).unwrap_or_else(|| display_url.clone()),
+                };
+                list_regions.push(HitRegion {
+                    clip: Some(list_clip),
+                    rect: Rect::new(s(6), cur_y, width - s(12), row_h),
+                    action: Some(PopupAction::JumpTabHistory(*hist_idx)),
+                    kind: RegionKind::ListRow {
+                        icon,
+                        title,
+                        subtitle: display_url,
+                        badge: None,
+                    },
+                });
+                cur_y += row_h;
+            }
+            let total_h = (cur_y + s(4)) - list_clip.y;
+            let calc_max = (total_h - list_clip.h).max(0);
+            let clamped = scroll_offset.clamp(0, calc_max);
+            for r in &mut list_regions {
+                r.rect.y -= clamped;
+            }
+            regions.extend(list_regions);
+            max_scroll = calc_max;
+        }
+
+        PopupKind::WorkspaceContextMenu {
+            workspace_id,
+            renaming,
+            name_draft,
+        } => {
+            let ws_id = *workspace_id;
+            let ws_name = data
+                .workspaces
+                .iter()
+                .find(|(id, _, _)| *id == ws_id)
+                .map(|(_, name, _)| name.as_str())
+                .unwrap_or("Çalışma Alanı");
+            if *renaming {
+                let mut y = s(12);
+                let close_sz = s(22);
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, (inner_w - close_sz - s(6)).max(40), s(24)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: "Çalışma Alanını Adlandır".to_string(),
+                        font_logical: 12,
+                        bold: true,
+                        mono: false,
+                        muted: false,
+                        align: TextAlign::Left,
+                    },
+                });
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad + inner_w - close_sz, y + s(1), close_sz, close_sz),
+                    action: Some(PopupAction::Dismiss),
+                    kind: RegionKind::IconButton {
+                        icon: IconId::Close,
+                    },
+                });
+                y += s(30);
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, inner_w, s(30)),
+                    action: None,
+                    kind: RegionKind::InfoBox {
+                        text: String::new(),
+                        mono: false,
+                    },
+                });
+                y += s(40);
+                let gap = s(8);
+                let half_w = (inner_w - gap) / 2;
+                let can_save = !name_draft.trim().is_empty();
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, half_w, s(30)),
+                    action: Some(PopupAction::Dismiss),
+                    kind: RegionKind::PillButton {
+                        label: "Vazgeç".to_string(),
+                        active: false,
+                        primary: false,
+                        disabled: false,
+                    },
+                });
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad + half_w + gap, y, inner_w - half_w - gap, s(30)),
+                    action: can_save
+                        .then(|| PopupAction::RenameWorkspace(ws_id, name_draft.clone())),
+                    kind: RegionKind::PillButton {
+                        label: "Kaydet".to_string(),
+                        active: false,
+                        primary: can_save,
+                        disabled: !can_save,
+                    },
+                });
+            } else {
+                let mut y = s(8);
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, inner_w, s(22)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: ws_name.to_string(),
+                        font_logical: 11,
+                        bold: true,
+                        mono: false,
+                        muted: true,
+                        align: TextAlign::Left,
+                    },
+                });
+                y += s(24);
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y + s(3), inner_w, 1),
+                    action: None,
+                    kind: RegionKind::Divider,
+                });
+                y += s(9);
+
+                let row_h = s(30);
+                let push_ws_row = |regions: &mut Vec<HitRegion>,
+                                   y: &mut i32,
+                                   icon: IconId,
+                                   label: &str,
+                                   action: Option<PopupAction>,
+                                   danger: bool| {
+                    let disabled = action.is_none();
+                    regions.push(HitRegion {
+                        clip: None,
+                        rect: Rect::new(s(6), *y, width - s(12), row_h),
+                        action,
+                        kind: RegionKind::MenuRow {
+                            icon,
+                            label: label.to_string(),
+                            shortcut: String::new(),
+                            disabled,
+                            danger,
+                        },
+                    });
+                    *y += row_h;
+                };
+                push_ws_row(
+                    &mut regions,
+                    &mut y,
+                    IconId::Sleep,
+                    "Pasif Sekmeleri Uyut",
+                    Some(PopupAction::SleepWorkspaceInactiveTabs(ws_id)),
+                    false,
+                );
+                push_ws_row(
+                    &mut regions,
+                    &mut y,
+                    IconId::Plus,
+                    "Yeni Çalışma Alanı (+)",
+                    Some(PopupAction::CreateWorkspaceQuick),
+                    false,
+                );
+                push_ws_row(
+                    &mut regions,
+                    &mut y,
+                    IconId::Settings,
+                    "Yeniden Adlandır...",
+                    Some(PopupAction::BeginRenameWorkspace(ws_id)),
+                    false,
+                );
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y + s(4), inner_w, 1),
+                    action: None,
+                    kind: RegionKind::Divider,
+                });
+                y += s(9);
+                push_ws_row(
+                    &mut regions,
+                    &mut y,
+                    IconId::Close,
+                    "Çalışma Alanını Sil",
+                    (data.workspaces.len() > 1)
+                        .then_some(PopupAction::DeleteWorkspaceFromMenu(ws_id)),
+                    true,
+                );
+            }
         }
 
         PopupKind::FindBar => {}
