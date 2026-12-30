@@ -1553,6 +1553,19 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_CHROME_ALL_IMPORT_DONE => {
+            if let Some(ops) = with_ctx(hwnd, |ctx| {
+                if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                    app.drain_chrome_all_import();
+                    app.take_deferred_ops()
+                } else {
+                    Vec::new()
+                }
+            }) {
+                run_deferred_ops(hwnd, ops);
+            }
+            LRESULT(0)
+        }
         WM_APP_AUTO_NAV => {
             let delta = wparam.0 as isize;
             let _ = with_ctx(hwnd, |ctx| {

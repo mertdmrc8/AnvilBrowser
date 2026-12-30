@@ -1311,6 +1311,7 @@ fn live_webview2_internal_bridge_home_and_settings() {
         adblock_refreshing: false,
         update: UpdateBannerState::default(),
         is_private: false,
+        chrome_all_importing: false,
         status_message: None,
     });
     mgr.create_or_wake_tab(

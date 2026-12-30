@@ -1,9 +1,10 @@
 use std::mem::size_of;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    LPARAM, POINT, WPARAM,
+    HWND, LPARAM, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -976,6 +977,222 @@ impl BrowserApp {
             self.invalidate();
             self.refresh_settings_popover();
             self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
+        }
+    }
+
+    pub(super) fn start_chrome_all_import_background(&mut self) {
+        if self.is_private {
+            let msg = "Gizli pencerede içe aktarma devre dışıdır.".to_string();
+            self.internal_status_msgs.insert(SETTINGS_PAGE_URL, msg.clone());
+            self.internal_status_msgs.insert(PASSWORDS_PAGE_URL, msg.clone());
+            self.password_import_status = Some(msg);
+            self.refresh_settings_popover();
+            self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+            self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
+            return;
+        }
+        if self.chrome_all_importing {
+            return;
+        }
+        self.chrome_all_importing = true;
+        let busy_msg = "Chrome verileri arka planda içe aktarılıyor...".to_string();
+        self.internal_status_msgs
+            .insert(SETTINGS_PAGE_URL, busy_msg.clone());
+        self.internal_status_msgs
+            .insert(PASSWORDS_PAGE_URL, busy_msg.clone());
+        self.password_import_status = Some(busy_msg);
+        self.refresh_settings_popover();
+        self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+        self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
+
+        let tx = self.chrome_all_import_tx.clone();
+        let alive = Arc::clone(&self.window_alive);
+        let raw_hwnd = self.hwnd.0 as isize;
+        let spawn_res = std::thread::Builder::new()
+            .name("anvil-chrome-import".to_string())
+            .spawn(move || {
+                let result = match crate::chrome_import::detect_chrome_profile() {
+                    Some(profile) => {
+                        Ok(crate::chrome_import::import_all_from_chrome_profile(&profile))
+                    }
+                    None => Err(
+                        "Bilgisayarda otomatik Chrome veya Edge profili bulunamadı.".to_string(),
+                    ),
+                };
+                let _ = tx.send(result);
+                if alive.load(Ordering::Acquire) {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(raw_hwnd as *mut _)),
+                            WM_APP_CHROME_ALL_IMPORT_DONE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        if let Err(err) = spawn_res {
+            self.chrome_all_importing = false;
+            let msg = format!("İçe aktarma iş parçacığı başlatılamadı: {err}");
+            self.internal_status_msgs.insert(SETTINGS_PAGE_URL, msg.clone());
+            self.internal_status_msgs.insert(PASSWORDS_PAGE_URL, msg.clone());
+            self.password_import_status = Some(msg);
+            self.refresh_settings_popover();
+            self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+            self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
+        }
+    }
+
+    pub(super) fn drain_chrome_all_import(&mut self) {
+        let mut got = false;
+        while let Ok(res) = self.chrome_all_import_rx.try_recv() {
+            got = true;
+            self.chrome_all_importing = false;
+            match res {
+                Ok(mut bundle) => {
+                    let now_ms = now_epoch_ms() as i64;
+                    let mut settings_applied = 0usize;
+                    let mut zooms_applied = 0usize;
+                    let mut bm_inserted = 0usize;
+                    let mut bm_updated = 0usize;
+                    let mut pw_inserted = 0usize;
+                    let mut pw_updated = 0usize;
+                    let mut notes: Vec<String> = bundle.warnings.clone();
+
+                    if !self.is_private {
+                        if let Some(ref imported_settings) = bundle.settings {
+                            settings_applied = crate::chrome_import::apply_imported_chrome_settings(
+                                &mut self.settings,
+                                imported_settings,
+                            );
+                            self.save_settings_if_normal();
+                            self.webview.set_download_dir(
+                                self.settings
+                                    .download_dir
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(std::path::PathBuf::from),
+                            );
+                            self.webview.apply_autofill_settings(
+                                self.settings.password_autosave_enabled,
+                                self.settings.general_autofill_enabled,
+                            );
+                            for (origin, perm, allow) in &imported_settings.site_permissions {
+                                self.webview.set_site_permission(origin, perm, Some(*allow));
+                            }
+                            if let Some(ref db) = self.db {
+                                let default_zoom = self.settings.default_zoom_factor();
+                                for (host, zoom) in &imported_settings.site_zooms {
+                                    db.set_site_zoom_with_default(host, *zoom, default_zoom);
+                                    zooms_applied += 1;
+                                }
+                            }
+                            self.sync_layout_and_views();
+                        }
+
+                        if let Some(ref db) = self.db {
+                            if !bundle.bookmarks.is_empty() {
+                                match db.import_bookmarks(&bundle.bookmarks, now_ms) {
+                                    Ok((ins, upd)) => {
+                                        bm_inserted = ins;
+                                        bm_updated = upd;
+                                    }
+                                    Err(err) => {
+                                        notes.push(format!("Yer imi veritabanı hatası: {err}"));
+                                    }
+                                }
+                            }
+                            if !bundle.passwords.credentials.is_empty() {
+                                match db.import_credentials(&bundle.passwords.credentials, now_ms) {
+                                    Ok((ins, upd)) => {
+                                        pw_inserted = ins;
+                                        pw_updated = upd;
+                                    }
+                                    Err(err) => {
+                                        notes.push(format!("Şifre veritabanı hatası: {err}"));
+                                    }
+                                }
+                            }
+                        } else {
+                            notes.push("Veritabanı kullanılamıyor.".to_string());
+                        }
+                    } else {
+                        notes.push("Gizli pencerede içe aktarma devre dışıdır.".to_string());
+                    }
+
+                    let v20_count = bundle.passwords.v20_protected_count;
+                    let failed_pw = bundle.passwords.failed_count;
+                    let browser_name = bundle.browser_name;
+                    let profile_name = bundle.profile_name.clone();
+                    bundle.zeroize_secrets();
+
+                    self.refresh_bookmark_state_cache();
+                    self.refresh_password_match_cache();
+
+                    let mut lines = vec![
+                        format!("{browser_name} ({profile_name}) profilinden aktarım tamamlandı:"),
+                        if zooms_applied > 0 {
+                            format!("• Ayarlar: {settings_applied} ayar, {zooms_applied} site yakınlaştırması")
+                        } else {
+                            format!("• Ayarlar: {settings_applied} ayar uygulandı")
+                        },
+                        format!("• Yer imleri: {bm_inserted} yeni, {bm_updated} güncellendi"),
+                        format!("• Şifreler: {pw_inserted} yeni, {pw_updated} güncellendi"),
+                    ];
+                    if failed_pw > 0 {
+                        lines.push(format!("• Çözülemeyen şifre satırı: {failed_pw}"));
+                    }
+                    if v20_count > 0 {
+                        let already_explained = notes.iter().any(|n| n.contains("v20"));
+                        if !already_explained {
+                            lines.push(format!(
+                                "• Not: {v20_count} şifre Chrome App-Bound (v20) korumalıdır. chrome://password-manager/settings üzerinden CSV dışa aktarıp 'CSV İçe Aktar' ile aktarabilirsiniz."
+                            ));
+                        }
+                    }
+                    for note in notes {
+                        lines.push(format!("• {note}"));
+                    }
+                    let summary = lines.join("\n");
+                    let short_summary = format!(
+                        "{browser_name} ({profile_name}): {settings_applied} ayar, {bm_inserted}+{bm_updated} yer imi, {pw_inserted}+{pw_updated} şifre aktarıldı{}.",
+                        if v20_count > 0 {
+                            format!(" ({v20_count} şifre v20 korumalı — CSV İçe Aktar önerilir)")
+                        } else {
+                            String::new()
+                        }
+                    );
+                    self.password_import_status = None;
+                    self.internal_status_msgs
+                        .insert(SETTINGS_PAGE_URL, short_summary.clone());
+                    self.internal_status_msgs
+                        .insert(PASSWORDS_PAGE_URL, short_summary);
+                    self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                        title: "Chrome İçe Aktarma".to_string(),
+                        text: summary,
+                        is_error: false,
+                    });
+                }
+                Err(err) => {
+                    self.password_import_status = None;
+                    self.internal_status_msgs
+                        .insert(SETTINGS_PAGE_URL, err.clone());
+                    self.internal_status_msgs
+                        .insert(PASSWORDS_PAGE_URL, err.clone());
+                    self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
+                        title: "Chrome İçe Aktarma".to_string(),
+                        text: err,
+                        is_error: false,
+                    });
+                }
+            }
+        }
+        if got {
+            self.refresh_open_home_tabs();
+            self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+            self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
+            self.refresh_settings_popover();
+            self.invalidate();
         }
     }
 

@@ -88,6 +88,7 @@ pub(super) const WM_APP_UPDATE_EVENT: u32 = WM_APP + 6;
 pub(super) const WM_APP_RAM_UPDATE: u32 = WM_APP + 7;
 pub(super) const WM_APP_IMPORT_DONE: u32 = WM_APP + 8;
 pub(super) const WM_APP_AUTO_NAV: u32 = WM_APP + 9;
+pub(super) const WM_APP_CHROME_ALL_IMPORT_DONE: u32 = WM_APP + 10;
 
 pub(super) const EM_GETSEL: u32 = 0x00B0;
 pub(super) const EM_SETSEL: u32 = 0x00B1;
@@ -312,6 +313,11 @@ pub(crate) struct BrowserApp {
     pub(super) adblock_refresh_rx: Receiver<Result<usize, String>>,
     pub(super) csv_import_tx: mpsc::Sender<Result<Vec<ImportedCredential>, String>>,
     pub(super) csv_import_rx: Receiver<Result<Vec<ImportedCredential>, String>>,
+    pub(super) chrome_all_import_tx:
+        mpsc::Sender<Result<crate::chrome_import::ChromeAllImportBundle, String>>,
+    pub(super) chrome_all_import_rx:
+        Receiver<Result<crate::chrome_import::ChromeAllImportBundle, String>>,
+    pub(super) chrome_all_importing: bool,
     pub(super) update_state: UpdateUiState,
     pub(super) update_check_silent: bool,
     pub(super) updating_shutdown: bool,
@@ -512,6 +518,7 @@ impl BrowserApp {
         let adblock_enabled_shared = Arc::new(AtomicBool::new(settings.adblock_enabled));
         let (adblock_refresh_tx, adblock_refresh_rx) = mpsc::channel();
         let (csv_import_tx, csv_import_rx) = mpsc::channel();
+        let (chrome_all_import_tx, chrome_all_import_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
 
         let (event_tx, event_rx) = mpsc::channel();
@@ -606,6 +613,9 @@ impl BrowserApp {
             adblock_refresh_rx,
             csv_import_tx,
             csv_import_rx,
+            chrome_all_import_tx,
+            chrome_all_import_rx,
+            chrome_all_importing: false,
             update_state: UpdateUiState::Idle,
             update_check_silent: false,
             updating_shutdown: false,

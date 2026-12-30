@@ -1138,6 +1138,7 @@ fn is_noisy_speed_dial_url(parsed: &url::Url) -> bool {
         .unwrap_or(&host);
 
     const AUTH_HOSTS: &[&str] = &[
+        "account.google.com",
         "accounts.google.com",
         "myaccount.google.com",
         "oauth2.googleapis.com",
@@ -1225,6 +1226,19 @@ fn speed_dial_entry_rank(entry: &HistoryEntry, parsed: &url::Url) -> (u8, u8, st
     )
 }
 
+fn is_noisy_speed_dial_title(title: &str) -> bool {
+    let folded = fold_tr_unicode(title.trim());
+    if folded.is_empty() {
+        return false;
+    }
+    folded.ends_with(" - google'da ara")
+        || folded.ends_with(" - google search")
+        || folded == "google account"
+        || folded == "google hesabı"
+        || folded.ends_with(" - google account")
+        || folded.ends_with(" - google hesabı")
+}
+
 fn select_speed_dial_sites(
     rows: Vec<HistoryEntry>,
     limit: usize,
@@ -1244,7 +1258,7 @@ fn select_speed_dial_sites(
         let Ok(parsed) = url::Url::parse(entry.url.trim()) else {
             continue;
         };
-        if is_noisy_speed_dial_url(&parsed) {
+        if is_noisy_speed_dial_url(&parsed) || is_noisy_speed_dial_title(&entry.title) {
             continue;
         }
         let Some(domain) = normalize_speed_dial_domain(&parsed) else {
@@ -2251,10 +2265,14 @@ mod tests {
             }
         }
 
-        // Auth / OAuth / sign-in URLs must all be filtered out.
+        // Auth / OAuth / sign-in URLs and noisy Google search/account titles must all be filtered out.
         for (url, title) in [
+            ("https://account.google.com/", "Google Account"),
             ("https://accounts.google.com/ServiceLogin", "Oturum açın"),
             ("https://myaccount.google.com/", "Google Hesabı"),
+            ("https://example.net/results", "flow - Google'da Ara"),
+            ("https://example.net/alt", "flow - Google Search"),
+            ("https://example.net/acct", "Google Hesabı"),
             ("https://login.microsoftonline.com/common/oauth2/authorize", "Sign in"),
             ("https://login.live.com/", "Microsoft account"),
             ("https://appleid.apple.com/sign-in", "Apple ID"),

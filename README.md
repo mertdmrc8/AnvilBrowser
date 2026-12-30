@@ -2,7 +2,7 @@
   <img src="assets/brand/anvilbrowser_banner.png" alt="AnvilBrowser Banner" width="100%" />
 </p>
 
-# AnvilBrowser v0.5.1
+# AnvilBrowser v0.6.0
 
 **Anvil Forge** ekosisteminin **Windows** için **Rust + Win32 + WebView2** ile geliştirilen, düşük bellek tüketimli, **Windows 11 Mica** cam efektli, dikey veya klasik üst sekmeli ve yerleşik reklam engelleyicili masaüstü web tarayıcısı.
 
@@ -14,12 +14,12 @@
 
 ## Öne Çıkan Özellikler / Highlights
 
-- **D1 Swiss Editorial & D5 Sunset Glass (8 Yerleşik Tema):** İki tasarım ailesi altında WCAG AA (≥ 4.5:1) doğrulamalı **8 tema**: sıfır gölge/parıltı, keskin `1px` mimari çizgiler ve numaralı sekmeli (`01`, `02`, `03`…) **D1 Swiss Editorial** (`D1` Swiss Editorial Ink, `D1a` Swiss Obsidian Nocturne, `D1b` Swiss Cobalt Blueprint, `D1c` Swiss Warm Newsprint) ile gerçek Windows 11 Mica/backdrop cam efekti ve sıcak çift radyal ışıltılı **D5 Sunset Glass** (`D5` Golden-Hour Sunset Glass, `D5a` Dawn Apricot Light Glass, `D5b` Velvet Espresso & Copper, `D5c` Dusk Violet & Peach Glass). Eski v0.1.0–v0.5.0 `settings.json` temaları otomatik olarak en yakın D1/D5 temasına taşınır.
+- **D1 Swiss Editorial & D5 Sunset Glass (8 Yerleşik Tema):** İki tasarım ailesi altında WCAG AA (≥ 4.5:1) doğrulamalı **8 tema**: sıfır gölge/parıltı, keskin `1px` mimari çizgiler ve numaralı sekmeli (`01`, `02`, `03`…) **D1 Swiss Editorial** (`D1` Swiss Editorial Ink, `D1a` Swiss Obsidian Nocturne, `D1b` Swiss Cobalt Blueprint, `D1c` Swiss Warm Newsprint — anasayfa kartlarında çizgi roman/grafik roman panel estetiği ve halftone dokusu ile) ile gerçek Windows 11 Mica/backdrop cam efekti ve sıcak çift radyal ışıltılı **D5 Sunset Glass** (`D5` Golden-Hour Sunset Glass, `D5a` Dawn Apricot Light Glass, `D5b` Velvet Espresso & Copper, `D5c` Dusk Violet & Peach Glass). Eski v0.1.0–v0.5.0 `settings.json` temaları otomatik olarak en yakın D1/D5 temasına taşınır.
 - **`Ctrl+K` Komut Paleti & Tam Sayfa `anvil://` Uygulamaları:** Açık sekmeler, yer imleri, geçmiş ve hızlı eylemler için `Ctrl+K` Komut Paleti; ayrıca tam sayfa `anvil://settings`, `anvil://passwords`, `anvil://history` ve `anvil://downloads` görünümleri.
 - **Sol Kenar veya Klasik Üst Sekmeler:** Ayarlar'dan tek tıkla minimal sol dikey sekme rayı veya klasik Chrome tarzı üst yatay sekme şeridi arasında geçiş; gerçek site favicon'ları, çalışma alanı ipuçları ve yan yana bölünmüş görünüm (`Ctrl+Shift+S`).
 - **Gruplanmış Yer İmi Kartlı Anasayfa (`anvil://home`) & URL Yıldızı:** Aktif temayla tam uyumlu buzlu cam anasayfa, kategori grupları, kart ekleme/taşıma/silme, üst çubuk Anasayfa düğmesi ve adres çubuğu içindeki tıklanabilir **Yer İmi Yıldızı** (`Ctrl+D`) ile hızlı klasör seçme popover'ı.
 - **Canlı İndirmeler Açılır Paneli & Site İzin İstemi:** Üst çubuktaki İndirmeler simgesine tıklandığında açılan canlı ilerleme/duraklatma/iptal flyout paneli (gizli moddaki aktif indirmeler dahil) ve kamera, mikrofon, konum, bildirim gibi istekler için engelleyici olmayan uygulama içi **Site İzin İstemi**.
-- **Chrome Yer İmleri & Şifre İçe/Dışa Aktarma + DPAPI Kasa:** Google/Chrome yer imlerini (Netscape HTML dışa aktarım dahil) ve şifre `.csv` dosyalarını tek tıkla içe/dışa aktarır; şifreleri **Windows DPAPI** ile şifreleyerek saklar ve eşleşen sitelerde adres çubuğu yanındaki anahtar menüsünden tek tıkla otomatik doldurma/kopyalama sunar.
+- **Tek Tıkla Chrome İçe Aktarma & DPAPI Kasa:** Ayarlar (`anvil://settings`), Şifre Kasası (`anvil://passwords`), Ayarlar Çekmecesi ve `Ctrl+K` Komut Paleti üzerinden tek tıkla Chrome/Edge profilinden **ayarlar** (`Preferences`), **yer imleri** (`Bookmarks`) ve **şifreleri** (`Login Data`, standart Windows DPAPI + CNG `bcrypt.dll` AES-256-GCM; Chrome 127+ `v20` App-Bound korumalı kayıtları atlayıp dürüstçe raporlar ve CSV içe aktarmaya yönlendirir) aktarır. Şifreleri **Windows DPAPI** ile şifreleyerek saklar ve eşleşen sitelerde adres çubuğu yanındaki anahtar menüsünden tek tıkla otomatik doldurma/kopyalama sunar.
 - **Oyun / Akış Odak Modu (`Ctrl+Alt+G`), Ekran Görüntüsü & Alan Adı Bazlı Yakınlaştırma:** Dikkati dağıtan tarayıcı öğelerini azaltıp arka plan yükünü hafifleten tek tuş odak modu, `Ctrl+Shift+X` ile anında PNG ekran görüntüsü alma ve her alan adı için ayrı yakınlaştırma düzeyini hatırlama.
 - **Otomatik Sekme Uyutma (Memory Saver):** Pasif arka plan sekmelerini belirlenen süre sonunda otomatik uyutur; ses çalan, sabitlenen, aktif indirmesi olan, kaydedilmemiş form verisi (`form_dirty`) bulunan veya "Asla Uyutma" listesindeki alan adlarını korur.
 - **Yerleşik Kalkan & Reklam Engelleyici:** `adblock` motoruyla site bazlı ve genel engelleme kontrolü, arka planda çevrimiçi filtre listesi güncelleme; Google Auth & Flow uyumluluğu.

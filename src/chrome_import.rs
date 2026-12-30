@@ -1,17 +1,125 @@
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
-use crate::storage::{fold_tr_unicode, Bookmark, DEFAULT_BOOKMARK_GROUP};
+use crate::config::{SearchEngine, Settings, StartupBehavior};
+use crate::passwords::{self, ImportedCredential};
+use crate::platform::webview::normalize_permission_origin;
+use crate::storage::{
+    fold_tr_unicode, normalize_site_zoom_host, Bookmark, DEFAULT_BOOKMARK_GROUP, MAX_SITE_ZOOM,
+    MIN_SITE_ZOOM,
+};
 
 const MAX_IMPORTED_BOOKMARKS: usize = 20_000;
+const MAX_IMPORTED_PASSWORDS: usize = 20_000;
+const MAX_IMPORTED_SITE_ZOOMS: usize = 2_000;
+const MAX_IMPORTED_PERMISSIONS: usize = 1_000;
 const MAX_JSON_DEPTH: usize = 64;
+const MAX_CHROME_JSON_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_LOGIN_DATA_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_URL_CHARS: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedBookmark {
     pub url: String,
     pub title: String,
     pub group_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChromeProfileDir {
+    pub browser_name: &'static str,
+    pub user_data_dir: PathBuf,
+    pub profile_dir: PathBuf,
+    pub profile_name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImportedChromeSettings {
+    pub startup_behavior: Option<StartupBehavior>,
+    pub homepage_url: Option<String>,
+    pub show_home_button: Option<bool>,
+    pub search_engine: Option<SearchEngine>,
+    pub custom_search_url: Option<String>,
+    pub download_dir: Option<String>,
+    pub password_autosave_enabled: Option<bool>,
+    pub general_autofill_enabled: Option<bool>,
+    pub default_zoom_percent: Option<u16>,
+    pub site_zooms: Vec<(String, f64)>,
+    pub site_permissions: Vec<(String, String, bool)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChromePasswordImportOutcome {
+    pub credentials: Vec<ImportedCredential>,
+    pub v20_protected_count: usize,
+    pub failed_count: usize,
+    pub warning: Option<String>,
+}
+
+impl ChromePasswordImportOutcome {
+    pub fn zeroize_secrets(&mut self) {
+        for cred in &mut self.credentials {
+            // SAFETY: Overwrites bytes with valid ASCII 0x00, keeping UTF-8 validity intact.
+            unsafe {
+                passwords::zeroize_bytes(cred.password.as_bytes_mut());
+            }
+            cred.password.clear();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ChromeAllImportBundle {
+    pub browser_name: &'static str,
+    pub profile_name: String,
+    pub settings: Option<ImportedChromeSettings>,
+    pub bookmarks: Vec<ImportedBookmark>,
+    pub passwords: ChromePasswordImportOutcome,
+    pub warnings: Vec<String>,
+}
+
+impl ChromeAllImportBundle {
+    pub fn zeroize_secrets(&mut self) {
+        self.passwords.zeroize_secrets();
+    }
+}
+
+impl Drop for ChromeAllImportBundle {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+struct ZeroizingVec(Vec<u8>);
+
+impl ZeroizingVec {
+    fn new(v: Vec<u8>) -> Self {
+        Self(v)
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingVec {
+    fn drop(&mut self) {
+        passwords::zeroize_bytes(&mut self.0);
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Parses Chrome / Edge / Firefox Netscape HTML bookmark exports into flat
@@ -222,6 +330,1253 @@ fn walk_chrome_bookmark_node(
             }
         }
     }
+}
+
+/// Scans standard Chrome and Edge profile directories under `%LOCALAPPDATA%`
+/// (`Default`, `Profile 1`, ..., any `Profile *`) and returns the profile with
+/// the most recently modified file among `Preferences`, `Bookmarks`, and `Login Data`.
+/// Prefers Google Chrome over Microsoft Edge if any valid Chrome profile exists.
+pub fn detect_chrome_profile() -> Option<ChromeProfileDir> {
+    let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    detect_chrome_profile_in_base(&PathBuf::from(base))
+}
+
+pub fn detect_chrome_profile_in_base(local_app_data: &Path) -> Option<ChromeProfileDir> {
+    let chrome_ud = local_app_data.join("Google").join("Chrome").join("User Data");
+    if let Some(found) = detect_profile_in_user_data("Chrome", &chrome_ud) {
+        return Some(found);
+    }
+    let edge_ud = local_app_data.join("Microsoft").join("Edge").join("User Data");
+    detect_profile_in_user_data("Edge", &edge_ud)
+}
+
+fn detect_profile_in_user_data(
+    browser_name: &'static str,
+    user_data_dir: &Path,
+) -> Option<ChromeProfileDir> {
+    let entries = std::fs::read_dir(user_data_dir).ok()?;
+    let mut best: Option<(Option<SystemTime>, PathBuf, String)> = None;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy().to_string();
+        if !is_chromium_profile_dir_name(&name) {
+            continue;
+        }
+        let profile_dir = entry.path();
+        if !profile_dir.is_dir() {
+            continue;
+        }
+        let mut has_any = false;
+        let mut newest: Option<SystemTime> = None;
+        for marker in ["Preferences", "Bookmarks", "Login Data"] {
+            let p = profile_dir.join(marker);
+            if p.is_file() {
+                has_any = true;
+                let mtime = std::fs::metadata(&p).ok().and_then(|m| m.modified().ok());
+                if is_newer_time(mtime, newest) {
+                    newest = mtime;
+                }
+            }
+        }
+        if !has_any {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some((best_mtime, _, _)) => is_newer_time(newest, *best_mtime),
+        };
+        if replace {
+            best = Some((newest, profile_dir, name));
+        }
+    }
+    let (_, profile_dir, dir_name) = best?;
+    let profile_name = read_chrome_profile_display_name(user_data_dir, &dir_name)
+        .unwrap_or(dir_name);
+    Some(ChromeProfileDir {
+        browser_name,
+        user_data_dir: user_data_dir.to_path_buf(),
+        profile_dir,
+        profile_name,
+    })
+}
+
+fn is_chromium_profile_dir_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Default")
+        || name
+            .strip_prefix("Profile ")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_newer_time(candidate: Option<SystemTime>, current: Option<SystemTime>) -> bool {
+    match (candidate, current) {
+        (Some(c), Some(p)) => c > p,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+fn read_chrome_profile_display_name(user_data_dir: &Path, dir_name: &str) -> Option<String> {
+    let raw = read_file_bounded_utf8(&user_data_dir.join("Local State"), MAX_CHROME_JSON_BYTES)
+        .ok()?;
+    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let root: Value = serde_json::from_str(stripped).ok()?;
+    let cache = root
+        .get("profile")
+        .and_then(|p| p.get("info_cache"))
+        .and_then(Value::as_object)?;
+    let info = cache.get(dir_name).or_else(|| {
+        cache
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(dir_name))
+            .map(|(_, v)| v)
+    })?;
+    info.get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Parses Chrome / Edge `Preferences` JSON into AnvilBrowser settings, site zoom
+/// levels, and site permissions without mutating disk or failing on missing sections.
+pub fn parse_chrome_preferences_json(json: &str) -> Result<ImportedChromeSettings, String> {
+    if json.len() as u64 > MAX_CHROME_JSON_BYTES {
+        return Err("Preferences dosyası çok büyük (en fazla 20 MB).".to_string());
+    }
+    let stripped = json.strip_prefix('\u{feff}').unwrap_or(json);
+    let root: Value = serde_json::from_str(stripped)
+        .map_err(|err| format!("Preferences JSON ayrıştırılamadı: {err}"))?;
+    let Some(obj) = root.as_object() else {
+        return Err("Preferences JSON kökü nesne olmalıdır.".to_string());
+    };
+
+    let mut out = ImportedChromeSettings::default();
+
+    // Startup behavior
+    if let Some(code) = obj
+        .get("session")
+        .and_then(|s| s.get("restore_on_startup"))
+        .and_then(Value::as_i64)
+    {
+        out.startup_behavior = match code {
+            1 => Some(StartupBehavior::RestoreSession),
+            4 => Some(StartupBehavior::OpenHomepage),
+            5 => Some(StartupBehavior::OpenNewTab),
+            _ => None,
+        };
+    }
+
+    // Homepage URL (ignored when homepage_is_newtabpage == true)
+    let home_is_ntp = obj
+        .get("homepage_is_newtabpage")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !home_is_ntp {
+        if let Some(raw_home) = obj.get("homepage").and_then(Value::as_str).map(str::trim) {
+            if is_http_or_https(raw_home) && raw_home.chars().count() <= MAX_URL_CHARS {
+                out.homepage_url = Some(raw_home.to_string());
+            }
+        }
+    }
+
+    // Show home button
+    out.show_home_button = obj
+        .get("browser")
+        .and_then(|b| b.get("show_home_button"))
+        .and_then(Value::as_bool);
+
+    // Search engine / custom search URL
+    if let Some(tpl) = obj
+        .get("default_search_provider_data")
+        .and_then(|d| d.get("template_url_data"))
+        .and_then(Value::as_object)
+    {
+        let short_name = tpl
+            .get("short_name")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let raw_url = tpl
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let lower_url = raw_url.to_ascii_lowercase();
+
+        if short_name.contains("duckduckgo") || lower_url.contains("duckduckgo.com") {
+            out.search_engine = Some(SearchEngine::DuckDuckGo);
+        } else if short_name.contains("brave") || lower_url.contains("search.brave.com") {
+            out.search_engine = Some(SearchEngine::Brave);
+        } else if short_name.contains("bing") || lower_url.contains("bing.com") {
+            out.search_engine = Some(SearchEngine::Bing);
+        } else if short_name.contains("google") || lower_url.contains("google.") {
+            out.search_engine = Some(SearchEngine::Google);
+        } else if raw_url.contains("{searchTerms}") {
+            let candidate = raw_url.replace("{searchTerms}", "{query}");
+            let probe = candidate.replace("{query}", "test");
+            if is_http_or_https(&probe)
+                && candidate.chars().count() <= MAX_URL_CHARS
+                && !candidate.chars().any(char::is_control)
+            {
+                out.custom_search_url = Some(candidate);
+            }
+        }
+    }
+
+    // Download directory (caller validates Path::is_dir())
+    if let Some(dir) = obj
+        .get("download")
+        .and_then(|d| d.get("default_directory"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+    {
+        out.download_dir = Some(dir.to_string());
+    }
+
+    // Password autosave & general autofill
+    out.password_autosave_enabled = obj
+        .get("credentials_enable_service")
+        .and_then(Value::as_bool);
+    out.general_autofill_enabled = obj
+        .get("autofill")
+        .and_then(|a| a.get("profile_enabled"))
+        .and_then(Value::as_bool);
+
+    // Default zoom level: Chrome stores log_{1.2}(zoom_factor)
+    let default_zoom_level = obj
+        .get("partition")
+        .and_then(|p| p.get("default_zoom_level"))
+        .and_then(extract_default_zoom_level)
+        .or_else(|| {
+            obj.get("profile")
+                .and_then(|p| p.get("default_zoom_level"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+        });
+    if let Some(level) = default_zoom_level {
+        let factor = 1.2_f64.powf(level);
+        if factor.is_finite() {
+            let pct = (factor * 100.0).round().clamp(50.0, 200.0) as u16;
+            out.default_zoom_percent = Some(pct);
+        }
+    }
+
+    // Per-host zoom levels
+    let mut zoom_map: BTreeMap<String, f64> = BTreeMap::new();
+    if let Some(partitions) = obj
+        .get("partition")
+        .and_then(|p| p.get("per_host_zoom_levels"))
+        .and_then(Value::as_object)
+    {
+        for (outer_key, outer_val) in partitions {
+            if let Some(level) = outer_val.as_f64().filter(|v| v.is_finite()) {
+                push_site_zoom(&mut zoom_map, outer_key, level);
+                continue;
+            }
+            let Some(inner_obj) = outer_val.as_object() else {
+                continue;
+            };
+            if let Some(direct_level) = inner_obj
+                .get("zoom_level")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+            {
+                push_site_zoom(&mut zoom_map, outer_key, direct_level);
+                continue;
+            }
+            for (host_key, host_val) in inner_obj {
+                let level = host_val
+                    .as_f64()
+                    .or_else(|| host_val.get("zoom_level").and_then(Value::as_f64));
+                if let Some(lvl) = level.filter(|v| v.is_finite()) {
+                    push_site_zoom(&mut zoom_map, host_key, lvl);
+                }
+                if zoom_map.len() >= MAX_IMPORTED_SITE_ZOOMS {
+                    break;
+                }
+            }
+            if zoom_map.len() >= MAX_IMPORTED_SITE_ZOOMS {
+                break;
+            }
+        }
+    }
+    out.site_zooms = zoom_map.into_iter().collect();
+
+    // Site content_settings.exceptions
+    if let Some(exceptions) = obj
+        .get("profile")
+        .and_then(|p| p.get("content_settings"))
+        .and_then(|c| c.get("exceptions"))
+        .and_then(Value::as_object)
+    {
+        'outer: for (chrome_key, anvil_perm) in [
+            ("media_stream_camera", "camera"),
+            ("media_stream_mic", "microphone"),
+            ("geolocation", "geolocation"),
+            ("notifications", "notifications"),
+            ("clipboard", "clipboard_read"),
+        ] {
+            let Some(entries) = exceptions.get(chrome_key).and_then(Value::as_object) else {
+                continue;
+            };
+            for (pattern, entry) in entries {
+                let raw_origin = pattern.split(',').next().unwrap_or("").trim();
+                if raw_origin.is_empty() || raw_origin.contains('*') {
+                    continue;
+                }
+                let Some(origin) = normalize_permission_origin(raw_origin) else {
+                    continue;
+                };
+                let allowed = match entry.get("setting").and_then(Value::as_i64) {
+                    Some(1) => true,
+                    Some(2) => false,
+                    _ => continue,
+                };
+                out.site_permissions
+                    .push((origin, anvil_perm.to_string(), allowed));
+                if out.site_permissions.len() >= MAX_IMPORTED_PERMISSIONS {
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn extract_default_zoom_level(val: &Value) -> Option<f64> {
+    if let Some(num) = val.as_f64().filter(|v| v.is_finite()) {
+        return Some(num);
+    }
+    let map = val.as_object()?;
+    map.get("x")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .or_else(|| map.values().find_map(|v| v.as_f64().filter(|n| n.is_finite())))
+}
+
+fn push_site_zoom(zoom_map: &mut BTreeMap<String, f64>, raw_host: &str, level: f64) {
+    if zoom_map.len() >= MAX_IMPORTED_SITE_ZOOMS && !zoom_map.contains_key(raw_host) {
+        return;
+    }
+    let Some(host) = normalize_site_zoom_host(raw_host) else {
+        return;
+    };
+    let factor = 1.2_f64.powf(level);
+    if !factor.is_finite() {
+        return;
+    }
+    let clamped = factor.clamp(MIN_SITE_ZOOM, MAX_SITE_ZOOM);
+    if zoom_map.len() < MAX_IMPORTED_SITE_ZOOMS || zoom_map.contains_key(&host) {
+        zoom_map.insert(host, clamped);
+    }
+}
+
+/// Applies imported Chrome settings onto [`Settings`] and returns the number of
+/// settings fields / permission entries applied. Validates `download_dir` on disk.
+pub fn apply_imported_chrome_settings(
+    settings: &mut Settings,
+    imported: &ImportedChromeSettings,
+) -> usize {
+    let mut count = 0usize;
+    if let Some(beh) = imported.startup_behavior {
+        settings.startup_behavior = beh;
+        count += 1;
+    }
+    if let Some(ref url) = imported.homepage_url {
+        if is_http_or_https(url) {
+            settings.homepage_url = url.clone();
+            count += 1;
+        }
+    }
+    if let Some(show) = imported.show_home_button {
+        settings.show_home_button = show;
+        count += 1;
+    }
+    if let Some(eng) = imported.search_engine {
+        settings.search_engine = eng;
+        settings.custom_search_url = imported.custom_search_url.clone();
+        count += 1;
+    } else if let Some(ref custom) = imported.custom_search_url {
+        settings.custom_search_url = Some(custom.clone());
+        count += 1;
+    }
+    if let Some(ref dir) = imported.download_dir {
+        if Path::new(dir).is_dir() {
+            settings.download_dir = Some(dir.clone());
+            count += 1;
+        }
+    }
+    if let Some(val) = imported.password_autosave_enabled {
+        settings.password_autosave_enabled = val;
+        count += 1;
+    }
+    if let Some(val) = imported.general_autofill_enabled {
+        settings.general_autofill_enabled = val;
+        count += 1;
+    }
+    if let Some(pct) = imported.default_zoom_percent {
+        settings.default_zoom_percent = pct.clamp(80, 150);
+        count += 1;
+    }
+    for (origin, perm, allow) in &imported.site_permissions {
+        if let Some(norm_origin) = normalize_permission_origin(origin) {
+            settings
+                .site_permissions
+                .entry(norm_origin)
+                .or_default()
+                .insert(perm.clone(), *allow);
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Decodes `os_crypt.encrypted_key` from Chrome / Edge `Local State` JSON and
+/// strips the required 5-byte `"DPAPI"` prefix.
+pub fn parse_chrome_local_state_dpapi_blob(local_state_json: &str) -> Result<Vec<u8>, String> {
+    if local_state_json.len() as u64 > MAX_CHROME_JSON_BYTES {
+        return Err("Local State dosyası çok büyük (en fazla 20 MB).".to_string());
+    }
+    let stripped = local_state_json
+        .strip_prefix('\u{feff}')
+        .unwrap_or(local_state_json);
+    let root: Value = serde_json::from_str(stripped)
+        .map_err(|err| format!("Local State JSON ayrıştırılamadı: {err}"))?;
+    let b64 = root
+        .get("os_crypt")
+        .and_then(|o| o.get("encrypted_key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Local State içinde 'os_crypt.encrypted_key' bulunamadı.".to_string())?;
+    let decoded = ZeroizingVec::new(decode_base64(b64)?);
+    let rest = decoded
+        .as_slice()
+        .strip_prefix(b"DPAPI")
+        .ok_or_else(|| "Local State şifreleme anahtarı 'DPAPI' önekiyle başlamıyor.".to_string())?;
+    Ok(rest.to_vec())
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err("Geçersiz Base64 uzunluğu.".to_string());
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let a = val(chunk[0]).ok_or_else(|| "Geçersiz Base64 karakteri.".to_string())?;
+        let b = val(chunk[1]).ok_or_else(|| "Geçersiz Base64 karakteri.".to_string())?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]).ok_or_else(|| "Geçersiz Base64 karakteri.".to_string())?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]).ok_or_else(|| "Geçersiz Base64 karakteri.".to_string())?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return Err("Geçersiz Base64 dolgu karakteri.".to_string());
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+mod win_crypto {
+    use std::ffi::c_void;
+    use std::io::Write as _;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::Path;
+
+    use super::ZeroizingVec;
+    use crate::passwords::zeroize_bytes;
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    const BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION: u32 = 1;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    struct DATA_BLOB {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    struct BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
+        cb_size: u32,
+        dw_info_version: u32,
+        pb_nonce: *mut u8,
+        cb_nonce: u32,
+        pb_auth_data: *mut u8,
+        cb_auth_data: u32,
+        pb_tag: *mut u8,
+        cb_tag: u32,
+        pb_mac_context: *mut u8,
+        cb_mac_context: u32,
+        cb_aad: u32,
+        cb_data: u64,
+        dw_flags: u32,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptUnprotectData(
+            p_data_in: *const DATA_BLOB,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DATA_BLOB,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DATA_BLOB,
+        ) -> i32;
+    }
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptOpenAlgorithmProvider(
+            ph_algorithm: *mut *mut c_void,
+            psz_alg_id: *const u16,
+            psz_implementation: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+        fn BCryptCloseAlgorithmProvider(h_algorithm: *mut c_void, dw_flags: u32) -> i32;
+        fn BCryptSetProperty(
+            h_object: *mut c_void,
+            psz_property: *const u16,
+            pb_input: *const u8,
+            cb_input: u32,
+            dw_flags: u32,
+        ) -> i32;
+        fn BCryptGetProperty(
+            h_object: *mut c_void,
+            psz_property: *const u16,
+            pb_output: *mut u8,
+            cb_output: u32,
+            pcb_result: *mut u32,
+            dw_flags: u32,
+        ) -> i32;
+        fn BCryptGenerateSymmetricKey(
+            h_algorithm: *mut c_void,
+            ph_key: *mut *mut c_void,
+            pb_key_object: *mut u8,
+            cb_key_object: u32,
+            pb_secret: *const u8,
+            cb_secret: u32,
+            dw_flags: u32,
+        ) -> i32;
+        fn BCryptDestroyKey(h_key: *mut c_void) -> i32;
+        fn BCryptDecrypt(
+            h_key: *mut c_void,
+            pb_input: *const u8,
+            cb_input: u32,
+            p_padding_info: *mut c_void,
+            pb_iv: *mut u8,
+            cb_iv: u32,
+            pb_output: *mut u8,
+            cb_output: u32,
+            pcb_result: *mut u32,
+            dw_flags: u32,
+        ) -> i32;
+        #[cfg(test)]
+        fn BCryptEncrypt(
+            h_key: *mut c_void,
+            pb_input: *const u8,
+            cb_input: u32,
+            p_padding_info: *mut c_void,
+            pb_iv: *mut u8,
+            cb_iv: u32,
+            pb_output: *mut u8,
+            cb_output: u32,
+            pcb_result: *mut u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+        fn GetFileSizeEx(h_file: isize, lp_file_size: *mut i64) -> i32;
+        fn ReadFile(
+            h_file: isize,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    struct LocalBlobGuard(DATA_BLOB);
+
+    impl Drop for LocalBlobGuard {
+        fn drop(&mut self) {
+            if !self.0.pb_data.is_null() {
+                if self.0.cb_data > 0 {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts_mut(self.0.pb_data, self.0.cb_data as usize)
+                    };
+                    zeroize_bytes(slice);
+                }
+                unsafe {
+                    LocalFree(self.0.pb_data as *mut c_void);
+                }
+                self.0.pb_data = std::ptr::null_mut();
+                self.0.cb_data = 0;
+            }
+        }
+    }
+
+    struct AlgGuard(*mut c_void);
+
+    impl Drop for AlgGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    BCryptCloseAlgorithmProvider(self.0, 0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    struct KeyGuard(*mut c_void);
+
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    BCryptDestroyKey(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    struct HandleGuard(isize);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && self.0 != 0 {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+
+    fn utf16_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn dpapi_unprotect_no_entropy(ciphertext: &[u8]) -> Result<ZeroizingVec, String> {
+        if ciphertext.is_empty() {
+            return Err("DPAPI verisi boş.".to_string());
+        }
+        let cb_data = u32::try_from(ciphertext.len())
+            .map_err(|_| "DPAPI verisi boyut sınırını aşıyor.".to_string())?;
+        let in_blob = DATA_BLOB {
+            cb_data,
+            pb_data: ciphertext.as_ptr() as *mut u8,
+        };
+        let mut out_blob = DATA_BLOB {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 {
+            return Err("Standart DPAPI şifre çözme başarısız oldu.".to_string());
+        }
+        let guard = LocalBlobGuard(out_blob);
+        let plain = if guard.0.pb_data.is_null() || guard.0.cb_data == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(guard.0.pb_data, guard.0.cb_data as usize) }
+                .to_vec()
+        };
+        Ok(ZeroizingVec::new(plain))
+    }
+
+    fn open_aes_gcm_key(key: &[u8]) -> Result<(AlgGuard, KeyGuard, ZeroizingVec), String> {
+        if key.len() != 32 {
+            return Err("AES-256-GCM anahtarı 32 bayt olmalıdır.".to_string());
+        }
+        let alg_id = utf16_z("AES");
+        let mut h_alg: *mut c_void = std::ptr::null_mut();
+        let st = unsafe {
+            BCryptOpenAlgorithmProvider(&mut h_alg, alg_id.as_ptr(), std::ptr::null(), 0)
+        };
+        if st < 0 || h_alg.is_null() {
+            return Err(format!("BCryptOpenAlgorithmProvider başarısız: 0x{:08X}", st as u32));
+        }
+        let alg_guard = AlgGuard(h_alg);
+
+        let chain_prop = utf16_z("ChainingMode");
+        let chain_val = utf16_z("ChainingModeGCM");
+        let chain_bytes = (chain_val.len() * 2) as u32;
+        let st = unsafe {
+            BCryptSetProperty(
+                alg_guard.0,
+                chain_prop.as_ptr(),
+                chain_val.as_ptr() as *const u8,
+                chain_bytes,
+                0,
+            )
+        };
+        if st < 0 {
+            return Err(format!("BCryptSetProperty(GCM) başarısız: 0x{:08X}", st as u32));
+        }
+
+        let obj_len_prop = utf16_z("ObjectLength");
+        let mut obj_len_bytes = [0u8; 4];
+        let mut cb_result = 0u32;
+        let st = unsafe {
+            BCryptGetProperty(
+                alg_guard.0,
+                obj_len_prop.as_ptr(),
+                obj_len_bytes.as_mut_ptr(),
+                obj_len_bytes.len() as u32,
+                &mut cb_result,
+                0,
+            )
+        };
+        if st < 0 || cb_result != 4 {
+            return Err(format!("BCryptGetProperty(ObjectLength) başarısız: 0x{:08X}", st as u32));
+        }
+        let obj_len = u32::from_le_bytes(obj_len_bytes) as usize;
+        if obj_len == 0 || obj_len > 1024 * 1024 {
+            return Err("Geçersiz CNG anahtar nesnesi boyutu.".to_string());
+        }
+        let mut key_obj = ZeroizingVec::new(vec![0u8; obj_len]);
+        let mut h_key: *mut c_void = std::ptr::null_mut();
+        let st = unsafe {
+            BCryptGenerateSymmetricKey(
+                alg_guard.0,
+                &mut h_key,
+                key_obj.0.as_mut_ptr(),
+                key_obj.0.len() as u32,
+                key.as_ptr(),
+                key.len() as u32,
+                0,
+            )
+        };
+        if st < 0 || h_key.is_null() {
+            return Err(format!("BCryptGenerateSymmetricKey başarısız: 0x{:08X}", st as u32));
+        }
+        Ok((alg_guard, KeyGuard(h_key), key_obj))
+    }
+
+    pub fn aes_256_gcm_decrypt_cng(
+        key: &[u8],
+        nonce: &[u8],
+        ciphertext: &[u8],
+        tag: &[u8],
+    ) -> Result<ZeroizingVec, String> {
+        if nonce.len() != 12 || tag.len() != 16 {
+            return Err("Geçersiz AES-256-GCM nonce veya etiket boyutu.".to_string());
+        }
+        let ct_len = u32::try_from(ciphertext.len())
+            .map_err(|_| "Şifreli veri boyut sınırını aşıyor.".to_string())?;
+        let (_alg, key_guard, _key_obj) = open_aes_gcm_key(key)?;
+        let mut nonce_copy = ZeroizingVec::new(nonce.to_vec());
+        let mut tag_copy = ZeroizingVec::new(tag.to_vec());
+        let mut auth_info = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
+            cb_size: std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
+            dw_info_version: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
+            pb_nonce: nonce_copy.0.as_mut_ptr(),
+            cb_nonce: nonce_copy.0.len() as u32,
+            pb_auth_data: std::ptr::null_mut(),
+            cb_auth_data: 0,
+            pb_tag: tag_copy.0.as_mut_ptr(),
+            cb_tag: tag_copy.0.len() as u32,
+            pb_mac_context: std::ptr::null_mut(),
+            cb_mac_context: 0,
+            cb_aad: 0,
+            cb_data: 0,
+            dw_flags: 0,
+        };
+        let mut out = ZeroizingVec::new(vec![0u8; ciphertext.len().max(1)]);
+        let mut bytes_written = 0u32;
+        let input_ptr = if ciphertext.is_empty() {
+            std::ptr::null()
+        } else {
+            ciphertext.as_ptr()
+        };
+        let out_cap = if ciphertext.is_empty() { 0 } else { ct_len };
+        let st = unsafe {
+            BCryptDecrypt(
+                key_guard.0,
+                input_ptr,
+                ct_len,
+                &mut auth_info as *mut _ as *mut c_void,
+                std::ptr::null_mut(),
+                0,
+                out.0.as_mut_ptr(),
+                out_cap,
+                &mut bytes_written,
+                0,
+            )
+        };
+        if st < 0 {
+            return Err(format!("AES-256-GCM şifre çözme başarısız: 0x{:08X}", st as u32));
+        }
+        out.0.truncate(bytes_written as usize);
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub fn aes_256_gcm_encrypt_cng(
+        key: &[u8],
+        nonce: &[u8],
+        plaintext: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let pt_len = u32::try_from(plaintext.len())
+            .map_err(|_| "Veri boyut sınırını aşıyor.".to_string())?;
+        let (_alg, key_guard, _key_obj) = open_aes_gcm_key(key)?;
+        let mut nonce_copy = nonce.to_vec();
+        let mut tag = vec![0u8; 16];
+        let mut auth_info = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
+            cb_size: std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
+            dw_info_version: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
+            pb_nonce: nonce_copy.as_mut_ptr(),
+            cb_nonce: nonce_copy.len() as u32,
+            pb_auth_data: std::ptr::null_mut(),
+            cb_auth_data: 0,
+            pb_tag: tag.as_mut_ptr(),
+            cb_tag: tag.len() as u32,
+            pb_mac_context: std::ptr::null_mut(),
+            cb_mac_context: 0,
+            cb_aad: 0,
+            cb_data: 0,
+            dw_flags: 0,
+        };
+        let mut ct = vec![0u8; plaintext.len().max(1)];
+        let mut bytes_written = 0u32;
+        let in_ptr = if plaintext.is_empty() {
+            std::ptr::null()
+        } else {
+            plaintext.as_ptr()
+        };
+        let st = unsafe {
+            BCryptEncrypt(
+                key_guard.0,
+                in_ptr,
+                pt_len,
+                &mut auth_info as *mut _ as *mut c_void,
+                std::ptr::null_mut(),
+                0,
+                ct.as_mut_ptr(),
+                if plaintext.is_empty() { 0 } else { pt_len },
+                &mut bytes_written,
+                0,
+            )
+        };
+        if st < 0 {
+            return Err(format!("AES-256-GCM şifreleme başarısız: 0x{:08X}", st as u32));
+        }
+        ct.truncate(bytes_written as usize);
+        Ok((ct, tag))
+    }
+
+    pub fn copy_file_shared_read(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), String> {
+        let wide_src: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide_src.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                0,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(
+                "Login Data dosyası açılamadı (Chrome/Edge tarafından kilitli olabilir)."
+                    .to_string(),
+            );
+        }
+        let guard = HandleGuard(handle);
+        let mut size_i64 = 0i64;
+        if unsafe { GetFileSizeEx(guard.0, &mut size_i64) } == 0 || size_i64 < 0 {
+            return Err("Login Data dosya boyutu okunamadı.".to_string());
+        }
+        if size_i64 as u64 > max_bytes {
+            return Err("Login Data dosyası boyut sınırını aşıyor (en fazla 64 MB).".to_string());
+        }
+        let mut out_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
+            .map_err(|err| format!("Geçici kopya dosyası oluşturulamadı: {err}"))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let mut read = 0u32;
+            let ok = unsafe {
+                ReadFile(
+                    guard.0,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err("Login Data dosyası okunamadı.".to_string());
+            }
+            if read == 0 {
+                break;
+            }
+            total = total.saturating_add(read as u64);
+            if total > max_bytes {
+                return Err("Login Data dosyası boyut sınırını aşıyor (en fazla 64 MB).".to_string());
+            }
+            out_file
+                .write_all(&buf[..read as usize])
+                .map_err(|err| format!("Geçici kopya dosyasına yazılamadı: {err}"))?;
+        }
+        out_file
+            .flush()
+            .map_err(|err| format!("Geçici kopya dosyası kaydedilemedi: {err}"))?;
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+mod win_crypto {
+    use std::path::Path;
+
+    use super::ZeroizingVec;
+
+    pub fn dpapi_unprotect_no_entropy(_ciphertext: &[u8]) -> Result<ZeroizingVec, String> {
+        Err("Windows DPAPI yalnızca Windows üzerinde desteklenir.".to_string())
+    }
+
+    pub fn aes_256_gcm_decrypt_cng(
+        _key: &[u8],
+        _nonce: &[u8],
+        _ciphertext: &[u8],
+        _tag: &[u8],
+    ) -> Result<ZeroizingVec, String> {
+        Err("Windows CNG AES-256-GCM yalnızca Windows üzerinde desteklenir.".to_string())
+    }
+
+    pub fn copy_file_shared_read(_src: &Path, _dst: &Path, _max_bytes: u64) -> Result<(), String> {
+        Err("Paylaşımlı dosya kopyalama yalnızca Windows üzerinde desteklenir.".to_string())
+    }
+}
+
+/// Reads a copied Chrome / Edge `Login Data` SQLite database in read-only mode.
+///
+/// Security boundary: only standard user-level Windows DPAPI and CNG AES-256-GCM
+/// (`v10` / `v11`) are used. Chrome 127+ App-Bound Encryption (`v20`) rows are
+/// never bypassed — they are counted in `v20_protected_count` with an honest
+/// Turkish warning directing the user to CSV import.
+pub fn read_chrome_login_data_sqlite(
+    db_path: &Path,
+    master_key: Option<&[u8]>,
+) -> Result<ChromePasswordImportOutcome, String> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|err| format!("Login Data veritabanı açılamadı: {err}"))?;
+
+    let primary_sql = "SELECT origin_url, action_url, username_value, password_value, signon_realm FROM logins WHERE blacklisted_by_user = 0 LIMIT ?1";
+    let fallback_sql = "SELECT origin_url, action_url, username_value, password_value, signon_realm FROM logins LIMIT ?1";
+
+    let mut stmt = conn
+        .prepare(primary_sql)
+        .or_else(|_| conn.prepare(fallback_sql))
+        .map_err(|err| format!("Login Data tablosu sorgulanamadı: {err}"))?;
+
+    let mut rows = stmt
+        .query([MAX_IMPORTED_PASSWORDS as i64])
+        .map_err(|err| format!("Login Data satırları okunamadı: {err}"))?;
+
+    let mut outcome = ChromePasswordImportOutcome::default();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| format!("Login Data satırı çözülemedi: {err}"))?
+    {
+        let origin_url: String = row.get(0).unwrap_or_default();
+        let action_url: String = row.get(1).unwrap_or_default();
+        let username: String = row.get(2).unwrap_or_default();
+        let raw_blob = ZeroizingVec::new(row.get::<_, Vec<u8>>(3).unwrap_or_default());
+        let signon_realm: String = row.get(4).unwrap_or_default();
+
+        let blob = raw_blob.as_slice();
+        if blob.is_empty() {
+            continue;
+        }
+        if blob.starts_with(b"v20") {
+            outcome.v20_protected_count += 1;
+            continue;
+        }
+
+        let plain_bytes = if blob.starts_with(b"v10") || blob.starts_with(b"v11") {
+            let Some(key) = master_key.filter(|k| k.len() == 32) else {
+                outcome.failed_count += 1;
+                continue;
+            };
+            if blob.len() < 3 + 12 + 16 {
+                outcome.failed_count += 1;
+                continue;
+            }
+            let nonce = &blob[3..15];
+            let ct = &blob[15..blob.len() - 16];
+            let tag = &blob[blob.len() - 16..];
+            match win_crypto::aes_256_gcm_decrypt_cng(key, nonce, ct, tag) {
+                Ok(p) => p,
+                Err(_) => {
+                    outcome.failed_count += 1;
+                    continue;
+                }
+            }
+        } else {
+            match win_crypto::dpapi_unprotect_no_entropy(blob) {
+                Ok(p) => p,
+                Err(_) => {
+                    outcome.failed_count += 1;
+                    continue;
+                }
+            }
+        };
+
+        let mut plain_copy = plain_bytes.as_slice().to_vec();
+        let password = match String::from_utf8(plain_copy) {
+            Ok(s) => s,
+            Err(err) => {
+                plain_copy = err.into_bytes();
+                passwords::zeroize_bytes(&mut plain_copy);
+                outcome.failed_count += 1;
+                continue;
+            }
+        };
+        if password.is_empty() {
+            continue;
+        }
+
+        let chosen = [
+            origin_url.trim(),
+            action_url.trim(),
+            signon_realm.trim(),
+        ]
+        .into_iter()
+        .find_map(|raw| {
+            let host = passwords::normalize_credential_host(raw)?;
+            let url = if raw.contains("://") {
+                raw.to_string()
+            } else {
+                format!("https://{raw}")
+            };
+            Some((host, url))
+        });
+
+        let Some((host, url)) = chosen else {
+            let mut pw = password;
+            unsafe {
+                passwords::zeroize_bytes(pw.as_bytes_mut());
+            }
+            continue;
+        };
+
+        outcome.credentials.push(ImportedCredential {
+            site_name: host.clone(),
+            url,
+            host,
+            username: username.trim().to_string(),
+            password,
+            note: String::new(),
+        });
+    }
+
+    if outcome.v20_protected_count > 0 {
+        outcome.warning = Some(format!(
+            "{} şifre Chrome App-Bound (v20) korumalı olduğu için doğrudan okunamadı. chrome://password-manager/settings üzerinden CSV dışa aktarıp 'CSV İçe Aktar' düğmesiyle aktarabilirsiniz.",
+            outcome.v20_protected_count
+        ));
+    }
+
+    Ok(outcome)
+}
+
+/// Imports Settings (`Preferences`), Bookmarks (`Bookmarks`), and Passwords
+/// (`Local State` + `Login Data`) from a detected Chrome/Edge profile directory.
+/// Individual missing/unreadable files record Turkish warnings instead of aborting.
+pub fn import_all_from_chrome_profile(profile: &ChromeProfileDir) -> ChromeAllImportBundle {
+    let mut warnings = Vec::new();
+
+    // 1. Preferences
+    let prefs_path = profile.profile_dir.join("Preferences");
+    let settings = if prefs_path.is_file() {
+        match read_file_bounded_utf8(&prefs_path, MAX_CHROME_JSON_BYTES)
+            .and_then(|raw| parse_chrome_preferences_json(&raw))
+        {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                warnings.push(format!("Ayarlar okunamadı: {err}"));
+                None
+            }
+        }
+    } else {
+        warnings.push("Preferences dosyası bulunamadı.".to_string());
+        None
+    };
+
+    // 2. Bookmarks
+    let bm_path = profile.profile_dir.join("Bookmarks");
+    let bookmarks = if bm_path.is_file() {
+        match read_file_bounded_utf8(&bm_path, MAX_CHROME_JSON_BYTES)
+            .and_then(|raw| parse_chrome_bookmarks_json(&raw))
+        {
+            Ok(items) => items,
+            Err(err) => {
+                warnings.push(format!("Yer imleri okunamadı: {err}"));
+                Vec::new()
+            }
+        }
+    } else {
+        warnings.push("Bookmarks dosyası bulunamadı.".to_string());
+        Vec::new()
+    };
+
+    // 3. Passwords (Local State master key + shared-read copy of Login Data)
+    let login_data_path = profile.profile_dir.join("Login Data");
+    let passwords = if login_data_path.is_file() {
+        let local_state_path = profile.user_data_dir.join("Local State");
+        let master_key: Option<ZeroizingVec> = if local_state_path.is_file() {
+            match read_file_bounded_utf8(&local_state_path, MAX_CHROME_JSON_BYTES)
+                .and_then(|raw| parse_chrome_local_state_dpapi_blob(&raw))
+                .and_then(|dpapi_blob| {
+                    let dpapi_guard = ZeroizingVec::new(dpapi_blob);
+                    win_crypto::dpapi_unprotect_no_entropy(dpapi_guard.as_slice())
+                }) {
+                Ok(key) => Some(key),
+                Err(err) => {
+                    warnings.push(format!("Local State anahtarı çözülemedi: {err}"));
+                    None
+                }
+            }
+        } else {
+            warnings.push("Local State dosyası bulunamadı; yalnızca eski DPAPI şifreleri denenebilir.".to_string());
+            None
+        };
+
+        let tmp_path = unique_temp_login_data_path();
+        let _tmp_guard = TempFileGuard(tmp_path.clone());
+        match win_crypto::copy_file_shared_read(&login_data_path, &tmp_path, MAX_LOGIN_DATA_BYTES)
+            .and_then(|()| {
+                read_chrome_login_data_sqlite(
+                    &tmp_path,
+                    master_key.as_ref().map(ZeroizingVec::as_slice),
+                )
+            }) {
+            Ok(outcome) => {
+                if let Some(ref w) = outcome.warning {
+                    warnings.push(w.clone());
+                }
+                outcome
+            }
+            Err(err) => {
+                warnings.push(format!("Şifreler okunamadı: {err}"));
+                ChromePasswordImportOutcome::default()
+            }
+        }
+    } else {
+        warnings.push("Login Data dosyası bulunamadı.".to_string());
+        ChromePasswordImportOutcome::default()
+    };
+
+    ChromeAllImportBundle {
+        browser_name: profile.browser_name,
+        profile_name: profile.profile_name.clone(),
+        settings,
+        bookmarks,
+        passwords,
+        warnings,
+    }
+}
+
+fn read_file_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|err| format!("Dosya açılamadı: {err}"))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("Dosya okunamadı: {err}"))?;
+    if buf.len() as u64 > max_bytes {
+        passwords::zeroize_bytes(&mut buf);
+        return Err("Dosya boyut sınırını aşıyor (en fazla 20 MB).".to_string());
+    }
+    String::from_utf8(buf).map_err(|err| {
+        let mut invalid = err.into_bytes();
+        passwords::zeroize_bytes(&mut invalid);
+        "Dosya geçerli UTF-8 kodlamasında değil.".to_string()
+    })
+}
+
+fn unique_temp_login_data_path() -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "anvil_chrome_login_{}_{nanos}_{seq}.sqlite",
+        std::process::id()
+    ))
 }
 
 /// Scans standard Chrome and Edge profile directories under `%LOCALAPPDATA%`
@@ -765,5 +2120,265 @@ mod tests {
 
         assert_eq!(detect_chrome_bookmarks_in_base(&root), Some(p_edge));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_chrome_profile_prefers_chrome_over_edge_and_reads_local_state_name() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "anvil_chrome_profile_detect_{}_{nanos}",
+            std::process::id()
+        ));
+        let chrome_ud = root.join("Google").join("Chrome").join("User Data");
+        let chrome_def = chrome_ud.join("Default");
+        let chrome_p2 = chrome_ud.join("Profile 2");
+        let edge_ud = root.join("Microsoft").join("Edge").join("User Data");
+        let edge_def = edge_ud.join("Default");
+        std::fs::create_dir_all(&chrome_def).unwrap();
+        std::fs::create_dir_all(&chrome_p2).unwrap();
+        std::fs::create_dir_all(&edge_def).unwrap();
+
+        std::fs::write(
+            chrome_ud.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"name":"Kişisel"},"Profile 2":{"name":"İş Profili"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(chrome_def.join("Preferences"), "{}").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(chrome_p2.join("Login Data"), "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Edge is newer, yet Chrome MUST win whenever a valid Chrome profile exists.
+        std::fs::write(edge_def.join("Preferences"), "{}").unwrap();
+
+        let detected = detect_chrome_profile_in_base(&root).expect("should detect Chrome");
+        assert_eq!(detected.browser_name, "Chrome");
+        assert_eq!(detected.profile_dir, chrome_p2);
+        assert_eq!(detected.profile_name, "İş Profili");
+
+        // Removing Chrome falls back cleanly to Edge.
+        std::fs::remove_dir_all(&chrome_ud).unwrap();
+        let edge_detected = detect_chrome_profile_in_base(&root).expect("should fall back to Edge");
+        assert_eq!(edge_detected.browser_name, "Edge");
+        assert_eq!(edge_detected.profile_dir, edge_def);
+        assert_eq!(edge_detected.profile_name, "Default");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_chrome_preferences_json_extracts_all_supported_settings_zooms_and_permissions() {
+        let dl_dir = std::env::temp_dir();
+        let dl_dir_json = serde_json::to_string(&dl_dir.to_string_lossy().to_string()).unwrap();
+        let json = format!(
+            r#"{{
+                "session": {{ "restore_on_startup": 4 }},
+                "homepage": "https://example.org/start",
+                "homepage_is_newtabpage": false,
+                "browser": {{ "show_home_button": true }},
+                "default_search_provider_data": {{
+                    "template_url_data": {{
+                        "short_name": "Yandex",
+                        "url": "https://yandex.com.tr/search/?text={{searchTerms}}"
+                    }}
+                }},
+                "download": {{ "default_directory": {dl_dir_json} }},
+                "credentials_enable_service": false,
+                "autofill": {{ "profile_enabled": true }},
+                "partition": {{
+                    "default_zoom_level": {{ "x": 1.0 }},
+                    "per_host_zoom_levels": {{
+                        "0": {{
+                            "www.example.com": {{ "zoom_level": 2.0 }},
+                            "localhost:3000": -1.0,
+                            "bad host": {{ "zoom_level": 1.0 }}
+                        }}
+                    }}
+                }},
+                "profile": {{
+                    "content_settings": {{
+                        "exceptions": {{
+                            "media_stream_camera": {{
+                                "https://meet.google.com:443,*": {{ "setting": 1 }}
+                            }},
+                            "media_stream_mic": {{
+                                "https://zoom.us:443,*": {{ "setting": 2 }}
+                            }},
+                            "geolocation": {{
+                                "https://maps.example,*": {{ "setting": 1 }}
+                            }},
+                            "notifications": {{
+                                "https://news.example,*": {{ "setting": 2 }},
+                                "https://*.wildcard.example,*": {{ "setting": 1 }}
+                            }},
+                            "clipboard": {{
+                                "https://docs.example,*": {{ "setting": 1 }}
+                            }}
+                        }}
+                    }}
+                }}
+            }}"#
+        );
+
+        let parsed = parse_chrome_preferences_json(&json).expect("preferences should parse");
+        assert_eq!(parsed.startup_behavior, Some(StartupBehavior::OpenHomepage));
+        assert_eq!(parsed.homepage_url.as_deref(), Some("https://example.org/start"));
+        assert_eq!(parsed.show_home_button, Some(true));
+        assert_eq!(parsed.search_engine, None);
+        assert_eq!(
+            parsed.custom_search_url.as_deref(),
+            Some("https://yandex.com.tr/search/?text={query}")
+        );
+        assert_eq!(parsed.download_dir.as_deref(), Some(dl_dir.to_string_lossy().as_ref()));
+        assert_eq!(parsed.password_autosave_enabled, Some(false));
+        assert_eq!(parsed.general_autofill_enabled, Some(true));
+        assert_eq!(parsed.default_zoom_percent, Some(120));
+        assert_eq!(parsed.site_zooms.len(), 2);
+        let ex_zoom = parsed
+            .site_zooms
+            .iter()
+            .find(|(h, _)| h == "example.com")
+            .unwrap()
+            .1;
+        assert!((ex_zoom - 1.44).abs() < 0.001);
+        assert_eq!(parsed.site_permissions.len(), 5);
+        assert!(parsed.site_permissions.contains(&(
+            "https://meet.google.com".to_string(),
+            "camera".to_string(),
+            true
+        )));
+        assert!(parsed.site_permissions.contains(&(
+            "https://zoom.us".to_string(),
+            "microphone".to_string(),
+            false
+        )));
+        assert!(parsed.site_permissions.contains(&(
+            "https://docs.example".to_string(),
+            "clipboard_read".to_string(),
+            true
+        )));
+
+        let mut settings = Settings::default();
+        let applied = apply_imported_chrome_settings(&mut settings, &parsed);
+        assert_eq!(applied, 13);
+        assert_eq!(settings.startup_behavior, StartupBehavior::OpenHomepage);
+        assert_eq!(settings.homepage_url, "https://example.org/start");
+        assert!(settings.show_home_button);
+        assert_eq!(settings.default_zoom_percent, 120);
+        assert!(!settings.password_autosave_enabled);
+        assert!(settings.general_autofill_enabled);
+        assert!(
+            settings.site_permissions["https://meet.google.com"]["camera"]
+        );
+
+        // Built-in engine recognition + Local State DPAPI prefix check.
+        let ddg_json = r#"{"default_search_provider_data":{"template_url_data":{"short_name":"DuckDuckGo","url":"https://duckduckgo.com/?q={searchTerms}"}}}"#;
+        assert_eq!(
+            parse_chrome_preferences_json(ddg_json).unwrap().search_engine,
+            Some(SearchEngine::DuckDuckGo)
+        );
+        // Base64("DPAPIsecret") == "RFBBUElzZWNyZXQ="
+        let ls = r#"{"os_crypt":{"encrypted_key":"RFBBUElzZWNyZXQ="}}"#;
+        assert_eq!(parse_chrome_local_state_dpapi_blob(ls).unwrap(), b"secret");
+        assert!(parse_chrome_local_state_dpapi_blob(r#"{"os_crypt":{"encrypted_key":"c2VjcmV0"}}"#).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn aes_256_gcm_cng_decrypt_matches_nist_vector_and_rejects_tampered_tag() {
+        // NIST SP 800-38D Appendix B, Test Case 14 (256-bit key, 96-bit IV, 128-bit PT, empty AAD)
+        let key = [0u8; 32];
+        let iv = [0u8; 12];
+        let expected_pt = [0u8; 16];
+        let ct = [
+            0xce, 0xa7, 0x40, 0x3d, 0x4d, 0x60, 0x6b, 0x6e,
+            0x07, 0x4e, 0xc5, 0xd3, 0xba, 0xf3, 0x9d, 0x18,
+        ];
+        let tag = [
+            0xd0, 0xd1, 0xc8, 0xa7, 0x99, 0x99, 0x6b, 0xf0,
+            0x26, 0x5b, 0x98, 0xb5, 0xd4, 0x8a, 0xb9, 0x19,
+        ];
+
+        let pt = win_crypto::aes_256_gcm_decrypt_cng(&key, &iv, &ct, &tag)
+            .expect("NIST AES-256-GCM vector should decrypt cleanly");
+        assert_eq!(pt.as_slice(), &expected_pt);
+
+        // Tampered tag must fail authentication.
+        let mut bad_tag = tag;
+        bad_tag[0] ^= 0x01;
+        assert!(win_crypto::aes_256_gcm_decrypt_cng(&key, &iv, &ct, &bad_tag).is_err());
+
+        // Tampered ciphertext must fail authentication.
+        let mut bad_ct = ct;
+        bad_ct[5] ^= 0x80;
+        assert!(win_crypto::aes_256_gcm_decrypt_cng(&key, &iv, &bad_ct, &tag).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_chrome_login_data_handles_v10_and_counts_v20_without_bypass() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "anvil_login_data_test_{}_{nanos}.sqlite",
+            std::process::id()
+        ));
+        let _guard = TempFileGuard(db_path.clone());
+
+        let key = [0x42u8; 32];
+        let nonce = [0x11u8; 12];
+        let (ct, tag) = win_crypto::aes_256_gcm_encrypt_cng(&key, &nonce, b"super-secret-pw")
+            .expect("encrypt synthetic v10 row");
+        let mut v10_blob = Vec::with_capacity(3 + 12 + ct.len() + 16);
+        v10_blob.extend_from_slice(b"v10");
+        v10_blob.extend_from_slice(&nonce);
+        v10_blob.extend_from_slice(&ct);
+        v10_blob.extend_from_slice(&tag);
+
+        let v20_blob = b"v20\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c".to_vec();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE logins (
+                    origin_url TEXT NOT NULL,
+                    action_url TEXT NOT NULL,
+                    username_value TEXT,
+                    password_value BLOB,
+                    signon_realm TEXT NOT NULL,
+                    blacklisted_by_user INTEGER NOT NULL DEFAULT 0
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO logins (origin_url, action_url, username_value, password_value, signon_realm, blacklisted_by_user)
+                 VALUES (?1, '', ?2, ?3, ?1, 0)",
+                rusqlite::params!["https://www.github.com/login", "dev@example.com", v10_blob],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO logins (origin_url, action_url, username_value, password_value, signon_realm, blacklisted_by_user)
+                 VALUES (?1, '', ?2, ?3, ?1, 0)",
+                rusqlite::params!["https://accounts.example.com/", "v20user", v20_blob],
+            )
+            .unwrap();
+        }
+
+        let outcome = read_chrome_login_data_sqlite(&db_path, Some(&key))
+            .expect("should read Login Data");
+        assert_eq!(outcome.v20_protected_count, 1);
+        assert_eq!(outcome.failed_count, 0);
+        assert_eq!(outcome.credentials.len(), 1);
+        assert_eq!(outcome.credentials[0].host, "github.com");
+        assert_eq!(outcome.credentials[0].username, "dev@example.com");
+        assert_eq!(outcome.credentials[0].password, "super-secret-pw");
+        assert!(outcome
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("v20") && w.contains("CSV İçe Aktar")));
     }
 }

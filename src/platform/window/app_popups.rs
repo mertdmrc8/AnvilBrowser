@@ -408,6 +408,7 @@ impl BrowserApp {
             (IconId::Plus, "Yeni Sekme Aç", "anvil://home", Some("Ctrl+T"), PopupAction::Navigate(self.settings.resolved_new_tab_url())),
             (IconId::Settings, "Ayarlar (Tam Sayfa)", "anvil://settings", Some("Ctrl+,"), PopupAction::Navigate(SETTINGS_PAGE_URL.to_string())),
             (IconId::Key, "Şifre Kasası", "anvil://passwords", None, PopupAction::Navigate(PASSWORDS_PAGE_URL.to_string())),
+            (IconId::Download, "Chrome'dan Hepsini Aktar (Ayarlar, Yer İmleri, Şifreler)", "Tek tıkla Chrome profili içe aktarma", None, PopupAction::ImportChromeAll),
             (IconId::Reload, "Geçmiş", "anvil://history", Some("Ctrl+H"), PopupAction::Navigate(HISTORY_PAGE_URL.to_string())),
             (IconId::Download, "İndirmeler", "anvil://downloads", Some("Ctrl+J"), PopupAction::Navigate(DOWNLOADS_PAGE_URL.to_string())),
             (IconId::Home, "Anasayfa", "anvil://home", Some("Alt+Home"), PopupAction::Navigate(self.settings.resolved_homepage_url())),
@@ -421,7 +422,10 @@ impl BrowserApp {
             (IconId::Reload, "Kapatılan Sekmeyi Geri Aç", "Son kapatılan sekme", Some("Ctrl+Shift+T"), PopupAction::ReopenClosedTab),
         ];
         for (icon, title, sub, badge, action) in builtins {
-            if self.is_private && title == "Şifre Kasası" {
+            if self.is_private
+                && (title == "Şifre Kasası"
+                    || matches!(action, PopupAction::ImportChromeAll))
+            {
                 continue;
             }
             if matches_q(title, sub) {
@@ -1365,6 +1369,10 @@ impl BrowserApp {
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
                 self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
+            }
+            PopupAction::ImportChromeAll => {
+                self.confirm_clear_passwords_until = None;
+                self.start_chrome_all_import_background();
             }
             PopupAction::ImportPasswordsCsv => {
                 self.confirm_clear_passwords_until = None;
