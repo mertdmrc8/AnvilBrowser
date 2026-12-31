@@ -841,7 +841,7 @@ pub(super) fn urls_equivalent(a: &str, b: &str) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(windows, test))]
 pub(super) fn is_http_or_https_url(url: &str) -> bool {
     let trimmed = url.trim();
     trimmed
@@ -850,6 +850,238 @@ pub(super) fn is_http_or_https_url(url: &str) -> bool {
         || trimmed
             .get(..8)
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn is_valid_context_menu_link_uri(url: &str) -> bool {
+    let trimmed = url.trim();
+    is_http_or_https_url(trimmed)
+        && Url::parse(trimmed)
+            .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.has_host())
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn normalize_context_menu_selection(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let capped: String = trimmed.chars().take(256).collect();
+    let final_str = capped.trim();
+    (!final_str.is_empty()).then(|| final_str.to_string())
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn generate_session_random_hex32() -> String {
+    #[cfg(windows)]
+    {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let mut bytes = [0u8; 16];
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status >= 0 {
+            let mut hex = String::with_capacity(32);
+            for b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            return hex;
+        }
+    }
+    generate_home_bridge_nonce()
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParsedPasswordCapture {
+    pub(super) origin: String,
+    pub(super) url: String,
+    pub(super) username: String,
+    pub(super) password: String,
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn parse_verified_password_capture_message(
+    raw_json: &str,
+    expected_nonce: &str,
+    top_level_url: &str,
+    message_source_url: &str,
+) -> Option<ParsedPasswordCapture> {
+    if expected_nonce.is_empty() {
+        return None;
+    }
+    let top_trimmed = top_level_url.trim();
+    let src_trimmed = message_source_url.trim();
+    if !top_trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || !src_trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        return None;
+    }
+    let top_origin = normalize_permission_origin(top_trimmed)?;
+    let src_origin = normalize_permission_origin(src_trimmed)?;
+    if top_origin != src_origin || !top_origin.starts_with("https://") {
+        return None;
+    }
+
+    let parsed: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let obj = parsed.as_object()?;
+    if obj.get("type")?.as_str()? != "anvil_pw_capture" {
+        return None;
+    }
+    let nonce = obj.get("nonce")?.as_str()?;
+    if !constant_time_eq(nonce.as_bytes(), expected_nonce.as_bytes()) {
+        return None;
+    }
+    let reported_origin = obj.get("origin")?.as_str()?;
+    let norm_reported = normalize_permission_origin(reported_origin)?;
+    if norm_reported != top_origin {
+        return None;
+    }
+
+    let username = obj.get("username")?.as_str()?;
+    let password = obj.get("password")?.as_str()?;
+    if username.trim().is_empty()
+        || username.len() > 256
+        || password.is_empty()
+        || password.len() > 256
+    {
+        return None;
+    }
+
+    let url = obj
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|u| {
+            u.len() <= 2048
+                && u.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                && normalize_permission_origin(u).as_deref() == Some(top_origin.as_str())
+        })
+        .unwrap_or(top_trimmed)
+        .to_string();
+
+    Some(ParsedPasswordCapture {
+        origin: top_origin,
+        url,
+        username: username.to_string(),
+        password: password.to_string(),
+    })
+}
+
+fn sanitize_css_color(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 40 {
+        return fallback.to_string();
+    }
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return trimmed.to_string();
+        }
+        return fallback.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if (lower.starts_with("rgb(") || lower.starts_with("rgba("))
+        && trimmed.ends_with(')')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'(' | b')' | b',' | b'.' | b' ' | b'%'))
+    {
+        return trimmed.to_string();
+    }
+    fallback.to_string()
+}
+
+/// Builds a self-contained Readability-style Reader Mode JS snippet that extracts and sanitizes
+/// main article content into a fixed full-viewport overlay (`#__anvil_reader_overlay`) styled with
+/// the active Anvil theme colors. Never uses `innerHTML` and never reloads the page.
+pub fn build_reader_mode_js(
+    bg_hex: &str,
+    surface_hex: &str,
+    fg_hex: &str,
+    muted_hex: &str,
+    accent_hex: &str,
+    border_hex: &str,
+) -> String {
+    let bg = sanitize_css_color(bg_hex, "#121318");
+    let surface = sanitize_css_color(surface_hex, "#1b1d24");
+    let fg = sanitize_css_color(fg_hex, "#e8eaf0");
+    let muted = sanitize_css_color(muted_hex, "#9ba3b4");
+    let accent = sanitize_css_color(accent_hex, "#5b8cff");
+    let border = sanitize_css_color(border_hex, "#2e3240");
+
+    let css = format!(
+        "#__anvil_reader_overlay{{position:fixed;inset:0;z-index:2147483647;background:{bg};color:{fg};overflow-y:auto;font-family:'Segoe UI',system-ui,-apple-system,sans-serif;line-height:1.75;font-size:18px;box-sizing:border-box;-webkit-font-smoothing:antialiased;}}\
+#__anvil_reader_overlay *,#__anvil_reader_overlay *::before,#__anvil_reader_overlay *::after{{box-sizing:border-box;}}\
+#__anvil_reader_overlay .ar-bar{{position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 20px;background:{surface};border-bottom:1px solid {border};}}\
+#__anvil_reader_overlay .ar-brand{{font-size:13px;color:{muted};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:45vw;}}\
+#__anvil_reader_overlay .ar-actions{{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}}\
+#__anvil_reader_overlay .ar-btn{{appearance:none;border:1px solid {border};background:{bg};color:{fg};border-radius:8px;padding:6px 11px;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit;line-height:1.2;}}\
+#__anvil_reader_overlay .ar-btn:hover{{border-color:{accent};color:{accent};}}\
+#__anvil_reader_overlay .ar-btn-primary{{background:{accent};border-color:{accent};color:#ffffff;}}\
+#__anvil_reader_overlay .ar-btn-primary:hover{{opacity:0.9;color:#ffffff;}}\
+#__anvil_reader_overlay .ar-wrap{{max-width:680px;margin:0 auto;padding:36px 24px 80px;transition:max-width .15s ease;}}\
+#__anvil_reader_overlay .ar-wrap.ar-wide{{max-width:860px;}}\
+#__anvil_reader_overlay .ar-wrap.ar-serif{{font-family:Georgia,'Times New Roman',serif;}}\
+#__anvil_reader_overlay .ar-title{{margin:0 0 12px;font-size:2em;line-height:1.25;font-weight:700;color:{fg};}}\
+#__anvil_reader_overlay .ar-meta{{margin:0 0 28px;padding-bottom:16px;border-bottom:1px solid {border};font-size:14px;color:{muted};}}\
+#__anvil_reader_overlay .ar-body h1,#__anvil_reader_overlay .ar-body h2,#__anvil_reader_overlay .ar-body h3,#__anvil_reader_overlay .ar-body h4{{margin:1.5em 0 .6em;line-height:1.3;color:{fg};}}\
+#__anvil_reader_overlay .ar-body p{{margin:0 0 1.15em;}}\
+#__anvil_reader_overlay .ar-body a{{color:{accent};text-decoration:underline;text-underline-offset:2px;}}\
+#__anvil_reader_overlay .ar-body blockquote{{margin:1.2em 0;padding:10px 18px;border-left:3px solid {accent};background:{surface};border-radius:0 8px 8px 0;color:{muted};}}\
+#__anvil_reader_overlay .ar-body pre{{overflow-x:auto;padding:14px 16px;background:{surface};border:1px solid {border};border-radius:8px;font-family:Consolas,'JetBrains Mono',monospace;font-size:0.86em;line-height:1.5;}}\
+#__anvil_reader_overlay .ar-body code{{font-family:Consolas,'JetBrains Mono',monospace;font-size:0.88em;background:{surface};padding:1px 5px;border-radius:4px;}}\
+#__anvil_reader_overlay .ar-body pre code{{background:transparent;padding:0;}}\
+#__anvil_reader_overlay .ar-body img{{display:block;max-width:100%;height:auto;margin:1.4em auto;border-radius:8px;}}\
+#__anvil_reader_overlay .ar-body figure{{margin:1.4em 0;}}\
+#__anvil_reader_overlay .ar-body figcaption{{font-size:0.85em;color:{muted};text-align:center;margin-top:6px;}}\
+#__anvil_reader_overlay .ar-body ul,#__anvil_reader_overlay .ar-body ol{{margin:0 0 1.2em;padding-left:1.6em;}}\
+#__anvil_reader_overlay .ar-body li{{margin-bottom:0.4em;}}\
+#__anvil_reader_overlay .ar-body hr{{border:0;border-top:1px solid {border};margin:2em 0;}}\
+#__anvil_reader_overlay .ar-body table{{width:100%;border-collapse:collapse;margin:1.4em 0;font-size:0.9em;}}\
+#__anvil_reader_overlay .ar-body th,#__anvil_reader_overlay .ar-body td{{border:1px solid {border};padding:8px 10px;text-align:left;}}\
+#__anvil_reader_overlay .ar-body th{{background:{surface};}}"
+    );
+    let css_json = encode_js_string(&css);
+
+    format!(
+        r#"(function(){{try{{if(!document||!document.body)return;if(window.__anvilReaderEsc){{document.removeEventListener("keydown",window.__anvilReaderEsc,true);delete window.__anvilReaderEsc;}}var oldO=document.getElementById("__anvil_reader_overlay");if(oldO)oldO.remove();var oldS=document.getElementById("__anvil_reader_style");if(oldS)oldS.remove();var SKIP={{SCRIPT:1,STYLE:1,NOSCRIPT:1,TEMPLATE:1,NAV:1,ASIDE:1,FOOTER:1,HEADER:1,IFRAME:1,OBJECT:1,EMBED:1,SVG:1,CANVAS:1,FORM:1,INPUT:1,BUTTON:1,SELECT:1,TEXTAREA:1,DIALOG:1,VIDEO:1,AUDIO:1,SOURCE:1,MAP:1}};var BAD=/\b(nav|navbar|menu|sidebar|side-bar|aside|footer|header|comment|comments|cookie|consent|banner|advert|advertisement|ad-|ads|promo|popup|modal|related|recommend|share|social|newsletter|subscribe|breadcrumb|toolbar|pagination|widget)\b/i;var ALLOW={{H1:1,H2:1,H3:1,H4:1,H5:1,H6:1,P:1,BLOCKQUOTE:1,PRE:1,UL:1,OL:1,LI:1,DL:1,DT:1,DD:1,FIGURE:1,FIGCAPTION:1,HR:1,TABLE:1,THEAD:1,TBODY:1,TR:1,TH:1,TD:1,DETAILS:1,SUMMARY:1,STRONG:1,B:1,EM:1,I:1,U:1,S:1,CODE:1,KBD:1,MARK:1,SUB:1,SUP:1,SMALL:1,BR:1,Q:1,CITE:1,ABBR:1,TIME:1}};var VOID={{HR:1,BR:1,IMG:1}};function isBad(el){{if(!el||el.nodeType!==1)return true;if(SKIP[el.tagName])return true;if(el.hidden||el.getAttribute("aria-hidden")==="true")return true;var cn=typeof el.className==="string"?el.className:"";var id=el.id||"";if(id==="__anvil_reader_overlay")return true;if(BAD.test(cn+" "+id))return true;try{{var cs=window.getComputedStyle?window.getComputedStyle(el):null;if(cs&&(cs.display==="none"||cs.visibility==="hidden"))return true;}}catch(_){{}}return false;}}function safeUrl(raw){{if(!raw)return null;try{{var u=new URL(raw,location.href);if(u.protocol==="http:"||u.protocol==="https:")return u.href;}}catch(_){{}}return null;}}function scoreNode(el){{if(!el||SKIP[el.tagName])return -1;var pNodes=el.querySelectorAll("p,pre,blockquote,li");var textLen=0;var commas=0;var cap=Math.min(pNodes.length,300);for(var i=0;i<cap;i++){{var p=pNodes[i];if(p.closest&&p.closest("nav,aside,footer,header,form"))continue;var t=(p.textContent||"").trim();if(t.length<20)continue;textLen+=t.length;var m=t.match(/[,.;:]/g);if(m)commas+=m.length;}}if(textLen<120){{var rawT=(el.textContent||"").trim();if(rawT.length<200)return -1;textLen=rawT.length;}}var links=el.querySelectorAll("a");var linkLen=0;var lcap=Math.min(links.length,300);for(var j=0;j<lcap;j++){{linkLen+=(links[j].textContent||"").trim().length;}}var ld=textLen>0?linkLen/textLen:1;var score=textLen+commas*15;if(el.tagName==="ARTICLE")score+=600;else if(el.tagName==="MAIN"||el.getAttribute("role")==="main")score+=400;var cn=(typeof el.className==="string"?el.className:"")+" "+(el.id||"");if(BAD.test(cn))score-=500;if(ld>0.45)score*=0.25;return score;}}var cands=document.querySelectorAll("article,main,[role='main'],section,div");var best=null;var bestScore=-1;var maxC=Math.min(cands.length,400);for(var c=0;c<maxC;c++){{var s=scoreNode(cands[c]);if(s>bestScore){{bestScore=s;best=cands[c];}}}}if(!best||bestScore<120)best=document.body;var h1=best.querySelector("h1")||document.querySelector("h1");var ogTitle=document.querySelector('meta[property="og:title"]');var titleText=((h1&&h1.textContent)||(ogTitle&&ogTitle.getAttribute("content"))||document.title||location.hostname||"").trim();function buildClean(node,isRoot,inPre){{if(!node)return null;if(node.nodeType===3){{var val=node.nodeValue||"";if(!inPre&&!val.trim())return null;return document.createTextNode(val);}}if(node.nodeType!==1)return null;if(!isRoot&&isBad(node))return null;var tag=node.tagName;if(tag==="IMG"){{var src=safeUrl(node.currentSrc||node.getAttribute("src")||node.getAttribute("data-src")||"");if(!src)return null;if(node.naturalWidth>0&&node.naturalWidth<24&&node.naturalHeight>0&&node.naturalHeight<24)return null;var img=document.createElement("img");img.src=src;img.alt=node.getAttribute("alt")||"";img.loading="lazy";return img;}}if(tag==="A"){{var href=safeUrl(node.getAttribute("href")||"");var aEl=document.createElement(href?"a":"span");if(href){{aEl.href=href;aEl.target="_blank";aEl.rel="noopener noreferrer";}}for(var ai=0;ai<node.childNodes.length;ai++){{var ac=buildClean(node.childNodes[ai],false,inPre);if(ac)aEl.appendChild(ac);}}return aEl.childNodes.length?aEl:null;}}if(ALLOW[tag]){{if(tag==="H1"&&titleText&&(node.textContent||"").trim()===titleText)return null;var el=document.createElement(tag.toLowerCase());if(VOID[tag])return el;var nextPre=inPre||tag==="PRE";for(var bi=0;bi<node.childNodes.length;bi++){{var bc=buildClean(node.childNodes[bi],false,nextPre);if(bc)el.appendChild(bc);}}if(!el.childNodes.length)return null;return el;}}var frag=document.createDocumentFragment();for(var ci=0;ci<node.childNodes.length;ci++){{var cc=buildClean(node.childNodes[ci],false,inPre);if(cc)frag.appendChild(cc);}}return frag.childNodes.length?frag:null;}}var rootHead=document.head||document.documentElement;var styleEl=document.createElement("style");styleEl.id="__anvil_reader_style";styleEl.textContent={css_json};if(rootHead)rootHead.appendChild(styleEl);if(typeof window.__anvilReaderPrevOverflow!=="string"){{window.__anvilReaderPrevOverflow=document.documentElement.style.overflow||"";}}document.documentElement.style.overflow="hidden";var overlay=document.createElement("div");overlay.id="__anvil_reader_overlay";overlay.setAttribute("role","dialog");overlay.setAttribute("aria-label","Okuyucu Modu");var fontSize=18;var bar=document.createElement("div");bar.className="ar-bar";var brand=document.createElement("div");brand.className="ar-brand";brand.textContent=(location.hostname||"Anvil Okuyucu").replace(/^www\./,"");bar.appendChild(brand);var actions=document.createElement("div");actions.className="ar-actions";function mkBtn(label,cls,onClick){{var b=document.createElement("button");b.type="button";b.className=cls?"ar-btn "+cls:"ar-btn";b.textContent=label;b.addEventListener("click",onClick);actions.appendChild(b);return b;}}var wrap=document.createElement("div");wrap.className="ar-wrap";function closeReader(){{if(window.__anvilReaderEsc){{document.removeEventListener("keydown",window.__anvilReaderEsc,true);delete window.__anvilReaderEsc;}}if(typeof window.__anvilReaderPrevOverflow==="string"){{document.documentElement.style.overflow=window.__anvilReaderPrevOverflow;delete window.__anvilReaderPrevOverflow;}}overlay.remove();styleEl.remove();}}mkBtn("A-","",function(){{fontSize=Math.max(14,fontSize-2);overlay.style.fontSize=fontSize+"px";}});mkBtn("A+","",function(){{fontSize=Math.min(28,fontSize+2);overlay.style.fontSize=fontSize+"px";}});mkBtn("Serif / Sans","",function(){{wrap.classList.toggle("ar-serif");}});mkBtn("Dar / Geniş","",function(){{wrap.classList.toggle("ar-wide");}});mkBtn("Orijinale Dön","ar-btn-primary",closeReader);bar.appendChild(actions);overlay.appendChild(bar);var hTitle=document.createElement("h1");hTitle.className="ar-title";hTitle.textContent=titleText||"Okuyucu Modu";wrap.appendChild(hTitle);var bodyEl=document.createElement("article");bodyEl.className="ar-body";var cleaned=buildClean(best,true,false);if(cleaned)bodyEl.appendChild(cleaned);var wordCount=((bodyEl.textContent||"").trim().split(/\s+/).filter(Boolean)).length;if(wordCount===0){{var emptyP=document.createElement("p");emptyP.textContent="Bu sayfada okunabilir makale içeriği bulunamadı.";bodyEl.appendChild(emptyP);}}var meta=document.createElement("div");meta.className="ar-meta";var mins=Math.max(1,Math.round(wordCount/200));meta.textContent=(location.hostname?location.hostname.replace(/^www\./,"")+" · ":"")+"~"+mins+" dk okuma";wrap.appendChild(meta);wrap.appendChild(bodyEl);overlay.appendChild(wrap);document.body.appendChild(overlay);window.__anvilReaderEsc=function(ev){{if(ev&&ev.key==="Escape")closeReader();}};document.addEventListener("keydown",window.__anvilReaderEsc,true);}}catch(_){{}}}})();"#
+    )
+}
+
+/// Removes the active Reader Mode overlay (`#__anvil_reader_overlay`) and style element
+/// (`#__anvil_reader_style`) and restores page scrolling cleanly without reloading.
+pub fn build_exit_reader_mode_js() -> &'static str {
+    r#"(function(){try{if(window.__anvilReaderEsc){document.removeEventListener("keydown",window.__anvilReaderEsc,true);delete window.__anvilReaderEsc;}if(typeof window.__anvilReaderPrevOverflow==="string"){document.documentElement.style.overflow=window.__anvilReaderPrevOverflow;delete window.__anvilReaderPrevOverflow;}var o=document.getElementById("__anvil_reader_overlay");if(o)o.remove();var s=document.getElementById("__anvil_reader_style");if(s)s.remove();}catch(_){}})();"#
+}
+
+/// Pauses any currently playing `<video>`/`<audio>` elements on the page; if none are playing,
+/// plays the first `<video>`/`<audio>` element that has a media source.
+pub fn build_toggle_media_playback_js() -> &'static str {
+    r#"(function(){try{var list=Array.prototype.slice.call(document.querySelectorAll("video,audio"));var playing=[];for(var i=0;i<list.length;i++){var m=list[i];if(!m.paused&&!m.ended)playing.push(m);}if(playing.length>0){for(var j=0;j<playing.length;j++){try{playing[j].pause();}catch(_){}}return;}for(var k=0;k<list.length;k++){var cand=list[k];if(cand.currentSrc||cand.src||cand.srcObject||cand.readyState>=1||cand.querySelector("source[src]")){try{var p=cand.play();if(p&&typeof p.catch==="function")p.catch(function(){});}catch(_){}return;}}}catch(_){}})();"#
+}
+
+/// Toggles Picture-in-Picture on the largest visible ready `<video>` element on the page.
+pub fn build_request_pip_js() -> &'static str {
+    r#"(function(){try{if(document.pictureInPictureElement){if(typeof document.exitPictureInPicture==="function"){var ex=document.exitPictureInPicture();if(ex&&typeof ex.catch==="function")ex.catch(function(){});}return;}if(document.pictureInPictureEnabled===false)return;var vids=document.querySelectorAll("video");var best=null;var bestScore=-1;for(var i=0;i<vids.length;i++){var v=vids[i];if(v.readyState<1||v.disablePictureInPicture||typeof v.requestPictureInPicture!=="function")continue;var cs=window.getComputedStyle?window.getComputedStyle(v):null;if(cs&&(cs.display==="none"||cs.visibility==="hidden"||cs.opacity==="0"))continue;var r=v.getBoundingClientRect();if(r.width<2||r.height<2)continue;var area=r.width*r.height;var score=area+((!v.paused&&!v.ended)?1e9:0);if(score>bestScore){bestScore=score;best=v;}}if(best){var req=best.requestPictureInPicture();if(req&&typeof req.catch==="function")req.catch(function(){});}}catch(_){}})();"#
 }
 
 /// Returns `true` for empty URLs, `"about:blank"`, or fragment navigations `"about:blank#..."`
@@ -1081,5 +1313,180 @@ mod unit_tests {
         let disable_js = build_force_dark_css_js(false);
         assert!(disable_js.contains("__anvil_force_dark"));
         assert!(disable_js.contains(".remove()"));
+    }
+
+    #[test]
+    fn context_menu_link_and_selection_helpers_validate_and_cap() {
+        assert!(is_valid_context_menu_link_uri("https://example.com/a?b=1"));
+        assert!(is_valid_context_menu_link_uri("http://localhost:8080/test"));
+        assert!(!is_valid_context_menu_link_uri("javascript:alert(1)"));
+        assert!(!is_valid_context_menu_link_uri("data:text/html,hi"));
+        assert!(!is_valid_context_menu_link_uri("http://"));
+        assert!(!is_valid_context_menu_link_uri("anvil://home"));
+
+        assert_eq!(normalize_context_menu_selection("   "), None);
+        assert_eq!(
+            normalize_context_menu_selection("  Rust WebView2  "),
+            Some("Rust WebView2".to_string())
+        );
+        let long = "ş".repeat(300);
+        let capped = normalize_context_menu_selection(&long).unwrap();
+        assert_eq!(capped.chars().count(), 256);
+    }
+
+    #[test]
+    fn password_capture_nonce_and_origin_verification_are_strict() {
+        let n1 = generate_session_random_hex32();
+        let n2 = generate_session_random_hex32();
+        assert_eq!(n1.len(), 32);
+        assert!(n1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(n1, n2);
+
+        let valid_msg = serde_json::json!({
+            "type": "anvil_pw_capture",
+            "nonce": n1,
+            "origin": "https://login.example.com",
+            "url": "https://login.example.com/auth",
+            "username": "alice@example.com",
+            "password": " s3cret! "
+        })
+        .to_string();
+
+        let parsed = parse_verified_password_capture_message(
+            &valid_msg,
+            &n1,
+            "https://login.example.com/signin",
+            "https://login.example.com/signin",
+        )
+        .expect("valid https capture must succeed");
+        assert_eq!(parsed.origin, "https://login.example.com");
+        assert_eq!(parsed.url, "https://login.example.com/auth");
+        assert_eq!(parsed.username, "alice@example.com");
+        assert_eq!(parsed.password, " s3cret! ");
+
+        // Reject wrong nonce.
+        assert!(parse_verified_password_capture_message(
+            &valid_msg,
+            &n2,
+            "https://login.example.com/signin",
+            "https://login.example.com/signin",
+        )
+        .is_none());
+
+        // Reject plain HTTP.
+        let http_msg = serde_json::json!({
+            "type": "anvil_pw_capture",
+            "nonce": n1,
+            "origin": "http://login.example.com",
+            "username": "alice",
+            "password": "pw"
+        })
+        .to_string();
+        assert!(parse_verified_password_capture_message(
+            &http_msg,
+            &n1,
+            "http://login.example.com/signin",
+            "http://login.example.com/signin",
+        )
+        .is_none());
+
+        // Reject mismatched origin / cross-origin iframe spoofing.
+        assert!(parse_verified_password_capture_message(
+            &valid_msg,
+            &n1,
+            "https://other.example.com/signin",
+            "https://other.example.com/signin",
+        )
+        .is_none());
+        assert!(parse_verified_password_capture_message(
+            &valid_msg,
+            &n1,
+            "https://login.example.com/signin",
+            "https://evil-iframe.example.net/frame",
+        )
+        .is_none());
+
+        // Reject empty or oversized username/password.
+        let empty_user = serde_json::json!({
+            "type": "anvil_pw_capture",
+            "nonce": n1,
+            "origin": "https://login.example.com",
+            "username": "   ",
+            "password": "pw"
+        })
+        .to_string();
+        assert!(parse_verified_password_capture_message(
+            &empty_user,
+            &n1,
+            "https://login.example.com/signin",
+            "https://login.example.com/signin",
+        )
+        .is_none());
+
+        let huge_pw = serde_json::json!({
+            "type": "anvil_pw_capture",
+            "nonce": n1,
+            "origin": "https://login.example.com",
+            "username": "alice",
+            "password": "x".repeat(257)
+        })
+        .to_string();
+        assert!(parse_verified_password_capture_message(
+            &huge_pw,
+            &n1,
+            "https://login.example.com/signin",
+            "https://login.example.com/signin",
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn reader_mode_and_media_scripts_are_sanitized_and_well_formed() {
+        let reader_js = build_reader_mode_js(
+            "#101216",
+            "#181b22",
+            "#f0f2f7",
+            "#9aa3b2",
+            "#4f8cff",
+            "#2a2f3d",
+        );
+        assert!(reader_js.contains("__anvil_reader_overlay"));
+        assert!(reader_js.contains("__anvil_reader_style"));
+        assert!(reader_js.contains("Orijinale Dön"));
+        assert!(reader_js.contains("Serif / Sans"));
+        assert!(reader_js.contains("Dar / Geniş"));
+        assert!(!reader_js.contains("innerHTML"));
+        assert!(!reader_js.contains("outerHTML"));
+        assert!(!reader_js.contains("insertAdjacentHTML"));
+
+        // Injection attempt in color argument must fall back cleanly.
+        let injected = build_reader_mode_js(
+            "red;}</style><script>alert(1)</script>",
+            "#111",
+            "#eee",
+            "#999",
+            "#09f",
+            "#333",
+        );
+        assert!(!injected.contains("alert(1)"));
+        assert!(!injected.contains("</script>"));
+
+        let exit_js = build_exit_reader_mode_js();
+        assert!(exit_js.contains("__anvil_reader_overlay"));
+        assert!(exit_js.contains("__anvil_reader_style"));
+
+        let media_js = build_toggle_media_playback_js();
+        assert!(media_js.contains("video,audio"));
+        assert!(media_js.contains(".pause()"));
+        assert!(media_js.contains(".play()"));
+
+        let pip_js = build_request_pip_js();
+        assert!(pip_js.contains("exitPictureInPicture"));
+        assert!(pip_js.contains("requestPictureInPicture"));
+        assert!(pip_js.contains("readyState<1"));
+
+        let rm_cosmetic = build_remove_all_cosmetic_js();
+        assert!(rm_cosmetic.contains("__anvil_cosmetic_early"));
+        assert!(rm_cosmetic.contains("__anvil_cosmetic"));
     }
 }

@@ -318,6 +318,16 @@ pub struct Settings {
     pub restore_once_after_update: bool,
     #[serde(default)]
     pub force_dark_domains: BTreeSet<String>,
+    #[serde(default = "default_true")]
+    pub ctrl_tab_mru: bool,
+    #[serde(default)]
+    pub sidebar_hover_expand: bool,
+    #[serde(default)]
+    pub omnibox_search_suggestions: bool,
+    #[serde(default = "default_true")]
+    pub onboarding_completed: bool,
+    #[serde(default)]
+    pub password_never_save_domains: BTreeSet<String>,
 }
 
 impl Default for Settings {
@@ -363,6 +373,11 @@ impl Default for Settings {
             window_maximized: false,
             restore_once_after_update: false,
             force_dark_domains: BTreeSet::new(),
+            ctrl_tab_mru: true,
+            sidebar_hover_expand: false,
+            omnibox_search_suggestions: false,
+            onboarding_completed: true,
+            password_never_save_domains: BTreeSet::new(),
         }
     }
 }
@@ -402,6 +417,35 @@ impl Settings {
         }
     }
 
+    pub fn is_password_never_save_domain(&self, domain: &str) -> bool {
+        Self::normalize_domain_key(domain).is_some_and(|key| {
+            self.password_never_save_domains.contains(&key)
+                || self
+                    .password_never_save_domains
+                    .contains(&format!("www.{key}"))
+        })
+    }
+
+    pub fn add_password_never_save_domain(&mut self, domain: &str) -> bool {
+        let Some(key) = Self::normalize_domain_key(domain) else {
+            return false;
+        };
+        self.password_never_save_domains
+            .remove(&format!("www.{key}"));
+        self.password_never_save_domains.insert(key)
+    }
+
+    pub fn remove_password_never_save_domain(&mut self, domain: &str) -> bool {
+        let Some(key) = Self::normalize_domain_key(domain) else {
+            return false;
+        };
+        let removed_canon = self.password_never_save_domains.remove(&key);
+        let removed_www = self
+            .password_never_save_domains
+            .remove(&format!("www.{key}"));
+        removed_canon || removed_www
+    }
+
     pub fn default_zoom_factor(&self) -> f64 {
         (self.default_zoom_percent.clamp(50, 200) as f64) / 100.0
     }
@@ -432,6 +476,18 @@ impl Settings {
             NewTabBehavior::Google => "https://www.google.com/".to_string(),
             NewTabBehavior::Blank => "about:blank".to_string(),
         }
+    }
+
+    /// Loads `settings.json`, or detects a brand-new install when `path` does not exist yet
+    /// by returning defaults with `onboarding_completed = false`.
+    pub fn load_or_detect_first_run(path: &Path) -> Self {
+        if !path.exists() {
+            return Self {
+                onboarding_completed: false,
+                ..Self::default()
+            };
+        }
+        Self::load(path)
     }
 
     pub fn load(path: &Path) -> Self {
@@ -1338,5 +1394,51 @@ mod tests {
         // Legacy settings JSON without force_dark_domains defaults to empty.
         let legacy: Settings = serde_json::from_str("{}").unwrap();
         assert!(legacy.force_dark_domains.is_empty());
+    }
+
+    #[test]
+    fn v010_settings_defaults_first_run_detection_and_password_never_save_domains() {
+        let s = Settings::default();
+        assert!(s.ctrl_tab_mru);
+        assert!(!s.sidebar_hover_expand);
+        assert!(!s.omnibox_search_suggestions);
+        assert!(s.onboarding_completed);
+        assert!(s.password_never_save_domains.is_empty());
+
+        // Legacy settings.json deserializes with onboarding_completed == true and safe defaults.
+        let legacy: Settings = serde_json::from_str(r#"{"auto_sleep_minutes": 15}"#).unwrap();
+        assert!(legacy.ctrl_tab_mru);
+        assert!(!legacy.sidebar_hover_expand);
+        assert!(!legacy.omnibox_search_suggestions);
+        assert!(legacy.onboarding_completed);
+        assert!(legacy.password_never_save_domains.is_empty());
+
+        // Fresh install (missing file) sets onboarding_completed = false.
+        let dir = temp_dir("first_run");
+        let missing = dir.join("settings.json");
+        let fresh = Settings::load_or_detect_first_run(&missing);
+        assert!(!fresh.onboarding_completed);
+        assert!(fresh.ctrl_tab_mru);
+
+        // Existing legacy file on disk keeps onboarding_completed = true.
+        std::fs::write(&missing, r#"{"auto_sleep_minutes": 20}"#).unwrap();
+        let upgraded = Settings::load_or_detect_first_run(&missing);
+        assert!(upgraded.onboarding_completed);
+        assert_eq!(upgraded.auto_sleep_minutes, 20);
+
+        // password_never_save_domains canonical normalization & roundtrip.
+        let mut s2 = Settings::default();
+        assert!(!s2.add_password_never_save_domain("   "));
+        assert!(s2.add_password_never_save_domain("WWW.Example.COM."));
+        assert!(s2.is_password_never_save_domain("example.com"));
+        assert!(s2.is_password_never_save_domain("www.example.com"));
+        assert!(!s2.add_password_never_save_domain("example.com"));
+        let json = serde_json::to_string(&s2).unwrap();
+        let decoded: Settings = serde_json::from_str(&json).unwrap();
+        assert!(decoded.is_password_never_save_domain("example.com"));
+        assert!(s2.remove_password_never_save_domain("WWW.EXAMPLE.COM"));
+        assert!(!s2.is_password_never_save_domain("example.com"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

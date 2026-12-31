@@ -770,6 +770,8 @@ impl BrowserApp {
                     }
                     needs_paint = true;
                 }
+                WebViewEvent::ContextMenuAction { .. }
+                | WebViewEvent::PasswordCaptureCandidate { .. } => {}
             }
         }
 

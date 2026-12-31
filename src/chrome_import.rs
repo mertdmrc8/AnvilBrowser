@@ -1750,7 +1750,20 @@ mod win_crypto {
         Ok((ct, tag))
     }
 
-    pub fn copy_file_shared_read(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), String> {
+    pub fn copy_file_shared_read(
+        src: &Path,
+        dst: &Path,
+        max_bytes: u64,
+        label: &str,
+    ) -> Result<(), String> {
+        let size_limit_err = || {
+            let max_mb = max_bytes / (1024 * 1024);
+            if max_mb > 0 {
+                format!("{label} dosyası boyut sınırını aşıyor (en fazla {max_mb} MB).")
+            } else {
+                format!("{label} dosyası boyut sınırını aşıyor (en fazla {max_bytes} bayt).")
+            }
+        };
         let wide_src: Vec<u16> = src
             .as_os_str()
             .encode_wide()
@@ -1768,18 +1781,17 @@ mod win_crypto {
             )
         };
         if handle == INVALID_HANDLE_VALUE {
-            return Err(
-                "Login Data dosyası açılamadı (Chrome/Edge tarafından kilitli olabilir)."
-                    .to_string(),
-            );
+            return Err(format!(
+                "{label} dosyası açılamadı (tarayıcı tarafından kilitli olabilir)."
+            ));
         }
         let guard = HandleGuard(handle);
         let mut size_i64 = 0i64;
         if unsafe { GetFileSizeEx(guard.0, &mut size_i64) } == 0 || size_i64 < 0 {
-            return Err("Login Data dosya boyutu okunamadı.".to_string());
+            return Err(format!("{label} dosya boyutu okunamadı."));
         }
         if size_i64 as u64 > max_bytes {
-            return Err("Login Data dosyası boyut sınırını aşıyor (en fazla 64 MB).".to_string());
+            return Err(size_limit_err());
         }
         let mut out_file = std::fs::OpenOptions::new()
             .write(true)
@@ -1800,14 +1812,14 @@ mod win_crypto {
                 )
             };
             if ok == 0 {
-                return Err("Login Data dosyası okunamadı.".to_string());
+                return Err(format!("{label} dosyası okunamadı."));
             }
             if read == 0 {
                 break;
             }
             total = total.saturating_add(read as u64);
             if total > max_bytes {
-                return Err("Login Data dosyası boyut sınırını aşıyor (en fazla 64 MB).".to_string());
+                return Err(size_limit_err());
             }
             out_file
                 .write_all(&buf[..read as usize])
@@ -1839,7 +1851,12 @@ mod win_crypto {
         Err("Windows CNG AES-256-GCM yalnızca Windows üzerinde desteklenir.".to_string())
     }
 
-    pub fn copy_file_shared_read(_src: &Path, _dst: &Path, _max_bytes: u64) -> Result<(), String> {
+    pub fn copy_file_shared_read(
+        _src: &Path,
+        _dst: &Path,
+        _max_bytes: u64,
+        _label: &str,
+    ) -> Result<(), String> {
         Err("Paylaşımlı dosya kopyalama yalnızca Windows üzerinde desteklenir.".to_string())
     }
 }
@@ -1990,13 +2007,18 @@ fn read_chrome_login_data_sqlite_with_mode(
     Ok(outcome)
 }
 
-fn read_sqlite_via_shared_copy<T, F>(src: &Path, max_bytes: u64, reader: F) -> Result<T, String>
+fn read_sqlite_via_shared_copy<T, F>(
+    src: &Path,
+    max_bytes: u64,
+    label: &str,
+    reader: F,
+) -> Result<T, String>
 where
     F: Fn(&Path, bool) -> Result<T, String>,
 {
     let tmp_path = unique_temp_login_data_path();
     let _tmp_guard = TempFileGuard(tmp_path.clone());
-    win_crypto::copy_file_shared_read(src, &tmp_path, max_bytes)?;
+    win_crypto::copy_file_shared_read(src, &tmp_path, max_bytes, label)?;
 
     let src_wal_path = sqlite_sidecar_path(src, "-wal");
     let tmp_wal_path = sqlite_sidecar_path(&tmp_path, "-wal");
@@ -2004,7 +2026,8 @@ where
     let mut has_wal = false;
     if src_wal_path.is_file() {
         // Gracefully ignore WAL copy failure (source browser may checkpoint/remove it mid-read).
-        if win_crypto::copy_file_shared_read(&src_wal_path, &tmp_wal_path, max_bytes).is_ok() {
+        if win_crypto::copy_file_shared_read(&src_wal_path, &tmp_wal_path, max_bytes, label).is_ok()
+        {
             has_wal = true;
         } else {
             let _ = std::fs::remove_file(&tmp_wal_path);
@@ -2024,7 +2047,7 @@ fn read_login_db_via_shared_copy(
     src: &Path,
     master_key: Option<&[u8]>,
 ) -> Result<ChromePasswordImportOutcome, String> {
-    read_sqlite_via_shared_copy(src, MAX_LOGIN_DATA_BYTES, |tmp, wal| {
+    read_sqlite_via_shared_copy(src, MAX_LOGIN_DATA_BYTES, "Login Data", |tmp, wal| {
         read_chrome_login_data_sqlite_with_mode(tmp, master_key, wal)
     })
 }
@@ -2156,6 +2179,7 @@ fn read_firefox_bookmarks_via_shared_copy(src: &Path) -> Result<Vec<ImportedBook
     read_sqlite_via_shared_copy(
         src,
         MAX_FIREFOX_PLACES_BYTES,
+        "Firefox places.sqlite",
         read_firefox_bookmarks_sqlite_with_mode,
     )
 }
@@ -2301,9 +2325,11 @@ fn import_and_merge_chrome_profiles(
     let mut any_pw_found = false;
 
     for profile in profiles {
-        if BOOKMARK_MARKER_FILES
-            .iter()
-            .any(|name| is_non_empty_file(&profile.profile_dir.join(name)))
+        if (profile.browser_name == "Firefox"
+            && is_non_empty_file(&profile.profile_dir.join("places.sqlite")))
+            || BOOKMARK_MARKER_FILES
+                .iter()
+                .any(|name| is_non_empty_file(&profile.profile_dir.join(name)))
         {
             any_bm_found = true;
         }
@@ -2318,6 +2344,7 @@ fn import_and_merge_chrome_profiles(
             merged_settings = bundle.settings.take();
         }
         if !bundle.bookmarks.is_empty() {
+            any_bm_found = true;
             merge_bookmarks_dedup(
                 &mut merged_bookmarks,
                 std::mem::take(&mut bundle.bookmarks),
@@ -4046,6 +4073,87 @@ mod tests {
         std::fs::write(sqlite_sidecar_path(&login_db, "-wal"), b"CORRUPT_WAL_BYTES_12345").unwrap();
         let outcome = read_login_db_via_shared_copy(&login_db, None).unwrap();
         assert_eq!(outcome.v20_protected_count, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn firefox_only_merge_omits_bogus_bookmarks_warning_and_shared_copy_formats_label_and_mb() {
+        let root = std::env::temp_dir().join(format!(
+            "anvil_flaw15_firefox_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let local = root.join("Local");
+        let roaming = root.join("Roaming");
+        std::fs::create_dir_all(&local).unwrap();
+
+        for (dir_name, url, title) in [
+            ("aaa11111.default-release", "https://rust-lang.org/", "Rust"),
+            ("bbb22222.work", "https://docs.rs/", "Docs.rs"),
+        ] {
+            let prof = roaming
+                .join("Mozilla")
+                .join("Firefox")
+                .join("Profiles")
+                .join(dir_name);
+            std::fs::create_dir_all(&prof).unwrap();
+            let places = prof.join("places.sqlite");
+            let conn = Connection::open(&places).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT);
+                 CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER, title TEXT, dateAdded INTEGER);
+                 INSERT INTO moz_bookmarks VALUES (1, 2, NULL, 0, 'root', 1);
+                 INSERT INTO moz_bookmarks VALUES (2, 2, NULL, 1, 'toolbar', 2);
+                 INSERT INTO moz_places VALUES (100, '{url}', '{title}');
+                 INSERT INTO moz_bookmarks VALUES (20, 1, 100, 2, '{title}', 5);"
+            ))
+            .unwrap();
+        }
+
+        let bundle =
+            import_from_chrome_selection_in_roots(Some(&local), Some(&roaming), Some(ALL_PROFILES_ID))
+                .expect("Firefox-only merge should succeed");
+        assert_eq!(bundle.bookmarks.len(), 2);
+        assert!(
+            !bundle
+                .warnings
+                .iter()
+                .any(|w| w.contains("Bookmarks dosyası bulunamadı")),
+            "Firefox-only import must not emit bogus missing Bookmarks warning: {:?}",
+            bundle.warnings
+        );
+
+        #[cfg(windows)]
+        {
+            let oversized = root.join("oversized.sqlite");
+            let dst = root.join("oversized_copy.sqlite");
+            std::fs::write(&oversized, vec![0u8; 2 * 1024 * 1024 + 16]).unwrap();
+            let err = win_crypto::copy_file_shared_read(
+                &oversized,
+                &dst,
+                2 * 1024 * 1024,
+                "Firefox places.sqlite",
+            )
+            .expect_err("oversized file should be rejected");
+            assert!(err.contains("Firefox places.sqlite"), "got: {err}");
+            assert!(err.contains("2 MB"), "got: {err}");
+            assert!(!err.contains("Login Data"), "got: {err}");
+            assert!(!err.contains("64 MB"), "got: {err}");
+
+            let missing_err = win_crypto::copy_file_shared_read(
+                &root.join("does_not_exist.sqlite"),
+                &dst,
+                512 * 1024 * 1024,
+                "Firefox places.sqlite",
+            )
+            .expect_err("missing file should fail");
+            assert!(missing_err.contains("Firefox places.sqlite"), "got: {missing_err}");
+            assert!(!missing_err.contains("Login Data"), "got: {missing_err}");
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

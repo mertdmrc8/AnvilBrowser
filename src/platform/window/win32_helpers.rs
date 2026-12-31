@@ -1053,7 +1053,84 @@ pub(super) fn copy_text_to_clipboard_plain(hwnd: HWND, text: &str) -> bool {
     }
 }
 
-pub(super) fn clear_clipboard_if_matches_sha256(hwnd: HWND, expected_sha256: &str) {
+#[allow(dead_code)] // Consumed by Wave 2 TIMER_ID_CLIPBOARD_CLEAR retry logic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardClearOutcome {
+    Cleared,
+    Changed,
+    Busy,
+}
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut hasher = updater::Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize()
+}
+
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.trim().as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let hex_nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn clear_clipboard_checked_with_ops(
+    expected_sha256: &[u8; 32],
+    open_clipboard: impl FnOnce() -> bool,
+    read_text: impl FnOnce() -> Option<String>,
+    empty_clipboard: impl FnOnce() -> bool,
+    close_clipboard: impl FnOnce(),
+) -> ClipboardClearOutcome {
+    if !open_clipboard() {
+        return ClipboardClearOutcome::Busy;
+    }
+    let matches = if let Some(mut text) = read_text() {
+        let digest = sha256_bytes(text.as_bytes());
+        zeroize_string(&mut text);
+        constant_time_eq_32(&digest, expected_sha256)
+    } else {
+        false
+    };
+    let outcome = if matches {
+        if empty_clipboard() {
+            ClipboardClearOutcome::Cleared
+        } else {
+            ClipboardClearOutcome::Busy
+        }
+    } else {
+        ClipboardClearOutcome::Changed
+    };
+    close_clipboard();
+    outcome
+}
+
+pub fn clear_clipboard_if_matches_sha256_checked(
+    hwnd: HWND,
+    expected_sha256: &[u8; 32],
+) -> ClipboardClearOutcome {
     const CF_UNICODETEXT: u32 = 13;
     #[link(name = "user32")]
     extern "system" {
@@ -1068,18 +1145,22 @@ pub(super) fn clear_clipboard_if_matches_sha256(hwnd: HWND, expected_sha256: &st
         fn GlobalUnlock(h_mem: isize) -> i32;
         fn GlobalSize(h_mem: isize) -> usize;
     }
-    unsafe {
-        if OpenClipboard(hwnd.0 as isize) == 0 {
-            return;
-        }
-        let hdata = GetClipboardData(CF_UNICODETEXT);
-        let mut matches = false;
-        if hdata != 0 {
+    clear_clipboard_checked_with_ops(
+        expected_sha256,
+        || unsafe { OpenClipboard(hwnd.0 as isize) != 0 },
+        || unsafe {
+            let hdata = GetClipboardData(CF_UNICODETEXT);
+            if hdata == 0 {
+                return None;
+            }
             let bytes = GlobalSize(hdata);
             let max_units = (bytes / 2).min(64 * 1024);
             let ptr = GlobalLock(hdata);
-            if !ptr.is_null() && max_units > 0 {
-                let mut units = Vec::with_capacity(max_units);
+            if ptr.is_null() {
+                return None;
+            }
+            let text = if max_units > 0 {
+                let mut units = Vec::with_capacity(max_units.min(1024));
                 for i in 0..max_units {
                     let lo = *ptr.add(i * 2);
                     let hi = *ptr.add(i * 2 + 1);
@@ -1089,21 +1170,28 @@ pub(super) fn clear_clipboard_if_matches_sha256(hwnd: HWND, expected_sha256: &st
                     }
                     units.push(u);
                 }
-                let mut text = String::from_utf16_lossy(&units);
-                let digest = updater::sha256_hex(text.as_bytes());
-                zeroize_string(&mut text);
+                let s = String::from_utf16_lossy(&units);
                 for u in &mut units {
                     std::ptr::write_volatile(u, 0);
                 }
                 std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-                matches = digest == expected_sha256;
-                let _ = GlobalUnlock(hdata);
-            }
-        }
-        if matches {
-            let _ = EmptyClipboard();
-        }
-        let _ = CloseClipboard();
+                Some(s)
+            } else {
+                None
+            };
+            let _ = GlobalUnlock(hdata);
+            text
+        },
+        || unsafe { EmptyClipboard() != 0 },
+        || unsafe {
+            let _ = CloseClipboard();
+        },
+    )
+}
+
+pub(super) fn clear_clipboard_if_matches_sha256(hwnd: HWND, expected_sha256: &str) {
+    if let Some(expected) = decode_sha256_hex(expected_sha256) {
+        let _ = clear_clipboard_if_matches_sha256_checked(hwnd, &expected);
     }
 }
 
@@ -1668,5 +1756,92 @@ mod tests {
         invalidate_autohide_taskbar_cache();
         let map = autohide_taskbar_cache().lock().unwrap();
         assert!(!map.contains_key(&key));
+    }
+
+    #[test]
+    fn clipboard_clear_checked_handles_busy_cleared_and_changed() {
+        let secret = "S3cret!Pass#2026";
+        let expected = sha256_bytes(secret.as_bytes());
+        let expected_hex = updater::sha256_hex(secret.as_bytes());
+        assert_eq!(decode_sha256_hex(&expected_hex), Some(expected));
+        assert_eq!(decode_sha256_hex(&expected_hex.to_uppercase()), Some(expected));
+        assert_eq!(decode_sha256_hex("too-short"), None);
+        assert_eq!(decode_sha256_hex(&"z".repeat(64)), None);
+
+        // Busy when OpenClipboard fails — must NOT read, empty, or close.
+        let mut closed = false;
+        let mut emptied = false;
+        let out_busy = clear_clipboard_checked_with_ops(
+            &expected,
+            || false,
+            || panic!("must not read when OpenClipboard fails"),
+            || {
+                emptied = true;
+                true
+            },
+            || {
+                closed = true;
+            },
+        );
+        assert_eq!(out_busy, ClipboardClearOutcome::Busy);
+        assert!(!closed);
+        assert!(!emptied);
+
+        // Cleared when clipboard text matches expected SHA-256 — must empty AND close.
+        let mut closed = false;
+        let mut emptied = false;
+        let out_cleared = clear_clipboard_checked_with_ops(
+            &expected,
+            || true,
+            || Some(secret.to_string()),
+            || {
+                emptied = true;
+                true
+            },
+            || {
+                closed = true;
+            },
+        );
+        assert_eq!(out_cleared, ClipboardClearOutcome::Cleared);
+        assert!(emptied);
+        assert!(closed);
+
+        // Changed when clipboard text differs — must NOT empty, MUST close.
+        let mut closed = false;
+        let mut emptied = false;
+        let out_changed = clear_clipboard_checked_with_ops(
+            &expected,
+            || true,
+            || Some("something else copied by user".to_string()),
+            || {
+                emptied = true;
+                true
+            },
+            || {
+                closed = true;
+            },
+        );
+        assert_eq!(out_changed, ClipboardClearOutcome::Changed);
+        assert!(!emptied);
+        assert!(closed);
+
+        // Changed when clipboard has no text — must NOT empty, MUST close.
+        let mut closed = false;
+        let mut emptied = false;
+        let out_empty = clear_clipboard_checked_with_ops(
+            &expected,
+            || true,
+            || None,
+            || {
+                emptied = true;
+                true
+            },
+            || {
+                closed = true;
+            },
+        );
+        assert_eq!(out_empty, ClipboardClearOutcome::Changed);
+        assert!(!emptied);
+        assert!(closed);
     }
 }

@@ -131,6 +131,7 @@ pub(super) fn sample_tabs() -> &'static [TabState] {
                 form_dirty: false,
                 lifecycle: TabLifecycleState::Active,
                 last_active_epoch_ms: 1000,
+                group_id: None,
             },
             TabState {
                 id: 2,
@@ -152,6 +153,7 @@ pub(super) fn sample_tabs() -> &'static [TabState] {
                 form_dirty: false,
                 lifecycle: TabLifecycleState::BackgroundLive,
                 last_active_epoch_ms: 900,
+                group_id: None,
             },
             TabState {
                 id: 3,
@@ -173,6 +175,7 @@ pub(super) fn sample_tabs() -> &'static [TabState] {
                 form_dirty: false,
                 lifecycle: TabLifecycleState::Sleeping,
                 last_active_epoch_ms: 100,
+                group_id: None,
             },
         ]
     })
@@ -189,6 +192,7 @@ pub(super) fn sample_workspaces() -> &'static [Workspace] {
                 tabs: Vec::new(),
                 active_tab: 1,
                 split: None,
+                groups: Vec::new(),
             },
             Workspace {
                 id: 2,
@@ -197,6 +201,7 @@ pub(super) fn sample_workspaces() -> &'static [Workspace] {
                 tabs: Vec::new(),
                 active_tab: 2,
                 split: None,
+                groups: Vec::new(),
             },
             Workspace {
                 id: 3,
@@ -205,6 +210,7 @@ pub(super) fn sample_workspaces() -> &'static [Workspace] {
                 tabs: Vec::new(),
                 active_tab: 3,
                 split: None,
+                groups: Vec::new(),
             },
         ]
     })

@@ -44,6 +44,15 @@ impl PermissionDecision {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebViewContextMenuAction {
+    OpenInSplit(String),
+    OpenInPrivate(String),
+    OpenInBackgroundTab(String),
+    CopyCleanLink(String),
+    SearchSelection(String),
+}
+
 #[derive(Debug, Clone)]
 pub enum WebViewEvent {
     EnvironmentReady {
@@ -135,6 +144,17 @@ pub enum WebViewEvent {
         tab_id: TabId,
         preview_path: Option<PathBuf>,
         scroll_y: Option<f64>,
+    },
+    ContextMenuAction {
+        tab_id: TabId,
+        action: WebViewContextMenuAction,
+    },
+    PasswordCaptureCandidate {
+        tab_id: TabId,
+        origin: String,
+        url: String,
+        username: String,
+        password: String,
     },
 }
 

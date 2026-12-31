@@ -608,6 +608,715 @@ fn is_plausible_domain(host: &str) -> bool {
     is_punycode_tld || is_alpha_tld
 }
 
+/// Strips well-known marketing and tracking query parameters from `http://` and `https://`
+/// URLs while preserving all legitimate query parameters and `#fragment`. Non-HTTP(S) inputs
+/// and URLs without tracking parameters are returned unchanged.
+pub fn strip_tracking_params(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    let Ok(mut parsed) = Url::parse(trimmed) else {
+        return raw_url.to_string();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return raw_url.to_string();
+    }
+    if parsed.query().is_none() {
+        return raw_url.to_string();
+    }
+    let mut original_count = 0usize;
+    let mut kept: Vec<(String, String)> = Vec::new();
+    for (k, v) in parsed.query_pairs() {
+        original_count += 1;
+        if !is_tracking_query_param(&k) {
+            kept.push((k.into_owned(), v.into_owned()));
+        }
+    }
+    if kept.len() == original_count {
+        return raw_url.to_string();
+    }
+    if kept.is_empty() {
+        parsed.set_query(None);
+    } else {
+        parsed.query_pairs_mut().clear().extend_pairs(kept);
+    }
+    parsed.into()
+}
+
+fn is_tracking_query_param(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if lower.starts_with("utm_") {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "fbclid"
+            | "gclid"
+            | "dclid"
+            | "gbraid"
+            | "wbraid"
+            | "msclkid"
+            | "mc_cid"
+            | "mc_eid"
+            | "igshid"
+            | "si"
+            | "yclid"
+            | "spm"
+            | "ref_src"
+            | "ref_url"
+            | "_hsenc"
+            | "_hsmi"
+            | "mkt_tok"
+    )
+}
+
+const SEARCH_BANG_CATALOG: &[(&str, &str, &str)] = &[
+    ("!g", "Google", "Google ile ara"),
+    ("!d", "DuckDuckGo", "DuckDuckGo ile ara"),
+    ("!y", "Yandex", "Yandex ile ara"),
+    ("!b", "Bing", "Bing ile ara"),
+    ("!br", "Brave", "Brave Search ile ara"),
+    ("!yt", "YouTube", "YouTube'da video ara"),
+    ("!gh", "GitHub", "GitHub depolarında ara"),
+    ("!w", "Wikipedia", "Vikipedi'de ara"),
+];
+
+/// Returns matching quick search bangs `(bang, engine_name, description)` when the omnibox
+/// input starts with `'!'`.
+pub fn matching_search_bangs(raw: &str) -> Vec<(&'static str, &'static str, &'static str)> {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('!') {
+        return Vec::new();
+    }
+    if let Some((token, _)) = trimmed.split_once(char::is_whitespace) {
+        let lower = token.to_ascii_lowercase();
+        SEARCH_BANG_CATALOG
+            .iter()
+            .copied()
+            .filter(|&(bang, _, _)| bang == lower || (bang == "!d" && lower == "!ddg"))
+            .collect()
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        SEARCH_BANG_CATALOG
+            .iter()
+            .copied()
+            .filter(|&(bang, _, _)| {
+                bang.starts_with(&lower) || (bang == "!d" && "!ddg".starts_with(&lower) && lower.len() >= 2)
+            })
+            .collect()
+    }
+}
+
+/// Evaluates safe, zero-network omnibox arithmetic expressions, percentage calculations, and
+/// common unit conversions, returning `Some((formatted_result, expression_label))`.
+/// Never triggers on bare numbers, IP addresses, or URLs.
+pub fn evaluate_omnibox_calc(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    if trimmed.contains("://") || trimmed.starts_with('!') {
+        return None;
+    }
+
+    if let Some(conv) = try_eval_unit_conversion(trimmed) {
+        return Some(conv);
+    }
+
+    if let Some(pct_of) = try_eval_percent_of(trimmed) {
+        return Some(pct_of);
+    }
+
+    let tokens = tokenize_calc(trimmed)?;
+    let mut parser = CalcParser::new(&tokens);
+    let val = parser.parse_expr(0)?;
+    if parser.pos != tokens.len() || !parser.has_operator || !val.is_finite() {
+        return None;
+    }
+    Some((format_calc_number(val, 8), trimmed.to_string()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CalcToken {
+    Num(f64),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Caret,
+    Percent,
+    LParen,
+    RParen,
+}
+
+fn tokenize_calc(input: &str) -> Option<Vec<CalcToken>> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_digit() || ch == '.' || ch == ',' {
+            let start = i;
+            let mut dot_count = 0usize;
+            let mut comma_count = 0usize;
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.' || chars[i] == ',')
+            {
+                if chars[i] == '.' {
+                    dot_count += 1;
+                } else if chars[i] == ',' {
+                    comma_count += 1;
+                }
+                i += 1;
+            }
+            if dot_count + comma_count > 1 {
+                return None;
+            }
+            let slice: String = chars[start..i]
+                .iter()
+                .map(|&c| if c == ',' { '.' } else { c })
+                .collect();
+            if slice == "." {
+                return None;
+            }
+            let num = slice.parse::<f64>().ok()?;
+            if !num.is_finite() {
+                return None;
+            }
+            out.push(CalcToken::Num(num));
+            continue;
+        }
+        let tok = match ch {
+            '+' => CalcToken::Plus,
+            '-' | '−' => CalcToken::Minus,
+            '*' | '×' => CalcToken::Star,
+            '/' | '÷' => CalcToken::Slash,
+            '^' => CalcToken::Caret,
+            '%' => CalcToken::Percent,
+            '(' => CalcToken::LParen,
+            ')' => CalcToken::RParen,
+            _ => return None,
+        };
+        out.push(tok);
+        i += 1;
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+struct CalcParser<'a> {
+    tokens: &'a [CalcToken],
+    pos: usize,
+    has_operator: bool,
+}
+
+impl<'a> CalcParser<'a> {
+    const MAX_DEPTH: usize = 32;
+
+    fn new(tokens: &'a [CalcToken]) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            has_operator: false,
+        }
+    }
+
+    fn peek(&self) -> Option<CalcToken> {
+        self.tokens.get(self.pos).copied()
+    }
+
+    fn peek_next(&self) -> Option<CalcToken> {
+        self.tokens.get(self.pos + 1).copied()
+    }
+
+    fn parse_expr(&mut self, depth: usize) -> Option<f64> {
+        if depth > Self::MAX_DEPTH {
+            return None;
+        }
+        let (mut lhs, lhs_pct) = self.parse_term(depth + 1)?;
+        if lhs_pct {
+            lhs /= 100.0;
+        }
+        loop {
+            match self.peek() {
+                Some(CalcToken::Plus) => {
+                    self.pos += 1;
+                    self.has_operator = true;
+                    let (rhs, rhs_pct) = self.parse_term(depth + 1)?;
+                    lhs = if rhs_pct {
+                        lhs + lhs * (rhs / 100.0)
+                    } else {
+                        lhs + rhs
+                    };
+                }
+                Some(CalcToken::Minus) => {
+                    self.pos += 1;
+                    self.has_operator = true;
+                    let (rhs, rhs_pct) = self.parse_term(depth + 1)?;
+                    lhs = if rhs_pct {
+                        lhs - lhs * (rhs / 100.0)
+                    } else {
+                        lhs - rhs
+                    };
+                }
+                _ => break,
+            }
+            if !lhs.is_finite() {
+                return None;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_term(&mut self, depth: usize) -> Option<(f64, bool)> {
+        if depth > Self::MAX_DEPTH {
+            return None;
+        }
+        let (mut val, mut is_pct) = self.parse_power(depth + 1)?;
+        loop {
+            match self.peek() {
+                Some(CalcToken::Star) => {
+                    self.pos += 1;
+                    self.has_operator = true;
+                    if is_pct {
+                        val /= 100.0;
+                        is_pct = false;
+                    }
+                    let (rhs, rhs_pct) = self.parse_power(depth + 1)?;
+                    let eff_rhs = if rhs_pct { rhs / 100.0 } else { rhs };
+                    val *= eff_rhs;
+                }
+                Some(CalcToken::Slash) => {
+                    self.pos += 1;
+                    self.has_operator = true;
+                    if is_pct {
+                        val /= 100.0;
+                        is_pct = false;
+                    }
+                    let (rhs, rhs_pct) = self.parse_power(depth + 1)?;
+                    let eff_rhs = if rhs_pct { rhs / 100.0 } else { rhs };
+                    if eff_rhs == 0.0 {
+                        return None;
+                    }
+                    val /= eff_rhs;
+                }
+                Some(CalcToken::Percent) if matches!(self.peek_next(), Some(CalcToken::Num(_) | CalcToken::LParen)) => {
+                    self.pos += 1;
+                    self.has_operator = true;
+                    if is_pct {
+                        val /= 100.0;
+                        is_pct = false;
+                    }
+                    let (rhs, rhs_pct) = self.parse_power(depth + 1)?;
+                    let eff_rhs = if rhs_pct { rhs / 100.0 } else { rhs };
+                    if eff_rhs == 0.0 {
+                        return None;
+                    }
+                    val %= eff_rhs;
+                }
+                _ => break,
+            }
+            if !val.is_finite() {
+                return None;
+            }
+        }
+        Some((val, is_pct))
+    }
+
+    fn parse_power(&mut self, depth: usize) -> Option<(f64, bool)> {
+        if depth > Self::MAX_DEPTH {
+            return None;
+        }
+        let (base, base_pct) = self.parse_unary(depth + 1)?;
+        if matches!(self.peek(), Some(CalcToken::Caret)) {
+            self.pos += 1;
+            self.has_operator = true;
+            let eff_base = if base_pct { base / 100.0 } else { base };
+            let (exp, exp_pct) = self.parse_power(depth + 1)?;
+            let eff_exp = if exp_pct { exp / 100.0 } else { exp };
+            if eff_exp.abs() > 1000.0 {
+                return None;
+            }
+            let res = eff_base.powf(eff_exp);
+            if !res.is_finite() {
+                return None;
+            }
+            return Some((res, false));
+        }
+        Some((base, base_pct))
+    }
+
+    fn parse_unary(&mut self, depth: usize) -> Option<(f64, bool)> {
+        if depth > Self::MAX_DEPTH {
+            return None;
+        }
+        match self.peek() {
+            Some(CalcToken::Plus) => {
+                self.pos += 1;
+                self.parse_unary(depth + 1)
+            }
+            Some(CalcToken::Minus) => {
+                self.pos += 1;
+                let (v, pct) = self.parse_unary(depth + 1)?;
+                Some((-v, pct))
+            }
+            _ => self.parse_postfix(depth + 1),
+        }
+    }
+
+    fn parse_postfix(&mut self, depth: usize) -> Option<(f64, bool)> {
+        let val = self.parse_primary(depth + 1)?;
+        if matches!(self.peek(), Some(CalcToken::Percent))
+            && !matches!(self.peek_next(), Some(CalcToken::Num(_) | CalcToken::LParen))
+        {
+            self.pos += 1;
+            self.has_operator = true;
+            return Some((val, true));
+        }
+        Some((val, false))
+    }
+
+    fn parse_primary(&mut self, depth: usize) -> Option<f64> {
+        if depth > Self::MAX_DEPTH {
+            return None;
+        }
+        match self.peek()? {
+            CalcToken::Num(n) => {
+                self.pos += 1;
+                Some(n)
+            }
+            CalcToken::LParen => {
+                self.pos += 1;
+                let val = self.parse_expr(depth + 1)?;
+                if !matches!(self.peek(), Some(CalcToken::RParen)) {
+                    return None;
+                }
+                self.pos += 1;
+                Some(val)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn try_eval_percent_of(trimmed: &str) -> Option<(String, String)> {
+    let lower = trimmed.to_ascii_lowercase();
+    let of_pos = lower.find(" of ")?;
+    let lhs_raw = trimmed[..of_pos].trim();
+    let rhs_raw = trimmed[of_pos + 4..].trim();
+    let pct_str = lhs_raw.strip_suffix('%')?.trim();
+    let pct = parse_simple_calc_number(pct_str)?;
+    let base = eval_sub_expr_or_number(rhs_raw)?;
+    let res = base * (pct / 100.0);
+    if !res.is_finite() {
+        return None;
+    }
+    Some((
+        format_calc_number(res, 8),
+        format!("{}% of {}", format_calc_number(pct, 6), rhs_raw),
+    ))
+}
+
+fn eval_sub_expr_or_number(raw: &str) -> Option<f64> {
+    if let Some(n) = parse_simple_calc_number(raw) {
+        return Some(n);
+    }
+    let tokens = tokenize_calc(raw)?;
+    let mut parser = CalcParser::new(&tokens);
+    let val = parser.parse_expr(0)?;
+    if parser.pos == tokens.len() && val.is_finite() {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn parse_simple_calc_number(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (sign, rest) = if let Some(r) = s.strip_prefix('-') {
+        (-1.0, r.trim())
+    } else if let Some(r) = s.strip_prefix('+') {
+        (1.0, r.trim())
+    } else {
+        (1.0, s)
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let mut sep_count = 0usize;
+    let mut normalized = String::with_capacity(rest.len());
+    for ch in rest.chars() {
+        if ch.is_ascii_digit() {
+            normalized.push(ch);
+        } else if ch == '.' || ch == ',' {
+            sep_count += 1;
+            if sep_count > 1 {
+                return None;
+            }
+            normalized.push('.');
+        } else {
+            return None;
+        }
+    }
+    if normalized == "." {
+        return None;
+    }
+    let num = normalized.parse::<f64>().ok()?;
+    let signed = sign * num;
+    signed.is_finite().then_some(signed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnitKind {
+    // CSS
+    Px,
+    Rem,
+    Em,
+    Pt,
+    // Length
+    Mm,
+    Cm,
+    M,
+    Km,
+    In,
+    Ft,
+    Yd,
+    Mi,
+    // Mass
+    Mg,
+    G,
+    Kg,
+    Oz,
+    Lb,
+    // Temperature
+    C,
+    F,
+    K,
+    // Data (binary 1024-based)
+    Byte,
+    Kb,
+    Mb,
+    Gb,
+    Tb,
+}
+
+impl UnitKind {
+    fn parse(raw: &str) -> Option<Self> {
+        let lower = raw.trim().trim_start_matches('°').to_ascii_lowercase();
+        match lower.as_str() {
+            "px" => Some(Self::Px),
+            "rem" => Some(Self::Rem),
+            "em" => Some(Self::Em),
+            "pt" => Some(Self::Pt),
+            "mm" => Some(Self::Mm),
+            "cm" => Some(Self::Cm),
+            "m" | "meter" | "meters" | "metre" => Some(Self::M),
+            "km" => Some(Self::Km),
+            "in" | "inch" | "inches" => Some(Self::In),
+            "ft" | "foot" | "feet" => Some(Self::Ft),
+            "yd" | "yard" | "yards" => Some(Self::Yd),
+            "mi" | "mile" | "miles" | "mil" => Some(Self::Mi),
+            "mg" => Some(Self::Mg),
+            "g" | "gr" | "gram" => Some(Self::G),
+            "kg" => Some(Self::Kg),
+            "oz" => Some(Self::Oz),
+            "lb" | "lbs" => Some(Self::Lb),
+            "c" | "celsius" => Some(Self::C),
+            "f" | "fahrenheit" => Some(Self::F),
+            "k" | "kelvin" => Some(Self::K),
+            "b" | "byte" | "bytes" => Some(Self::Byte),
+            "kb" => Some(Self::Kb),
+            "mb" => Some(Self::Mb),
+            "gb" => Some(Self::Gb),
+            "tb" => Some(Self::Tb),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Px => "px",
+            Self::Rem => "rem",
+            Self::Em => "em",
+            Self::Pt => "pt",
+            Self::Mm => "mm",
+            Self::Cm => "cm",
+            Self::M => "m",
+            Self::Km => "km",
+            Self::In => "in",
+            Self::Ft => "ft",
+            Self::Yd => "yd",
+            Self::Mi => "mi",
+            Self::Mg => "mg",
+            Self::G => "g",
+            Self::Kg => "kg",
+            Self::Oz => "oz",
+            Self::Lb => "lb",
+            Self::C => "°C",
+            Self::F => "°F",
+            Self::K => "K",
+            Self::Byte => "B",
+            Self::Kb => "KB",
+            Self::Mb => "MB",
+            Self::Gb => "GB",
+            Self::Tb => "TB",
+        }
+    }
+
+    fn convert(val: f64, from: Self, to: Self) -> Option<f64> {
+        if from == to {
+            return Some(val);
+        }
+        // CSS (base: px, 1 rem = 1 em = 16 px, 1 pt = 4/3 px)
+        if let (Some(f_px), Some(t_px)) = (from.css_px_factor(), to.css_px_factor()) {
+            return Some(val * f_px / t_px);
+        }
+        // Length (base: meters)
+        if let (Some(f_m), Some(t_m)) = (from.length_m_factor(), to.length_m_factor()) {
+            return Some(val * f_m / t_m);
+        }
+        // Mass (base: grams)
+        if let (Some(f_g), Some(t_g)) = (from.mass_g_factor(), to.mass_g_factor()) {
+            return Some(val * f_g / t_g);
+        }
+        // Data (base: bytes, 1024-based)
+        if let (Some(f_b), Some(t_b)) = (from.data_b_factor(), to.data_b_factor()) {
+            return Some(val * f_b / t_b);
+        }
+        // Temperature
+        match (from, to) {
+            (Self::C, Self::F) => Some(val * 9.0 / 5.0 + 32.0),
+            (Self::F, Self::C) => Some((val - 32.0) * 5.0 / 9.0),
+            (Self::C, Self::K) => Some(val + 273.15),
+            (Self::K, Self::C) => Some(val - 273.15),
+            (Self::F, Self::K) => Some((val - 32.0) * 5.0 / 9.0 + 273.15),
+            (Self::K, Self::F) => Some((val - 273.15) * 9.0 / 5.0 + 32.0),
+            _ => None,
+        }
+    }
+
+    fn css_px_factor(self) -> Option<f64> {
+        match self {
+            Self::Px => Some(1.0),
+            Self::Rem | Self::Em => Some(16.0),
+            Self::Pt => Some(4.0 / 3.0),
+            _ => None,
+        }
+    }
+
+    fn length_m_factor(self) -> Option<f64> {
+        match self {
+            Self::Mm => Some(0.001),
+            Self::Cm => Some(0.01),
+            Self::M => Some(1.0),
+            Self::Km => Some(1000.0),
+            Self::In => Some(0.0254),
+            Self::Ft => Some(0.3048),
+            Self::Yd => Some(0.9144),
+            Self::Mi => Some(1609.344),
+            _ => None,
+        }
+    }
+
+    fn mass_g_factor(self) -> Option<f64> {
+        match self {
+            Self::Mg => Some(0.001),
+            Self::G => Some(1.0),
+            Self::Kg => Some(1000.0),
+            Self::Oz => Some(28.349_523_125),
+            Self::Lb => Some(453.592_37),
+            _ => None,
+        }
+    }
+
+    fn data_b_factor(self) -> Option<f64> {
+        match self {
+            Self::Byte => Some(1.0),
+            Self::Kb => Some(1024.0),
+            Self::Mb => Some(1024.0 * 1024.0),
+            Self::Gb => Some(1024.0 * 1024.0 * 1024.0),
+            Self::Tb => Some(1024.0 * 1024.0 * 1024.0 * 1024.0),
+            _ => None,
+        }
+    }
+}
+
+fn try_eval_unit_conversion(trimmed: &str) -> Option<(String, String)> {
+    let lower = trimmed.to_ascii_lowercase();
+    let (lhs_raw, rhs_raw) = [" to ", " in ", " -> ", " = "]
+        .iter()
+        .find_map(|sep| {
+            lower.find(sep).map(|idx| {
+                (
+                    trimmed[..idx].trim(),
+                    trimmed[idx + sep.len()..].trim(),
+                )
+            })
+        })?;
+    if lhs_raw.is_empty() || rhs_raw.is_empty() {
+        return None;
+    }
+    let to_unit = UnitKind::parse(rhs_raw)?;
+
+    // Split lhs into numeric prefix and from_unit suffix (allowing optional space).
+    let mut split_idx = 0usize;
+    for (idx, ch) in lhs_raw.char_indices() {
+        if (idx == 0 && (ch == '+' || ch == '-'))
+            || ch.is_ascii_digit()
+            || ch == '.'
+            || ch == ','
+        {
+            split_idx = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if split_idx == 0 || split_idx >= lhs_raw.len() {
+        return None;
+    }
+    let num_part = lhs_raw[..split_idx].trim();
+    let unit_part = lhs_raw[split_idx..].trim();
+    let value = parse_simple_calc_number(num_part)?;
+    let from_unit = UnitKind::parse(unit_part)?;
+    let converted = UnitKind::convert(value, from_unit, to_unit)?;
+    if !converted.is_finite() {
+        return None;
+    }
+    let formatted = format!("{} {}", format_calc_number(converted, 4), to_unit.label());
+    let label = format!(
+        "{} {} → {}",
+        format_calc_number(value, 4),
+        from_unit.label(),
+        to_unit.label()
+    );
+    Some((formatted, label))
+}
+
+fn format_calc_number(val: f64, max_decimals: usize) -> String {
+    let clean = if val.abs() < 1e-12 { 0.0 } else { val };
+    if clean.abs() < 1e15 && (clean - clean.round()).abs() < 1e-9 {
+        return format!("{}", clean.round() as i64);
+    }
+    let raw = format!("{clean:.max_decimals$}");
+    if raw.contains('.') {
+        let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+        if trimmed == "-0" {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        raw
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1026,5 +1735,118 @@ mod tests {
             safe_display_host("xn--a/b-dma.example"),
             "xn--a/b-dma.example"
         );
+    }
+
+    #[test]
+    fn strip_tracking_params_cleans_known_trackers_and_preserves_legit_params_and_fragments() {
+        assert_eq!(
+            strip_tracking_params("https://www.youtube.com/watch?v=abc&si=xyz"),
+            "https://www.youtube.com/watch?v=abc"
+        );
+        assert_eq!(
+            strip_tracking_params("https://www.instagram.com/p/123/?igshid=123"),
+            "https://www.instagram.com/p/123/"
+        );
+        assert_eq!(
+            strip_tracking_params(
+                "https://shop.example/item?id=42&utm_source=x&UTM_MEDIUM=email&fbclid=aaa&gclid=bbb&dclid=ccc&gbraid=1&wbraid=2&msclkid=3&mc_cid=4&mc_eid=5&yclid=6&spm=7&ref_src=tw&ref_url=u&_hsenc=8&_hsmi=9&mkt_tok=10&sort=asc#reviews"
+            ),
+            "https://shop.example/item?id=42&sort=asc#reviews"
+        );
+        // No tracking params -> untouched
+        assert_eq!(
+            strip_tracking_params("https://example.com/search?q=rust+lang&page=2#top"),
+            "https://example.com/search?q=rust+lang&page=2#top"
+        );
+        // Non-HTTP passthrough
+        assert_eq!(strip_tracking_params("anvil://home"), "anvil://home");
+        assert_eq!(strip_tracking_params("about:blank"), "about:blank");
+        assert_eq!(
+            strip_tracking_params("mailto:test@example.com?utm_source=x"),
+            "mailto:test@example.com?utm_source=x"
+        );
+        assert_eq!(strip_tracking_params("not a url"), "not a url");
+    }
+
+    #[test]
+    fn evaluate_omnibox_calc_handles_arithmetic_percentages_units_and_rejects_non_calc() {
+        assert_eq!(evaluate_omnibox_calc("2 + 3 * 4").unwrap().0, "14");
+        assert_eq!(evaluate_omnibox_calc("(2 + 3) * 4").unwrap().0, "20");
+        assert_eq!(evaluate_omnibox_calc("2 ^ 3 ^ 2").unwrap().0, "512");
+        assert_eq!(evaluate_omnibox_calc("10 % 3").unwrap().0, "1");
+        assert_eq!(evaluate_omnibox_calc("12,5 + 3,5").unwrap().0, "16");
+        assert_eq!(evaluate_omnibox_calc("-5 + 12").unwrap().0, "7");
+        assert_eq!(evaluate_omnibox_calc("0.1 + 0.2").unwrap().0, "0.3");
+
+        // Percentages
+        assert_eq!(evaluate_omnibox_calc("20% of 450").unwrap().0, "90");
+        assert_eq!(evaluate_omnibox_calc("450 + 20%").unwrap().0, "540");
+        assert_eq!(evaluate_omnibox_calc("450 - 15%").unwrap().0, "382.5");
+
+        // Unit conversions
+        assert_eq!(evaluate_omnibox_calc("16px to rem").unwrap().0, "1 rem");
+        assert_eq!(evaluate_omnibox_calc("2rem to px").unwrap().0, "32 px");
+        assert_eq!(evaluate_omnibox_calc("10km to mi").unwrap().0, "6.2137 mi");
+        assert_eq!(evaluate_omnibox_calc("100c to f").unwrap().0, "212 °F");
+        assert_eq!(evaluate_omnibox_calc("72f to c").unwrap().0, "22.2222 °C");
+        assert_eq!(evaluate_omnibox_calc("2048mb to gb").unwrap().0, "2 GB");
+        assert_eq!(evaluate_omnibox_calc("1.5gb to mb").unwrap().0, "1536 MB");
+        assert_eq!(evaluate_omnibox_calc("10kg to lb").unwrap().0, "22.0462 lb");
+        assert_eq!(evaluate_omnibox_calc("50cm to in").unwrap().0, "19.685 in");
+
+        // Must never trigger on bare numbers, IPs, URLs, division by zero, or deep recursion
+        for non_calc in [
+            "",
+            "12345",
+            "-42",
+            "3.14",
+            "127.0.0.1",
+            "192.168.1.1",
+            "https://example.com/1+1",
+            "!g 2+2",
+            "1 / 0",
+            "10 % 0",
+            "10 ^ 5000",
+            "10kg to mb",
+            "hello world",
+        ] {
+            assert_eq!(
+                evaluate_omnibox_calc(non_calc),
+                None,
+                "should not evaluate {non_calc:?}"
+            );
+        }
+        let deep = format!("{}1+1{}", "(".repeat(40), ")".repeat(40));
+        assert_eq!(evaluate_omnibox_calc(&deep), None);
+    }
+
+    #[test]
+    fn matching_search_bangs_lists_and_filters_supported_bangs() {
+        assert!(matching_search_bangs("rust").is_empty());
+        assert!(matching_search_bangs("").is_empty());
+
+        let all = matching_search_bangs("!");
+        let codes: Vec<&str> = all.iter().map(|(b, _, _)| *b).collect();
+        assert_eq!(codes, vec!["!g", "!d", "!y", "!b", "!br", "!yt", "!gh", "!w"]);
+
+        let g_matches: Vec<&str> = matching_search_bangs("!g").iter().map(|(b, _, _)| *b).collect();
+        assert_eq!(g_matches, vec!["!g", "!gh"]);
+
+        let g_exact: Vec<&str> = matching_search_bangs("!g rust")
+            .iter()
+            .map(|(b, _, _)| *b)
+            .collect();
+        assert_eq!(g_exact, vec!["!g"]);
+
+        let b_matches: Vec<&str> = matching_search_bangs("!b").iter().map(|(b, _, _)| *b).collect();
+        assert_eq!(b_matches, vec!["!b", "!br"]);
+
+        let yt_matches: Vec<&str> = matching_search_bangs("!YT")
+            .iter()
+            .map(|(b, _, _)| *b)
+            .collect();
+        assert_eq!(yt_matches, vec!["!yt"]);
+
+        assert!(matching_search_bangs("!unknown").is_empty());
     }
 }

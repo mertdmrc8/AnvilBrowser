@@ -482,6 +482,7 @@ fn home_button_real_favicon_and_workspace_icons_render_properly() {
         form_dirty: false,
         lifecycle: TabLifecycleState::Active,
         last_active_epoch_ms: 1,
+        group_id: None,
     }];
     let mut home_tab_state = ChromeRenderState::sample(theme, &layout);
     home_tab_state.tabs = &home_tabs;

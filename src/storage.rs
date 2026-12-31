@@ -490,6 +490,34 @@ impl BrowserDb {
         Ok(deleted > 0)
     }
 
+    pub fn delete_history_by_domain(&self, domain: &str) -> Result<usize, rusqlite::Error> {
+        let Some(target) = normalize_speed_dial_key(domain) else {
+            return Ok(0);
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        let matching_ids: Vec<i64> = {
+            let mut stmt = tx.prepare("SELECT id, url FROM history")?;
+            let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let (id, url) = row?;
+                if normalize_speed_dial_key(&url).as_deref() == Some(target.as_str()) {
+                    ids.push(id);
+                }
+            }
+            ids
+        };
+        let mut deleted = 0usize;
+        if !matching_ids.is_empty() {
+            let mut del_stmt = tx.prepare("DELETE FROM history WHERE id = ?1")?;
+            for id in matching_ids {
+                deleted += del_stmt.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
     pub fn prune_history(&self, max_rows: usize) -> Result<usize, rusqlite::Error> {
         if max_rows == 0 {
             return self.conn.execute("DELETE FROM history", []);
@@ -629,6 +657,23 @@ impl BrowserDb {
         now_ms: i64,
     ) -> Result<(usize, usize), rusqlite::Error> {
         let tx = self.conn.unchecked_transaction()?;
+        let mut group_max_order: std::collections::HashMap<String, i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT group_name, COALESCE(MAX(sort_order), -1) FROM bookmarks GROUP BY group_name",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            let mut map = std::collections::HashMap::new();
+            for row in rows {
+                let (raw_group, max_ord) = row?;
+                let norm = normalize_bookmark_group(&raw_group).to_string();
+                map.entry(norm)
+                    .and_modify(|v: &mut i64| *v = (*v).max(max_ord))
+                    .or_insert(max_ord);
+            }
+            map
+        };
         let mut inserted = 0usize;
         let mut updated = 0usize;
         let mut seen_batch = HashSet::new();
@@ -655,9 +700,16 @@ impl BrowserDb {
             };
             let url_folded = fold_tr_index(&canonical_url);
             let title_folded = fold_tr_index(title);
+            let sort_order = if existed {
+                0
+            } else {
+                let max_ord = group_max_order.entry(group.to_string()).or_insert(-1);
+                *max_ord += 1;
+                *max_ord
+            };
             tx.execute(
-                "INSERT INTO bookmarks (url, title, group_name, created_ms, url_folded, title_folded)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO bookmarks (url, title, group_name, sort_order, created_ms, url_folded, title_folded)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(url) DO UPDATE SET
                     title = CASE
                         WHEN bookmarks.title IS NOT NULL
@@ -681,8 +733,17 @@ impl BrowserDb {
                         THEN bookmarks.group_name
                         ELSE excluded.group_name
                     END,
+                    sort_order = bookmarks.sort_order,
                     created_ms = bookmarks.created_ms",
-                params![canonical_url, title, group, now_ms, url_folded, title_folded],
+                params![
+                    canonical_url,
+                    title,
+                    group,
+                    sort_order,
+                    now_ms,
+                    url_folded,
+                    title_folded
+                ],
             )?;
             if existed {
                 updated += 1;
@@ -3120,5 +3181,100 @@ mod tests {
             .expect("bookmark must be found");
         assert_eq!(fetched.title, "Custom Saved Title");
         assert_eq!(fetched.group_name, "Alpha");
+    }
+
+    #[test]
+    fn import_bookmarks_appends_after_existing_user_ordered_rows() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        db.add_bookmark_in_group("https://a.example/", "A", "Work", 100)
+            .unwrap();
+        db.add_bookmark_in_group("https://b.example/", "B", "Work", 200)
+            .unwrap();
+        db.add_bookmark_in_group("https://c.example/", "C", "Work", 300)
+            .unwrap();
+        db.reorder_bookmarks_in_group(&[
+            "https://c.example/".to_string(),
+            "https://a.example/".to_string(),
+            "https://b.example/".to_string(),
+        ])
+        .unwrap();
+        db.add_bookmark_in_group("https://g1.example/", "G1", "Genel", 400)
+            .unwrap();
+        db.add_bookmark_in_group("https://g2.example/", "G2", "Genel", 500)
+            .unwrap();
+
+        let imported = vec![
+            crate::chrome_import::ImportedBookmark {
+                url: "https://b.example/".to_string(),
+                title: "B Reimport".to_string(),
+                group_name: "Work".to_string(),
+            },
+            crate::chrome_import::ImportedBookmark {
+                url: "https://d.example/".to_string(),
+                title: "D".to_string(),
+                group_name: "Work".to_string(),
+            },
+            crate::chrome_import::ImportedBookmark {
+                url: "https://e.example/".to_string(),
+                title: "E".to_string(),
+                group_name: "Work".to_string(),
+            },
+            crate::chrome_import::ImportedBookmark {
+                url: "https://g3.example/".to_string(),
+                title: "G3".to_string(),
+                group_name: "Genel".to_string(),
+            },
+        ];
+        let (ins, upd) = db.import_bookmarks(&imported, 50).unwrap();
+        assert_eq!((ins, upd), (3, 1));
+
+        let urls: Vec<String> = db.list_bookmarks().unwrap().into_iter().map(|b| b.url).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://g1.example/",
+                "https://g2.example/",
+                "https://g3.example/",
+                "https://c.example/",
+                "https://a.example/",
+                "https://b.example/",
+                "https://d.example/",
+                "https://e.example/",
+            ]
+        );
+    }
+
+    #[test]
+    fn delete_history_by_domain_matches_case_insensitively_and_preserves_other_domains() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        db.add_history("https://example.com/a", "A", 100).unwrap();
+        db.add_history("http://WWW.Example.COM/b?x=1", "B", 200)
+            .unwrap();
+        db.add_history("https://example.com:8443/c", "C", 300)
+            .unwrap();
+        db.add_history("https://sub.example.com/d", "Sub", 400)
+            .unwrap();
+        db.add_history("https://other.org/?ref=example.com", "Other", 500)
+            .unwrap();
+
+        assert_eq!(db.delete_history_by_domain("   ").unwrap(), 0);
+        assert_eq!(db.delete_history_by_domain("WWW.EXAMPLE.COM").unwrap(), 3);
+
+        let remaining: Vec<String> = db
+            .search_history("", 20)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.url)
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![
+                "https://other.org/?ref=example.com",
+                "https://sub.example.com/d",
+            ]
+        );
+        assert_eq!(db.delete_history_by_domain("example.com").unwrap(), 0);
+        assert_eq!(db.delete_history_by_domain("sub.example.com").unwrap(), 1);
+        assert_eq!(db.search_history("", 20).unwrap().len(), 1);
     }
 }
