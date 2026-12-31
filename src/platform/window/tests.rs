@@ -1853,8 +1853,20 @@ fn v0103_set_gpu_acceleration_message_allowed_only_on_settings_route() {
 
 #[test]
 fn v0104_minimized_wm_size_detection_covers_size_minimized_iconic_and_zero_dims() {
-    use super::wnd_proc::is_minimized_wm_size;
-    use windows::Win32::UI::WindowsAndMessaging::{SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED};
+    use super::wnd_proc::{is_ignored_wm_size, is_minimized_wm_size};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SIZE_MAXHIDE, SIZE_MAXIMIZED, SIZE_MAXSHOW, SIZE_MINIMIZED, SIZE_RESTORED,
+    };
+
+    // WS_POPUP broadcast messages from other windows maximizing/restoring arrive with (0, 0)
+    // and MUST be ignored (never treated as minimizing AnvilBrowser).
+    assert!(is_ignored_wm_size(SIZE_MAXHIDE));
+    assert!(is_ignored_wm_size(SIZE_MAXSHOW));
+    assert!(!is_ignored_wm_size(SIZE_MINIMIZED));
+    assert!(!is_ignored_wm_size(SIZE_RESTORED));
+    assert!(!is_ignored_wm_size(SIZE_MAXIMIZED));
+    assert!(!is_minimized_wm_size(SIZE_MAXHIDE, false, 0, 0));
+    assert!(!is_minimized_wm_size(SIZE_MAXSHOW, false, 0, 0));
 
     assert!(is_minimized_wm_size(SIZE_MINIMIZED, true, 0, 0));
     assert!(is_minimized_wm_size(SIZE_MINIMIZED, false, 1280, 800));

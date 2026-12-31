@@ -1412,20 +1412,7 @@ impl BrowserApp {
                 self.ram_breakdown = breakdown;
                 self.ram_mb = breakdown.total_mb;
                 if total_changed && !self.layout.ram_btn.is_empty() {
-                    let r = self.layout.ram_btn;
-                    let ram_rc = windows::Win32::Foundation::RECT {
-                        left: r.x,
-                        top: r.y,
-                        right: r.right(),
-                        bottom: r.bottom(),
-                    };
-                    unsafe {
-                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
-                            Some(self.hwnd),
-                            Some(&ram_rc),
-                            false,
-                        );
-                    }
+                    self.invalidate_rect(self.layout.ram_btn);
                 }
                 if matches!(self.last_popover_kind, Some(PopupKind::RamMenu)) {
                     let data = self.build_popover_data(None, Vec::new(), false, false);
@@ -2060,6 +2047,7 @@ impl BrowserApp {
     }
 
     pub(super) fn on_maintenance_timer(&mut self) {
+        self.reconcile_minimized_state_from_hwnd();
         self.drain_webview_events();
         self.drain_chrome_all_import();
         if let Some(ref mut drag) = self.tab_drag {

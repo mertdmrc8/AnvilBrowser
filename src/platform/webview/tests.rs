@@ -1405,6 +1405,30 @@ fn v0104_webview_manager_window_minimized_ignores_empty_bounds_and_toggles_clean
     // Empty (0, 0) bounds from a minimized window must NEVER overwrite valid bounds.
     mgr.set_tab_bounds(10, Rect::new(0, 0, 0, 0));
     assert_eq!(mgr.pending_tabs.get(&10).unwrap().bounds, initial_bounds);
+    mgr.create_or_wake_tab(
+        1,
+        10,
+        "https://example.com".to_string(),
+        Rect::new(0, 0, 0, 0),
+        0.0,
+        1.0,
+        false,
+    );
+    assert_eq!(mgr.pending_tabs.get(&10).unwrap().bounds, initial_bounds);
+    assert!(mgr.is_tab_mounted(10));
+    assert!(!mgr.is_tab_mounted(999));
+
+    // Corner region state distinguishes Unknown from Unclipped so restore into r == 0 clears stale HRGN.
+    use super::host::{desired_tab_corner_rgn_state, TabCornerRgnState};
+    assert_eq!(
+        desired_tab_corner_rgn_state(1920, 1040, 0),
+        TabCornerRgnState::Unclipped
+    );
+    assert_ne!(TabCornerRgnState::Unknown, TabCornerRgnState::Unclipped);
+    assert_eq!(
+        desired_tab_corner_rgn_state(1200, 760, 12),
+        TabCornerRgnState::Rounded(1200, 760, 12)
+    );
 
     // Minimizing and restoring flips window_minimized idempotently without dropping pending tabs.
     assert!(!mgr.window_minimized);

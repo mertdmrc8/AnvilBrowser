@@ -472,11 +472,31 @@ pub(super) struct TabTokens {
     pub(super) context_menu: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TabCornerRgnState {
+    /// Initial or invalidated region state (e.g. after minimize/restore or child HWND change);
+    /// the next `apply_tab_corner_rgn` must explicitly apply or clear `SetWindowRgn`.
+    Unknown,
+    /// Explicitly unclipped via `SetWindowRgn(child, None, true)`.
+    Unclipped,
+    /// Explicitly clipped to rounded rect `(w, h, radius_px)`.
+    Rounded(i32, i32, i32),
+}
+
+pub(crate) fn desired_tab_corner_rgn_state(w: i32, h: i32, radius_px: i32) -> TabCornerRgnState {
+    let r = radius_px.max(0);
+    if r <= 0 {
+        TabCornerRgnState::Unclipped
+    } else {
+        TabCornerRgnState::Rounded(w, h, r)
+    }
+}
+
 pub(super) struct LiveTab {
     pub(super) parent_hwnd: isize,
     pub(super) bounds: Rect,
     pub(super) child_hwnd: Option<isize>,
-    pub(super) last_rgn: Option<(i32, i32, i32)>,
+    pub(super) last_rgn: TabCornerRgnState,
     pub(super) controller: ICoreWebView2Controller,
     pub(super) webview: ICoreWebView2,
     pub(super) tokens: TabTokens,
@@ -695,8 +715,9 @@ impl WebViewManager {
                     unsafe {
                         let _ = tab.controller.SetIsVisible(false);
                     }
-                    tab.child_hwnd = None;
-                    tab.last_rgn = None;
+                    // Keep `child_hwnd` cached (validated by `find_tab_child_hwnd`), but mark
+                    // `last_rgn` unknown so restore always reapplies or clears `SetWindowRgn`.
+                    tab.last_rgn = TabCornerRgnState::Unknown;
                 }
             }
         } else {
@@ -714,8 +735,7 @@ impl WebViewManager {
                     unsafe {
                         let _ = tab.controller.NotifyParentWindowPositionChanged();
                     }
-                    tab.child_hwnd = None;
-                    tab.last_rgn = None;
+                    tab.last_rgn = TabCornerRgnState::Unknown;
                     if !defer_rgn && tab.bounds.w > 0 && tab.bounds.h > 0 {
                         apply_tab_corner_rgn(tab, r);
                     }
@@ -851,6 +871,12 @@ impl WebViewManager {
         self.browser_pid
     }
 
+    pub fn is_tab_mounted(&self, tab_id: TabId) -> bool {
+        self.tabs.contains_key(&tab_id)
+            || self.creating_tabs.contains_key(&tab_id)
+            || self.pending_tabs.contains_key(&tab_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn create_or_wake_tab(
         &mut self,
@@ -909,7 +935,9 @@ impl WebViewManager {
                     req.pending_html = None;
                 }
                 req.url = url;
-                req.bounds = bounds;
+                if bounds.w > 0 && bounds.h > 0 {
+                    req.bounds = bounds;
+                }
                 req.scroll_y = safe_scroll.unwrap_or(0.0);
                 req.zoom_factor = safe_zoom;
                 req.visible = true;
@@ -925,7 +953,9 @@ impl WebViewManager {
                     req.pending_html = None;
                 }
                 req.url = url;
-                req.bounds = bounds;
+                if bounds.w > 0 && bounds.h > 0 {
+                    req.bounds = bounds;
+                }
                 req.scroll_y = safe_scroll.unwrap_or(0.0);
                 req.zoom_factor = safe_zoom;
                 req.visible = true;
@@ -967,10 +997,10 @@ impl WebViewManager {
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
             if self.window_minimized {
                 tab.bounds = bounds;
-                tab.last_rgn = None;
+                tab.last_rgn = TabCornerRgnState::Unknown;
                 return;
             }
-            let desired_rgn = (r > 0).then_some((bounds.w, bounds.h, r));
+            let desired_rgn = desired_tab_corner_rgn_state(bounds.w, bounds.h, r);
             let rgn_up_to_date = defer_rgn || !tab.visible || tab.last_rgn == desired_rgn;
             if tab.bounds == bounds && rgn_up_to_date {
                 return;
@@ -2538,7 +2568,7 @@ impl WebViewManager {
                 parent_hwnd: req.parent_hwnd,
                 bounds: req.bounds,
                 child_hwnd: None,
-                last_rgn: None,
+                last_rgn: TabCornerRgnState::Unknown,
                 controller,
                 webview,
                 tokens,
@@ -2844,35 +2874,36 @@ pub(super) fn apply_tab_corner_rgn(tab: &mut LiveTab, radius_px: i32) {
     };
     if tab.child_hwnd != Some(child.0 as isize) {
         tab.child_hwnd = Some(child.0 as isize);
-        tab.last_rgn = None;
+        tab.last_rgn = TabCornerRgnState::Unknown;
     }
-    let r = radius_px.max(0);
-    if r <= 0 {
-        if tab.last_rgn.is_some() {
-            unsafe {
-                let _ = SetWindowRgn(child, None, true);
+    let desired = desired_tab_corner_rgn_state(tab.bounds.w, tab.bounds.h, radius_px);
+    if tab.last_rgn == desired {
+        return;
+    }
+    match desired {
+        TabCornerRgnState::Unclipped => {
+            let ok = unsafe { SetWindowRgn(child, None, true) };
+            if ok != 0 {
+                tab.last_rgn = TabCornerRgnState::Unclipped;
             }
-            tab.last_rgn = None;
         }
-        return;
-    }
-    let desired = (tab.bounds.w, tab.bounds.h, r);
-    if tab.last_rgn == Some(desired) {
-        return;
-    }
-    let d = r.saturating_mul(2).min(tab.bounds.w).min(tab.bounds.h);
-    let hrgn = unsafe { CreateRoundRectRgn(0, 0, tab.bounds.w + 1, tab.bounds.h + 1, d, d) };
-    if hrgn.is_invalid() {
-        return;
-    }
-    // Windows owns `hrgn` upon a successful (nonzero) `SetWindowRgn`; only delete on failure (0).
-    let ok = unsafe { SetWindowRgn(child, Some(hrgn), true) };
-    if ok == 0 {
-        unsafe {
-            let _ = DeleteObject(hrgn.into());
+        TabCornerRgnState::Rounded(w, h, r) => {
+            let d = r.saturating_mul(2).min(w).min(h);
+            let hrgn = unsafe { CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d) };
+            if hrgn.is_invalid() {
+                return;
+            }
+            // Windows owns `hrgn` upon a successful (nonzero) `SetWindowRgn`; only delete on failure (0).
+            let ok = unsafe { SetWindowRgn(child, Some(hrgn), true) };
+            if ok == 0 {
+                unsafe {
+                    let _ = DeleteObject(hrgn.into());
+                }
+            } else {
+                tab.last_rgn = TabCornerRgnState::Rounded(w, h, r);
+            }
         }
-    } else {
-        tab.last_rgn = Some(desired);
+        TabCornerRgnState::Unknown => {}
     }
 }
 

@@ -41,8 +41,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, CS_DBLCLKS, GWL_STYLE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZEWE, MINMAXINFO,
-    MSG, NCCALCSIZE_PARAMS, PM_REMOVE, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    MSG, NCCALCSIZE_PARAMS, PM_REMOVE, SIZE_MAXHIDE, SIZE_MAXSHOW, SIZE_MINIMIZED,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
     SW_SHOW, SW_SHOWMAXIMIZED, WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP,
     WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA,
     WM_CTLCOLOREDIT, WM_DESTROY,
@@ -660,6 +661,8 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         pending_url_submit: RefCell::new(None),
         dpi_scale: Cell::new(dpi_scale),
         webview_wake_pending,
+        repaint_deferred: Cell::new(false),
+        window_state_sync_pending: Cell::new(false),
         app: RefCell::new(app),
     });
     unsafe {
@@ -1867,10 +1870,40 @@ pub(super) fn exec_deferred_ops(
     }
 }
 
+/// Returns `true` when `WM_SIZE` is a `WS_POPUP` system broadcast (`SIZE_MAXHIDE` / `SIZE_MAXSHOW`)
+/// triggered by *another* window maximizing/restoring on the desktop, which arrives with `(0, 0)`
+/// and must be ignored completely.
+pub(crate) fn is_ignored_wm_size(size_type: u32) -> bool {
+    size_type == SIZE_MAXHIDE || size_type == SIZE_MAXSHOW
+}
+
 /// Returns `true` when a `WM_SIZE` notification represents a minimized or zero-area window
 /// whose layout and WebView2 controller bounds must NOT be overwritten with `(0, 0)`.
 pub(crate) fn is_minimized_wm_size(size_type: u32, is_iconic: bool, w: i32, h: i32) -> bool {
+    if is_ignored_wm_size(size_type) {
+        return false;
+    }
     size_type == SIZE_MINIMIZED || is_iconic || w <= 0 || h <= 0
+}
+
+fn schedule_window_state_sync(hwnd: HWND, ctx: &WindowContext) {
+    if !ctx.shutting_down.get() && !ctx.window_state_sync_pending.replace(true) {
+        unsafe {
+            if PostMessageW(Some(hwnd), WM_APP_SYNC_WINDOW_STATE, WPARAM(0), LPARAM(0)).is_err() {
+                ctx.window_state_sync_pending.set(false);
+            }
+        }
+    }
+}
+
+fn schedule_deferred_repaint(hwnd: HWND, ctx: &WindowContext) {
+    if !ctx.shutting_down.get() && !ctx.repaint_deferred.replace(true) {
+        unsafe {
+            if PostMessageW(Some(hwnd), WM_APP_DEFERRED_REPAINT, WPARAM(0), LPARAM(0)).is_err() {
+                ctx.repaint_deferred.set(false);
+            }
+        }
+    }
 }
 
 unsafe extern "system" fn main_wnd_proc(
@@ -2214,45 +2247,33 @@ unsafe extern "system" fn main_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            let mut painted = false;
             let _ = with_ctx(hwnd, |ctx| {
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
                     if !app.is_minimized {
                         app.paint(hdc, ps.rcPaint);
                     }
-                    painted = true;
+                } else if !IsIconic(hwnd).as_bool() {
+                    schedule_deferred_repaint(hwnd, ctx);
                 }
             });
             let _ = EndPaint(hwnd, &ps);
-            if !painted && !IsIconic(hwnd).as_bool() {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
             LRESULT(0)
         }
         WM_SIZE => {
             let size_type = wparam.0 as u32;
+            if is_ignored_wm_size(size_type) {
+                return LRESULT(0);
+            }
             let w = (lparam.0 & 0xFFFF) as u16 as i32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u16 as i32;
             let iconic = IsIconic(hwnd).as_bool();
             if is_minimized_wm_size(size_type, iconic, w, h) {
                 if let Some(ops) = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                        app.is_minimized = true;
-                        if app.anim_timer_running {
-                            app.anim_timer_running = false;
-                            app.deferred_ops.push(DeferredWinOp::StopAnimTimer);
-                        }
-                        if app.url_edit_active {
-                            app.cancel_url_edit(false);
-                        }
-                        app.set_last_popover_kind(None);
-                        app.pending_hover = None;
-                        app.hovered_preview_tab = None;
-                        app.hovered_tooltip_target = HitTarget::None;
-                        app.deferred_ops.push(DeferredWinOp::HideAllPopups);
-                        app.webview.set_window_minimized(true);
+                        app.enter_minimized_state();
                         app.take_deferred_ops()
                     } else {
+                        schedule_window_state_sync(hwnd, ctx);
                         Vec::new()
                     }
                 }) {
@@ -2263,45 +2284,39 @@ unsafe extern "system" fn main_wnd_proc(
             let is_max = IsZoomed(hwnd).as_bool();
             let repo_info = with_ctx(hwnd, |ctx| {
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                    let was_minimized = std::mem::replace(&mut app.is_minimized, false);
-                    app.client_w = w;
-                    app.client_h = h;
-                    if is_max != app.was_maximized || was_minimized {
-                        app.was_maximized = is_max;
-                        app.apply_dwm_attributes();
-                    }
-                    let keep_open = matches!(
-                        app.last_popover_kind,
-                        Some(
-                            PopupKind::SettingsDrawer(_)
-                                | PopupKind::CommandPalette
-                                | PopupKind::TabSearch { .. }
-                        )
-                    );
-                    if !keep_open && app.popup_open_flag.get() {
-                        app.set_last_popover_kind(None);
-                        app.deferred_ops.push(DeferredWinOp::HidePopover);
-                    }
-                    app.pending_hover = None;
-                    app.hovered_preview_tab = None;
-                    app.hovered_tooltip_target = HitTarget::None;
-                    app.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
-                    app.sync_layout_and_views();
+                    let was_minimized = app.is_minimized;
                     if was_minimized {
-                        app.webview.set_window_minimized(false);
-                        app.ensure_visible_tabs_mounted();
-                        if app.is_downloads_animating()
-                            || app.motion.is_animating()
-                            || !app.tab_loading_progress.is_empty()
-                        {
-                            app.ensure_anim_timer();
+                        app.restore_from_minimized(w, h, is_max);
+                    } else {
+                        app.client_w = w;
+                        app.client_h = h;
+                        if is_max != app.was_maximized {
+                            app.was_maximized = is_max;
+                            app.apply_dwm_attributes();
                         }
+                        let keep_open = matches!(
+                            app.last_popover_kind,
+                            Some(
+                                PopupKind::SettingsDrawer(_)
+                                    | PopupKind::CommandPalette
+                                    | PopupKind::TabSearch { .. }
+                            )
+                        );
+                        if !keep_open && app.popup_open_flag.get() {
+                            app.set_last_popover_kind(None);
+                            app.deferred_ops.push(DeferredWinOp::HidePopover);
+                        }
+                        app.pending_hover = None;
+                        app.hovered_preview_tab = None;
+                        app.hovered_tooltip_target = HitTarget::None;
+                        app.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
+                        app.sync_layout_and_views();
+                        let scroll_snap = app.tab_scroll_offset as f32;
+                        app.motion.tab_scroll.snap(scroll_snap);
+                        app.sync_active_tab_indicator_target(false);
+                        app.sync_status_pill();
+                        app.invalidate();
                     }
-                    let scroll_snap = app.tab_scroll_offset as f32;
-                    app.motion.tab_scroll.snap(scroll_snap);
-                    app.sync_active_tab_indicator_target(false);
-                    app.sync_status_pill();
-                    app.invalidate();
                     ctx.fullscreen_flag.set(app.is_fullscreen());
                     let ops = app.take_deferred_ops();
                     let sa = app.settings_anchor_screen_rect();
@@ -2310,6 +2325,7 @@ unsafe extern "system" fn main_wnd_proc(
                     let vp = client_rect_to_screen(hwnd, app.focused_webview_rect());
                     Some((ops, sa, pa, vp, app.settings.theme, app.dpi_scale))
                 } else {
+                    schedule_window_state_sync(hwnd, ctx);
                     None
                 }
             })
@@ -2402,15 +2418,17 @@ unsafe extern "system" fn main_wnd_proc(
             }) {
                 run_deferred_ops(hwnd, ops);
             }
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                suggested.left,
-                suggested.top,
-                suggested.right - suggested.left,
-                suggested.bottom - suggested.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            if !IsIconic(hwnd).as_bool() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             LRESULT(0)
         }
         WM_CTLCOLOREDIT => {
@@ -2640,6 +2658,54 @@ unsafe extern "system" fn main_wnd_proc(
             let _ = with_ctx(hwnd, |ctx| {
                 ctx.popup_host.move_autocomplete_selection(delta);
             });
+            LRESULT(0)
+        }
+        WM_APP_DEFERRED_REPAINT => {
+            let should_invalidate = with_ctx(hwnd, |ctx| {
+                ctx.repaint_deferred.set(false);
+                !ctx.shutting_down.get() && !IsIconic(hwnd).as_bool()
+            })
+            .unwrap_or(false);
+            if should_invalidate {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_APP_SYNC_WINDOW_STATE => {
+            if let Some(ops) = with_ctx(hwnd, |ctx| {
+                ctx.window_state_sync_pending.set(false);
+                if ctx.shutting_down.get() {
+                    return Vec::new();
+                }
+                if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                    let changed = app.reconcile_minimized_state_from_hwnd();
+                    if !changed && !IsIconic(hwnd).as_bool() && !app.is_minimized {
+                        let mut rc = RECT::default();
+                        if GetClientRect(hwnd, &mut rc).is_ok() {
+                            let w = rc.right - rc.left;
+                            let h = rc.bottom - rc.top;
+                            let is_max = IsZoomed(hwnd).as_bool();
+                            if w > 0 && h > 0 && (w != app.client_w || h != app.client_h || is_max != app.was_maximized) {
+                                app.client_w = w;
+                                app.client_h = h;
+                                if is_max != app.was_maximized {
+                                    app.was_maximized = is_max;
+                                    app.apply_dwm_attributes();
+                                }
+                                app.sync_layout_and_views();
+                                app.invalidate();
+                            }
+                        }
+                    }
+                    ctx.fullscreen_flag.set(app.is_fullscreen());
+                    app.take_deferred_ops()
+                } else {
+                    schedule_window_state_sync(hwnd, ctx);
+                    Vec::new()
+                }
+            }) {
+                run_deferred_ops(hwnd, ops);
+            }
             LRESULT(0)
         }
         WM_XBUTTONDOWN => {
@@ -3064,6 +3130,20 @@ unsafe extern "system" fn main_wnd_proc(
                         run_deferred_ops(hwnd, ops);
                     }
                 }
+            } else if !IsIconic(hwnd).as_bool() {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        if app.reconcile_minimized_state_from_hwnd() {
+                            ctx.fullscreen_flag.set(app.is_fullscreen());
+                            return app.take_deferred_ops();
+                        }
+                    } else {
+                        schedule_window_state_sync(hwnd, ctx);
+                    }
+                    Vec::new()
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -3132,28 +3212,13 @@ unsafe extern "system" fn main_wnd_proc(
                 // virtual desktop switch so WebView2 compositor never remains paused.
                 if let Some(ops) = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                        if app.is_minimized {
-                            let mut rc = RECT::default();
-                            if GetClientRect(hwnd, &mut rc).is_ok() {
-                                let w = rc.right - rc.left;
-                                let h = rc.bottom - rc.top;
-                                if w > 0 && h > 0 {
-                                    app.is_minimized = false;
-                                    app.client_w = w;
-                                    app.client_h = h;
-                                    app.was_maximized = IsZoomed(hwnd).as_bool();
-                                    app.apply_dwm_attributes();
-                                    app.sync_layout_and_views();
-                                    app.webview.set_window_minimized(false);
-                                    app.ensure_visible_tabs_mounted();
-                                    app.sync_status_pill();
-                                    app.invalidate();
-                                    return app.take_deferred_ops();
-                                }
-                            }
-                        } else {
-                            app.webview.notify_parent_window_position_changed();
+                        if app.reconcile_minimized_state_from_hwnd() {
+                            ctx.fullscreen_flag.set(app.is_fullscreen());
+                            return app.take_deferred_ops();
                         }
+                        app.webview.notify_parent_window_position_changed();
+                    } else {
+                        schedule_window_state_sync(hwnd, ctx);
                     }
                     Vec::new()
                 }) {
