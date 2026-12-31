@@ -2471,6 +2471,8 @@ impl BrowserApp {
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from),
         );
+        self.webview
+            .set_gpu_acceleration(self.settings.gpu_acceleration);
         let _ = self.webview.init_environment();
         self.ensure_visible_tabs_mounted();
     }

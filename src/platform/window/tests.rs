@@ -1824,3 +1824,29 @@ fn v0101_copydata_guard_detach_secondary_and_spa_history_dedup() {
     assert_eq!(updated.len(), 1);
     assert_eq!(updated[0].visit_count, 2);
 }
+
+#[test]
+fn v0103_set_gpu_acceleration_message_allowed_only_on_settings_route() {
+    use super::internal_bridge::is_message_allowed_for_route;
+    use crate::config::{
+        GpuAccelerationMode, DOWNLOADS_PAGE_URL, HISTORY_PAGE_URL, HOME_PAGE_URL,
+        PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
+    };
+    use crate::internal_pages::InternalPageMessage;
+
+    let msg = InternalPageMessage::SetGpuAcceleration {
+        mode: GpuAccelerationMode::Software,
+    };
+    assert!(is_message_allowed_for_route(SETTINGS_PAGE_URL, &msg));
+    for forbidden in [
+        HOME_PAGE_URL,
+        HISTORY_PAGE_URL,
+        PASSWORDS_PAGE_URL,
+        DOWNLOADS_PAGE_URL,
+    ] {
+        assert!(
+            !is_message_allowed_for_route(forbidden, &msg),
+            "SetGpuAcceleration must be rejected on {forbidden}"
+        );
+    }
+}

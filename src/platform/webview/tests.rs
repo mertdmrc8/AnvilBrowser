@@ -1210,6 +1210,167 @@ fn clamp_popup_rect_handles_small_320x240_work_area_without_panicking() {
 
 #[cfg(windows)]
 #[test]
+fn v0103_gpu_acceleration_env_option_candidates_and_version_normalization() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::sync::{Arc, RwLock};
+
+    use crate::adblock_engine::AdblockService;
+    use crate::config::{AppPaths, GpuAccelerationMode, Settings};
+    use super::host::{
+        build_env_option_candidates, next_env_init_attempt_idx, normalize_target_browser_version,
+        InternalMsg, HRESULT_ERROR_FILE_NOT_FOUND, HRESULT_ERROR_INVALID_STATE,
+        HRESULT_E_INVALIDARG,
+    };
+
+    // Every GPU mode's candidates start with itself, contain all 3 unique modes, end with None,
+    // and never disable the GPU sandbox or alter User-Agent.
+    for preferred in GpuAccelerationMode::ALL {
+        let cands = build_env_option_candidates(preferred);
+        assert_eq!(cands.len(), 4);
+        assert_eq!(cands[0], Some(preferred.webview_browser_args()));
+        assert_eq!(cands[3], None);
+        for args in cands.iter().flatten() {
+            assert!(!args.contains("disable-gpu-sandbox"));
+            assert!(!args.contains("user-agent"));
+        }
+    }
+    assert!(GpuAccelerationMode::Auto
+        .webview_browser_args()
+        .contains("--ignore-gpu-blocklist"));
+    assert!(GpuAccelerationMode::Auto
+        .webview_browser_args()
+        .contains("--enable-webgl"));
+    assert!(GpuAccelerationMode::Auto
+        .webview_browser_args()
+        .contains("--enable-unsafe-swiftshader"));
+    assert!(!GpuAccelerationMode::Hardware
+        .webview_browser_args()
+        .contains("swiftshader"));
+    assert!(GpuAccelerationMode::Software
+        .webview_browser_args()
+        .contains("--disable-gpu"));
+
+    // Runtime version normalization accepts 4-part u32 versions (with optional channel suffix)
+    // and rejects truncated, extra-component, signed, or overflowing values.
+    assert_eq!(
+        normalize_target_browser_version("145.0.3800.47"),
+        "145.0.3800.47"
+    );
+    assert_eq!(
+        normalize_target_browser_version("136.0.3240.92 beta"),
+        "136.0.3240.92"
+    );
+    assert_eq!(
+        normalize_target_browser_version("145.0.3800.47 dev"),
+        "145.0.3800.47"
+    );
+    assert_eq!(
+        normalize_target_browser_version("145.0.3800.47 canary"),
+        "145.0.3800.47"
+    );
+    for invalid in [
+        "",
+        "not-a-version",
+        "145",
+        "145.0",
+        "1.2.3.4.5",
+        "145.0..1",
+        "+1.2.3.4",
+        "99999999999999999999.0.0.0",
+    ] {
+        assert_eq!(
+            normalize_target_browser_version(invalid),
+            "",
+            "must reject invalid runtime version: {invalid:?}"
+        );
+    }
+
+    // Retryability & jump logic for ERROR_INVALID_STATE, ERROR_FILE_NOT_FOUND, and E_INVALIDARG.
+    let cands = build_env_option_candidates(GpuAccelerationMode::Auto);
+    assert_eq!(
+        next_env_init_attempt_idx(&cands, 0, HRESULT_ERROR_INVALID_STATE),
+        Some(1)
+    );
+    assert_eq!(
+        next_env_init_attempt_idx(&cands, 2, HRESULT_ERROR_INVALID_STATE),
+        Some(3)
+    );
+    assert_eq!(
+        next_env_init_attempt_idx(&cands, 3, HRESULT_ERROR_INVALID_STATE),
+        None
+    );
+    // ERROR_FILE_NOT_FOUND / E_INVALIDARG jump straight to the `None` fallback at index 3.
+    assert_eq!(
+        next_env_init_attempt_idx(&cands, 0, HRESULT_ERROR_FILE_NOT_FOUND),
+        Some(3)
+    );
+    assert_eq!(
+        next_env_init_attempt_idx(&cands, 0, HRESULT_E_INVALIDARG),
+        Some(3)
+    );
+    assert_eq!(
+        next_env_init_attempt_idx(&cands, 3, HRESULT_ERROR_FILE_NOT_FOUND),
+        None
+    );
+    assert_eq!(
+        next_env_init_attempt_idx(&cands, 3, HRESULT_E_INVALIDARG),
+        None
+    );
+    assert_eq!(
+        next_env_init_attempt_idx(&cands, 0, 0x8000_4005u32 as i32),
+        None
+    );
+
+    // poll_internal ignores stale env_init_gen callbacks and emits EnvironmentFailed on fatal Err.
+    let (tx, rx) = mpsc::channel();
+    let mut mgr = WebViewManager::new(
+        AppPaths::from_base(std::env::temp_dir().join("anvil_v0103_env_gen_test")),
+        false,
+        Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
+        Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
+        Arc::new(AtomicBool::new(true)),
+        tx,
+        Arc::new(|| {}),
+    );
+    mgr.env_init_gen = 5;
+    mgr.env_initializing = true;
+    mgr.internal_queue.borrow_mut().push_back(InternalMsg::EnvCreated {
+        gen: 4,
+        attempt_idx: 0,
+        result: Err((Some(0x8000_4005u32 as i32), "stale error".to_string())),
+    });
+    mgr.poll_internal();
+    assert!(mgr.env_initializing, "stale gen callback must be ignored");
+    assert!(rx.try_recv().is_err());
+
+    mgr.internal_queue.borrow_mut().push_back(InternalMsg::EnvCreated {
+        gen: 5,
+        attempt_idx: 0,
+        result: Err((Some(0x8000_4005u32 as i32), "fatal env error".to_string())),
+    });
+    mgr.poll_internal();
+    assert!(!mgr.env_initializing);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(WebViewEvent::EnvironmentFailed(msg)) if msg == "fatal env error"
+    ));
+
+    // Settings serde backward compatibility + roundtrip.
+    let legacy: Settings = serde_json::from_str("{}").expect("legacy empty settings");
+    assert_eq!(legacy.gpu_acceleration, GpuAccelerationMode::Auto);
+    let custom = Settings {
+        gpu_acceleration: GpuAccelerationMode::Software,
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&custom).expect("serialize settings");
+    assert!(json.contains(r#""gpu_acceleration":"software""#));
+    let roundtrip: Settings = serde_json::from_str(&json).expect("deserialize settings");
+    assert_eq!(roundtrip.gpu_acceleration, GpuAccelerationMode::Software);
+}
+
+#[cfg(windows)]
+#[test]
 #[ignore = "requires live WebView2 Runtime outside sandbox"]
 fn live_webview2_internal_bridge_home_and_settings() {
     use std::cell::RefCell;
@@ -1397,7 +1558,7 @@ fn live_webview2_internal_bridge_home_and_settings() {
 
     let (tx, rx) = mpsc::channel();
     let mut mgr = WebViewManager::new(
-        paths,
+        paths.clone(),
         false,
         Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
         Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
@@ -1650,11 +1811,69 @@ fn live_webview2_internal_bridge_home_and_settings() {
         .collect();
     eprintln!("[DIAG race spoof web_messages] {:?}", race_spoof_msgs);
 
+    // --- TEST 6: Live WebGL 2 context & Desktop UA verification ---
+    let webgl_probe = eval_js(
+        &mut mgr,
+        3,
+        r#"(() => {
+            const c = document.createElement('canvas');
+            const gl = c.getContext('webgl2');
+            if (!gl) return JSON.stringify({ ok: false, ua: navigator.userAgent });
+            const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+            return JSON.stringify({
+                ok: true,
+                version: gl.getParameter(gl.VERSION),
+                vendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR),
+                renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+                ua: navigator.userAgent
+            });
+        })()"#,
+    );
+    eprintln!("[DIAG WebGL2 probe] {webgl_probe}");
+
+    // --- TEST 7: Second WebViewManager sharing the same UserDataFolder with a different GPU mode ---
+    // Must transparently recover from ERROR_INVALID_STATE (0x8007139F) and initialize cleanly.
+    let (tx2, rx2) = mpsc::channel();
+    let mut mgr2 = WebViewManager::new(
+        paths,
+        false,
+        Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
+        Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
+        Arc::new(AtomicBool::new(true)),
+        tx2,
+        Arc::new(|| {}),
+    );
+    mgr2.set_gpu_acceleration(crate::config::GpuAccelerationMode::Software);
+    mgr2.init_environment().expect("mgr2 init_environment");
+    let mgr2_deadline = Instant::now() + Duration::from_secs(15);
+    while !mgr2.is_ready() && Instant::now() < mgr2_deadline {
+        pump(&mut mgr, 15);
+        pump(&mut mgr2, 15);
+        while let Ok(ev) = rx2.try_recv() {
+            eprintln!("[DIAG mgr2 Event] {:?}", ev);
+        }
+    }
+    let mgr2_ready = mgr2.is_ready();
+    mgr2.close_all();
+
     mgr.close_all();
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
     let _ = std::fs::remove_dir_all(&temp_dir);
+
+    assert!(
+        webgl_probe.contains(r#"\"ok\":true"#) && webgl_probe.contains("WebGL 2.0"),
+        "WebGL 2 context must be available in live WebView2, got: {webgl_probe}"
+    );
+    assert!(
+        webgl_probe.contains("Edg/"),
+        "Desktop Edge WebView2 User-Agent must remain intact, got: {webgl_probe}"
+    );
+    assert!(
+        mgr2_ready,
+        "Second WebViewManager with mismatched GPU mode on same UserDataFolder must recover via fallback"
+    );
 
     assert!(
         home_msgs.iter().any(|m| m.contains("open_settings")),
