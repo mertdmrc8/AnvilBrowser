@@ -273,8 +273,9 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                             };
                             let _ = st.action_tx.send(action);
                             (st.wake_ui)();
-                            *st.last_deactivated.borrow_mut() =
-                                Some((prev_kind, Instant::now()));
+                            if let Ok(mut slot) = st.last_deactivated.try_borrow_mut() {
+                                *slot = Some((prev_kind, Instant::now()));
+                            }
                         }
                         st.data = None;
                         st.hovered_idx = None;
@@ -308,8 +309,9 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                                 };
                                 let _ = st.action_tx.send(action);
                                 (st.wake_ui)();
-                                *st.last_deactivated.borrow_mut() =
-                                    Some((prev_kind, Instant::now()));
+                                if let Ok(mut slot) = st.last_deactivated.try_borrow_mut() {
+                                    *slot = Some((prev_kind, Instant::now()));
+                                }
                             }
                             st.data = None;
                             st.hovered_idx = None;

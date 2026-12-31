@@ -13,7 +13,7 @@ pub const DEFAULT_NEW_TAB_URL: &str = HOME_PAGE_URL;
 pub const DEFAULT_NEW_TAB_TITLE: &str = "Yeni Sekme";
 
 const MAX_NAV_HISTORY: usize = 100;
-const MAX_CLOSED_TABS: usize = 15;
+const MAX_CLOSED_TABS: usize = 25;
 const MIN_SPLIT_RATIO: f32 = 0.30;
 const MAX_SPLIT_RATIO: f32 = 0.70;
 const DEFAULT_SPLIT_RATIO: f32 = 0.50;
@@ -1438,17 +1438,82 @@ impl BrowserSession {
     /// available, preserving any pinned tabs in each workspace alongside a clean startup tab
     /// (`start_url` on the active workspace, `DEFAULT_NEW_TAB_URL` sleeping on inactive workspaces).
     /// Falls back to `new_default` when `path` is missing or invalid.
+    /// Preserves previous closed tabs and pushes the previous session's open non-pinned tabs onto
+    /// `closed_tabs` so `Ctrl+Shift+T` can restore them after an app restart.
     pub fn load_workspaces_fresh_start(
         path: &Path,
         start_url: &str,
         default_zoom: f64,
         now_ms: u64,
     ) -> Self {
+        Self::load_workspaces_fresh_start_ex(path, start_url, default_zoom, now_ms, true)
+    }
+
+    /// Variant of [`Self::load_workspaces_fresh_start`] allowing callers to opt out of preserving
+    /// previous closed/open tabs in `closed_tabs` (e.g. when `clear_history_on_exit` is enabled).
+    pub fn load_workspaces_fresh_start_ex(
+        path: &Path,
+        start_url: &str,
+        default_zoom: f64,
+        now_ms: u64,
+        preserve_closed_tabs: bool,
+    ) -> Self {
         let safe_zoom = sanitize_zoom_factor(default_zoom);
         let mut session = Self::load_cold_start(path, now_ms)
             .unwrap_or_else(|_| Self::new_default(now_ms));
-        session.closed_tabs.clear();
         let active_ws_id = session.active_workspace;
+        let prev_focused_tab_id = session.focused_tab_id();
+
+        if !preserve_closed_tabs {
+            session.closed_tabs.clear();
+        } else {
+            let is_meaningful_url = |url: &str| {
+                let trimmed = url.trim();
+                !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case(DEFAULT_NEW_TAB_URL)
+                    && !trimmed.eq_ignore_ascii_case("about:blank")
+            };
+            let to_closed_record = |workspace_id: WorkspaceId, tab: &TabState| ClosedTabRecord {
+                workspace_id,
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                pinned: false,
+                history: tab.history.clone(),
+                scroll_y: tab.scroll_y,
+                zoom_factor: tab.zoom_factor,
+            };
+
+            let mut inactive_ws_records = Vec::new();
+            let mut active_ws_other_records = Vec::new();
+            let mut active_ws_focused_record = None;
+
+            for ws in &session.workspaces {
+                for tab in &ws.tabs {
+                    if tab.pinned || !is_meaningful_url(&tab.url) {
+                        continue;
+                    }
+                    let rec = to_closed_record(ws.id, tab);
+                    if ws.id != active_ws_id {
+                        inactive_ws_records.push(rec);
+                    } else if tab.id == prev_focused_tab_id {
+                        active_ws_focused_record = Some(rec);
+                    } else {
+                        active_ws_other_records.push(rec);
+                    }
+                }
+            }
+
+            for rec in inactive_ws_records {
+                session.push_closed_tab(rec);
+            }
+            for rec in active_ws_other_records {
+                session.push_closed_tab(rec);
+            }
+            if let Some(rec) = active_ws_focused_record {
+                session.push_closed_tab(rec);
+            }
+        }
+
         let max_pinned_id = session
             .workspaces
             .iter()
@@ -2323,8 +2388,8 @@ mod tests {
         assert!(session.tab(reopened).unwrap().pinned);
         assert!(session.reopen_closed_tab(1_500).is_none());
 
-        // Bounded closed_tabs stack (max 15).
-        for i in 0..20 {
+        // Bounded closed_tabs stack (max 25).
+        for i in 0..30 {
             let tid = session.open_tab(format!("https://closed-{i}.example"), 1_550 + i);
             session.close_tab(tid, 1_550 + i);
         }
@@ -2332,7 +2397,7 @@ mod tests {
         while session.reopen_closed_tab(1_600).is_some() {
             reopened_count += 1;
         }
-        assert_eq!(reopened_count, 15);
+        assert_eq!(reopened_count, MAX_CLOSED_TABS);
 
         // Reorder tabs & reject out-of-bounds or clamped no-op moves.
         let t3 = session.open_tab("https://three.example", 1_600);
@@ -3071,6 +3136,101 @@ mod tests {
         let w2 = &fresh.workspaces()[2];
         assert_eq!(w2.tabs.len(), 1);
         assert!(!w2.tabs[0].pinned);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_workspaces_fresh_start_restores_previous_session_tabs_via_ctrl_shift_t_and_respects_clear_flag() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "anvil_ws_fresh_reopen_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+
+        let mut s = BrowserSession::new_default(100);
+        let ws0 = s.workspaces()[0].id;
+        let ws1 = s.workspaces()[1].id;
+
+        // 1. Earlier closed tab in ws0 before app exit.
+        let earlier = s.open_tab("https://earlier-closed.example/doc", 105);
+        s.tab_mut(earlier).unwrap().title = "Earlier Closed".to_string();
+        s.close_tab(earlier, 108);
+
+        // 2. Open tab in inactive workspace ws0 + pinned tab (pinned must NOT be duplicated in closed_tabs).
+        let inactive_open = s.open_tab("https://inactive-ws.example/page", 110);
+        s.tab_mut(inactive_open).unwrap().title = "Inactive WS Page".to_string();
+        let pin0 = s.open_tab("https://pinned.example/", 112);
+        assert!(s.toggle_pin(pin0));
+
+        // 3. Switch to ws1 with 2 open non-pinned tabs: one background, one focused/active.
+        s.switch_workspace(ws1, 120);
+        let active_other = s.open_tab("https://active-ws-other.example/1", 125);
+        s.tab_mut(active_other).unwrap().title = "Other Open Tab".to_string();
+        let active_focused = s.open_tab("https://active-ws-focused.example/main", 130);
+        {
+            let t = s.tab_mut(active_focused).unwrap();
+            t.title = "Focused Tab".to_string();
+            t.scroll_y = 640.0;
+            t.zoom_factor = 1.25;
+            t.history.push_url("https://active-ws-focused.example/step2");
+            t.url = "https://active-ws-focused.example/step2".to_string();
+        }
+        s.save(&path).unwrap();
+
+        // Fresh start with preserve_closed_tabs = true (default):
+        let mut fresh = BrowserSession::load_workspaces_fresh_start_ex(
+            &path,
+            "https://home.example.org/",
+            1.0,
+            5_000,
+            true,
+        );
+        assert!(fresh.can_reopen_closed_tab());
+        assert_eq!(fresh.closed_tabs().len(), 4);
+
+        // First Ctrl+Shift+T restores the previously focused tab (with history/scroll/zoom).
+        let r1 = fresh.reopen_closed_tab(5_100).expect("reopen focused");
+        let t1 = fresh.tab(r1).unwrap();
+        assert_eq!(t1.url, "https://active-ws-focused.example/step2");
+        assert_eq!(t1.title, "Focused Tab");
+        assert!((t1.scroll_y - 640.0).abs() < f64::EPSILON);
+        assert!((t1.zoom_factor - 1.25).abs() < f64::EPSILON);
+        assert_eq!(t1.history.entries.len(), 2);
+        assert_eq!(fresh.active_workspace_id(), ws1);
+
+        // Second Ctrl+Shift+T restores active workspace's other open tab.
+        let r2 = fresh.reopen_closed_tab(5_200).expect("reopen active other");
+        assert_eq!(fresh.tab(r2).unwrap().url, "https://active-ws-other.example/1");
+        assert_eq!(fresh.active_workspace_id(), ws1);
+
+        // Third Ctrl+Shift+T restores inactive workspace's open tab and switches to ws0.
+        let r3 = fresh.reopen_closed_tab(5_300).expect("reopen inactive ws tab");
+        assert_eq!(fresh.tab(r3).unwrap().url, "https://inactive-ws.example/page");
+        assert_eq!(fresh.active_workspace_id(), ws0);
+
+        // Fourth Ctrl+Shift+T restores the earlier closed tab from before app exit.
+        let r4 = fresh.reopen_closed_tab(5_400).expect("reopen earlier closed");
+        assert_eq!(fresh.tab(r4).unwrap().url, "https://earlier-closed.example/doc");
+
+        // Stack is now empty (pinned & placeholder tabs were NOT pushed).
+        assert!(fresh.reopen_closed_tab(5_500).is_none());
+
+        // When clear_history_on_exit == true (preserve_closed_tabs == false), closed_tabs MUST be cleared.
+        let cleared = BrowserSession::load_workspaces_fresh_start_ex(
+            &path,
+            "https://home.example.org/",
+            1.0,
+            6_000,
+            false,
+        );
+        assert!(!cleared.can_reopen_closed_tab());
+        assert!(cleared.closed_tabs().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

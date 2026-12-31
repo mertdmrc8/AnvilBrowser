@@ -180,7 +180,9 @@ pub(super) fn render_tooltip_bgra_into(
         height as i32,
     );
     POPUP_RENDERER.with(|cell| {
-        let mut r = cell.borrow_mut();
+        let Ok(mut r) = cell.try_borrow_mut() else {
+            return;
+        };
         let PopupRenderer {
             chrome,
             pixmap,
@@ -298,7 +300,9 @@ pub(super) fn render_status_pill_bgra_into(
     );
     let display: String = text.trim().chars().take(240).collect();
     POPUP_RENDERER.with(|cell| {
-        let mut r = cell.borrow_mut();
+        let Ok(mut r) = cell.try_borrow_mut() else {
+            return;
+        };
         let PopupRenderer {
             chrome,
             pixmap,
@@ -382,7 +386,9 @@ pub(super) fn render_hover_preview_card_into(
     let thumb_rect = Rect::new(pad, pad, (width as i32 - 2 * pad).max(1), thumb_h);
 
     POPUP_RENDERER.with(|cell| {
-        let mut r = cell.borrow_mut();
+        let Ok(mut r) = cell.try_borrow_mut() else {
+            return;
+        };
         let PopupRenderer {
             chrome,
             pixmap,
@@ -628,7 +634,9 @@ pub(super) fn render_popover_bgra_scrolled_sel_into(
     };
 
     POPUP_RENDERER.with(|cell| {
-        let mut r = cell.borrow_mut();
+        let Ok(mut r) = cell.try_borrow_mut() else {
+            return;
+        };
         let PopupRenderer {
             chrome,
             pixmap,
@@ -1714,7 +1722,9 @@ pub(super) fn render_find_bar_bgra_ex_into(
     let icon_sz = scale_px(13, dpi).max(10) as u32;
 
     POPUP_RENDERER.with(|cell| {
-        let mut r = cell.borrow_mut();
+        let Ok(mut r) = cell.try_borrow_mut() else {
+            return;
+        };
         let PopupRenderer {
             chrome,
             pixmap,

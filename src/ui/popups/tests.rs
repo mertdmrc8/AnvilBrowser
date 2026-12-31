@@ -2087,3 +2087,109 @@ fn tab_search_keyboard_selection_excludes_inline_close_button() {
     assert_eq!(kb_actions[1], Some(PopupAction::FocusMediaTab(1, 2)));
     assert_eq!(kb_actions[2], Some(PopupAction::ReopenClosedTabAt(0)));
 }
+
+#[test]
+fn library_drawer_scrolls_up_to_50_items_across_history_bookmarks_and_downloads() {
+    let mut data = sample_popover_data();
+    data.history = (1..=60i64)
+        .map(|i| HistoryEntry {
+            id: i,
+            url: format!("https://video.example.com/watch?v={i}"),
+            title: format!("Video #{i}"),
+            visit_count: if i % 2 == 0 { 2 } else { 1 },
+            last_visited_ms: 100_000 - i,
+        })
+        .collect();
+    data.bookmarks = (1..=35i64)
+        .map(|i| Bookmark {
+            id: i,
+            url: format!("https://bm{i}.example.com/"),
+            title: format!("Bookmark #{i}"),
+            group_name: "Genel".to_string(),
+            created_ms: 100_000 - i,
+        })
+        .collect();
+    data.downloads = (1..=30i64)
+        .map(|i| DownloadEntry {
+            id: i,
+            url: format!("https://dl.example.com/file-{i}.zip"),
+            filename: format!("file-{i}.zip"),
+            dest_path: format!(r"C:\Downloads\file-{i}.zip"),
+            status: "completed".to_string(),
+            created_ms: 100_000 - i,
+            bytes_received: 1024,
+            total_bytes: Some(1024),
+        })
+        .collect();
+
+    // 1. History tab: caps at 50 (not 8!), exposes content_clip & max_scroll > 0, and item #50 is reachable at max_scroll.
+    let hist_kind = PopupKind::LibraryDrawer(LibraryTab::History);
+    let (w, h) = popover_preferred_size(&hist_kind, &data, 1.0);
+    let (regs0, max_scroll, clip_opt) =
+        build_popover_regions_with_scroll(&hist_kind, &data, w, h, 1.0, 0);
+    let clip = clip_opt.expect("LibraryDrawer(History) must have scrollable content_clip");
+    assert!(max_scroll > 0, "50 history items must scroll");
+    let nav_count = regs0
+        .iter()
+        .filter(|r| {
+            matches!(
+                &r.action,
+                Some(PopupAction::Navigate(u)) if u.starts_with("https://video.example.com/")
+            )
+        })
+        .count();
+    assert_eq!(nav_count, 50, "LibraryDrawer must expose up to 50 items");
+
+    let (regs_end, _, _) =
+        build_popover_regions_with_scroll(&hist_kind, &data, w, h, 1.0, max_scroll);
+    let item50 = regs_end
+        .iter()
+        .find(|r| {
+            r.action
+                == Some(PopupAction::Navigate(
+                    "https://video.example.com/watch?v=50".to_string(),
+                ))
+        })
+        .expect("50th history item must exist");
+    assert!(
+        item50.rect.y >= clip.y && item50.rect.bottom() <= clip.bottom(),
+        "50th item {:?} must scroll into clip {:?}",
+        item50.rect,
+        clip
+    );
+    let hit50 = hit_test_popover_scrolled(
+        &hist_kind,
+        &data,
+        w,
+        h,
+        1.0,
+        max_scroll,
+        item50.rect.x + item50.rect.w / 2,
+        item50.rect.y + item50.rect.h / 2,
+    );
+    assert_eq!(
+        hit50,
+        Some(PopupAction::Navigate(
+            "https://video.example.com/watch?v=50".to_string()
+        ))
+    );
+
+    // 2. Bookmarks & Downloads tabs also scroll cleanly and render without panics.
+    for tab in [LibraryTab::Bookmarks, LibraryTab::Downloads] {
+        let kind = PopupKind::LibraryDrawer(tab);
+        let (_, ms, c) = build_popover_regions_with_scroll(&kind, &data, w, h, 1.0, 0);
+        assert!(c.is_some(), "LibraryDrawer({tab:?}) must expose content_clip");
+        assert!(ms > 0, "LibraryDrawer({tab:?}) must be scrollable");
+        let buf = render_popover_bgra_scrolled(
+            &kind,
+            &data,
+            theme_by_id(ThemeId::default()),
+            1.0,
+            w as u32,
+            h as u32,
+            None,
+            ms,
+        );
+        assert_eq!(buf.len(), (w * h * 4) as usize);
+    }
+}

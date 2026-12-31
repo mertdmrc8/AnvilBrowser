@@ -1231,8 +1231,12 @@ impl PopupHost {
             }
             st.palette_edit_hwnd
         });
-        *self.popover_kind.borrow_mut() = Some(kind);
-        *self.last_deactivated.borrow_mut() = None;
+        if let Ok(mut slot) = self.popover_kind.try_borrow_mut() {
+            *slot = Some(kind);
+        }
+        if let Ok(mut slot) = self.last_deactivated.try_borrow_mut() {
+            *slot = None;
+        }
         self.popover_open_flag.set(true);
 
         ensure_popup_dwm(self.popover_hwnd, &self.popover_dwm_theme, theme);
@@ -1571,7 +1575,9 @@ impl PopupHost {
         )) = updated
         {
             if let Some(k) = updated_kind {
-                *self.popover_kind.borrow_mut() = Some(k);
+                if let Ok(mut slot) = self.popover_kind.try_borrow_mut() {
+                    *slot = Some(k);
+                }
             }
             ensure_popup_dwm(self.popover_hwnd, &self.popover_dwm_theme, theme);
             unsafe {
@@ -1658,7 +1664,9 @@ impl PopupHost {
                 let _ = ShowWindow(self.popover_hwnd, SW_HIDE);
             }
         }
-        *self.popover_kind.borrow_mut() = None;
+        if let Ok(mut slot) = self.popover_kind.try_borrow_mut() {
+            *slot = None;
+        }
         self.popover_open_flag.set(false);
     }
 
@@ -1947,7 +1955,7 @@ impl PopupHost {
 
     pub fn current_popover_kind(&self) -> Option<PopupKind> {
         if self.popover_open_flag.get() {
-            self.popover_kind.borrow().clone()
+            self.popover_kind.try_borrow().ok().and_then(|g| g.clone())
         } else {
             None
         }
@@ -1983,9 +1991,12 @@ impl PopupHost {
 
     pub fn recently_deactivated_kind(&self, kind: &PopupKind) -> bool {
         self.last_deactivated
-            .borrow()
-            .as_ref()
-            .is_some_and(|(k, ts)| k.same_slot(kind) && ts.elapsed().as_millis() < 220)
+            .try_borrow()
+            .ok()
+            .is_some_and(|g| {
+                g.as_ref()
+                    .is_some_and(|(k, ts)| k.same_slot(kind) && ts.elapsed().as_millis() < 220)
+            })
     }
 
     pub fn show_find_bar(&self, screen_rect: Rect, theme: &ThemeTokens, dpi_scale: f32) {

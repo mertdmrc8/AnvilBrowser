@@ -612,6 +612,7 @@ pub(crate) struct BrowserApp {
         RefCell<HashMap<String, (std::time::SystemTime, Option<String>)>>,
     pub(super) download_size_cache: RefCell<HashMap<String, Option<u64>>>,
     pub(super) last_preview_capture: HashMap<TabId, (Instant, String)>,
+    pub(super) last_recorded_history: HashMap<TabId, (String, u64)>,
     pub(super) last_shield_paint: Option<Instant>,
     pub(super) shield_paint_pending: bool,
     pub(super) pending_autocomplete_query: Option<String>,
@@ -734,6 +735,36 @@ pub(super) struct WindowContext {
 }
 
 
+/// Records a history visit in `db` for `tab_id` unless the same fragment-stripped URL was already
+/// recorded for this tab within the last 5 seconds (in which case only the title is refreshed so
+/// `UrlChanged` + `NavigationCompleted` do not double-count `visit_count`).
+pub(super) fn record_history_visit_with_db(
+    last_recorded: &mut HashMap<TabId, (String, u64)>,
+    db: &BrowserDb,
+    tab_id: TabId,
+    url: &str,
+    title: &str,
+    now_ms: u64,
+) {
+    if extract_domain(url).is_none() {
+        return;
+    }
+    let key = url.split('#').next().unwrap_or(url);
+    let is_recent_dup = last_recorded
+        .get(&tab_id)
+        .is_some_and(|(prev_key, prev_ms)| {
+            prev_key == key && now_ms.saturating_sub(*prev_ms) <= 5_000
+        });
+    if is_recent_dup {
+        if !title.trim().is_empty() {
+            let _ = db.update_history_title(url, title);
+        }
+        return;
+    }
+    let _ = db.add_history(url, title, now_ms as i64);
+    last_recorded.insert(tab_id, (key.to_string(), now_ms));
+}
+
 impl BrowserApp {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -806,23 +837,27 @@ impl BrowserApp {
                     ),
                     StartupBehavior::OpenHomepage => {
                         let start_url = settings.resolved_homepage_url();
-                        let s = BrowserSession::load_workspaces_fresh_start(
+                        let s = BrowserSession::load_workspaces_fresh_start_ex(
                             &paths.session_file(),
                             &start_url,
                             settings.default_zoom_factor(),
                             now_ms,
+                            !settings.clear_history_on_exit,
                         );
-                        (s, false)
+                        let dirty = !s.closed_tabs().is_empty();
+                        (s, dirty)
                     }
                     StartupBehavior::OpenNewTab => {
                         let start_url = settings.resolved_new_tab_url();
-                        let s = BrowserSession::load_workspaces_fresh_start(
+                        let s = BrowserSession::load_workspaces_fresh_start_ex(
                             &paths.session_file(),
                             &start_url,
                             settings.default_zoom_factor(),
                             now_ms,
+                            !settings.clear_history_on_exit,
                         );
-                        (s, false)
+                        let dirty = !s.closed_tabs().is_empty();
+                        (s, dirty)
                     }
                 }
             };
@@ -1002,6 +1037,7 @@ impl BrowserApp {
             home_favicon_cache: RefCell::new(HashMap::new()),
             download_size_cache: RefCell::new(HashMap::new()),
             last_preview_capture: HashMap::new(),
+            last_recorded_history: HashMap::new(),
             last_shield_paint: None,
             shield_paint_pending: false,
             pending_autocomplete_query: None,
@@ -2486,6 +2522,7 @@ impl BrowserApp {
             }
         }
         self.sync_layout_and_views();
+        self.sync_active_tab_indicator_target(false);
         self.sync_url_display();
         self.refresh_password_match_cache();
         self.refresh_bookmark_star_state();
@@ -3237,7 +3274,7 @@ impl BrowserApp {
     }
 
     pub(super) fn flush_session_if_primary(&mut self) {
-        if !self.is_private && !self.is_secondary_window {
+        if !self.is_private && !self.is_secondary_window && !self.closing_after_merge {
             if let Ok(bytes) = self.session.serialize_with_clean_flag(false) {
                 self.disk_io.save_session(self.paths.session_file(), bytes);
             }
@@ -3253,8 +3290,10 @@ impl BrowserApp {
                 self.disk_io
                     .save_settings(self.paths.settings_file(), json.into_bytes());
             }
-            if let Ok(bytes) = self.session.serialize_with_clean_flag(false) {
-                self.disk_io.save_session(self.paths.session_file(), bytes);
+            if !self.closing_after_merge {
+                if let Ok(bytes) = self.session.serialize_with_clean_flag(false) {
+                    self.disk_io.save_session(self.paths.session_file(), bytes);
+                }
             }
             self.session_dirty = false;
             self.last_session_save = Instant::now();
@@ -3269,13 +3308,38 @@ impl BrowserApp {
             if !self.is_secondary_window {
                 self.capture_window_geometry();
                 let _ = self.settings.save(&self.paths.settings_file());
-                let _ = self
-                    .session
-                    .save_with_clean_flag(&self.paths.session_file(), true);
+                if !self.closing_after_merge {
+                    let _ = self
+                        .session
+                        .save_with_clean_flag(&self.paths.session_file(), true);
+                }
             }
             self.session_dirty = false;
             self.last_session_save = Instant::now();
         }
+    }
+
+    pub(super) fn record_history_visit_if_needed(
+        &mut self,
+        tab_id: TabId,
+        url: &str,
+        title: &str,
+        now_ms: u64,
+    ) {
+        if self.is_private {
+            return;
+        }
+        let Some(ref db) = self.db else {
+            return;
+        };
+        record_history_visit_with_db(
+            &mut self.last_recorded_history,
+            db,
+            tab_id,
+            url,
+            title,
+            now_ms,
+        );
     }
 
     pub(super) fn apply_dwm_attributes(&mut self) {
@@ -3754,6 +3818,7 @@ impl BrowserApp {
         self.tab_status_text.remove(&tab_id);
         self.tab_loading_progress.remove(&tab_id);
         self.last_preview_capture.remove(&tab_id);
+        self.last_recorded_history.remove(&tab_id);
         let mut interrupted_any = false;
         for track in self.download_rows.values() {
             if track.tab_id == tab_id && track.in_progress {
@@ -4085,6 +4150,7 @@ impl BrowserApp {
                 self.tab_status_text.remove(&tid);
                 self.tab_loading_progress.remove(&tid);
                 self.last_preview_capture.remove(&tid);
+                self.last_recorded_history.remove(&tid);
                 self.pending_nav_dir.remove(&tid);
                 self.history_desynced_tabs.remove(&tid);
                 self.pending_history_jump.remove(&tid);
@@ -4657,14 +4723,26 @@ impl BrowserApp {
         let Some(payload) = self.build_transferred_tab_payload(tab_id, drop_screen_pos) else {
             return;
         };
-        if !send_merge_tab_copydata(self.hwnd, target_hwnd, &payload) {
+        if !send_merge_tab_copydata(self.hwnd, target_hwnd, self.is_private, &payload) {
             self.show_toast("Sekme diğer pencereye birleştirilemedi");
             return;
         }
         if was_last_meaningful {
-            self.close_tab_by_id_full(tab_id, true, true, false);
+            self.sleep.cancel_grace(tab_id);
+            self.webview.close_tab(tab_id);
+            self.pending_nav_dir.remove(&tab_id);
+            self.history_desynced_tabs.remove(&tab_id);
+            self.pending_history_jump.remove(&tab_id);
+            self.loaded_home_tabs.remove(&tab_id);
+            self.reader_mode_tabs.remove(&tab_id);
+            self.tab_favicons.remove(&tab_id);
+            self.crashed_tab_info.remove(&tab_id);
+            self.tab_status_text.remove(&tab_id);
+            self.tab_loading_progress.remove(&tab_id);
+            self.last_preview_capture.remove(&tab_id);
+            self.last_recorded_history.remove(&tab_id);
+            self.clear_pending_permissions_for_tabs(&[tab_id]);
             self.closing_after_merge = true;
-            self.flush_session_if_primary();
             unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }

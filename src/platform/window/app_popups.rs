@@ -439,8 +439,8 @@ impl BrowserApp {
         } else if let Some(ref db) = self.db {
             (
                 db.list_bookmarks().unwrap_or_default(),
-                db.search_history("", 16).unwrap_or_default(),
-                db.list_downloads(16).unwrap_or_default(),
+                db.search_history("", 50).unwrap_or_default(),
+                db.list_downloads(50).unwrap_or_default(),
             )
         } else {
             (Vec::new(), Vec::new(), Vec::new())

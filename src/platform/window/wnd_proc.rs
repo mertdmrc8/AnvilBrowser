@@ -298,8 +298,22 @@ pub(super) fn should_clear_history_on_exit(
     is_private: bool,
     is_secondary_window: bool,
     clear_history_on_exit: bool,
+    closing_after_merge: bool,
 ) -> bool {
-    !is_private && !is_secondary_window && clear_history_on_exit
+    !is_private && !is_secondary_window && !closing_after_merge && clear_history_on_exit
+}
+
+pub(super) fn can_accept_copydata(
+    shutting_down: bool,
+    modal_depth: u32,
+    closing_after_merge: bool,
+    updating_shutdown: bool,
+) -> bool {
+    !shutting_down && modal_depth == 0 && !closing_after_merge && !updating_shutdown
+}
+
+pub(super) fn is_secondary_launch(args: &LaunchArgs) -> bool {
+    args.force_new_window || args.detach_tab_file.is_some()
 }
 
 pub(super) fn build_close_confirm_prompt(
@@ -591,6 +605,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
     let hover_visible_flag = popup_host.hover_visible_flag();
     let find_visible_flag = popup_host.find_visible_flag();
 
+    let is_secondary_window = is_secondary_launch(&args);
     let mut app = BrowserApp::new(
         hwnd,
         url_edit,
@@ -602,7 +617,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         find_visible_flag,
         paths,
         is_private,
-        args.force_new_window,
+        is_secondary_window,
         dpi_scale,
         client_w,
         client_h,
@@ -2674,10 +2689,18 @@ unsafe extern "system" fn main_wnd_proc(
                     let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, len);
                     if let Some(payload) = decode_transferred_tab(cds.dwData, bytes) {
                         let accepted = with_ctx(hwnd, |ctx| {
-                            if ctx.modal_depth.get() > 0 {
+                            if ctx.shutting_down.get() || ctx.modal_depth.get() > 0 {
                                 return None;
                             }
                             if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                                if !can_accept_copydata(
+                                    ctx.shutting_down.get(),
+                                    ctx.modal_depth.get(),
+                                    app.closing_after_merge,
+                                    app.updating_shutdown,
+                                ) {
+                                    return None;
+                                }
                                 app.accept_merged_tab(payload);
                                 Some(app.take_deferred_ops())
                             } else {
@@ -2696,19 +2719,33 @@ unsafe extern "system" fn main_wnd_proc(
                         return LRESULT(0);
                     }
                     if let Some(urls) = decode_copydata_urls(cds.dwData, bytes) {
-                        if let Some(ops) = with_ctx(hwnd, |ctx| {
+                        let accepted = with_ctx(hwnd, |ctx| {
+                            if ctx.shutting_down.get() || ctx.modal_depth.get() > 0 {
+                                return None;
+                            }
                             if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                                if !can_accept_copydata(
+                                    ctx.shutting_down.get(),
+                                    ctx.modal_depth.get(),
+                                    app.closing_after_merge,
+                                    app.updating_shutdown,
+                                ) {
+                                    return None;
+                                }
                                 for url in urls {
                                     app.open_new_tab(url);
                                 }
-                                app.take_deferred_ops()
+                                Some(app.take_deferred_ops())
                             } else {
-                                Vec::new()
+                                None
                             }
-                        }) {
+                        })
+                        .flatten();
+                        if let Some(ops) = accepted {
                             run_deferred_ops(hwnd, ops);
+                            return LRESULT(1);
                         }
-                        return LRESULT(1);
+                        return LRESULT(0);
                     }
                 }
             }
@@ -3106,6 +3143,7 @@ unsafe extern "system" fn main_wnd_proc(
                             app.is_private,
                             app.is_secondary_window,
                             app.settings.clear_history_on_exit,
+                            app.closing_after_merge,
                         ) {
                             if let Some(ref db) = app.db {
                                 let _ = db.clear_history();
@@ -3241,6 +3279,7 @@ unsafe extern "system" fn main_wnd_proc(
                         app.is_private,
                         app.is_secondary_window,
                         app.settings.clear_history_on_exit,
+                        app.closing_after_merge,
                     ) {
                         if let Some(ref db) = app.db {
                             let _ = db.clear_history();

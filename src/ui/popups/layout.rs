@@ -2707,12 +2707,13 @@ pub(super) fn build_popover_regions_with_scroll(
 
             let footer_h = s(34);
             let list_bottom = height - footer_h - s(6);
+            let list_clip = Rect::new(0, y, width, (list_bottom - y).max(s(40)));
             let row_h = s(40);
             match active_tab {
                 LibraryTab::Bookmarks => {
                     if data.bookmarks.is_empty() {
                         regions.push(HitRegion {
-                clip: None,
+                            clip: None,
                             rect: Rect::new(pad, y + s(40), inner_w, s(24)),
                             action: None,
                             kind: RegionKind::StaticLabel {
@@ -2725,15 +2726,25 @@ pub(super) fn build_popover_regions_with_scroll(
                             },
                         });
                     } else {
+                        content_clip = Some(list_clip);
+                        let item_count = data.bookmarks.len().min(MAX_LIBRARY_ITEMS);
+                        let total_h = item_count as i32 * row_h;
+                        let calc_max = (total_h - list_clip.h).max(0);
+                        let clamped = scroll_offset.clamp(0, calc_max);
+                        let right_pad = if calc_max > 0 { s(14) } else { s(8) };
+                        let mut cur_y = list_clip.y - clamped;
+                        let rm_sz = s(22);
                         for bm in data.bookmarks.iter().take(MAX_LIBRARY_ITEMS) {
-                            if y + row_h > list_bottom {
-                                break;
-                            }
-                            let rm_sz = s(22);
-                            let subtitle = extract_domain(&bm.url).unwrap_or_else(|| bm.url.clone());
+                            let subtitle =
+                                extract_domain(&bm.url).unwrap_or_else(|| bm.url.clone());
                             regions.push(HitRegion {
-                clip: None,
-                                rect: Rect::new(s(8), y, width - s(16) - rm_sz - s(4), row_h),
+                                clip: Some(list_clip),
+                                rect: Rect::new(
+                                    s(8),
+                                    cur_y,
+                                    (width - s(8) - right_pad - rm_sz - s(4)).max(s(40)),
+                                    row_h,
+                                ),
                                 action: Some(PopupAction::Navigate(bm.url.clone())),
                                 kind: RegionKind::ListRow {
                                     icon: IconId::Pin,
@@ -2747,10 +2758,10 @@ pub(super) fn build_popover_regions_with_scroll(
                                 },
                             });
                             regions.push(HitRegion {
-                clip: None,
+                                clip: Some(list_clip),
                                 rect: Rect::new(
-                                    width - s(8) - rm_sz,
-                                    y + (row_h - rm_sz) / 2,
+                                    width - right_pad - rm_sz,
+                                    cur_y + (row_h - rm_sz) / 2,
                                     rm_sz,
                                     rm_sz,
                                 ),
@@ -2759,14 +2770,15 @@ pub(super) fn build_popover_regions_with_scroll(
                                     icon: IconId::Close,
                                 },
                             });
-                            y += row_h;
+                            cur_y += row_h;
                         }
+                        max_scroll = calc_max;
                     }
                 }
                 LibraryTab::History => {
                     if data.history.is_empty() {
                         regions.push(HitRegion {
-                clip: None,
+                            clip: None,
                             rect: Rect::new(pad, y + s(40), inner_w, s(24)),
                             action: None,
                             kind: RegionKind::StaticLabel {
@@ -2779,15 +2791,24 @@ pub(super) fn build_popover_regions_with_scroll(
                             },
                         });
                     } else {
+                        content_clip = Some(list_clip);
+                        let item_count = data.history.len().min(MAX_LIBRARY_ITEMS);
+                        let total_h = item_count as i32 * row_h;
+                        let calc_max = (total_h - list_clip.h).max(0);
+                        let clamped = scroll_offset.clamp(0, calc_max);
+                        let right_pad = if calc_max > 0 { s(14) } else { s(8) };
+                        let mut cur_y = list_clip.y - clamped;
                         for item in data.history.iter().take(MAX_LIBRARY_ITEMS) {
-                            if y + row_h > list_bottom {
-                                break;
-                            }
                             let subtitle =
                                 extract_domain(&item.url).unwrap_or_else(|| item.url.clone());
                             regions.push(HitRegion {
-                clip: None,
-                                rect: Rect::new(s(8), y, width - s(16), row_h),
+                                clip: Some(list_clip),
+                                rect: Rect::new(
+                                    s(8),
+                                    cur_y,
+                                    (width - s(8) - right_pad).max(s(40)),
+                                    row_h,
+                                ),
                                 action: Some(PopupAction::Navigate(item.url.clone())),
                                 kind: RegionKind::ListRow {
                                     icon: IconId::Globe,
@@ -2801,14 +2822,15 @@ pub(super) fn build_popover_regions_with_scroll(
                                         .then(|| format!("×{}", item.visit_count)),
                                 },
                             });
-                            y += row_h;
+                            cur_y += row_h;
                         }
+                        max_scroll = calc_max;
                     }
                 }
                 LibraryTab::Downloads => {
                     if data.downloads.is_empty() {
                         regions.push(HitRegion {
-                clip: None,
+                            clip: None,
                             rect: Rect::new(pad, y + s(40), inner_w, s(24)),
                             action: None,
                             kind: RegionKind::StaticLabel {
@@ -2821,10 +2843,14 @@ pub(super) fn build_popover_regions_with_scroll(
                             },
                         });
                     } else {
+                        content_clip = Some(list_clip);
+                        let item_count = data.downloads.len().min(MAX_LIBRARY_ITEMS);
+                        let total_h = item_count as i32 * row_h;
+                        let calc_max = (total_h - list_clip.h).max(0);
+                        let clamped = scroll_offset.clamp(0, calc_max);
+                        let right_pad = if calc_max > 0 { s(14) } else { s(8) };
+                        let mut cur_y = list_clip.y - clamped;
                         for dl in data.downloads.iter().take(MAX_LIBRARY_ITEMS) {
-                            if y + row_h > list_bottom {
-                                break;
-                            }
                             let status_tr = match dl.status.as_str() {
                                 "in_progress" => "İndiriliyor",
                                 "completed" => "Tamamlandı",
@@ -2832,8 +2858,13 @@ pub(super) fn build_popover_regions_with_scroll(
                                 other => other,
                             };
                             regions.push(HitRegion {
-                clip: None,
-                                rect: Rect::new(s(8), y, width - s(16), row_h),
+                                clip: Some(list_clip),
+                                rect: Rect::new(
+                                    s(8),
+                                    cur_y,
+                                    (width - s(8) - right_pad).max(s(40)),
+                                    row_h,
+                                ),
                                 action: Some(PopupAction::OpenDownload(dl.id)),
                                 kind: RegionKind::ListRow {
                                     icon: IconId::Download,
@@ -2842,8 +2873,9 @@ pub(super) fn build_popover_regions_with_scroll(
                                     badge: Some(status_tr.to_string()),
                                 },
                             });
-                            y += row_h;
+                            cur_y += row_h;
                         }
+                        max_scroll = calc_max;
                     }
                 }
             }

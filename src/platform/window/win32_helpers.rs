@@ -1278,8 +1278,9 @@ pub(super) fn find_anvil_drop_target_window(
     screen_y: i32,
 ) -> Option<HWND> {
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect, IsIconic,
-        IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        EnumWindows, GetClassNameW, GetLayeredWindowAttributes, GetWindow, GetWindowLongW,
+        GetWindowRect, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
     };
     use windows_core::BOOL;
 
@@ -1306,8 +1307,19 @@ pub(super) fn find_anvil_drop_target_window(
                 }
             }
             let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            if (ex_style & WS_EX_TRANSPARENT.0) != 0 && (ex_style & WS_EX_LAYERED.0) != 0 {
-                return BOOL(1);
+            if (ex_style & WS_EX_LAYERED.0) != 0 {
+                if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+                    return BOOL(1);
+                }
+                let mut alpha: u8 = 255;
+                let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags))
+                    .is_ok()
+                    && (flags.0 & LWA_ALPHA.0) != 0
+                    && alpha == 0
+                {
+                    return BOOL(1);
+                }
             }
         }
         let mut rc = RECT::default();
@@ -1421,24 +1433,49 @@ pub(super) fn send_tab_drag_hover(target: HWND, hovering: bool, screen_x: i32, s
 
 /// Synchronously transfers a validated [`crate::single_instance::TransferredTabPayload`] to
 /// `target_hwnd` via `WM_COPYDATA` (`COPYDATA_MERGE_TAB_MAGIC`) with a 2-second timeout.
+/// Re-verifies `IsWindow(target_hwnd)` and exact expected window class immediately before sending
+/// (preventing stale/recycled HWND hazards across modal dialogs) and grants foreground permission
+/// via `AllowSetForegroundWindow`.
 /// Returns `true` only when `target_hwnd` accepted and processed the tab (`result == 1`).
 pub(super) fn send_merge_tab_copydata(
     sender_hwnd: HWND,
     target_hwnd: HWND,
+    is_private: bool,
     payload: &crate::single_instance::TransferredTabPayload,
 ) -> bool {
     use std::ffi::c_void;
     use windows::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_COPYDATA,
+        AllowSetForegroundWindow, GetClassNameW, GetWindowThreadProcessId, IsIconic, IsWindow,
+        SendMessageTimeoutW, SetForegroundWindow, ShowWindow, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+        SW_RESTORE, WM_COPYDATA,
     };
 
     if target_hwnd.0.is_null() || target_hwnd == sender_hwnd {
         return false;
     }
+    if !unsafe { IsWindow(Some(target_hwnd)).as_bool() } {
+        return false;
+    }
+    let mut cls_buf = [0u16; 64];
+    let cls_len = unsafe { GetClassNameW(target_hwnd, &mut cls_buf) };
+    if cls_len <= 0 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+    if cls != expected_window_class_for_mode(is_private) {
+        return false;
+    }
     let Some(bytes) = crate::single_instance::encode_transferred_tab(payload) else {
         return false;
     };
+    let mut target_pid: u32 = 0;
+    let _ = unsafe { GetWindowThreadProcessId(target_hwnd, Some(&mut target_pid)) };
+    if target_pid != 0 {
+        unsafe {
+            let _ = AllowSetForegroundWindow(target_pid);
+        }
+    }
     let cds = COPYDATASTRUCT {
         dwData: crate::single_instance::COPYDATA_MERGE_TAB_MAGIC,
         cbData: bytes.len() as u32,
@@ -1456,7 +1493,16 @@ pub(super) fn send_merge_tab_copydata(
             Some(&mut result),
         )
     };
-    sent.0 != 0 && result == 1
+    let accepted = sent.0 != 0 && result == 1;
+    if accepted && unsafe { IsWindow(Some(target_hwnd)).as_bool() } {
+        unsafe {
+            if IsIconic(target_hwnd).as_bool() {
+                let _ = ShowWindow(target_hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(target_hwnd);
+        }
+    }
+    accepted
 }
 
 /// Broadcasts `AnvilBrowser_PrepareUpdateClose_v1` to all sibling AnvilBrowser top-level windows

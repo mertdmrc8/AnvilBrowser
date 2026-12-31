@@ -279,6 +279,19 @@ impl BrowserDb {
         Ok(())
     }
 
+    pub fn update_history_title(&self, url: &str, title: &str) -> Result<(), rusqlite::Error> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() || trimmed == url {
+            return Ok(());
+        }
+        let title_folded = fold_tr_index(trimmed);
+        let mut stmt = self.conn.prepare_cached(
+            "UPDATE history SET title = ?2, title_folded = ?3 WHERE url = ?1",
+        )?;
+        stmt.execute(params![url, trimmed, title_folded])?;
+        Ok(())
+    }
+
     pub fn search_history(
         &self,
         query: &str,
@@ -3276,5 +3289,28 @@ mod tests {
         assert_eq!(db.delete_history_by_domain("example.com").unwrap(), 0);
         assert_eq!(db.delete_history_by_domain("sub.example.com").unwrap(), 1);
         assert_eq!(db.search_history("", 20).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn update_history_title_updates_title_and_folded_index_without_inflating_visit_count() {
+        let db = BrowserDb::open_in_memory().unwrap();
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        db.add_history(url, "", 1_000).unwrap();
+
+        // Real title arriving later updates title & title_folded without bumping visit_count.
+        db.update_history_title(url, "  İstanbul Akşamları — Canlı Yayın  ")
+            .unwrap();
+        let rows = db.search_history("istanbul", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].url, url);
+        assert_eq!(rows[0].title, "İstanbul Akşamları — Canlı Yayın");
+        assert_eq!(rows[0].visit_count, 1);
+
+        // Blank or URL-identical titles are ignored and never clobber the real title.
+        db.update_history_title(url, "   ").unwrap();
+        db.update_history_title(url, url).unwrap();
+        let after = db.search_history("", 10).unwrap();
+        assert_eq!(after[0].title, "İstanbul Akşamları — Canlı Yayın");
+        assert_eq!(after[0].visit_count, 1);
     }
 }

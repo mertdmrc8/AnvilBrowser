@@ -12,8 +12,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TRACKMOUSEEVENT, VK_CONTROL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, IsZoomed, KillTimer, LoadCursorW, PostMessageW, SetCursor, IDC_HAND, IDC_SIZEALL,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
+    GetCursorPos, IsIconic, IsZoomed, KillTimer, LoadCursorW, PostMessageW, SetCursor, IDC_HAND,
+    IDC_SIZEALL, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
 };
 
 use crate::adblock_engine::AdblockService;
@@ -149,9 +149,18 @@ impl BrowserApp {
                     }
                 }
                 WebViewEvent::TitleChanged(tab_id, title) => {
+                    let mut update_url = None;
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         if !title.trim().is_empty() {
                             tab.title = title;
+                            if !self.is_private && extract_domain(&tab.url).is_some() {
+                                update_url = Some(tab.url.clone());
+                            }
+                        }
+                    }
+                    if let Some(url) = update_url {
+                        if let (Some(ref db), Some(tab)) = (&self.db, self.session.tab(tab_id)) {
+                            let _ = db.update_history_title(&url, &tab.title);
                         }
                     }
                     needs_paint = true;
@@ -225,6 +234,12 @@ impl BrowserApp {
                             self.loaded_home_tabs.remove(&tab_id);
                         }
                         self.load_tab_favicon_from_cache(tab_id, u);
+                        let title = self
+                            .session
+                            .tab(tab_id)
+                            .map(|t| t.title.clone())
+                            .unwrap_or_default();
+                        self.record_history_visit_if_needed(tab_id, u, &title, now_ms);
                     }
                     if tab_id == self.session.focused_tab_id() {
                         self.sync_url_display();
@@ -305,13 +320,13 @@ impl BrowserApp {
                     } else {
                         self.tab_loading_progress.remove(&tab_id);
                     }
-                    if ok && !self.is_private {
-                        if let (Some(ref db), Some(tab)) =
-                            (&self.db, self.session.tab(tab_id))
+                    if ok {
+                        if let Some((url, title)) = self
+                            .session
+                            .tab(tab_id)
+                            .map(|t| (t.url.clone(), t.title.clone()))
                         {
-                            if extract_domain(&tab.url).is_some() {
-                                let _ = db.add_history(&tab.url, &tab.title, now_ms as i64);
-                            }
+                            self.record_history_visit_if_needed(tab_id, &url, &title, now_ms);
                         }
                     }
                     if tab_id == self.session.focused_tab_id() {
@@ -782,6 +797,7 @@ impl BrowserApp {
                     let is_visible = self.session.visible_tab_ids().contains(&tab_id);
                     if !is_visible {
                         self.loaded_home_tabs.remove(&tab_id);
+                        self.last_recorded_history.remove(&tab_id);
                         if let Some(tab) = self.session.tab_mut(tab_id) {
                             tab.lifecycle = TabLifecycleState::Sleeping;
                             if let Some(y) = scroll_y {
@@ -2046,6 +2062,18 @@ impl BrowserApp {
     pub(super) fn on_maintenance_timer(&mut self) {
         self.drain_webview_events();
         self.drain_chrome_all_import();
+        if let Some(ref mut drag) = self.tab_drag {
+            if let Some(target_hwnd) = drag.merge_target_hwnd {
+                let mut pt = POINT::default();
+                let (sx, sy) = if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                    (pt.x, pt.y)
+                } else {
+                    (0, 0)
+                };
+                send_tab_drag_hover(target_hwnd, true, sx, sy);
+                drag.merge_hover_last_ping = Some(Instant::now());
+            }
+        }
         let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
         let wants_ram = !self.settings.game_flow_mode
             && !minimized
@@ -3320,6 +3348,7 @@ impl BrowserApp {
         self.active_permission_request = None;
         self.pending_permission_queue.clear();
         self.private_completed_downloads.clear();
+        self.last_recorded_history.clear();
         if let Some(drag) = self.tab_drag.take() {
             if let Some(target_hwnd) = drag.merge_target_hwnd {
                 send_tab_drag_hover(target_hwnd, false, 0, 0);

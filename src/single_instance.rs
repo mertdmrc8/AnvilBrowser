@@ -227,16 +227,79 @@ pub fn decode_copydata_urls(dw_data: usize, bytes: &[u8]) -> Option<Vec<String>>
     (!safe.is_empty()).then_some(safe)
 }
 
+fn path_has_dot_segment(raw: &str) -> bool {
+    raw.split(['\\', '/']).any(|seg| seg == "." || seg == "..")
+}
+
+fn paths_equal_normalized(a: &Path, b: &Path) -> bool {
+    if !a.is_absolute() || !b.is_absolute() {
+        return false;
+    }
+    let a_comps: Vec<Component<'_>> = a.components().collect();
+    let b_comps: Vec<Component<'_>> = b.components().collect();
+    if a_comps.len() != b_comps.len() {
+        return false;
+    }
+    a_comps.iter().zip(b_comps.iter()).all(|(ca, cb)| match (ca, cb) {
+        (Component::RootDir, Component::RootDir) => true,
+        (Component::Prefix(pa), Component::Prefix(pb)) => pa
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&pb.as_os_str().to_string_lossy()),
+        (Component::Normal(sa), Component::Normal(sb)) => {
+            #[cfg(windows)]
+            {
+                sa.to_string_lossy()
+                    .eq_ignore_ascii_case(&sb.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                sa == sb
+            }
+        }
+        _ => false,
+    })
+}
+
+fn is_valid_detach_file_name(name: &str) -> bool {
+    name.starts_with("anvil-detach-")
+        && name.ends_with(".json")
+        && name.len() > "anvil-detach-.json".len()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 fn is_safe_detach_payload_path(path: &Path) -> bool {
-    let raw = path.to_string_lossy();
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty() || trimmed != raw || trimmed.chars().any(char::is_control) {
         return false;
     }
     if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
         return false;
     }
-    !path.components().any(|c| matches!(c, Component::ParentDir))
+    if !path.is_absolute() || path_has_dot_segment(trimmed) {
+        return false;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return false;
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_valid_detach_file_name(file_name) {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    paths_equal_normalized(parent, &std::env::temp_dir())
 }
 
 fn normalize_safe_transfer_url(raw: &str) -> Option<String> {
@@ -302,13 +365,40 @@ fn sanitize_transferred_tab(mut payload: TransferredTabPayload) -> Option<Transf
 
 /// Validates, sanitizes, and serializes a [`TransferredTabPayload`] into a bounded JSON byte
 /// buffer (`<= MAX_COPYDATA_BYTES`) suitable for cross-process `WM_COPYDATA` or temp-file handoff.
+/// When the serialized payload exceeds `MAX_COPYDATA_BYTES`, progressively trims the history entry
+/// farthest from `history_index` down to `[url]` at index `0`.
 pub fn encode_transferred_tab(payload: &TransferredTabPayload) -> Option<Vec<u8>> {
-    let sanitized = sanitize_transferred_tab(payload.clone())?;
-    let bytes = serde_json::to_vec(&sanitized).ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_COPYDATA_BYTES {
-        return None;
+    let mut sanitized = sanitize_transferred_tab(payload.clone())?;
+    loop {
+        let bytes = serde_json::to_vec(&sanitized).ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        if bytes.len() <= MAX_COPYDATA_BYTES {
+            return Some(bytes);
+        }
+        let len = sanitized.history_entries.len();
+        if len <= 1 {
+            if len == 1 && sanitized.history_entries[0] != sanitized.url {
+                sanitized.history_entries[0] = sanitized.url.clone();
+                sanitized.history_index = 0;
+                continue;
+            }
+            return None;
+        }
+        let idx = sanitized.history_index.min(len - 1);
+        let dist_front = idx;
+        let dist_back = (len - 1).saturating_sub(idx);
+        if dist_front >= dist_back && idx > 0 {
+            sanitized.history_entries.remove(0);
+            sanitized.history_index = idx - 1;
+        } else if idx < len - 1 {
+            sanitized.history_entries.pop();
+        } else {
+            sanitized.history_entries = vec![sanitized.url.clone()];
+            sanitized.history_index = 0;
+        }
     }
-    Some(bytes)
 }
 
 /// Decodes and strictly validates a `WM_COPYDATA` [`TransferredTabPayload`], checking magic bytes,
@@ -358,31 +448,37 @@ pub fn write_detach_tab_payload_file(payload: &TransferredTabPayload) -> Option<
     None
 }
 
-/// Reads, validates, and unconditionally deletes a detached-tab payload file.
-/// Rejects paths containing `..`, UNC paths, symlinks/non-regular files, and payloads exceeding
-/// `MAX_COPYDATA_BYTES`.
+/// Reads, validates, and deletes a detached-tab payload file inside `std::env::temp_dir()`.
+/// Strictly rejects paths outside `temp_dir`, filenames not matching `anvil-detach-*.json`
+/// (including NTFS Alternate Data Streams), directory junctions/symlinks, and payloads exceeding
+/// `MAX_COPYDATA_BYTES`. Only deletes the file after payload validation succeeds.
 pub fn consume_detach_tab_payload_file(path: &Path) -> Option<TransferredTabPayload> {
     if !is_safe_detach_payload_path(path) {
         return None;
     }
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
+    let file_name = path.file_name()?.to_str()?;
+    let parent = path.parent()?;
+    let canon_temp_dir = std::fs::canonicalize(std::env::temp_dir()).ok()?;
+    let canon_parent = std::fs::canonicalize(parent).ok()?;
+    if canon_parent != canon_temp_dir {
+        return None;
+    }
+    let safe_path = canon_temp_dir.join(file_name);
+    let meta = std::fs::symlink_metadata(&safe_path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_COPYDATA_BYTES as u64 {
         return None;
     }
     let mut bytes = Vec::new();
-    let read_ok = match std::fs::File::open(path) {
-        Ok(file) => file
-            .take((MAX_COPYDATA_BYTES as u64).saturating_add(1))
-            .read_to_end(&mut bytes)
-            .is_ok(),
-        Err(_) => false,
-    };
-    // Unconditionally delete the one-shot temp file right after reading (even if corrupt/oversized).
-    let _ = std::fs::remove_file(path);
-    if !read_ok || meta.len() > MAX_COPYDATA_BYTES as u64 || bytes.len() > MAX_COPYDATA_BYTES {
+    let file = std::fs::File::open(&safe_path).ok()?;
+    file.take((MAX_COPYDATA_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_COPYDATA_BYTES {
         return None;
     }
-    decode_transferred_tab(COPYDATA_MERGE_TAB_MAGIC, &bytes)
+    let payload = decode_transferred_tab(COPYDATA_MERGE_TAB_MAGIC, &bytes)?;
+    let _ = std::fs::remove_file(&safe_path);
+    Some(payload)
 }
 
 /// Best-effort sweep of stale `anvil-detach-*.json` temp files older than 5 minutes.
@@ -900,6 +996,72 @@ mod tests {
     }
 
     #[test]
+    fn encode_transferred_tab_trims_oversized_history_preserving_current_and_nearby() {
+        // 80 URLs each ~1100 bytes => > 88 KiB raw (> 64 KiB MAX_COPYDATA_BYTES).
+        let long_pad = "x".repeat(1050);
+        let history_entries: Vec<String> = (0..80)
+            .map(|i| format!("https://example.com/page/{i:03}?pad={long_pad}"))
+            .collect();
+        let current_idx = 45;
+        let current_url = history_entries[current_idx].clone();
+        let payload = TransferredTabPayload {
+            url: current_url.clone(),
+            title: "Long History Tab".to_string(),
+            pinned: false,
+            muted: false,
+            zoom_factor: 1.0,
+            scroll_y: 120.0,
+            history_entries: history_entries.clone(),
+            history_index: current_idx,
+            screen_x: 100,
+            screen_y: 200,
+        };
+        let raw_len = serde_json::to_vec(&payload).unwrap().len();
+        assert!(
+            raw_len > MAX_COPYDATA_BYTES,
+            "precondition: raw payload ({raw_len}) must exceed MAX_COPYDATA_BYTES"
+        );
+
+        let encoded = encode_transferred_tab(&payload).expect("must trim oversized history");
+        assert!(encoded.len() <= MAX_COPYDATA_BYTES);
+        let decoded = decode_transferred_tab(COPYDATA_MERGE_TAB_MAGIC, &encoded)
+            .expect("trimmed payload must decode");
+        assert_eq!(decoded.url, current_url);
+        assert_eq!(decoded.history_entries[decoded.history_index], current_url);
+        assert!(decoded.history_entries.len() < 80);
+        assert!(
+            decoded.history_entries.len() >= 10,
+            "should preserve substantial nearby history, got {}",
+            decoded.history_entries.len()
+        );
+        // Immediate back & forward neighbors around index 45 must survive trimming.
+        assert_eq!(
+            decoded.history_entries[decoded.history_index - 1],
+            history_entries[current_idx - 1]
+        );
+        assert_eq!(
+            decoded.history_entries[decoded.history_index + 1],
+            history_entries[current_idx + 1]
+        );
+
+        // Even a 1-entry payload exceeding MAX_COPYDATA_BYTES still returns None.
+        let huge_url = format!("https://example.com/?q={}", "a".repeat(MAX_COPYDATA_BYTES));
+        let impossible = TransferredTabPayload {
+            url: huge_url.clone(),
+            title: "Huge".to_string(),
+            pinned: false,
+            muted: false,
+            zoom_factor: 1.0,
+            scroll_y: 0.0,
+            history_entries: vec![huge_url],
+            history_index: 0,
+            screen_x: 0,
+            screen_y: 0,
+        };
+        assert_eq!(encode_transferred_tab(&impossible), None);
+    }
+
+    #[test]
     fn detach_tab_payload_file_write_consume_deletes_and_rejects_unsafe_paths() {
         let payload = TransferredTabPayload {
             url: "https://rust-lang.org/learn".to_string(),
@@ -922,68 +1084,110 @@ mod tests {
         assert_eq!(consumed, payload);
         assert!(
             !path.exists(),
-            "detach payload temp file must be deleted unconditionally after consume"
+            "detach payload temp file must be deleted after valid consume"
         );
         // Second consume returns None cleanly.
         assert_eq!(consume_detach_tab_payload_file(&path), None);
 
-        // ParentDir traversal and UNC paths are rejected.
+        // ParentDir traversal, relative, ADS, and UNC paths are rejected.
         assert_eq!(
-            consume_detach_tab_payload_file(Path::new(r"C:\Temp\..\evil.json")),
+            consume_detach_tab_payload_file(Path::new(r"C:\Temp\..\anvil-detach-1-1.json")),
             None
         );
         assert_eq!(
-            consume_detach_tab_payload_file(Path::new(r"\\evil-server\share\detach.json")),
+            consume_detach_tab_payload_file(Path::new(r"\\evil-server\share\anvil-detach-1-1.json")),
             None
         );
+        assert_eq!(
+            consume_detach_tab_payload_file(Path::new("anvil-detach-1-1.json")),
+            None
+        );
+        let ads_path = std::env::temp_dir().join("anvil-detach-1-1.json:evil");
+        assert!(!is_safe_detach_payload_path(&ads_path));
+        assert_eq!(consume_detach_tab_payload_file(&ads_path), None);
 
-        // Corrupt regular temp file is still deleted unconditionally.
-        let dir = unique_temp_dir("corrupt_detach");
-        let corrupt = dir.join("anvil-detach-corrupt.json");
+        // A file outside std::env::temp_dir() (even with matching filename) is rejected AND remains intact.
+        let dir = unique_temp_dir("outside_detach");
+        let outside = dir.join("anvil-detach-outside.json");
+        let valid_bytes = encode_transferred_tab(&payload).unwrap();
+        fs::write(&outside, &valid_bytes).unwrap();
+        assert_eq!(consume_detach_tab_payload_file(&outside), None);
+        assert!(
+            outside.exists(),
+            "file outside temp_dir must NEVER be deleted"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // A file directly inside temp_dir WITHOUT `anvil-detach-*.json` name is rejected AND remains intact.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let wrong_name = std::env::temp_dir().join(format!(
+            "anvil_other_file_{}_{nanos}.json",
+            std::process::id()
+        ));
+        fs::write(&wrong_name, &valid_bytes).unwrap();
+        assert_eq!(consume_detach_tab_payload_file(&wrong_name), None);
+        assert!(
+            wrong_name.exists(),
+            "file in temp_dir without anvil-detach-*.json name must NEVER be deleted"
+        );
+        let _ = fs::remove_file(&wrong_name);
+
+        // Corrupt `anvil-detach-*.json` inside temp_dir fails validation and is not blindly deleted.
+        let corrupt = std::env::temp_dir().join(format!(
+            "anvil-detach-corrupt-{}-{nanos}.json",
+            std::process::id()
+        ));
         fs::write(&corrupt, b"{not valid json").unwrap();
         assert_eq!(consume_detach_tab_payload_file(&corrupt), None);
-        assert!(!corrupt.exists(), "corrupt detach file must be cleaned up");
-        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            corrupt.exists(),
+            "non-payload file must remain intact if decode fails"
+        );
+        let _ = fs::remove_file(&corrupt);
     }
 
     #[test]
     fn parse_launch_args_handles_detach_tab_file_flag_and_rejects_traversal() {
+        let valid1 = std::env::temp_dir().join("anvil-detach-1-1.json");
+        let valid1_str = valid1.to_str().unwrap();
         let p1 = parse_launch_args([
             "anvil-browser.exe",
             "--new-window",
             "--detach-tab-file",
-            r"C:\Temp\anvil-detach-1-1.json",
+            valid1_str,
             "--",
             "https://example.com/",
         ]);
-        assert_eq!(
-            p1.detach_tab_file,
-            Some(PathBuf::from(r"C:\Temp\anvil-detach-1-1.json"))
-        );
+        assert_eq!(p1.detach_tab_file, Some(valid1));
 
-        let p2 = parse_launch_args([
-            "anvil-browser.exe",
-            "--private",
-            r"--detach-tab-file=C:\Temp\anvil-detach-2-3.json",
-        ]);
+        let valid2 = std::env::temp_dir().join("anvil-detach-2-3.json");
+        let eq_arg = format!("--detach-tab-file={}", valid2.to_str().unwrap());
+        let p2 = parse_launch_args(["anvil-browser.exe", "--private", eq_arg.as_str()]);
         assert!(p2.is_private);
-        assert_eq!(
-            p2.detach_tab_file,
-            Some(PathBuf::from(r"C:\Temp\anvil-detach-2-3.json"))
-        );
+        assert_eq!(p2.detach_tab_file, Some(valid2));
 
-        // Traversal and UNC paths rejected.
-        let p_bad1 = parse_launch_args([
-            "anvil-browser.exe",
-            "--detach-tab-file",
+        // Traversal, UNC, outside temp_dir, wrong filename, relative, and ADS paths are rejected.
+        let outside_subdir = std::env::temp_dir()
+            .join("subdir")
+            .join("anvil-detach-1-1.json");
+        let wrong_name = std::env::temp_dir().join("secret.json");
+        let ads_name = std::env::temp_dir().join("anvil-detach-1-1.json:stream");
+        for bad in [
             r"C:\Temp\..\secret.json",
-        ]);
-        assert_eq!(p_bad1.detach_tab_file, None);
-
-        let p_bad2 = parse_launch_args([
-            "anvil-browser.exe",
-            r"--detach-tab-file=\\attacker\share\tab.json",
-        ]);
-        assert_eq!(p_bad2.detach_tab_file, None);
+            r"\\attacker\share\anvil-detach-1-1.json",
+            "anvil-detach-1-1.json",
+            outside_subdir.to_str().unwrap(),
+            wrong_name.to_str().unwrap(),
+            ads_name.to_str().unwrap(),
+        ] {
+            let parsed = parse_launch_args(["anvil-browser.exe", "--detach-tab-file", bad]);
+            assert_eq!(
+                parsed.detach_tab_file, None,
+                "must reject unsafe detach path: {bad}"
+            );
+        }
     }
 }
