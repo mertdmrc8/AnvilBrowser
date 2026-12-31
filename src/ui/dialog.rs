@@ -1284,9 +1284,11 @@ pub(crate) fn render_dialog_bgra(
             let track_y = layout.body_rect.y + scale_px(2, dpi);
             let track_h = (layout.body_rect.h - scale_px(4, dpi)).max(16);
             let total_h = layout.body_content_h.max(layout.body_rect.h + 1);
+            let max_thumb_h = (track_h as f32).max(1.0);
+            let min_thumb_h = (scale_px(22, dpi) as f32).min(max_thumb_h);
             let thumb_h = ((layout.body_rect.h as f32 / total_h as f32) * track_h as f32)
                 .round()
-                .clamp(scale_px(22, dpi) as f32, track_h as f32) as i32;
+                .clamp(min_thumb_h, max_thumb_h) as i32;
             let travel = (track_h - thumb_h).max(0);
             let thumb_y = track_y
                 + ((clamped_scroll as f32 / layout.max_scroll as f32) * travel as f32).round()
