@@ -31,7 +31,8 @@ use crate::ui::layout::{
 use crate::ui::popups::{
     permission_label_tr, AutocompleteEntry, BookmarkPopoverModel, CommandEntry,
     DownloadFlyoutItem, DownloadsPopoverModel, HoverPreviewData, LibraryTab, PasswordSummary,
-    PermissionPopoverModel, PopoverData, PopupAction, PopupKind, RamTabEntry, SettingsCategory,
+    PermissionPopoverModel, PopoverData, PopupAction, PopupKind, RamTabEntry, SavePasswordModel,
+    SettingsCategory, UrlBarContextModel,
 };
 use crate::ui::BookmarkBarSlot;
 use crate::updater::{self, UpdateEvent};
@@ -410,6 +411,15 @@ impl BrowserApp {
 
         let (update_status_text, update_available_version, update_busy) =
             self.update_ui_fields();
+        let update_missing_sha256 = matches!(
+            &self.update_state,
+            UpdateUiState::Available(info)
+                if info
+                    .expected_sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+        );
         let update_restart_ready =
             matches!(self.update_state, UpdateUiState::InstalledPortable { .. });
         PopoverData {
@@ -428,6 +438,7 @@ impl BrowserApp {
             adblock_refreshing: self.adblock_refreshing,
             update_status_text,
             update_available_version,
+            update_missing_sha256,
             update_busy,
             update_restart_ready,
             is_bookmarked,
@@ -616,6 +627,7 @@ impl BrowserApp {
             (IconId::Shield, "Kalkanı Aç / Kapat", "Adblock v2 genel anahtar", None, PopupAction::ToggleAdblockGlobal),
             (IconId::Split, "Geliştirici Araçları", "DevTools panelini aç", Some("F12"), PopupAction::OpenDevTools),
             (IconId::Camera, "Ekran Görüntüsü Al", "Sayfanın PNG görüntüsünü kaydet", Some("Ctrl+Shift+X"), PopupAction::TakeScreenshot),
+            (IconId::Globe, "Klavye Kısayolları", "Tüm tarayıcı kısayolları rehberi", Some("Ctrl+/"), PopupAction::OpenShortcuts),
             (IconId::Reload, "Kapatılan Sekmeyi Geri Aç", "Son kapatılan sekme", Some("Ctrl+Shift+T"), PopupAction::ReopenClosedTab),
         ];
         for (icon, title, sub, badge, action) in builtins {
@@ -900,6 +912,7 @@ impl BrowserApp {
         self.updating_shutdown = true;
         self.settings.restore_once_after_update = true;
         self.save_state_sync_on_exit();
+        broadcast_prepare_update_close(self.hwnd);
         super::request_relaunch_on_exit();
         unsafe {
             let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -984,12 +997,31 @@ impl BrowserApp {
         updater::check_for_updates_async(self.update_tx.clone(), self.make_update_waker());
     }
 
+    pub(super) fn open_update_release_page(&mut self) {
+        let url = match &self.update_state {
+            UpdateUiState::Available(info) | UpdateUiState::Downloading { info, .. } => {
+                Some(info.html_url.clone())
+            }
+            _ => None,
+        };
+        if let Some(html_url) = url {
+            self.last_popover_kind = None;
+            self.deferred_ops.push(DeferredWinOp::HidePopover);
+            self.open_new_tab(html_url);
+        }
+    }
+
     pub(super) fn start_update_install(&mut self) {
         let info = match &self.update_state {
             UpdateUiState::Available(info) => info.clone(),
             _ => return,
         };
-        if let Some(download_url) = info.download_url.clone() {
+        let has_sha256 = info
+            .expected_sha256
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if let Some(download_url) = info.download_url.clone().filter(|_| has_sha256) {
             let is_setup = info.is_setup_installer;
             let expected_sha256 = info.expected_sha256.clone();
             let owner_hwnd = self.hwnd.0 as isize;
@@ -1087,6 +1119,7 @@ impl BrowserApp {
                     self.updating_shutdown = true;
                     self.settings.restore_once_after_update = true;
                     self.save_state_sync_on_exit();
+                    broadcast_prepare_update_close(self.hwnd);
                     unsafe {
                         let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
@@ -1310,6 +1343,7 @@ impl BrowserApp {
             }
             PopupAction::CheckForUpdates => self.start_update_check(false),
             PopupAction::InstallUpdate => self.start_update_install(),
+            PopupAction::OpenReleasePage => self.open_update_release_page(),
             PopupAction::RestartBrowser => self.restart_browser_after_update(),
             PopupAction::SleepAllInactive => {
                 let due = self
@@ -1351,6 +1385,11 @@ impl BrowserApp {
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
+            PopupAction::CopyCleanTabUrl(tab_id) => {
+                self.copy_clean_url_for_tab(tab_id);
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
             PopupAction::BookmarkTab(tab_id) => {
                 self.toggle_bookmark_for_tab(tab_id);
                 self.last_popover_kind = None;
@@ -1373,6 +1412,11 @@ impl BrowserApp {
             }
             PopupAction::OpenCommandPalette => {
                 self.open_command_palette();
+            }
+            PopupAction::OpenShortcuts => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.open_shortcuts_section();
             }
             PopupAction::CommandPaletteQuery(query) => {
                 self.command_palette_query = query;
@@ -1437,9 +1481,13 @@ impl BrowserApp {
                     if was_visible {
                         self.webview.set_tab_visible(tab_id, false, true);
                     }
+                    self.exit_html_fullscreen_if_tab_hidden();
                     self.sync_layout_and_views();
                     self.ensure_visible_tabs_mounted();
                     self.sync_url_display();
+                    self.refresh_password_match_cache();
+                    self.refresh_bookmark_star_state();
+                    self.sync_status_pill();
                 }
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
@@ -1713,6 +1761,7 @@ impl BrowserApp {
                     self.ensure_active_tab_scrolled_into_view();
                     self.sync_active_tab_indicator_target(true);
                     self.ensure_visible_tabs_mounted();
+                    self.reset_find_match_count_if_visible();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
                     self.refresh_bookmark_star_state();
@@ -2049,6 +2098,7 @@ impl BrowserApp {
                         self.settings.general_autofill_enabled,
                     );
                 }
+                self.sync_webview_password_capture_script();
                 self.save_settings_if_normal();
                 self.refresh_settings_popover();
                 self.patch_open_settings_tabs(serde_json::json!({
@@ -2087,41 +2137,35 @@ impl BrowserApp {
             PopupAction::DeleteSavedPassword(id) => {
                 self.confirm_clear_passwords_until = None;
                 if !self.is_private {
-                    if let Some(ref db) = self.db {
-                        let _ = db.delete_password(id);
+                    let action = VaultGatedAction::DeletePassword {
+                        id,
+                        from_settings_page: false,
+                    };
+                    if self.is_vault_unlocked() {
+                        self.execute_vault_gated_action(action);
+                    } else {
+                        self.deferred_ops.push(DeferredWinOp::VerifyVaultAndRun(action));
                     }
-                    self.refresh_password_match_cache();
-                    self.invalidate();
-                    self.remove_password_row_in_open_tabs(id, None);
                 }
-                self.refresh_settings_popover();
             }
             PopupAction::ClearAllPasswords => {
                 if !self.is_private {
                     if self.is_clear_passwords_armed() {
                         self.confirm_clear_passwords_until = None;
-                        if let Some(ref db) = self.db {
-                            match db.clear_passwords() {
-                                Ok(n) => {
-                                    self.password_import_status =
-                                        Some(format!("{n} kayıtlı şifre silindi."));
-                                }
-                                Err(err) => {
-                                    self.password_import_status =
-                                        Some(format!("Silme hatası: {err}"));
-                                }
-                            }
+                        let action = VaultGatedAction::ClearAllPasswords {
+                            from_settings_page: false,
+                        };
+                        if self.is_vault_unlocked() {
+                            self.execute_vault_gated_action(action);
+                        } else {
+                            self.deferred_ops.push(DeferredWinOp::VerifyVaultAndRun(action));
                         }
-                        self.internal_status_msgs.remove(PASSWORDS_PAGE_URL);
-                        self.refresh_password_match_cache();
-                        self.invalidate();
-                        self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
                     } else {
                         self.confirm_clear_passwords_until =
                             Some(Instant::now() + Duration::from_secs(5));
+                        self.refresh_settings_popover();
                     }
                 }
-                self.refresh_settings_popover();
             }
             PopupAction::AutofillPassword(id) => {
                 if !self.is_private {
@@ -2170,6 +2214,106 @@ impl BrowserApp {
                         self.deferred_ops.push(DeferredWinOp::VerifyVaultAndRun(action));
                     }
                 }
+            }
+            PopupAction::ConfirmSaveCapturedPassword => {
+                let pending = self.pending_password_save.take();
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                if !self.is_private {
+                    if let (Some(cand), Some(ref db)) = (pending, &self.db) {
+                        let now_ms = now_epoch_ms() as i64;
+                        let res = if let Some(existing_id) = cand.existing_id {
+                            db.update_password_by_id(
+                                existing_id,
+                                &cand.host,
+                                &cand.url,
+                                &cand.username,
+                                Some(&cand.password),
+                                "",
+                                now_ms,
+                            )
+                            .map(|_| "Şifre güncellendi.")
+                        } else {
+                            db.upsert_single_password(
+                                &cand.host,
+                                &cand.url,
+                                &cand.username,
+                                &cand.password,
+                                "",
+                                now_ms,
+                            )
+                            .map(|_| "Şifre kasaya kaydedildi.")
+                        };
+                        match res {
+                            Ok(msg) => {
+                                self.refresh_password_match_cache();
+                                self.patch_open_passwords_tabs(Some((msg, false)));
+                                self.show_toast(msg);
+                                self.invalidate();
+                            }
+                            Err(err) => {
+                                self.show_toast(format!("Şifre kaydedilemedi: {err}"));
+                            }
+                        }
+                    }
+                }
+            }
+            PopupAction::NeverSavePasswordForDomain(host) => {
+                self.pending_password_save = None;
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                if !self.is_private && self.settings.add_password_never_save_domain(&host) {
+                    self.save_settings_if_normal();
+                    self.show_toast(format!("{host} için şifre kaydetme kapatıldı."));
+                }
+            }
+            PopupAction::UrlBarCut => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.deferred_ops
+                    .push(DeferredWinOp::UrlBarEditOp(UrlBarEditCommand::Cut));
+            }
+            PopupAction::UrlBarCopy => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.deferred_ops
+                    .push(DeferredWinOp::UrlBarEditOp(UrlBarEditCommand::Copy));
+            }
+            PopupAction::UrlBarCopyClean => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                let raw = read_window_text(self.url_edit);
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let cleaned = crate::url_input::strip_tracking_params(trimmed);
+                    if copy_text_to_clipboard_plain(self.hwnd, &cleaned) {
+                        self.show_toast("Temiz bağlantı kopyalandı");
+                    }
+                }
+                self.deferred_ops
+                    .push(DeferredWinOp::UrlBarEditOp(UrlBarEditCommand::SelectAll));
+            }
+            PopupAction::UrlBarPaste => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.deferred_ops
+                    .push(DeferredWinOp::UrlBarEditOp(UrlBarEditCommand::Paste));
+            }
+            PopupAction::UrlBarPasteAndGo => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                if let Some(raw) = read_clipboard_unicode_text(self.hwnd) {
+                    let sanitized = super::wnd_proc::sanitize_url_bar_paste(&raw);
+                    if !sanitized.is_empty() {
+                        self.submit_url_edit_with_text(Some((sanitized, false, false)));
+                    }
+                }
+            }
+            PopupAction::UrlBarSelectAll => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.deferred_ops
+                    .push(DeferredWinOp::UrlBarEditOp(UrlBarEditCommand::SelectAll));
             }
             PopupAction::RemoveAdblockPausedDomain(domain) => {
                 self.settings.adblock_paused_domains.remove(&domain);
@@ -2463,27 +2607,7 @@ impl BrowserApp {
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 if let Some(valid) = crate::home_page::validate_http_url(&url) {
-                    let now_ms = now_epoch_ms();
-                    let old_visible = self.session.visible_tab_ids();
-                    self.capture_visible_previews(&old_visible);
-                    let new_id = self.session.open_tab(valid.clone(), now_ms);
-                    let initial_zoom = self.resolve_zoom_for_url(&valid);
-                    if let Some(tab) = self.session.tab_mut(new_id) {
-                        tab.zoom_factor = initial_zoom;
-                    }
-                    self.load_tab_favicon_from_cache(new_id, &valid);
-                    let _ = self.session.open_tab_in_split(new_id, now_ms);
-                    self.session_dirty = true;
-                    let new_visible = self.session.visible_tab_ids();
-                    for prev_id in old_visible {
-                        if !new_visible.contains(&prev_id) {
-                            self.webview.set_tab_visible(prev_id, false, true);
-                        }
-                    }
-                    self.sync_layout_and_views();
-                    self.ensure_visible_tabs_mounted();
-                    self.sync_url_display();
-                    self.invalidate();
+                    self.open_url_in_split(valid);
                 }
             }
             PopupAction::OpenBookmarksInNewTabs(urls) => {
@@ -2706,7 +2830,17 @@ impl BrowserApp {
             }
             PopupAction::PopupHidden => {
                 if !self.popup_open_flag.get() {
+                    let was_save_pw =
+                        matches!(self.last_popover_kind, Some(PopupKind::SavePasswordPopover(_)));
+                    let was_url_ctx =
+                        matches!(self.last_popover_kind, Some(PopupKind::UrlBarContextMenu(_)));
+                    if was_save_pw {
+                        self.pending_password_save = None;
+                    }
                     self.last_popover_kind = None;
+                    if was_url_ctx && self.url_edit_active {
+                        self.cancel_url_edit(false);
+                    }
                     if !self.url_edit_active && self.active_permission_request.is_none() {
                         self.show_next_permission_popover();
                     }
@@ -2743,6 +2877,7 @@ impl BrowserApp {
             PopupAction::SetSearchEngine(engine) => {
                 self.settings.search_engine = engine;
                 self.settings.custom_search_url = None;
+                self.sync_webview_search_engine_label();
                 self.save_settings_if_normal();
                 self.refresh_open_home_tabs();
                 self.refresh_settings_popover();
@@ -2784,6 +2919,11 @@ impl BrowserApp {
                 }));
             }
             PopupAction::Dismiss => {
+                let was_save_pw =
+                    matches!(self.last_popover_kind, Some(PopupKind::SavePasswordPopover(_)));
+                if was_save_pw {
+                    self.pending_password_save = None;
+                }
                 if let Some(active) = self.active_permission_request.take() {
                     let _ = self
                         .webview
@@ -3566,6 +3706,123 @@ impl BrowserApp {
         self.last_popover_kind = Some(PopupKind::PasswordsPopover);
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
             kind: PopupKind::PasswordsPopover,
+            screen_rect,
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(crate) fn open_url_bar_context_menu(
+        &mut self,
+        screen_x: i32,
+        screen_y: i32,
+        has_selection: bool,
+        has_text: bool,
+        can_paste: bool,
+        can_copy_clean: bool,
+    ) {
+        self.pending_hover = None;
+        self.deferred_ops
+            .push(DeferredWinOp::CancelHoverTimerAndHide);
+        let model = UrlBarContextModel {
+            has_selection,
+            has_text,
+            can_paste,
+            can_copy_clean,
+        };
+        let kind = PopupKind::UrlBarContextMenu(model);
+        let data = self.build_popover_data(None, Vec::new(), false, false);
+        self.last_popover_kind = Some(kind.clone());
+        self.deferred_ops.push(DeferredWinOp::ShowPopover {
+            kind,
+            screen_rect: Rect::new(screen_x, screen_y, 1, 1),
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(super) fn handle_password_capture_candidate(
+        &mut self,
+        tab_id: TabId,
+        origin: String,
+        url: String,
+        username: String,
+        mut password: String,
+    ) {
+        if self.is_private
+            || !self.settings.password_autosave_enabled
+            || password.is_empty()
+            || !self.session.visible_tab_ids().contains(&tab_id)
+        {
+            zeroize_string(&mut password);
+            return;
+        }
+        let target_url = if crate::home_page::validate_http_url(&url).is_some() {
+            url
+        } else if crate::home_page::validate_http_url(&origin).is_some() {
+            origin
+        } else {
+            zeroize_string(&mut password);
+            return;
+        };
+        let Some(host) = extract_domain(&target_url) else {
+            zeroize_string(&mut password);
+            return;
+        };
+        if self.settings.is_password_never_save_domain(&host) {
+            zeroize_string(&mut password);
+            return;
+        }
+        let mut existing_id: Option<i64> = None;
+        if let Some(ref db) = self.db {
+            if let Ok(rows) = db.find_passwords_for_url(&target_url) {
+                for row in rows {
+                    if row.username == username {
+                        if let Ok(mut existing_pw) = passwords::decrypt_password(&row.password_blob)
+                        {
+                            let identical = existing_pw == password;
+                            zeroize_string(&mut existing_pw);
+                            if identical {
+                                zeroize_string(&mut password);
+                                return;
+                            }
+                        }
+                        existing_id = Some(row.id);
+                        break;
+                    }
+                }
+            }
+        }
+        let mask_len = password.chars().count().clamp(6, 14);
+        let password_mask = "•".repeat(mask_len);
+        let is_update = existing_id.is_some();
+        self.pending_password_save = Some(PendingPasswordSave {
+            host: host.clone(),
+            url: target_url,
+            username: username.clone(),
+            password,
+            existing_id,
+        });
+        let anchor_client = if !self.layout.passwords_btn.is_empty() {
+            self.layout.passwords_btn
+        } else if !self.layout.url_box.is_empty() {
+            self.layout.url_box
+        } else {
+            Rect::new(self.client_w - 60, 40, 28, 28)
+        };
+        let screen_rect = client_rect_to_screen(self.hwnd, anchor_client);
+        let kind = PopupKind::SavePasswordPopover(SavePasswordModel {
+            host,
+            username,
+            password_mask,
+            is_update,
+        });
+        let data = self.build_popover_data(None, Vec::new(), false, false);
+        self.last_popover_kind = Some(kind.clone());
+        self.deferred_ops.push(DeferredWinOp::ShowPopover {
+            kind,
             screen_rect,
             data,
             theme_id: self.settings.theme,

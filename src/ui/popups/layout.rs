@@ -440,7 +440,7 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
             (s(328), s(h))
         }
         PopupKind::MainMenu => {
-            let rows = if data.is_private { 9 } else { 12 };
+            let rows = if data.is_private { 10 } else { 13 };
             (s(264), s(16 + rows * 32 + 27))
         }
         PopupKind::SettingsDrawer(_) => (s(SETTINGS_W_LOGICAL), s(SETTINGS_H_LOGICAL)),
@@ -453,6 +453,11 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
             };
             let h = (66 + body_h + 14).min(460);
             (s(320), s(h))
+        }
+        PopupKind::SavePasswordPopover(_) => (s(320), s(212)),
+        PopupKind::UrlBarContextMenu(_) => {
+            // 6 rows * 30 + 1 divider * 9 + 16 pad = 205
+            (s(248), s(205))
         }
         PopupKind::BookmarkPopover(model) => {
             let group_count = model.groups.len().clamp(1, MAX_BOOKMARK_GROUPS_VISIBLE) as i32;
@@ -505,7 +510,7 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
             } else {
                 0
             };
-            (s(252), s(16 + 8 * 30 + ws_section + 20 + 4 * 30 + 8))
+            (s(252), s(16 + 9 * 30 + ws_section + 20 + 4 * 30 + 8))
         }
         PopupKind::NavHistoryMenu { entries, .. } => {
             let count = entries.len().clamp(1, 12) as i32;
@@ -1447,6 +1452,14 @@ pub(super) fn build_popover_regions_with_scroll(
 
             push_divider(&mut regions, &mut y);
 
+            push_row(
+                &mut regions,
+                &mut y,
+                IconId::Globe,
+                "Klavye Kısayolları",
+                "Ctrl+/",
+                PopupAction::OpenShortcuts,
+            );
             push_row(
                 &mut regions,
                 &mut y,
@@ -2946,6 +2959,15 @@ pub(super) fn build_popover_regions_with_scroll(
                 Some(PopupAction::CopyTabUrl(tid)),
                 false,
             );
+            push_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Shield,
+                "Temiz URL Kopyala",
+                if data.target_is_focused { "Ctrl+Shift+C" } else { "" },
+                Some(PopupAction::CopyCleanTabUrl(tid)),
+                false,
+            );
             let bm_label = if data.target_tab_bookmarked {
                 "Yer İminden Kaldır"
             } else {
@@ -3359,6 +3381,205 @@ pub(super) fn build_popover_regions_with_scroll(
                     true,
                 );
             }
+        }
+
+        PopupKind::SavePasswordPopover(model) => {
+            let mut y = s(12);
+            let close_sz = s(24);
+            let heading = if model.is_update {
+                "Şifreyi Güncelle?"
+            } else {
+                "Şifre Kaydedilsin mi?"
+            };
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, (inner_w - close_sz - s(6)).max(40), s(22)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: heading.to_string(),
+                    font_logical: 13,
+                    bold: true,
+                    mono: false,
+                    muted: false,
+                    align: TextAlign::Left,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + inner_w - close_sz, y, close_sz, close_sz),
+                action: Some(PopupAction::Dismiss),
+                kind: RegionKind::IconButton {
+                    icon: IconId::Close,
+                },
+            });
+            y += s(24);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, s(18)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: model.host.clone(),
+                    font_logical: 10,
+                    bold: false,
+                    mono: true,
+                    muted: true,
+                    align: TextAlign::Left,
+                },
+            });
+            y += s(22);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            y += s(10);
+
+            let user_display = if model.username.trim().is_empty() {
+                "(Kullanıcı adı yok)".to_string()
+            } else {
+                model.username.clone()
+            };
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, s(28)),
+                action: None,
+                kind: RegionKind::InfoBox {
+                    text: user_display,
+                    mono: false,
+                },
+            });
+            y += s(34);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, s(28)),
+                action: None,
+                kind: RegionKind::InfoBox {
+                    text: model.password_mask.clone(),
+                    mono: true,
+                },
+            });
+            y += s(38);
+
+            let gap = s(8);
+            let save_w = (inner_w - gap) / 2;
+            let save_label = if model.is_update { "Güncelle" } else { "Kaydet" };
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, save_w, s(30)),
+                action: Some(PopupAction::ConfirmSaveCapturedPassword),
+                kind: RegionKind::PillButton {
+                    label: save_label.to_string(),
+                    active: true,
+                    primary: true,
+                    disabled: false,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + save_w + gap, y, inner_w - save_w - gap, s(30)),
+                action: Some(PopupAction::Dismiss),
+                kind: RegionKind::PillButton {
+                    label: "Kapat".to_string(),
+                    active: false,
+                    primary: false,
+                    disabled: false,
+                },
+            });
+            y += s(36);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, s(28)),
+                action: Some(PopupAction::NeverSavePasswordForDomain(model.host.clone())),
+                kind: RegionKind::PillButton {
+                    label: "Bu sitede sorma".to_string(),
+                    active: false,
+                    primary: false,
+                    disabled: false,
+                },
+            });
+        }
+
+        PopupKind::UrlBarContextMenu(model) => {
+            let mut y = s(8);
+            let row_h = s(30);
+            let push_url_ctx = |regions: &mut Vec<HitRegion>,
+                                y: &mut i32,
+                                icon: IconId,
+                                label: &str,
+                                shortcut: &str,
+                                action: Option<PopupAction>| {
+                let disabled = action.is_none();
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(s(6), *y, width - s(12), row_h),
+                    action,
+                    kind: RegionKind::MenuRow {
+                        icon,
+                        label: label.to_string(),
+                        shortcut: shortcut.to_string(),
+                        disabled,
+                        danger: false,
+                    },
+                });
+                *y += row_h;
+            };
+
+            push_url_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Close,
+                "Kes",
+                "Ctrl+X",
+                model.has_selection.then_some(PopupAction::UrlBarCut),
+            );
+            push_url_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Globe,
+                "Kopyala",
+                "Ctrl+C",
+                model.has_selection.then_some(PopupAction::UrlBarCopy),
+            );
+            push_url_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Shield,
+                "Temiz Bağlantıyı Kopyala",
+                "Ctrl+Shift+C",
+                model.can_copy_clean.then_some(PopupAction::UrlBarCopyClean),
+            );
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y + s(4), inner_w, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            y += s(9);
+            push_url_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Plus,
+                "Yapıştır",
+                "Ctrl+V",
+                model.can_paste.then_some(PopupAction::UrlBarPaste),
+            );
+            push_url_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Forward,
+                "Yapıştır ve Git",
+                "Ctrl+Shift+V",
+                model.can_paste.then_some(PopupAction::UrlBarPasteAndGo),
+            );
+            push_url_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Split,
+                "Tümünü Seç",
+                "Ctrl+A",
+                model.has_text.then_some(PopupAction::UrlBarSelectAll),
+            );
         }
 
         PopupKind::FindBar => {}

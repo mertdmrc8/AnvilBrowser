@@ -20,7 +20,7 @@ const MAX_ADBLOCK_RULE_CHARS: usize = 512;
 pub const INTERNAL_PAGE_CSP: &str =
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none';";
 
-const ALLOWED_TOGGLE_KEYS: [&str; 12] = [
+const ALLOWED_TOGGLE_KEYS: [&str; 15] = [
     "hover_preview_enabled",
     "show_home_button",
     "show_bookmarks_bar",
@@ -33,6 +33,9 @@ const ALLOWED_TOGGLE_KEYS: [&str; 12] = [
     "clear_history_on_exit",
     "confirm_close_multiple_tabs",
     "auto_check_updates",
+    "ctrl_tab_mru",
+    "sidebar_hover_expand",
+    "omnibox_search_suggestions",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +57,7 @@ pub struct SitePermissionEntry {
 pub struct UpdateBannerState {
     pub status_text: String,
     pub available_version: Option<String>,
+    pub missing_sha256: bool,
     pub release_notes: Option<String>,
     pub download_percent: Option<u8>,
     pub busy: bool,
@@ -116,7 +120,73 @@ pub struct HistoryPageEntry {
     pub title: String,
     pub domain: String,
     pub visit_count: i64,
+    pub last_visited_ms: i64,
     pub last_visited_label: String,
+}
+
+/// Classifies a Unix epoch millisecond timestamp against local calendar midnight (`today_start_ms`)
+/// into sticky history sections: `"Bugün"`, `"Dün"`, `"Son 7 Gün"`, or `"Daha Eski"`.
+pub fn classify_history_date_group(ts_ms: i64, today_start_ms: i64) -> &'static str {
+    const DAY_MS: i64 = 86_400_000;
+    if ts_ms >= today_start_ms {
+        "Bugün"
+    } else if ts_ms >= today_start_ms.saturating_sub(DAY_MS) {
+        "Dün"
+    } else if ts_ms >= today_start_ms.saturating_sub(7 * DAY_MS) {
+        "Son 7 Gün"
+    } else {
+        "Daha Eski"
+    }
+}
+
+/// Returns local calendar midnight (00:00:00.000) in Unix epoch milliseconds.
+pub fn local_today_start_epoch_ms() -> i64 {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTimeWin {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+        }
+        let mut st = SystemTimeWin {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        let since_midnight_ms = ((st.hour as i64) * 3600
+            + (st.minute as i64) * 60
+            + (st.second as i64))
+            * 1000
+            + (st.milliseconds as i64);
+        now_ms.saturating_sub(since_midnight_ms)
+    }
+    #[cfg(not(windows))]
+    {
+        const DAY_MS: i64 = 86_400_000;
+        now_ms - (now_ms % DAY_MS)
+    }
 }
 
 pub struct HistoryPageData<'a> {
@@ -247,6 +317,7 @@ pub enum InternalPageMessage {
     ResetDownloadDir,
     CheckForUpdates,
     InstallUpdate,
+    OpenReleasePage,
     RestartBrowser,
     CancelUpdateDownload,
     SearchPasswords {
@@ -289,6 +360,11 @@ pub enum InternalPageMessage {
         url: String,
         #[serde(default)]
         id: Option<i64>,
+    },
+    DeleteHistoryDomain {
+        domain: String,
+        #[serde(default)]
+        query: String,
     },
     ClearBrowsingData {
         history: bool,
@@ -574,6 +650,17 @@ pub fn parse_internal_message(raw_json: &str) -> Option<InternalPageMessage> {
                 id: id.filter(|&v| v > 0),
             })
         }
+        InternalPageMessage::DeleteHistoryDomain { domain, query } => {
+            let domain = clean_short_text(&domain, 255)?;
+            let query_trimmed = query.trim();
+            if query_trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+                return None;
+            }
+            Some(InternalPageMessage::DeleteHistoryDomain {
+                domain,
+                query: query_trimmed.chars().take(256).collect(),
+            })
+        }
         InternalPageMessage::ClearBrowsingData {
             history,
             cookies,
@@ -647,6 +734,7 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
       <a href="#kalkan" class="nav-item" data-sec="kalkan">Kalkan &amp; İzinler</a>
       <a href="#veri" class="nav-item" data-sec="veri">İçe / Dışa Aktar</a>
       <a href="#gizlilik" class="nav-item" data-sec="gizlilik">Gizlilik &amp; Güncelleme</a>
+      <a href="#kisayollar" class="nav-item" data-sec="kisayollar">Kısayollar</a>
     </nav>
     <div class="nav-footer">
 "##,
@@ -799,9 +887,23 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
           <div class="form-err" id="customSearchErr" hidden></div>
         </div>
       </div>
-    </section>
-"#
+"#,
     );
+    write_toggle_row(
+        &mut html,
+        "ctrl_tab_mru",
+        "Ctrl+Tab Son Kullanılan Sekme Sırası",
+        "Ctrl+Tab kısayolu ile sekmeler arasında son kullanım sırasına (MRU) göre geçiş yap",
+        s.ctrl_tab_mru,
+    );
+    write_toggle_row(
+        &mut html,
+        "omnibox_search_suggestions",
+        "Adres Çubuğunda Canlı Arama Önerileri",
+        "Adres çubuğuna yazarken seçili arama motorundan anlık öneriler getir",
+        s.omnibox_search_suggestions,
+    );
+    html.push_str("    </section>\n");
 
     // Section 2: Görünüm & 8 D1/D5 Tema
     html.push_str(
@@ -915,6 +1017,13 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
         );
     }
     html.push_str("          </div>\n        </div>\n      </div>\n");
+    write_toggle_row(
+        &mut html,
+        "sidebar_hover_expand",
+        "Daraltılmış Sol Çubukta Üzerine Gelince Genişle",
+        "İkon rayı modunda fare sol kenar çubuğunun üzerine geldiğinde sekmeleri otomatik genişlet",
+        s.sidebar_hover_expand,
+    );
     write_toggle_row(
         &mut html,
         "hover_preview_enabled",
@@ -1291,11 +1400,18 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     let action_btn = if data.update.restart_ready {
         r#"<button type="button" class="btn btn-primary" id="restartBrowserBtn">Yeniden Başlat</button>"#.to_string()
     } else if let Some(ver) = &data.update.available_version {
-        format!(
-            r#"<button type="button" class="btn btn-primary" id="installUpdateBtn"{}>v{} Yükle</button>"#,
-            if data.update.busy { " disabled" } else { "" },
-            escape_html(ver)
-        )
+        if data.update.missing_sha256 {
+            format!(
+                r#"<button type="button" class="btn btn-primary" id="openReleasePageBtn"{}>Sürüm Sayfasını Aç</button>"#,
+                if data.update.busy { " disabled" } else { "" }
+            )
+        } else {
+            format!(
+                r#"<button type="button" class="btn btn-primary" id="installUpdateBtn"{}>v{} Yükle</button>"#,
+                if data.update.busy { " disabled" } else { "" },
+                escape_html(ver)
+            )
+        }
     } else {
         String::new()
     };
@@ -1335,9 +1451,41 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     let notes_hidden = if notes_text.is_empty() { " hidden" } else { "" };
     let _ = writeln!(
         html,
-        r#"      <div class="notes-box" id="updNotesBox"{notes_hidden}>{}</div>"#,
+        r#"      <div class="notes-box" id="updNotesBox"{notes_hidden}>{}</div>
+    </section>
+    <section class="panel" id="kisayollar" data-search="kisayollar klavye shortcut hotkey ctrl alt shift f11 f12 sekmeler gezinme gorunum araclar">
+      <h2>Klavye Kısayolları</h2>
+      <div class="row-inline">
+        <input id="shortcutFilter" class="inp grow" type="search" placeholder="Kısayol veya eylem filtrele (örn: sekme, Ctrl+Shift, bölünmüş)...">
+      </div>
+      <div class="shortcut-list" id="shortcutList">"#,
         escape_html(notes_text)
     );
+    let mut cur_cat: Option<&str> = None;
+    for &(cat, action_tr, keys_tr) in crate::platform::window::SHORTCUT_REFERENCE {
+        if cur_cat != Some(cat) {
+            if cur_cat.is_some() {
+                html.push_str("        </div>\n");
+            }
+            let esc_cat = escape_html(cat);
+            let _ = writeln!(
+                html,
+                r#"        <div class="shortcut-group" data-sc-cat="{esc_cat}">
+          <div class="shortcut-cat">{esc_cat}</div>"#
+            );
+            cur_cat = Some(cat);
+        }
+        let esc_act = escape_html(action_tr);
+        let esc_keys = escape_html(keys_tr);
+        let _ = writeln!(
+            html,
+            r#"          <div class="shortcut-row" data-sc-search="{esc_act} {esc_keys}"><span>{esc_act}</span><kbd class="kbd">{esc_keys}</kbd></div>"#
+        );
+    }
+    if cur_cat.is_some() {
+        html.push_str("        </div>\n");
+    }
+    html.push_str("      </div>\n");
     let is_priv_js = if data.is_private { "true" } else { "false" };
     let _ = write!(
         html,
@@ -1566,12 +1714,18 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
       if(chk)chk.disabled=Boolean(u.busy);
       if(acts){{
         const oldInst=document.getElementById("installUpdateBtn");if(oldInst)oldInst.remove();
+        const oldRel=document.getElementById("openReleasePageBtn");if(oldRel)oldRel.remove();
         const oldRest=document.getElementById("restartBrowserBtn");if(oldRest)oldRest.remove();
         if(u.restart_ready){{
           const b=document.createElement("button");b.type="button";b.className="btn btn-primary";b.id="restartBrowserBtn";b.textContent="Yeniden Başlat";
           acts.appendChild(b);
         }}else if(u.available_version){{
-          const b=document.createElement("button");b.type="button";b.className="btn btn-primary";b.id="installUpdateBtn";b.textContent="v"+String(u.available_version)+" Yükle";
+          const b=document.createElement("button");b.type="button";b.className="btn btn-primary";
+          if(u.missing_sha256){{
+            b.id="openReleasePageBtn";b.textContent="Sürüm Sayfasını Aç";
+          }}else{{
+            b.id="installUpdateBtn";b.textContent="v"+String(u.available_version)+" Yükle";
+          }}
           if(u.busy)b.disabled=true;
           acts.appendChild(b);
         }}
@@ -1753,7 +1907,22 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     if(!b||b.disabled)return;
     if(b.id==="checkUpdatesBtn")post({{type:"check_for_updates"}});
     else if(b.id==="installUpdateBtn")post({{type:"install_update"}});
+    else if(b.id==="openReleasePageBtn")post({{type:"open_release_page"}});
     else if(b.id==="restartBrowserBtn")post({{type:"restart_browser"}});
+  }});
+  const scFilter=document.getElementById("shortcutFilter");
+  if(scFilter)scFilter.addEventListener("input",()=>{{
+    const needle=scFilter.value.trim().toLocaleLowerCase("tr-TR");
+    document.querySelectorAll("#shortcutList .shortcut-group").forEach((grp)=>{{
+      let any=false;
+      grp.querySelectorAll(".shortcut-row").forEach((row)=>{{
+        const hay=(row.getAttribute("data-sc-search")||"").toLocaleLowerCase("tr-TR");
+        const show=!needle||hay.includes(needle);
+        row.hidden=!show;
+        if(show)any=true;
+      }});
+      grp.hidden=!any;
+    }});
   }});
 }})();
 </script>
@@ -2368,24 +2537,51 @@ pub fn render_history_html(data: &HistoryPageData<'_>) -> String {
     if data.entries.is_empty() {
         html.push_str(r#"    <div class="empty-msg">Tarama geçmişi boş.</div>"#);
     } else {
+        let today_start_ms = local_today_start_epoch_ms();
+        let mut cur_group: Option<&'static str> = None;
         for e in data.entries {
+            let grp = classify_history_date_group(e.last_visited_ms, today_start_ms);
+            if cur_group != Some(grp) {
+                if cur_group.is_some() {
+                    html.push_str("    </div>\n");
+                }
+                let _ = writeln!(
+                    html,
+                    r#"    <div class="hist-date-group" data-date-group="{grp}">
+      <div class="hist-date-hdr">{grp}</div>"#
+                );
+                cur_group = Some(grp);
+            }
             let esc_url = escape_html(&e.url);
             let esc_title = escape_html(if e.title.trim().is_empty() { &e.url } else { &e.title });
             let esc_domain = escape_html(&e.domain);
             let esc_time = escape_html(&e.last_visited_label);
+            let domain_btns = if !e.domain.trim().is_empty() {
+                format!(
+                    r#"<button type="button" class="btn btn-sm" data-filter-domain="{esc_domain}" title="Siteyi Filtrele">Siteyi Filtrele</button><button type="button" class="btn btn-sm btn-danger" data-del-domain="{esc_domain}" title="Site Geçmişini Sil"{priv_dis}>Site Geçmişini Sil</button>"#
+                )
+            } else {
+                String::new()
+            };
             let _ = write!(
                 html,
-                r#"    <div class="entry" data-hist-id="{id}" data-hist-url="{esc_url}" data-search="{esc_title} {esc_domain} {esc_url}">
-      <a class="grow entry-link" href="{esc_url}" data-nav="{esc_url}">
-        <div class="entry-title">{esc_title}</div>
-        <div class="entry-sub">{esc_domain} · {esc_time} · {count} ziyaret</div>
-      </a>
-      <button type="button" class="btn btn-sm btn-danger" data-del-url="{esc_url}" data-del-id="{id}" title="Sil"{priv_dis}>x</button>
-    </div>
+                r#"      <div class="entry" data-hist-id="{id}" data-hist-url="{esc_url}" data-hist-domain="{esc_domain}" data-search="{esc_title} {esc_domain} {esc_url}">
+        <a class="grow entry-link" href="{esc_url}" data-nav="{esc_url}">
+          <div class="entry-title">{esc_title}</div>
+          <div class="entry-sub">{esc_domain} · {esc_time} · {count} ziyaret</div>
+        </a>
+        <div class="row-inline">
+          {domain_btns}
+          <button type="button" class="btn btn-sm btn-danger" data-del-url="{esc_url}" data-del-id="{id}" title="Sil"{priv_dis}>x</button>
+        </div>
+      </div>
 "#,
                 id = e.id,
                 count = e.visit_count
             );
+        }
+        if cur_group.is_some() {
+            html.push_str("    </div>\n");
         }
     }
 
@@ -2403,6 +2599,32 @@ pub fn render_history_html(data: &HistoryPageData<'_>) -> String {
   window.addEventListener("scroll",saveScroll,{{passive:true}});
   if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",restoreScroll);else restoreScroll();
   const post=(m)=>{{saveScroll();try{{window.chrome.webview.postMessage(JSON.stringify(m));}}catch(_){{}}}};
+  const groupLabelForMs=(tsMs)=>{{
+    const now=new Date();
+    const todayStart=new Date(now.getFullYear(),now.getMonth(),now.getDate()).getTime();
+    const d1=todayStart-86400000;
+    const d7=todayStart-7*86400000;
+    const v=Number(tsMs||0);
+    if(v>=todayStart)return "Bugün";
+    if(v>=d1)return "Dün";
+    if(v>=d7)return "Son 7 Gün";
+    return "Daha Eski";
+  }};
+  const pruneEmptyDateGroups=()=>{{
+    const hl=document.getElementById("histList");
+    if(!hl)return;
+    hl.querySelectorAll(".hist-date-group").forEach((grp)=>{{
+      if(!grp.querySelector(".entry"))grp.remove();
+    }});
+  }};
+  const syncDateGroupVisibility=()=>{{
+    const hl=document.getElementById("histList");
+    if(!hl)return;
+    hl.querySelectorAll(".hist-date-group").forEach((grp)=>{{
+      const anyVisible=Array.from(grp.querySelectorAll(".entry")).some((el)=>!el.hidden);
+      grp.hidden=!anyVisible;
+    }});
+  }};
   const ensureEmptyHistory=()=>{{
     const hl=document.getElementById("histList");
     if(!hl||hl.querySelector(".entry"))return;
@@ -2421,11 +2643,13 @@ pub fn render_history_html(data: &HistoryPageData<'_>) -> String {
       row=Array.from(hl.querySelectorAll(".entry")).find((el)=>el.getAttribute("data-hist-url")===idOrUrl||el.getAttribute("data-hist-id")===idOrUrl)||null;
     }}
     if(row)row.remove();
+    pruneEmptyDateGroups();
     ensureEmptyHistory();
   }};
   window.__anvilPatchHistory=(entries)=>{{
     const hl=document.getElementById("histList");
     if(!hl)return;
+    const prevY=window.scrollY||0;
     hl.textContent="";
     const items=Array.isArray(entries)?entries:[];
     if(items.length===0){{
@@ -2433,6 +2657,8 @@ pub fn render_history_html(data: &HistoryPageData<'_>) -> String {
       hl.appendChild(m);
       return;
     }}
+    let curGroupName=null;
+    let curGroupEl=null;
     items.forEach((e)=>{{
       const id=String(e.id||0);
       const url=String(e.url||"");
@@ -2440,20 +2666,42 @@ pub fn render_history_html(data: &HistoryPageData<'_>) -> String {
       const domain=String(e.domain||"");
       const time=String(e.last_visited_label||"");
       const count=Number(e.visit_count||1);
+      const grpName=groupLabelForMs(e.last_visited_ms);
+      if(grpName!==curGroupName){{
+        curGroupName=grpName;
+        curGroupEl=document.createElement("div");curGroupEl.className="hist-date-group";
+        curGroupEl.setAttribute("data-date-group",grpName);
+        const hdr=document.createElement("div");hdr.className="hist-date-hdr";hdr.textContent=grpName;
+        curGroupEl.appendChild(hdr);
+        hl.appendChild(curGroupEl);
+      }}
       const row=document.createElement("div");row.className="entry";
       row.setAttribute("data-hist-id",id);
       row.setAttribute("data-hist-url",url);
+      row.setAttribute("data-hist-domain",domain);
       row.setAttribute("data-search",title+" "+domain+" "+url);
       const a=document.createElement("a");a.className="grow entry-link";a.href=url;a.setAttribute("data-nav",url);
       const tEl=document.createElement("div");tEl.className="entry-title";tEl.textContent=title;
       const sEl=document.createElement("div");sEl.className="entry-sub";sEl.textContent=domain+" · "+time+" · "+count+" ziyaret";
       a.appendChild(tEl);a.appendChild(sEl);
+      const acts=document.createElement("div");acts.className="row-inline";
+      if(domain){{
+        const fBtn=document.createElement("button");fBtn.type="button";fBtn.className="btn btn-sm";
+        fBtn.setAttribute("data-filter-domain",domain);fBtn.title="Siteyi Filtrele";fBtn.textContent="Siteyi Filtrele";
+        acts.appendChild(fBtn);
+        const ddBtn=document.createElement("button");ddBtn.type="button";ddBtn.className="btn btn-sm btn-danger";
+        ddBtn.setAttribute("data-del-domain",domain);ddBtn.title="Site Geçmişini Sil";ddBtn.textContent="Site Geçmişini Sil";
+        if(IS_PRIVATE)ddBtn.disabled=true;
+        acts.appendChild(ddBtn);
+      }}
       const del=document.createElement("button");del.type="button";del.className="btn btn-sm btn-danger";
       del.setAttribute("data-del-url",url);del.setAttribute("data-del-id",id);del.title="Sil";del.textContent="x";
       if(IS_PRIVATE)del.disabled=true;
-      row.appendChild(a);row.appendChild(del);
-      hl.appendChild(row);
+      acts.appendChild(del);
+      row.appendChild(a);row.appendChild(acts);
+      curGroupEl.appendChild(row);
     }});
+    if(prevY>0)window.scrollTo(0,prevY);
   }};
   const sr=document.getElementById("histSearch");
   let histTimer=null;
@@ -2467,6 +2715,7 @@ pub fn render_history_html(data: &HistoryPageData<'_>) -> String {
       document.querySelectorAll("#histList .entry").forEach((el)=>{{
         el.hidden=Boolean(n)&&!(el.getAttribute("data-search")||"").toLocaleLowerCase("tr-TR").includes(n);
       }});
+      syncDateGroupVisibility();
       if(histTimer)clearTimeout(histTimer);
       histTimer=setTimeout(sendHistSearch,250);
     }});
@@ -2494,6 +2743,28 @@ pub fn render_history_html(data: &HistoryPageData<'_>) -> String {
   const hl=document.getElementById("histList");
   if(hl){{
     hl.addEventListener("click",(e)=>{{
+      const filt=e.target.closest("[data-filter-domain]");
+      if(filt){{
+        const dom=filt.getAttribute("data-filter-domain")||"";
+        if(sr&&dom){{
+          sr.value=dom;
+          sr.focus();
+          if(histTimer)clearTimeout(histTimer);
+          sendHistSearch();
+        }}
+        return;
+      }}
+      const delDom=e.target.closest("[data-del-domain]");
+      if(delDom){{
+        if(!delDom.disabled){{
+          const dom=delDom.getAttribute("data-del-domain")||"";
+          if(dom){{
+            const qNow=sr?sr.value.trim():"";
+            post({{type:"delete_history_domain",domain:dom,query:qNow}});
+          }}
+        }}
+        return;
+      }}
       const del=e.target.closest("[data-del-url]");
       if(del){{
         if(!del.disabled){{
@@ -3018,6 +3289,13 @@ const SETTINGS_CSS: &str = r#"
 .theme-card{padding:11px;border-radius:var(--card-r);border:1px solid var(--border);background:var(--input-bg);cursor:pointer;display:flex;flex-direction:column;gap:8px;text-align:left;transition:border-color calc(160ms * var(--anim-scale)) ease,background calc(160ms * var(--anim-scale)) ease,transform calc(200ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1),box-shadow calc(180ms * var(--anim-scale)) ease;}
 .theme-card:hover{border-color:var(--accent-border);background:var(--hover);transform:translateY(-2px);}
 .theme-card:active{transform:scale(.975);}
+.shortcut-list{display:flex;flex-direction:column;gap:14px;}
+.shortcut-group{display:flex;flex-direction:column;gap:6px;}
+.shortcut-group[hidden]{display:none;}
+.shortcut-cat{font-size:11.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted);padding-top:4px;}
+.shortcut-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 10px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--input-bg);font-size:12.5px;}
+.shortcut-row[hidden]{display:none;}
+.kbd{font-family:"JetBrains Mono","Consolas",monospace;font-size:11.5px;font-weight:600;padding:2px 8px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--surface);color:var(--fg);white-space:nowrap;}
 .theme-card.active{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);transform:translateY(-1px);}
 .theme-card-top{display:flex;align-items:center;justify-content:space-between;gap:6px;}
 .theme-code{padding:1px 6px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--surface);color:var(--fg);font-family:"JetBrains Mono","Consolas",monospace;font-size:10.5px;font-weight:700;}
@@ -3064,6 +3342,9 @@ const INTERNAL_LIST_CSS: &str = r#"
 .form-grid[hidden]{display:none;}
 .span-2{grid-column:span 2;}
 .list{gap:10px;}
+.hist-date-group{display:flex;flex-direction:column;gap:8px;}
+.hist-date-group[hidden]{display:none;}
+.hist-date-hdr{position:sticky;top:0;z-index:3;padding:6px 10px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--surface);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);font-size:12px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:var(--muted);}
 .entry{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px;border-radius:var(--card-r);border:1px solid var(--border);background:var(--input-bg);transition:border-color calc(150ms * var(--anim-scale)) ease,background calc(150ms * var(--anim-scale)) ease,transform calc(170ms * var(--anim-scale)) cubic-bezier(.34,1.56,.64,1);}
 .entry:hover{border-color:var(--accent-border);transform:translateY(-1px);}
 .entry[hidden]{display:none;}
@@ -3218,6 +3499,7 @@ mod tests {
             title: "Rust Docs".to_string(),
             domain: "doc.rust-lang.org".to_string(),
             visit_count: 4,
+            last_visited_ms: local_today_start_epoch_ms() + 1000,
             last_visited_label: "14:20".to_string(),
         }];
         let dl_entries = vec![
@@ -3259,6 +3541,7 @@ mod tests {
                 update: UpdateBannerState {
                     status_text: "Yeni sürüm var".to_string(),
                     available_version: Some("1.0.0".to_string()),
+                    missing_sha256: false,
                     release_notes: Some("Hız ve cam arayüz iyileştirmeleri".to_string()),
                     download_percent: Some(55),
                     busy: false,
@@ -3729,6 +4012,7 @@ mod tests {
             update: UpdateBannerState {
                 status_text: "Güncellendi — yeniden başlatın".to_string(),
                 available_version: None,
+                missing_sha256: false,
                 release_notes: None,
                 download_percent: None,
                 busy: false,
@@ -3850,6 +4134,7 @@ mod tests {
                 title: "Example".to_string(),
                 domain: "example.org".to_string(),
                 visit_count: 2,
+                last_visited_ms: local_today_start_epoch_ms() + 1000,
                 last_visited_label: "Az önce".to_string(),
             }],
             is_private: false,
@@ -4091,5 +4376,124 @@ mod tests {
             r#"class="toggle" role="switch" aria-checked="false" data-toggle="show_bookmarks_bar" disabled"#
         ));
         assert!(html.contains("Gizli pencerede yer işaretleri çubuğu devre dışıdır"));
+    }
+
+    #[test]
+    fn wave2_settings_shortcuts_new_toggles_missing_sha256_and_history_date_grouping() {
+        let settings = Settings::default();
+        let html = render_settings_html(&SettingsPageData {
+            theme: theme_by_id(ThemeId::SwissInk),
+            settings: &settings,
+            workspaces: &[],
+            site_permissions: &[],
+            adblock_refresh_status: None,
+            adblock_refreshing: false,
+            update: UpdateBannerState {
+                status_text: "Yeni sürüm hazır: v0.10.0".to_string(),
+                available_version: Some("0.10.0".to_string()),
+                missing_sha256: true,
+                release_notes: None,
+                download_percent: None,
+                busy: false,
+                restart_ready: false,
+                integrity_note: Some("SHA-256 eksik".to_string()),
+            },
+            is_private: false,
+            chrome_all_importing: false,
+            chrome_profiles_loading: false,
+            chrome_profiles: &[],
+            is_default_browser: false,
+            status_message: None,
+        });
+        assert!(html.contains(r#"id="kisayollar""#));
+        assert!(html.contains(r#"id="shortcutFilter""#));
+        assert!(html.contains("Ctrl+/"));
+        assert!(html.contains("Ctrl+Shift+C"));
+        assert!(html.contains("Ctrl+Shift+L"));
+        assert!(html.contains(r#"data-toggle="ctrl_tab_mru""#));
+        assert!(html.contains(r#"data-toggle="sidebar_hover_expand""#));
+        assert!(html.contains(r#"data-toggle="omnibox_search_suggestions""#));
+        assert!(html.contains(r#"id="openReleasePageBtn""#));
+        assert!(!html.contains(r#"class="btn btn-primary" id="installUpdateBtn""#));
+
+        // Verify new toggles and messages parse cleanly.
+        for key in [
+            "ctrl_tab_mru",
+            "sidebar_hover_expand",
+            "omnibox_search_suggestions",
+        ] {
+            let raw = format!(r#"{{"type":"set_toggle","key":"{key}","value":true}}"#);
+            assert_eq!(
+                parse_internal_message(&raw),
+                Some(InternalPageMessage::SetToggle {
+                    key: key.to_string(),
+                    value: true,
+                })
+            );
+        }
+        assert_eq!(
+            parse_internal_message(r#"{"type":"open_release_page"}"#),
+            Some(InternalPageMessage::OpenReleasePage)
+        );
+        assert_eq!(
+            parse_internal_message(
+                r#"{"type":"delete_history_domain","domain":"example.com","query":"rust"}"#
+            ),
+            Some(InternalPageMessage::DeleteHistoryDomain {
+                domain: "example.com".to_string(),
+                query: "rust".to_string(),
+            })
+        );
+
+        // History date grouping classification and rendered sections + domain actions.
+        let today_start = 1_700_000_000_000i64;
+        assert_eq!(classify_history_date_group(today_start + 5_000, today_start), "Bugün");
+        assert_eq!(
+            classify_history_date_group(today_start - 10_000, today_start),
+            "Dün"
+        );
+        assert_eq!(
+            classify_history_date_group(today_start - 3 * 86_400_000, today_start),
+            "Son 7 Gün"
+        );
+        assert_eq!(
+            classify_history_date_group(today_start - 15 * 86_400_000, today_start),
+            "Daha Eski"
+        );
+
+        let now_today = local_today_start_epoch_ms();
+        let hist_html = render_history_html(&HistoryPageData {
+            theme: theme_by_id(ThemeId::SunsetGlass),
+            entries: &[
+                HistoryPageEntry {
+                    id: 1,
+                    url: "https://example.com/today".to_string(),
+                    title: "Today Page".to_string(),
+                    domain: "example.com".to_string(),
+                    visit_count: 1,
+                    last_visited_ms: now_today + 60_000,
+                    last_visited_label: "Az önce".to_string(),
+                },
+                HistoryPageEntry {
+                    id: 2,
+                    url: "https://old.example/archive".to_string(),
+                    title: "Old Page".to_string(),
+                    domain: "old.example".to_string(),
+                    visit_count: 3,
+                    last_visited_ms: now_today - 20 * 86_400_000,
+                    last_visited_label: "20 gün önce".to_string(),
+                },
+            ],
+            is_private: false,
+            status_message: None,
+            animation_speed: AnimationSpeed::Normal,
+            game_mode: false,
+        });
+        assert!(hist_html.contains(r#"data-date-group="Bugün""#));
+        assert!(hist_html.contains(r#"data-date-group="Daha Eski""#));
+        assert!(hist_html.contains(r#"data-filter-domain="example.com""#));
+        assert!(hist_html.contains(r#"data-del-domain="example.com""#));
+        assert!(hist_html.contains("delete_history_domain"));
+        assert!(!hist_html.contains("innerHTML"));
     }
 }

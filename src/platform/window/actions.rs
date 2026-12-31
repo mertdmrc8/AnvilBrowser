@@ -20,6 +20,9 @@ pub enum BrowserAction {
     NextWorkspace,
     ClearBrowsingData,
     FocusUrlBar,
+    CopyCleanUrl,
+    OpenPasswordAutofill,
+    OpenShortcuts,
     OpenCommandPalette,
     OpenHistory,
     OpenDownloads,
@@ -64,6 +67,7 @@ pub(super) const VK_0: u16 = 0x30;
 pub(super) const VK_1: u16 = 0x31;
 pub(super) const VK_9: u16 = 0x39;
 pub(super) const VK_B: u16 = 0x42;
+pub(super) const VK_C: u16 = 0x43;
 pub(super) const VK_D: u16 = 0x44;
 pub(super) const VK_F: u16 = 0x46;
 pub(super) const VK_G: u16 = 0x47;
@@ -84,6 +88,7 @@ pub(super) const VK_X: u16 = 0x58;
 pub(super) const VK_NUMPAD0: u16 = 0x60;
 pub(super) const VK_ADD: u16 = 0x6B;
 pub(super) const VK_SUBTRACT: u16 = 0x6D;
+pub(super) const VK_DIVIDE: u16 = 0x6F;
 pub(super) const VK_F3: u16 = 0x72;
 pub(super) const VK_F5: u16 = 0x74;
 pub(super) const VK_F6: u16 = 0x75;
@@ -92,6 +97,60 @@ pub(super) const VK_F12: u16 = 0x7B;
 pub(super) const VK_OEM_PLUS: u16 = 0xBB;
 pub(super) const VK_OEM_COMMA: u16 = 0xBC;
 pub(super) const VK_OEM_MINUS: u16 = 0xBD;
+
+/// Single source-of-truth keyboard shortcut reference rendered in `anvil://settings#kisayollar`.
+/// Each tuple is `(category_tr, action_tr, keys_tr)`.
+pub const SHORTCUT_REFERENCE: &[(&str, &str, &str)] = &[
+    // Sekmeler
+    ("Sekmeler", "Yeni sekme aç", "Ctrl+T"),
+    ("Sekmeler", "Sekmeyi kapat", "Ctrl+W"),
+    ("Sekmeler", "Kapatılan son sekmeyi geri aç", "Ctrl+Shift+T"),
+    ("Sekmeler", "Sonraki sekmeye geç", "Ctrl+Tab / Ctrl+PgDn"),
+    ("Sekmeler", "Önceki sekmeye geç", "Ctrl+Shift+Tab / Ctrl+PgUp"),
+    ("Sekmeler", "1–8. sekmeye atla (9: son sekme)", "Ctrl+1..9"),
+    ("Sekmeler", "Sekmeyi sabitle / sabitlemeyi kaldır", "Alt+P"),
+    ("Sekmeler", "Sekme sesini kapat / aç", "Alt+M"),
+    // Gezinme
+    ("Gezinme", "Adres çubuğuna odaklan", "Ctrl+L / Alt+D / F6"),
+    ("Gezinme", "Temiz bağlantıyı kopyala (izleme parametreleri olmadan)", "Ctrl+Shift+C"),
+    ("Gezinme", "Yapıştır ve git (adres çubuğunda)", "Ctrl+Shift+V"),
+    ("Gezinme", "Geri git", "Alt+Sol"),
+    ("Gezinme", "İleri git", "Alt+Sağ"),
+    ("Gezinme", "Ana sayfaya git", "Alt+Home"),
+    ("Gezinme", "Sayfayı yenile", "Ctrl+R / F5"),
+    ("Gezinme", "Önbelleksiz zorla yenile", "Ctrl+Shift+R / Ctrl+F5"),
+    ("Gezinme", "Yer imi ekle / düzenle", "Ctrl+D"),
+    // Görünüm & Bölünmüş
+    ("Görünüm & Bölünmüş", "Bölünmüş görünümü aç / kapat", "Ctrl+Shift+S"),
+    ("Görünüm & Bölünmüş", "Sol kenar çubuğunu aç / kapat", "Alt+S"),
+    ("Görünüm & Bölünmüş", "Yer imleri çubuğunu göster / gizle", "Ctrl+Shift+B"),
+    ("Görünüm & Bölünmüş", "Tam ekranı aç / kapat", "F11"),
+    ("Görünüm & Bölünmüş", "Yakınlaştır", "Ctrl++"),
+    ("Görünüm & Bölünmüş", "Uzaklaştır", "Ctrl+-"),
+    ("Görünüm & Bölünmüş", "Yakınlaştırmayı sıfırla", "Ctrl+0"),
+    ("Görünüm & Bölünmüş", "Oyun / Akış odak modu", "Ctrl+Alt+G"),
+    // Çalışma Alanları
+    ("Çalışma Alanları", "Çalışma alanına geç (1–9)", "Ctrl+Alt+1..9"),
+    ("Çalışma Alanları", "Önceki çalışma alanı", "Ctrl+Alt+Sol"),
+    ("Çalışma Alanları", "Sonraki çalışma alanı", "Ctrl+Alt+Sağ"),
+    // Araçlar
+    ("Araçlar", "Komut paleti", "Ctrl+Shift+P"),
+    ("Araçlar", "Klavye kısayolları rehberi", "Ctrl+/"),
+    ("Araçlar", "Şifre otomatik doldurma seçici", "Ctrl+Shift+L"),
+    ("Araçlar", "Sayfada bul", "Ctrl+F"),
+    ("Araçlar", "Sonraki / önceki eşleşme", "Ctrl+G / Ctrl+Shift+G (F3 / Shift+F3)"),
+    ("Araçlar", "Yeni pencere", "Ctrl+N"),
+    ("Araçlar", "Yeni gizli pencere", "Ctrl+Shift+N"),
+    ("Araçlar", "Geçmiş", "Ctrl+H"),
+    ("Araçlar", "İndirmeler", "Ctrl+J"),
+    ("Araçlar", "Ayarlar", "Ctrl+,"),
+    ("Araçlar", "Tarama verilerini temizle", "Ctrl+Shift+Del"),
+    ("Araçlar", "Ekran görüntüsü al", "Ctrl+Shift+X"),
+    ("Araçlar", "Sayfayı yazdır", "Ctrl+P"),
+    ("Araçlar", "Sayfayı farklı kaydet", "Ctrl+S"),
+    ("Araçlar", "Sayfa kaynağını görüntüle", "Ctrl+U"),
+    ("Araçlar", "Geliştirici araçları (DevTools)", "F12"),
+];
 
 /// Computes the initial window rectangle, clamping any persisted bounds safely into `mon_work`
 /// so unplugged secondary monitors never leave the window off-screen.
@@ -166,6 +225,7 @@ pub fn shortcut_to_action_with_char(
                 '+' | '=' => return Some(BrowserAction::ZoomIn),
                 '-' if !shift => return Some(BrowserAction::ZoomOut),
                 ',' if !shift => return Some(BrowserAction::OpenSettingsPage),
+                '/' | '?' => return Some(BrowserAction::OpenShortcuts),
                 _ => {}
             }
         }
@@ -183,6 +243,7 @@ pub fn shortcut_to_action_with_char(
             VK_H => Some(BrowserAction::OpenHistory),
             VK_J => Some(BrowserAction::OpenDownloads),
             VK_OEM_COMMA => Some(BrowserAction::OpenSettingsPage),
+            VK_DIVIDE => Some(BrowserAction::OpenShortcuts),
             VK_P => Some(BrowserAction::PrintPage),
             VK_S => Some(BrowserAction::SavePage),
             VK_U => Some(BrowserAction::ViewSource),
@@ -206,6 +267,8 @@ pub fn shortcut_to_action_with_char(
             VK_T => Some(BrowserAction::ReopenClosedTab),
             VK_TAB => Some(BrowserAction::PrevTab),
             VK_B => Some(BrowserAction::ToggleBookmarksBar),
+            VK_C => Some(BrowserAction::CopyCleanUrl),
+            VK_L => Some(BrowserAction::OpenPasswordAutofill),
             VK_P => Some(BrowserAction::OpenCommandPalette),
             VK_S => Some(BrowserAction::ToggleSplitView),
             VK_X => Some(BrowserAction::TakeScreenshot),

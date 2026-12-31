@@ -1036,7 +1036,12 @@ pub(super) fn build_settings_drawer_regions(
                         &mut y,
                         &format!("GITHUB RELEASES SÜRÜM (v{})", crate::updater::CURRENT_VERSION),
                     );
-                    let btn_w = if data.update_available_version.is_some() {
+                    let btn_w = if data.update_available_version.is_some()
+                        && data.update_missing_sha256
+                        && !data.update_restart_ready
+                    {
+                        s(156)
+                    } else if data.update_available_version.is_some() {
                         s(128)
                     } else {
                         s(108)
@@ -1063,16 +1068,24 @@ pub(super) fn build_settings_drawer_regions(
                             true,
                         )
                     } else if let Some(ref ver) = data.update_available_version {
-                        let lbl = if data.update_busy {
-                            "İndiriliyor...".to_string()
+                        if data.update_missing_sha256 {
+                            (
+                                "Sürüm Sayfasını Aç".to_string(),
+                                (!data.update_busy).then_some(PopupAction::OpenReleasePage),
+                                true,
+                            )
                         } else {
-                            format!("v{ver} Kur")
-                        };
-                        (
-                            lbl,
-                            (!data.update_busy).then_some(PopupAction::InstallUpdate),
-                            true,
-                        )
+                            let lbl = if data.update_busy {
+                                "İndiriliyor...".to_string()
+                            } else {
+                                format!("v{ver} Kur")
+                            };
+                            (
+                                lbl,
+                                (!data.update_busy).then_some(PopupAction::InstallUpdate),
+                                true,
+                            )
+                        }
                     } else {
                         let lbl = if data.update_busy {
                             "Kontrol...".to_string()

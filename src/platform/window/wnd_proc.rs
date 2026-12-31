@@ -86,7 +86,9 @@ const WM_SETFOCUS: u32 = 0x0007;
 const WM_SYSCHAR: u32 = 0x0106;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_DROPFILES: u32 = 0x0233;
+const WM_CONTEXTMENU: u32 = 0x007B;
 const WM_CUT: u32 = 0x0300;
+const WM_COPY: u32 = 0x0301;
 const WM_PASTE: u32 = 0x0302;
 const WM_CLEAR: u32 = 0x0303;
 const WM_UNDO: u32 = 0x0304;
@@ -572,6 +574,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         find_visible_flag,
         paths,
         is_private,
+        args.force_new_window,
         dpi_scale,
         client_w,
         client_h,
@@ -1207,6 +1210,18 @@ pub(super) fn exec_deferred_ops(
                         "AnvilBrowser Şifre Kasası",
                         "Şifreleri CSV olarak dışa aktarmak için Windows kimliğinizi doğrulayın.",
                     ),
+                    VaultGatedAction::UpdatePassword { .. } => (
+                        "AnvilBrowser Şifre Kasası",
+                        "Kayıtlı şifreyi güncellemek için Windows kimliğinizi doğrulayın.",
+                    ),
+                    VaultGatedAction::DeletePassword { .. } => (
+                        "AnvilBrowser Şifre Kasası",
+                        "Kayıtlı şifreyi silmek için Windows kimliğinizi doğrulayın.",
+                    ),
+                    VaultGatedAction::ClearAllPasswords { .. } => (
+                        "AnvilBrowser Şifre Kasası",
+                        "Tüm kayıtlı şifreleri silmek için Windows kimliğinizi doğrulayın.",
+                    ),
                 };
                 let consent_res = {
                     let _modal = ModalDepthGuard::enter(hwnd);
@@ -1294,7 +1309,7 @@ pub(super) fn exec_deferred_ops(
                         match rows_res {
                             Ok(encrypted_rows) => {
                                 std::thread::spawn(move || {
-                                    let res = (|| -> Result<(), String> {
+                                    let res: Result<(usize, usize), String> = {
                                         let mut plain_rows: Vec<(
                                             String,
                                             String,
@@ -1302,26 +1317,26 @@ pub(super) fn exec_deferred_ops(
                                             String,
                                             String,
                                         )> = Vec::with_capacity(encrypted_rows.len());
+                                        let mut skipped_count = 0usize;
                                         for (site, url, user, blob, note) in encrypted_rows {
                                             match passwords::decrypt_password(&blob) {
                                                 Ok(pw) => plain_rows.push((site, url, user, pw, note)),
-                                                Err(err) => {
-                                                    for (_, _, _, ref mut pw, _) in &mut plain_rows {
-                                                        zeroize_string(pw);
-                                                    }
-                                                    return Err(err);
+                                                Err(_) => {
+                                                    skipped_count = skipped_count.saturating_add(1);
                                                 }
                                             }
                                         }
+                                        let exported_count = plain_rows.len();
                                         let mut csv = passwords::export_credentials_csv(&plain_rows);
                                         for (_, _, _, ref mut pw, _) in &mut plain_rows {
                                             zeroize_string(pw);
                                         }
                                         let write_res = atomic_write_bytes(&dest, csv.as_bytes())
+                                            .map(|()| (exported_count, skipped_count))
                                             .map_err(|err| format!("Dosya yazılamadı: {err}"));
                                         zeroize_string(&mut csv);
                                         write_res
-                                    })();
+                                    };
                                     let _ = tx.send(AsyncBgJobResult::PasswordsCsvExported(res));
                                     if alive.load(Ordering::Acquire) {
                                         unsafe {
@@ -1587,6 +1602,33 @@ pub(super) fn exec_deferred_ops(
             DeferredWinOp::SetPopupAnimationsEnabled(enabled) => {
                 popup_host.set_animations_enabled(enabled);
             }
+            DeferredWinOp::UrlBarEditOp(cmd) => unsafe {
+                if IsWindow(Some(url_edit)).as_bool() {
+                    let _ = SetFocus(Some(url_edit));
+                    match cmd {
+                        UrlBarEditCommand::Cut => {
+                            let _ = SendMessageW(url_edit, WM_CUT, Some(WPARAM(0)), Some(LPARAM(0)));
+                        }
+                        UrlBarEditCommand::Copy => {
+                            let _ = SendMessageW(url_edit, WM_COPY, Some(WPARAM(0)), Some(LPARAM(0)));
+                        }
+                        UrlBarEditCommand::Paste => {
+                            let _ = SendMessageW(url_edit, WM_PASTE, Some(WPARAM(0)), Some(LPARAM(0)));
+                        }
+                        UrlBarEditCommand::SelectAll => {
+                            let _ = SendMessageW(
+                                url_edit,
+                                EM_SETSEL,
+                                Some(WPARAM(0)),
+                                Some(LPARAM(-1)),
+                            );
+                        }
+                    }
+                    if with_ctx(hwnd, |ctx| ctx.glass_active.get()).unwrap_or(false) {
+                        let _ = InvalidateRect(Some(url_edit), None, false);
+                    }
+                }
+            },
             DeferredWinOp::DestroyMainWindow => unsafe {
                 let _ = DestroyWindow(hwnd);
             },
@@ -1600,6 +1642,15 @@ unsafe extern "system" fn main_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg != 0 && msg == prepare_update_close_msg_id() {
+        let _ = with_ctx(hwnd, |ctx| {
+            if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                app.updating_shutdown = true;
+            }
+        });
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        return LRESULT(0);
+    }
     if matches!(
         msg,
         WM_TIMER
@@ -2091,6 +2142,12 @@ unsafe extern "system" fn main_wnd_proc(
                 } else if notify_code == EN_KILLFOCUS {
                     if let Some(ops) = with_ctx(hwnd, |ctx| {
                         if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                            if matches!(
+                                app.last_popover_kind,
+                                Some(PopupKind::UrlBarContextMenu(_))
+                            ) {
+                                return Vec::new();
+                            }
                             app.cancel_url_edit(false);
                             app.take_deferred_ops()
                         } else {
@@ -2406,15 +2463,53 @@ unsafe extern "system" fn main_wnd_proc(
                 }
             } else if wparam.0 == TIMER_ID_CLIPBOARD_CLEAR {
                 let _ = KillTimer(Some(hwnd), TIMER_ID_CLIPBOARD_CLEAR);
-                let expected = with_ctx(hwnd, |ctx| {
+                let expected_hash = with_ctx(hwnd, |ctx| {
                     ctx.app
-                        .try_borrow_mut()
+                        .try_borrow()
                         .ok()
-                        .and_then(|mut app| app.last_copied_pw_sha256.take())
+                        .and_then(|app| app.last_copied_pw_sha256.clone())
                 })
                 .flatten();
-                if let Some(hash) = expected {
-                    clear_clipboard_if_matches_sha256(hwnd, &hash);
+                if let Some(hash) = expected_hash {
+                    if let Some(expected_bytes) = decode_sha256_hex(&hash) {
+                        match clear_clipboard_if_matches_sha256_checked(hwnd, &expected_bytes) {
+                            ClipboardClearOutcome::Cleared | ClipboardClearOutcome::Changed => {
+                                let _ = with_ctx(hwnd, |ctx| {
+                                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                                        app.last_copied_pw_sha256 = None;
+                                        app.clipboard_clear_retries = 0;
+                                    }
+                                });
+                            }
+                            ClipboardClearOutcome::Busy => {
+                                let should_retry = with_ctx(hwnd, |ctx| {
+                                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                                        if app.clipboard_clear_retries < 10 {
+                                            app.clipboard_clear_retries += 1;
+                                            true
+                                        } else {
+                                            app.last_copied_pw_sha256 = None;
+                                            app.clipboard_clear_retries = 0;
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                                if should_retry {
+                                    SetTimer(Some(hwnd), TIMER_ID_CLIPBOARD_CLEAR, 1000, None);
+                                }
+                            }
+                        }
+                    } else {
+                        let _ = with_ctx(hwnd, |ctx| {
+                            if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                                app.last_copied_pw_sha256 = None;
+                                app.clipboard_clear_retries = 0;
+                            }
+                        });
+                    }
                 }
             } else if wparam.0 == TIMER_ID_TOAST_HIDE {
                 let _ = KillTimer(Some(hwnd), TIMER_ID_TOAST_HIDE);
@@ -2611,15 +2706,55 @@ unsafe extern "system" fn main_wnd_proc(
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             if wparam.0 != 0 {
-                let _ = with_ctx(hwnd, |ctx| {
+                let _ = with_ctx(hwnd, |ctx| ctx.shutting_down.set(true));
+                let clear_done_flag = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         if !app.is_private && app.settings.clear_history_on_exit {
                             if let Some(ref db) = app.db {
                                 let _ = db.clear_history();
                             }
                             app.clear_disk_caches_best_effort();
-                            app.webview.clear_browsing_data(false, false, true);
+                            let done = Arc::new(AtomicBool::new(false));
+                            let started = app.webview.clear_browsing_data_with_completion(
+                                false,
+                                false,
+                                true,
+                                Some(Arc::clone(&done)),
+                            );
+                            if started {
+                                return Some(done);
+                            }
                         }
+                    }
+                    None
+                })
+                .flatten();
+                if let Some(done) = clear_done_flag {
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(900);
+                    let mut pump_msg = MSG::default();
+                    let mut quit_code: Option<i32> = None;
+                    'wait_end: while !done.load(Ordering::Acquire)
+                        && std::time::Instant::now() < deadline
+                    {
+                        while PeekMessageW(&mut pump_msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            if pump_msg.message == WM_QUIT {
+                                quit_code = Some(pump_msg.wParam.0 as i32);
+                                break 'wait_end;
+                            }
+                            let _ = TranslateMessage(&pump_msg);
+                            DispatchMessageW(&pump_msg);
+                        }
+                        if !done.load(Ordering::Acquire) {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
+                    if let Some(code) = quit_code {
+                        PostQuitMessage(code);
+                    }
+                }
+                let _ = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.save_state_sync_on_exit();
                         app.shutdown_resources();
                     }
@@ -2921,6 +3056,28 @@ unsafe extern "system" fn url_edit_subclass_proc(
                 );
                 return LRESULT(0);
             }
+            if vk == 0x56 && ctrl && shift && !alt {
+                // Ctrl+Shift+V: Paste-and-Go in the URL bar.
+                if let Some(raw) = read_clipboard_unicode_text(hwnd) {
+                    let sanitized = sanitize_url_bar_paste(&raw);
+                    if !sanitized.is_empty() {
+                        let wide = HSTRING::from(sanitized.as_str());
+                        let _ = with_ctx(main_hwnd, |ctx| ctx.suppress_en_change.set(true));
+                        let _ = SetWindowTextW(hwnd, &wide);
+                        let _ = with_ctx(main_hwnd, |ctx| {
+                            ctx.suppress_en_change.set(false);
+                            *ctx.pending_url_submit.borrow_mut() = Some((sanitized, false, false));
+                        });
+                        let _ = PostMessageW(
+                            Some(main_hwnd),
+                            WM_APP_URL_SUBMIT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                return LRESULT(0);
+            }
             if vk == 0x41 && ctrl && !alt && !shift {
                 let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
                 if with_ctx(main_hwnd, |ctx| ctx.glass_active.get()).unwrap_or(false) {
@@ -2940,6 +3097,53 @@ unsafe extern "system" fn url_edit_subclass_proc(
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             res
+        }
+        WM_CONTEXTMENU => {
+            let mut sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let mut sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if sx == -1 && sy == -1 {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let mut pt = POINT {
+                    x: (rc.right - rc.left) / 2,
+                    y: rc.bottom,
+                };
+                let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+                sx = pt.x;
+                sy = pt.y;
+            }
+            let mut sel_start: u32 = 0;
+            let mut sel_end: u32 = 0;
+            let _ = SendMessageW(
+                hwnd,
+                EM_GETSEL,
+                Some(WPARAM(&mut sel_start as *mut u32 as usize)),
+                Some(LPARAM(&mut sel_end as *mut u32 as isize)),
+            );
+            let text = read_window_text(hwnd);
+            let has_selection = sel_end > sel_start;
+            let has_text = !text.is_empty();
+            let can_paste = read_clipboard_unicode_text(hwnd)
+                .is_some_and(|raw| !sanitize_url_bar_paste(&raw).is_empty());
+            let can_copy_clean = !text.trim().is_empty();
+            if let Some(ops) = with_ctx(main_hwnd, |ctx| {
+                if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                    app.open_url_bar_context_menu(
+                        sx,
+                        sy,
+                        has_selection,
+                        has_text,
+                        can_paste,
+                        can_copy_clean,
+                    );
+                    app.take_deferred_ops()
+                } else {
+                    Vec::new()
+                }
+            }) {
+                run_deferred_ops(main_hwnd, ops);
+            }
+            LRESULT(0)
         }
         WM_PASTE => {
             if let Some(raw) = read_clipboard_unicode_text(hwnd) {

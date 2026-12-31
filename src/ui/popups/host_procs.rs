@@ -116,11 +116,24 @@ pub(super) fn move_state_selection(st: &mut PopoverState, delta: isize) -> bool 
         st.dpi_scale,
         st.scroll_offset,
     );
-    let interactive: Vec<usize> = regions
-        .iter()
-        .enumerate()
-        .filter_map(|(i, r)| r.action.as_ref().map(|_| i))
-        .collect();
+    let mut interactive: Vec<usize> = if matches!(kind, PopupKind::PasswordsPopover) {
+        regions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                matches!(r.action, Some(PopupAction::AutofillPassword(_))).then_some(i)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if interactive.is_empty() {
+        interactive = regions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| r.action.as_ref().map(|_| i))
+            .collect();
+    }
     if interactive.is_empty() {
         return false;
     }

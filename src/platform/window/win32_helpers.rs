@@ -1075,7 +1075,7 @@ fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+pub(super) fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
     let bytes = hex.trim().as_bytes();
     if bytes.len() != 64 {
         return None;
@@ -1187,6 +1187,57 @@ pub fn clear_clipboard_if_matches_sha256_checked(
             let _ = CloseClipboard();
         },
     )
+}
+
+pub(super) fn prepare_update_close_msg_id() -> u32 {
+    static MSG_ID: OnceLock<u32> = OnceLock::new();
+    *MSG_ID.get_or_init(|| unsafe {
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(w!(
+            "AnvilBrowser_PrepareUpdateClose_v1"
+        ))
+    })
+}
+
+/// Broadcasts `AnvilBrowser_PrepareUpdateClose_v1` to all sibling AnvilBrowser top-level windows
+/// (both normal and private windows, excluding `self_hwnd`) so they set `updating_shutdown = true`
+/// and close cleanly before Inno Setup runs without hanging on multi-tab confirmation dialogs.
+pub(super) fn broadcast_prepare_update_close(self_hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, PostMessageW};
+    use windows_core::BOOL;
+
+    let msg_id = prepare_update_close_msg_id();
+    if msg_id == 0 {
+        return;
+    }
+
+    struct EnumPayload {
+        self_hwnd: HWND,
+        msg_id: u32,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let payload = &*(lparam.0 as *const EnumPayload);
+        if hwnd == payload.self_hwnd {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut buf);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&buf[..len as usize]);
+            if cls == super::MAIN_WINDOW_CLASS_NAME || cls == super::PRIVATE_WINDOW_CLASS_NAME {
+                let _ = PostMessageW(Some(hwnd), payload.msg_id, WPARAM(0), LPARAM(0));
+            }
+        }
+        BOOL(1)
+    }
+
+    let payload = EnumPayload { self_hwnd, msg_id };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_cb),
+            LPARAM(&payload as *const EnumPayload as isize),
+        );
+    }
 }
 
 pub(super) fn clear_clipboard_if_matches_sha256(hwnd: HWND, expected_sha256: &str) {

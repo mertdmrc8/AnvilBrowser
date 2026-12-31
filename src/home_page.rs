@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{AnimationSpeed, HOME_PAGE_URL};
 use crate::storage::DEFAULT_BOOKMARK_GROUP;
-use crate::theme::{Color, ThemeTokens};
+use crate::theme::{all_themes, Color, ThemeId, ThemeTokens};
 
 const MAX_BRIDGE_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_FIELD_CHARS: usize = 2048;
@@ -17,11 +17,27 @@ const MONOGRAM_COLORS: [&str; 6] = [
     "#2563EB", "#0F766E", "#7C3AED", "#B45309", "#DC2626", "#047857",
 ];
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct HomeRenderOptions {
     pub animation_speed: AnimationSpeed,
     pub game_mode: bool,
     pub hidden_top_sites_count: usize,
+    pub recoverable_tab_count: usize,
+    pub onboarding_completed: bool,
+    pub is_default_browser: bool,
+}
+
+impl Default for HomeRenderOptions {
+    fn default() -> Self {
+        Self {
+            animation_speed: AnimationSpeed::Normal,
+            game_mode: false,
+            hidden_top_sites_count: 0,
+            recoverable_tab_count: 0,
+            onboarding_completed: true,
+            is_default_browser: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +109,14 @@ pub enum HomeBridgeMessage {
         ordered_urls: Vec<String>,
     },
     OpenSettings,
+    RestoreUncleanSession,
+    DismissUncleanSession,
+    DismissOnboarding,
+    ImportChromeAll,
+    SetTheme {
+        theme_id: ThemeId,
+    },
+    OpenDefaultAppsSettings,
 }
 
 pub fn downscale_favicon_to_data_uri(png_bytes: &[u8]) -> Option<String> {
@@ -275,6 +299,14 @@ pub fn parse_home_message(raw_json: &str) -> Option<HomeBridgeMessage> {
             })
         }
         HomeBridgeMessage::OpenSettings => Some(HomeBridgeMessage::OpenSettings),
+        HomeBridgeMessage::RestoreUncleanSession => Some(HomeBridgeMessage::RestoreUncleanSession),
+        HomeBridgeMessage::DismissUncleanSession => Some(HomeBridgeMessage::DismissUncleanSession),
+        HomeBridgeMessage::DismissOnboarding => Some(HomeBridgeMessage::DismissOnboarding),
+        HomeBridgeMessage::ImportChromeAll => Some(HomeBridgeMessage::ImportChromeAll),
+        HomeBridgeMessage::SetTheme { theme_id } => Some(HomeBridgeMessage::SetTheme { theme_id }),
+        HomeBridgeMessage::OpenDefaultAppsSettings => {
+            Some(HomeBridgeMessage::OpenDefaultAppsSettings)
+        }
     }
 }
 
@@ -358,6 +390,7 @@ pub fn render_home_html_with_options(
             animation_speed,
             game_mode: false,
             hidden_top_sites_count: 0,
+            ..HomeRenderOptions::default()
         },
     )
 }
@@ -573,6 +606,30 @@ select option,select optgroup{{background-color:var(--bg-base);color:var(--fg);}
 .home-err[hidden]{{display:none;}}
 .undo-banner{{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 14px;border-radius:var(--ctrl-r);border:1px solid var(--accent-border);background:var(--accent-soft);font-size:12.5px;}}
 .undo-banner[hidden]{{display:none;}}
+.recovery-banner{{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding:12px 16px;border-radius:var(--card-r);border:1px solid var(--accent-border);background:linear-gradient(180deg,var(--sheen),transparent 65%),var(--accent-soft);backdrop-filter:var(--glass-sm);-webkit-backdrop-filter:var(--glass-sm);box-shadow:var(--spec-shadow),var(--shadow);animation:anvilSlideDown calc(240ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) backwards;}}
+.recovery-banner[hidden]{{display:none;}}
+.recovery-left{{display:flex;align-items:center;gap:10px;min-width:0;flex:1;font-size:13px;font-weight:500;}}
+.recovery-ico{{width:28px;height:28px;border-radius:var(--ctrl-r);display:grid;place-items:center;background:var(--surface);border:1px solid var(--accent-border);color:var(--accent);flex:none;}}
+.recovery-actions{{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}}
+.welcome-card{{padding:18px 20px;border-radius:var(--card-r);border:1px solid var(--border);background:linear-gradient(180deg,var(--sheen),transparent 55%),var(--surface);backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);box-shadow:var(--spec-shadow),var(--shadow);display:flex;flex-direction:column;gap:14px;animation:anvilFadeUp calc(280ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) backwards;}}
+.welcome-card[hidden]{{display:none;}}
+.welcome-head{{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}}
+.welcome-title{{font-size:15px;font-weight:600;letter-spacing:-0.015em;}}
+.welcome-sub{{font-size:12px;color:var(--muted);margin-top:2px;}}
+.welcome-grid{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;}}
+.welcome-step{{padding:14px;border-radius:var(--card-r);border:1px solid var(--border);background:var(--input-bg);display:flex;flex-direction:column;gap:10px;justify-content:space-between;}}
+.welcome-step-top{{display:flex;align-items:center;gap:8px;}}
+.welcome-num{{width:22px;height:22px;border-radius:999px;background:var(--accent-soft);border:1px solid var(--accent-border);color:var(--fg);font-size:11px;font-weight:700;display:grid;place-items:center;flex:none;}}
+.welcome-step-title{{font-size:13px;font-weight:600;}}
+.welcome-step-desc{{font-size:11.5px;color:var(--muted);line-height:1.4;}}
+.welcome-swatches{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;}}
+.welcome-swatch{{display:flex;flex-direction:column;align-items:center;gap:4px;padding:6px 4px;border-radius:var(--ctrl-r);border:1px solid var(--border);background:var(--surface);cursor:pointer;font-size:10px;color:var(--fg);transition:border-color calc(140ms * var(--anim-scale)) ease,transform calc(160ms * var(--anim-scale)) ease;}}
+.welcome-swatch:hover,.welcome-swatch:focus-visible{{border-color:var(--accent);transform:translateY(-1px);outline:none;}}
+.welcome-swatch.active{{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent);background:var(--accent-soft);}}
+.welcome-dot{{width:22px;height:14px;border-radius:4px;border:1px solid var(--border);display:inline-flex;overflow:hidden;}}
+.welcome-dot span{{flex:1;height:100%;display:block;}}
+.welcome-swatch-lbl{{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500;}}
+@media(max-width:820px){{.welcome-grid{{grid-template-columns:1fr;}}}}
 .hero{{position:relative;z-index:20;display:flex;flex-direction:column;align-items:center;gap:10px;padding:40px 0 18px;animation:anvilFadeUp calc(320ms * var(--anim-scale)) cubic-bezier(.22,1,.36,1) calc(45ms * var(--anim-scale)) backwards;}}
 .search-wrap{{width:100%;max-width:640px;position:relative;z-index:20;}}
 .search-form{{width:100%;position:relative;display:flex;align-items:center;}}
@@ -721,6 +778,8 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
     </div>
   </header>
 
+  {recovery_banner_html}
+  {welcome_card_html}
   <section class="hero">
     <div class="search-wrap" id="searchWrap">
       <form class="search-form" id="searchForm" autocomplete="off">
@@ -753,6 +812,83 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
             r#"<div class="private-hint">Geçmiş ve çerezler bu gizli sekmede kaydedilmez.</div>"#
         } else {
             ""
+        },
+        recovery_banner_html = if !is_private && opts.recoverable_tab_count > 0 {
+            format!(
+                r#"<section class="recovery-banner" id="recoveryBanner" role="status">
+    <div class="recovery-left">
+      <span class="recovery-ico" aria-hidden="true">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+      </span>
+      <span>Önceki oturum beklenmedik şekilde kapandı ({n} sekme)</span>
+    </div>
+    <div class="recovery-actions">
+      <button type="button" class="btn btn-primary" id="restoreSessionBtn">Önceki Oturumu Geri Yükle</button>
+      <button type="button" class="btn" id="dismissSessionBtn">Kapat</button>
+    </div>
+  </section>"#,
+                n = opts.recoverable_tab_count
+            )
+        } else {
+            String::new()
+        },
+        welcome_card_html = if !is_private && !opts.onboarding_completed {
+            let mut swatches = String::new();
+            for t in all_themes() {
+                let tid = serde_json::to_value(t.id)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                let active_cls = if t.id == theme.id { " active" } else { "" };
+                let tbg = color_to_css(t.bg);
+                let tacc = color_to_css(t.accent);
+                let tname = escape_html(t.name);
+                let _ = write!(
+                    swatches,
+                    r#"<button type="button" class="welcome-swatch{active_cls}" data-welcome-theme="{tid}" title="{tname}"><span class="welcome-dot"><span style="background:{tbg}"></span><span style="background:{tacc}"></span></span><span class="welcome-swatch-lbl">{tname}</span></button>"#
+                );
+            }
+            let def_btn = if opts.is_default_browser {
+                r#"<button type="button" class="btn" id="welcomeDefaultBtn" disabled>Varsayılan Tarayıcınız</button>"#
+            } else {
+                r#"<button type="button" class="btn btn-primary" id="welcomeDefaultBtn">Varsayılan Tarayıcı Yap</button>"#
+            };
+            format!(
+                r#"<section class="welcome-card" id="welcomeCard" aria-label="Hızlı Kurulum">
+    <div class="welcome-head">
+      <div>
+        <div class="welcome-title">AnvilBrowser'a Hoş Geldiniz</div>
+        <div class="welcome-sub">Tarayıcınızı birkaç saniyede kendinize göre ayarlayın</div>
+      </div>
+      <button type="button" class="btn btn-sm" id="dismissOnboardingBtn">Kapat</button>
+    </div>
+    <div class="welcome-grid">
+      <div class="welcome-step">
+        <div>
+          <div class="welcome-step-top"><span class="welcome-num">1</span><span class="welcome-step-title">Chrome / Firefox'tan Tek Tıkla Aktar</span></div>
+          <p class="welcome-step-desc">Yer imlerinizi, ayarlarınızı ve şifrelerinizi mevcut tarayıcınızdan aktarın.</p>
+        </div>
+        <button type="button" class="btn btn-accent" id="welcomeImportBtn">Verileri Aktar</button>
+      </div>
+      <div class="welcome-step">
+        <div>
+          <div class="welcome-step-top"><span class="welcome-num">2</span><span class="welcome-step-title">8 Temadan Birini Seç</span></div>
+          <p class="welcome-step-desc">Swiss Editorial ve Sunset Glass koleksiyonlarından tarzınızı seçin.</p>
+        </div>
+        <div class="welcome-swatches" id="welcomeThemeGrid">{swatches}</div>
+      </div>
+      <div class="welcome-step">
+        <div>
+          <div class="welcome-step-top"><span class="welcome-num">3</span><span class="welcome-step-title">Varsayılan Tarayıcı Yap</span></div>
+          <p class="welcome-step-desc">Bağlantıların otomatik olarak AnvilBrowser'da açılması için Windows ayarlarını açın.</p>
+        </div>
+        {def_btn}
+      </div>
+    </div>
+  </section>"#
+            )
+        } else {
+            String::new()
         },
     );
 
@@ -1819,6 +1955,31 @@ body.anvil-dragging .card:not(.is-dragging-float):hover::before,body.anvil-dragg
   document.addEventListener("lostpointercapture",(e)=>{{
     if(drag&&drag.active&&!settling&&e.pointerId===drag.pointerId)cancelDrag();
   }});
+  const restoreSessBtn=document.getElementById("restoreSessionBtn");
+  const dismissSessBtn=document.getElementById("dismissSessionBtn");
+  const recBanner=document.getElementById("recoveryBanner");
+  if(restoreSessBtn)restoreSessBtn.addEventListener("click",()=>post({{type:"restore_unclean_session"}}));
+  if(dismissSessBtn)dismissSessBtn.addEventListener("click",()=>{{
+    if(recBanner)recBanner.hidden=true;
+    post({{type:"dismiss_unclean_session"}});
+  }});
+  const dismissOnbBtn=document.getElementById("dismissOnboardingBtn");
+  const welcomeCard=document.getElementById("welcomeCard");
+  if(dismissOnbBtn)dismissOnbBtn.addEventListener("click",()=>{{
+    if(welcomeCard)welcomeCard.hidden=true;
+    post({{type:"dismiss_onboarding"}});
+  }});
+  const welcomeImportBtn=document.getElementById("welcomeImportBtn");
+  if(welcomeImportBtn)welcomeImportBtn.addEventListener("click",()=>post({{type:"import_chrome_all"}}));
+  const welcomeDefBtn=document.getElementById("welcomeDefaultBtn");
+  if(welcomeDefBtn)welcomeDefBtn.addEventListener("click",()=>post({{type:"open_default_apps_settings"}}));
+  const welcomeThemeGrid=document.getElementById("welcomeThemeGrid");
+  if(welcomeThemeGrid)welcomeThemeGrid.addEventListener("click",(e)=>{{
+    const sw=e.target.closest("[data-welcome-theme]");
+    if(!sw)return;
+    const tid=sw.getAttribute("data-welcome-theme");
+    if(tid)post({{type:"set_theme",theme_id:tid}});
+  }});
 }})();
 </script>
 </body>
@@ -2810,6 +2971,7 @@ mod tests {
                 animation_speed: AnimationSpeed::Normal,
                 game_mode: true,
                 hidden_top_sites_count: 3,
+                ..HomeRenderOptions::default()
             },
         );
         let pills_block = html
@@ -2908,5 +3070,84 @@ mod tests {
         );
         assert!(comic.contains(".comic-paper .home-suggest{background:#FFFDF7;border:2px solid #1F1A17;border-radius:4px;box-shadow:4px 4px 0 #1F1A17;}"));
         assert!(comic.contains(".comic-paper .home-suggest-item:hover,.comic-paper .home-suggest-item.active{background:#26533B;border-color:#1F1A17;color:#FFFFFF;}"));
+    }
+
+    #[test]
+    fn wave2_recovery_banner_and_first_run_welcome_card_render_safely_and_parse_messages() {
+        let cards = sample_cards();
+        let groups = vec!["Genel".to_string()];
+
+        for theme in all_themes() {
+            let html = render_home_html_ex(
+                theme,
+                "Google",
+                &cards,
+                &groups,
+                &[],
+                false,
+                None,
+                HomeRenderOptions {
+                    recoverable_tab_count: 5,
+                    onboarding_completed: false,
+                    is_default_browser: false,
+                    ..HomeRenderOptions::default()
+                },
+            );
+            assert!(html.contains(r#"id="recoveryBanner""#));
+            assert!(html.contains("Önceki oturum beklenmedik şekilde kapandı (5 sekme)"));
+            assert!(html.contains(r#"id="restoreSessionBtn""#));
+            assert!(html.contains(r#"id="welcomeCard""#));
+            assert!(html.contains("Chrome / Firefox'tan Tek Tıkla Aktar"));
+            assert!(html.contains("8 Temadan Birini Seç"));
+            assert!(html.contains("Varsayılan Tarayıcı Yap"));
+            assert!(html.contains(r#"id="dismissOnboardingBtn""#));
+            assert!(!html.contains("innerHTML"));
+        }
+
+        // Private mode suppresses both recovery banner and onboarding card.
+        let priv_html = render_home_html_ex(
+            theme_by_id(ThemeId::SunsetGlass),
+            "Google",
+            &cards,
+            &groups,
+            &[],
+            true,
+            None,
+            HomeRenderOptions {
+                recoverable_tab_count: 4,
+                onboarding_completed: false,
+                is_default_browser: false,
+                ..HomeRenderOptions::default()
+            },
+        );
+        assert!(!priv_html.contains(r#"id="recoveryBanner""#));
+        assert!(!priv_html.contains(r#"id="welcomeCard""#));
+
+        assert_eq!(
+            parse_home_message(r#"{"type":"restore_unclean_session"}"#),
+            Some(HomeBridgeMessage::RestoreUncleanSession)
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"dismiss_unclean_session"}"#),
+            Some(HomeBridgeMessage::DismissUncleanSession)
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"dismiss_onboarding"}"#),
+            Some(HomeBridgeMessage::DismissOnboarding)
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"import_chrome_all"}"#),
+            Some(HomeBridgeMessage::ImportChromeAll)
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"set_theme","theme_id":"swiss-ink"}"#),
+            Some(HomeBridgeMessage::SetTheme {
+                theme_id: ThemeId::SwissInk
+            })
+        );
+        assert_eq!(
+            parse_home_message(r#"{"type":"open_default_apps_settings"}"#),
+            Some(HomeBridgeMessage::OpenDefaultAppsSettings)
+        );
     }
 }

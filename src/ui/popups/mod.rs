@@ -209,6 +209,23 @@ pub fn format_bytes_tr(bytes: u64) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavePasswordModel {
+    pub host: String,
+    pub username: String,
+    /// Masked display only (e.g. `"••••••••"`). Never holds plaintext password.
+    pub password_mask: String,
+    pub is_update: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlBarContextModel {
+    pub has_selection: bool,
+    pub has_text: bool,
+    pub can_paste: bool,
+    pub can_copy_clean: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupKind {
     ShieldMenu,
     SiteInfoPopover,
@@ -217,6 +234,8 @@ pub enum PopupKind {
     MainMenu,
     SettingsDrawer(SettingsCategory),
     PasswordsPopover,
+    SavePasswordPopover(SavePasswordModel),
+    UrlBarContextMenu(UrlBarContextModel),
     BookmarkPopover(BookmarkPopoverModel),
     BookmarkFolderPopover {
         title: String,
@@ -260,6 +279,8 @@ impl PopupKind {
                 a.request_id == b.request_id
             }
             (PopupKind::ScreenshotPreview(_), PopupKind::ScreenshotPreview(_)) => true,
+            (PopupKind::SavePasswordPopover(_), PopupKind::SavePasswordPopover(_)) => true,
+            (PopupKind::UrlBarContextMenu(_), PopupKind::UrlBarContextMenu(_)) => true,
             (
                 PopupKind::NavHistoryMenu { forward: a, .. },
                 PopupKind::NavHistoryMenu { forward: b, .. },
@@ -307,12 +328,14 @@ pub enum PopupAction {
     ZoomReset,
     CheckForUpdates,
     InstallUpdate,
+    OpenReleasePage,
     RestartBrowser,
     SleepAllInactive,
     TogglePinTab(TabId),
     ToggleMuteTab(TabId),
     ReloadTab(TabId),
     CopyTabUrl(TabId),
+    CopyCleanTabUrl(TabId),
     BookmarkTab(TabId),
     SleepTabNow(TabId),
     OpenTabInSplit(TabId),
@@ -338,6 +361,7 @@ pub enum PopupAction {
     SwitchToTab(TabId),
     OpenLibrary(LibraryTab),
     OpenCommandPalette,
+    OpenShortcuts,
     CommandPaletteQuery(String),
     OpenSettings,
     SetSettingsCategory(SettingsCategory),
@@ -364,6 +388,14 @@ pub enum PopupAction {
     ClearAllPasswords,
     AutofillPassword(i64),
     CopyPassword(i64),
+    ConfirmSaveCapturedPassword,
+    NeverSavePasswordForDomain(String),
+    UrlBarCut,
+    UrlBarCopy,
+    UrlBarCopyClean,
+    UrlBarPaste,
+    UrlBarPasteAndGo,
+    UrlBarSelectAll,
     RemoveAdblockPausedDomain(String),
     ToggleClearHistoryOnExit,
     ClearHistoryNow,
@@ -476,6 +508,7 @@ pub struct PopoverData {
     pub adblock_refreshing: bool,
     pub update_status_text: String,
     pub update_available_version: Option<String>,
+    pub update_missing_sha256: bool,
     pub update_busy: bool,
     pub update_restart_ready: bool,
     pub is_bookmarked: bool,

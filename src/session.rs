@@ -393,6 +393,22 @@ impl BrowserSession {
         tab_id
     }
 
+    /// Opens a new tab in the active workspace without changing focus or Split View panes.
+    pub fn open_tab_background(&mut self, url: impl Into<String>, now_ms: u64) -> TabId {
+        let tab_id = self.alloc_tab_id();
+        let tab = build_tab(
+            tab_id,
+            url.into(),
+            None,
+            false,
+            TabLifecycleState::Sleeping,
+            now_ms,
+        );
+        let ws = self.active_workspace_mut();
+        ws.tabs.push(tab);
+        tab_id
+    }
+
     pub fn record_navigation(
         &mut self,
         tab_id: TabId,

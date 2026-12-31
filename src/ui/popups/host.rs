@@ -1103,6 +1103,10 @@ impl PopupHost {
             build_popover_regions_with_scroll(&kind, &data, w as i32, h as i32, dpi_scale, 0);
         let init_sel = if is_palette {
             regions.iter().position(|r| r.action.is_some())
+        } else if matches!(kind, PopupKind::PasswordsPopover) {
+            regions
+                .iter()
+                .position(|r| matches!(r.action, Some(PopupAction::AutofillPassword(_))))
         } else {
             None
         };

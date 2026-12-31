@@ -21,6 +21,7 @@ fn sample_popover_data() -> PopoverData {
         adblock_refreshing: false,
         update_status_text: "Güncel sürümü kullanıyorsunuz".to_string(),
         update_available_version: None,
+        update_missing_sha256: false,
         update_busy: false,
         update_restart_ready: false,
         is_bookmarked: false,
@@ -1572,4 +1573,58 @@ fn popover_edit_input_syncs_st_kind_for_bookmark_and_workspace_actions() {
     );
     let ws_actions = collect_actions_for(&ws_kind, &data, 1.0);
     assert!(ws_actions.contains(&PopupAction::RenameWorkspace(2, "Geliştirme".to_string())));
+}
+
+#[test]
+fn wave2_missing_sha256_save_password_url_context_and_shortcuts_menu_actions() {
+    // 1. Flaw #12 UI: Missing SHA-256 displays "Sürüm Sayfasını Aç" -> PopupAction::OpenReleasePage.
+    let mut data = sample_popover_data();
+    data.update_available_version = Some("0.10.0".to_string());
+    data.update_missing_sha256 = true;
+    let upd_actions = collect_actions_for(
+        &PopupKind::SettingsDrawer(SettingsCategory::Updates),
+        &data,
+        1.0,
+    );
+    assert!(upd_actions.contains(&PopupAction::OpenReleasePage));
+    assert!(!upd_actions.contains(&PopupAction::InstallUpdate));
+
+    // 2. UX #2: SavePasswordPopover emits ConfirmSaveCapturedPassword, NeverSavePasswordForDomain, Dismiss.
+    let save_kind = PopupKind::SavePasswordPopover(SavePasswordModel {
+        host: "example.com".to_string(),
+        username: "alice@example.com".to_string(),
+        password_mask: "••••••••".to_string(),
+        is_update: false,
+    });
+    let save_actions = collect_actions_for(&save_kind, &data, 1.0);
+    assert!(save_actions.contains(&PopupAction::ConfirmSaveCapturedPassword));
+    assert!(save_actions.contains(&PopupAction::NeverSavePasswordForDomain(
+        "example.com".to_string()
+    )));
+    assert!(save_actions.contains(&PopupAction::Dismiss));
+    let (sw, sh) = popover_preferred_size(&save_kind, &data, 1.0);
+    let save_buf = render_popover_bgra(&save_kind, &data, theme_by_id(ThemeId::SunsetGlass), 1.0, sw as u32, sh as u32, None);
+    assert_eq!(save_buf.len(), (sw * sh * 4) as usize);
+
+    // 3. UX #4: UrlBarContextMenu and TabContextMenu CopyCleanTabUrl.
+    let url_ctx = PopupKind::UrlBarContextMenu(UrlBarContextModel {
+        has_selection: true,
+        has_text: true,
+        can_paste: true,
+        can_copy_clean: true,
+    });
+    let url_actions = collect_actions_for(&url_ctx, &data, 1.0);
+    assert!(url_actions.contains(&PopupAction::UrlBarCut));
+    assert!(url_actions.contains(&PopupAction::UrlBarCopy));
+    assert!(url_actions.contains(&PopupAction::UrlBarCopyClean));
+    assert!(url_actions.contains(&PopupAction::UrlBarPaste));
+    assert!(url_actions.contains(&PopupAction::UrlBarPasteAndGo));
+    assert!(url_actions.contains(&PopupAction::UrlBarSelectAll));
+
+    let tab_actions = collect_actions_for(&PopupKind::TabContextMenu(7), &data, 1.0);
+    assert!(tab_actions.contains(&PopupAction::CopyCleanTabUrl(7)));
+
+    // 4. UX #10: MainMenu includes OpenShortcuts.
+    let main_actions = collect_actions_for(&PopupKind::MainMenu, &data, 1.0);
+    assert!(main_actions.contains(&PopupAction::OpenShortcuts));
 }

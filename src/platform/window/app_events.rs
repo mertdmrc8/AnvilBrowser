@@ -25,7 +25,7 @@ use crate::internal_pages::{
     self,
     InternalPageMessage,
 };
-use crate::platform::webview::{is_about_blank_url, WebViewEvent};
+use crate::platform::webview::{is_about_blank_url, WebViewContextMenuAction, WebViewEvent};
 use crate::session::{
     SplitPane, TabId, TabLifecycleState,
 };
@@ -74,6 +74,8 @@ impl BrowserApp {
         let mut incoming_permissions: Vec<(u64, TabId, String, String)> = Vec::new();
         let mut expired_permissions: Vec<u64> = Vec::new();
         let mut slept_tabs: Vec<TabId> = Vec::new();
+        let mut context_menu_actions: Vec<(TabId, WebViewContextMenuAction)> = Vec::new();
+        let mut pw_capture_candidates: Vec<(TabId, String, String, String, String)> = Vec::new();
         let mut refresh_dl_popover = false;
         let mut dl_popover_dirty = false;
         let mut refresh_pw_badge = false;
@@ -132,7 +134,10 @@ impl BrowserApp {
                     let split = self.session.active_workspace().split;
                     if let Some(pane) = split_pane_for_tab(split, tab_id) {
                         if split.is_some_and(|s| s.focused != pane) {
+                            let prev_focused = self.session.focused_tab_id();
+                            self.clear_find_highlights_if_open(prev_focused);
                             self.session.focus_split_pane(pane);
+                            self.reset_find_match_count_if_visible();
                             self.sync_url_display();
                             self.refresh_password_match_cache();
                             self.refresh_bookmark_star_state();
@@ -770,8 +775,18 @@ impl BrowserApp {
                     }
                     needs_paint = true;
                 }
-                WebViewEvent::ContextMenuAction { .. }
-                | WebViewEvent::PasswordCaptureCandidate { .. } => {}
+                WebViewEvent::ContextMenuAction { tab_id, action } => {
+                    context_menu_actions.push((tab_id, action));
+                }
+                WebViewEvent::PasswordCaptureCandidate {
+                    tab_id,
+                    origin,
+                    url,
+                    username,
+                    password,
+                } => {
+                    pw_capture_candidates.push((tab_id, origin, url, username, password));
+                }
             }
         }
 
@@ -876,6 +891,51 @@ impl BrowserApp {
         }
         for close_id in close_tabs {
             self.close_tab_by_id(close_id);
+        }
+        for (_tab_id, cm_action) in context_menu_actions {
+            match cm_action {
+                WebViewContextMenuAction::OpenInSplit(url) => {
+                    if let Some(valid) = home_page::validate_http_url(&url) {
+                        self.open_url_in_split(valid);
+                    }
+                }
+                WebViewContextMenuAction::OpenInPrivate(url) => {
+                    self.spawn_private_window_with_url(&url);
+                }
+                WebViewContextMenuAction::OpenInBackgroundTab(url) => {
+                    if let Some(valid) = home_page::validate_http_url(&url) {
+                        self.open_background_tab(valid);
+                    }
+                }
+                WebViewContextMenuAction::CopyCleanLink(url) => {
+                    let cleaned = crate::url_input::strip_tracking_params(&url);
+                    if copy_text_to_clipboard_plain(self.hwnd, &cleaned) {
+                        self.show_toast("Temiz bağlantı kopyalandı");
+                    }
+                }
+                WebViewContextMenuAction::SearchSelection(text) => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        let search_url = if let Some(tpl) = self
+                            .settings
+                            .custom_search_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| s.contains("{query}"))
+                        {
+                            let encoded = url::form_urlencoded::byte_serialize(trimmed.as_bytes())
+                                .collect::<String>();
+                            tpl.replace("{query}", &encoded)
+                        } else {
+                            self.settings.search_engine.search_url(trimmed)
+                        };
+                        self.open_new_tab(search_url);
+                    }
+                }
+            }
+        }
+        for (tab_id, origin, url, username, password) in pw_capture_candidates {
+            self.handle_password_capture_candidate(tab_id, origin, url, username, password);
         }
         for (tab_id, msg) in home_messages {
             match msg {
@@ -1173,6 +1233,60 @@ impl BrowserApp {
                 }
                 HomeBridgeMessage::OpenSettings => {
                     self.open_or_focus_internal_page(SETTINGS_PAGE_URL);
+                }
+                HomeBridgeMessage::RestoreUncleanSession => {
+                    if !self.is_private {
+                        if let Some(restored) = self.recoverable_session.take() {
+                            self.webview.close_all();
+                            self.loaded_home_tabs.clear();
+                            self.tab_favicons.clear();
+                            self.crashed_tab_info.clear();
+                            self.tab_status_text.clear();
+                            self.tab_loading_progress.clear();
+                            self.pending_nav_dir.clear();
+                            self.history_desynced_tabs.clear();
+                            self.pending_history_jump.clear();
+                            self.last_preview_capture.clear();
+                            self.clear_all_pending_permissions();
+                            self.session = restored;
+                            self.session_dirty = true;
+                            self.tab_scroll_offset = 0;
+                            self.motion.tab_scroll.snap(0.0);
+                            self.sync_layout_and_views();
+                            self.sync_active_tab_indicator_target(false);
+                            self.load_cached_favicons_for_active_workspace();
+                            self.ensure_visible_tabs_mounted();
+                            self.sync_url_display();
+                            self.refresh_password_match_cache();
+                            self.refresh_bookmark_star_state();
+                            self.sync_status_pill();
+                            self.show_toast("Önceki oturum geri yüklendi");
+                            needs_paint = true;
+                        }
+                    }
+                }
+                HomeBridgeMessage::DismissUncleanSession => {
+                    self.recoverable_session = None;
+                    self.session_dirty = true;
+                    self.refresh_other_home_tabs(tab_id);
+                }
+                HomeBridgeMessage::DismissOnboarding => {
+                    if !self.is_private {
+                        self.settings.onboarding_completed = true;
+                        self.save_settings_if_normal();
+                        self.refresh_other_home_tabs(tab_id);
+                    }
+                }
+                HomeBridgeMessage::ImportChromeAll => {
+                    self.start_chrome_all_import_background(Some(
+                        crate::chrome_import::ALL_PROFILES_ID.to_string(),
+                    ));
+                }
+                HomeBridgeMessage::SetTheme { theme_id } => {
+                    self.set_theme(theme_id);
+                }
+                HomeBridgeMessage::OpenDefaultAppsSettings => {
+                    self.deferred_ops.push(DeferredWinOp::OpenDefaultAppsSettings);
                 }
             }
         }
@@ -1502,14 +1616,21 @@ impl BrowserApp {
                     }
                 }
                 AsyncBgJobResult::PasswordsCsvExported(res) => match res {
-                    Ok(()) => {
-                        self.internal_status_msgs.insert(
-                            PASSWORDS_PAGE_URL,
-                            "Şifreler CSV dosyasına aktarıldı.".to_string(),
-                        );
+                    Ok((exported, skipped)) => {
+                        let summary = if skipped > 0 {
+                            format!(
+                                "{exported} şifre dışa aktarıldı ({skipped} çözülemeyen kayıt atlandı)"
+                            )
+                        } else {
+                            format!("{exported} şifre CSV dosyasına aktarıldı.")
+                        };
+                        self.internal_status_msgs
+                            .insert(PASSWORDS_PAGE_URL, summary.clone());
                         self.deferred_ops.push(DeferredWinOp::ShowMessageBox {
                             title: "Dışa Aktarma Tamamlandı".to_string(),
-                            text: "Şifreler CSV dosyasına aktarıldı. Bu dosyayı güvenli bir yerde saklayın veya işiniz bitince silin.".to_string(),
+                            text: format!(
+                                "{summary}\n\nBu dosyayı güvenli bir yerde saklayın veya işiniz bitince silin."
+                            ),
                             is_error: false,
                         });
                         refresh_passwords = true;
@@ -2381,7 +2502,10 @@ impl BrowserApp {
                     .split
                     .is_some_and(|s| s.focused != pane)
                 {
+                    let prev_focused = self.session.focused_tab_id();
+                    self.clear_find_highlights_if_open(prev_focused);
                     self.session.focus_split_pane(pane);
+                    self.reset_find_match_count_if_visible();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
                     self.refresh_bookmark_star_state();
@@ -2400,8 +2524,10 @@ impl BrowserApp {
                 } else {
                     SplitPane::Right
                 };
+                let prev_focused = self.session.focused_tab_id();
                 let old_visible = self.session.visible_tab_ids();
                 if self.session.close_split_pane(pane, now_epoch_ms()) {
+                    self.clear_find_highlights_if_open(prev_focused);
                     self.session_dirty = true;
                     let new_visible = self.session.visible_tab_ids();
                     for prev_id in old_visible {
@@ -2409,6 +2535,7 @@ impl BrowserApp {
                             self.webview.set_tab_visible(prev_id, false, true);
                         }
                     }
+                    self.reset_find_match_count_if_visible();
                     self.sync_layout_and_views();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
@@ -2420,6 +2547,7 @@ impl BrowserApp {
             HitTarget::SplitSwap => {
                 if self.session.swap_split_panes() {
                     self.session_dirty = true;
+                    self.reset_find_match_count_if_visible();
                     self.sync_layout_and_views();
                     self.sync_url_display();
                     self.refresh_password_match_cache();
@@ -2538,6 +2666,7 @@ impl BrowserApp {
                         if was_visible {
                             self.webview.set_tab_visible(drag.tab_id, false, true);
                         }
+                        self.exit_html_fullscreen_if_tab_hidden();
                         self.sync_layout_and_views();
                         self.ensure_visible_tabs_mounted();
                         self.sync_url_display();
@@ -2741,6 +2870,7 @@ impl BrowserApp {
         self.update_cancel.store(true, Ordering::Release);
         self.anim_timer_running = false;
         self.vault_unlocked_until = None;
+        self.pending_password_save = None;
         self.active_permission_request = None;
         self.pending_permission_queue.clear();
         self.private_completed_downloads.clear();

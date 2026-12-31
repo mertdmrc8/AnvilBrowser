@@ -1449,3 +1449,36 @@ fn wave3_command_palette_parity_includes_workspaces_all_themes_and_core_commands
         .iter()
         .any(|e| e.action == PopupAction::ClearBrowsingData));
 }
+
+#[test]
+fn wave2_shortcuts_cover_copy_clean_url_autofill_picker_and_shortcuts_guide() {
+    assert_eq!(
+        shortcut_to_action(VK_C, true, true, false),
+        Some(BrowserAction::CopyCleanUrl)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_L, true, true, false),
+        Some(BrowserAction::OpenPasswordAutofill)
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(0xBF, true, false, false, false, Some('/')),
+        Some(BrowserAction::OpenShortcuts)
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(0xBF, true, true, false, false, Some('?')),
+        Some(BrowserAction::OpenShortcuts)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_DIVIDE, true, false, false),
+        Some(BrowserAction::OpenShortcuts)
+    );
+    assert_eq!(
+        shortcut_to_action_with_char(0xBF, true, false, false, true, Some('/')),
+        None
+    );
+    assert!(!SHORTCUT_REFERENCE.is_empty());
+    assert!(SHORTCUT_REFERENCE.iter().any(|(_, _, k)| *k == "Ctrl+/"));
+    assert!(SHORTCUT_REFERENCE.iter().any(|(_, _, k)| *k == "Ctrl+Shift+C"));
+    assert!(SHORTCUT_REFERENCE.iter().any(|(_, _, k)| *k == "Ctrl+Shift+L"));
+    assert!(SHORTCUT_REFERENCE.iter().any(|(_, _, k)| *k == "Ctrl+Shift+V"));
+}
