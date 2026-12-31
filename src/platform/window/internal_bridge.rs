@@ -65,6 +65,7 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::ResetDownloadDir
                 | InternalPageMessage::CheckForUpdates
                 | InternalPageMessage::InstallUpdate
+                | InternalPageMessage::OpenReleasePage
                 | InternalPageMessage::RestartBrowser
                 | InternalPageMessage::CancelUpdateDownload
         ),
@@ -90,6 +91,7 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::OpenNewTab { .. }
                 | InternalPageMessage::SearchHistory { .. }
                 | InternalPageMessage::DeleteHistoryItem { .. }
+                | InternalPageMessage::DeleteHistoryDomain { .. }
                 | InternalPageMessage::ClearBrowsingData { .. }
         ),
         DOWNLOADS_PAGE_URL => matches!(
@@ -259,6 +261,14 @@ impl BrowserApp {
         } else {
             self.settings.animation_speed
         };
+        let recoverable_tab_count = if self.is_private {
+            0
+        } else {
+            self.recoverable_session
+                .as_ref()
+                .map(|s| s.workspaces().iter().map(|w| w.tabs.len()).sum())
+                .unwrap_or(0)
+        };
         home_page::render_home_html_ex(
             self.theme(),
             &engine_label,
@@ -271,6 +281,9 @@ impl BrowserApp {
                 animation_speed: effective_anim,
                 game_mode: self.settings.game_flow_mode,
                 hidden_top_sites_count,
+                recoverable_tab_count,
+                onboarding_completed: self.settings.onboarding_completed,
+                is_default_browser: is_default_browser(),
             },
         )
     }
@@ -327,19 +340,24 @@ impl BrowserApp {
 
     pub(super) fn build_update_banner_state(&self) -> UpdateBannerState {
         let (upd_status, avail_ver, upd_busy) = self.update_ui_fields();
-        let (release_notes, download_percent, restart_ready, integrity_note) =
+        let (release_notes, download_percent, restart_ready, integrity_note, missing_sha256) =
             match &self.update_state {
                 UpdateUiState::Available(info) => {
-                    let note = if info.expected_sha256.is_some() {
+                    let has_sha = info
+                        .expected_sha256
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    let note = if has_sha {
                         Some("Doğrulama: SHA-256 özeti + Authenticode imza denetimi (imzasız topluluk derlemeleri SHA-256 ile doğrulanır).".to_string())
                     } else {
                         Some("Uyarı: Bu sürümde SHA-256 doğrulama özeti eksik; elle indirme önerilir.".to_string())
                     };
-                    (Some(info.release_notes.clone()), None, false, note)
+                    (Some(info.release_notes.clone()), None, false, note, !has_sha)
                 }
                 UpdateUiState::Downloading { info, percent } => {
                     let note = Some("SHA-256 ve Authenticode imza doğrulaması indirildikten sonra çalıştırılacak.".to_string());
-                    (Some(info.release_notes.clone()), *percent, false, note)
+                    (Some(info.release_notes.clone()), *percent, false, note, false)
                 }
                 UpdateUiState::InstalledPortable { authenticode_signed } => {
                     let note = if *authenticode_signed {
@@ -347,13 +365,14 @@ impl BrowserApp {
                     } else {
                         Some("Bütünlük: SHA-256 özeti doğrulandı (imzasız topluluk derlemesi).".to_string())
                     };
-                    (None, None, true, note)
+                    (None, None, true, note, false)
                 }
-                _ => (None, None, false, None),
+                _ => (None, None, false, None, false),
             };
         UpdateBannerState {
             status_text: upd_status,
             available_version: avail_ver,
+            missing_sha256,
             release_notes,
             download_percent,
             busy: upd_busy,
@@ -368,6 +387,7 @@ impl BrowserApp {
             "update": {
                 "status_text": upd.status_text,
                 "available_version": upd.available_version,
+                "missing_sha256": upd.missing_sha256,
                 "release_notes": upd.release_notes,
                 "download_percent": upd.download_percent,
                 "busy": upd.busy,
@@ -595,6 +615,7 @@ impl BrowserApp {
                         "title": h.title,
                         "domain": domain,
                         "visit_count": h.visit_count,
+                        "last_visited_ms": h.last_visited_ms,
                         "last_visited_label": format_epoch_label(h.last_visited_ms),
                     })
                 })
@@ -749,6 +770,7 @@ impl BrowserApp {
                             url: h.url,
                             title: h.title,
                             visit_count: h.visit_count,
+                            last_visited_ms: h.last_visited_ms,
                             last_visited_label: format_epoch_label(h.last_visited_ms),
                         })
                         .collect()
@@ -978,6 +1000,7 @@ impl BrowserApp {
             InternalPageMessage::SetSearchEngine { engine } => {
                 self.settings.search_engine = engine;
                 self.settings.custom_search_url = None;
+                self.sync_webview_search_engine_label();
                 self.save_settings_if_normal();
                 self.refresh_open_internal_tabs(Some(HOME_PAGE_URL));
                 self.refresh_settings_popover();
@@ -988,6 +1011,7 @@ impl BrowserApp {
             }
             InternalPageMessage::SetCustomSearchUrl { url } => {
                 self.settings.custom_search_url = url.clone();
+                self.sync_webview_search_engine_label();
                 self.save_settings_if_normal();
                 self.refresh_open_internal_tabs(Some(HOME_PAGE_URL));
                 self.patch_open_settings_tabs(serde_json::json!({
@@ -1084,6 +1108,7 @@ impl BrowserApp {
                                 self.settings.general_autofill_enabled,
                             );
                         }
+                        self.sync_webview_password_capture_script();
                     }
                     "general_autofill_enabled" => {
                         self.settings.general_autofill_enabled = value;
@@ -1101,6 +1126,26 @@ impl BrowserApp {
                         self.settings.confirm_close_multiple_tabs = value;
                     }
                     "auto_check_updates" => self.settings.auto_check_updates = value,
+                    "ctrl_tab_mru" => self.settings.ctrl_tab_mru = value,
+                    "sidebar_hover_expand" => {
+                        self.settings.sidebar_hover_expand = value;
+                        if !value {
+                            self.cancel_sidebar_hover_timers();
+                            if self.sidebar_hover_open {
+                                self.sidebar_hover_open = false;
+                                if !self.settings.sidebar_expanded {
+                                    self.motion.sidebar_progress.set_target(
+                                        0.0,
+                                        crate::ui::anim::ChromeMotionState::SIDEBAR_DURATION_SECS,
+                                    );
+                                    self.ensure_anim_timer();
+                                }
+                            }
+                        }
+                    }
+                    "omnibox_search_suggestions" => {
+                        self.settings.omnibox_search_suggestions = value;
+                    }
                     _ => {}
                 }
                 self.save_settings_if_normal();
@@ -1222,6 +1267,7 @@ impl BrowserApp {
             }
             InternalPageMessage::CheckForUpdates => self.start_update_check(false),
             InternalPageMessage::InstallUpdate => self.start_update_install(),
+            InternalPageMessage::OpenReleasePage => self.open_update_release_page(),
             InternalPageMessage::RestartBrowser => self.restart_browser_after_update(),
             InternalPageMessage::CancelUpdateDownload => {
                 self.update_cancel.store(true, Ordering::Release);
@@ -1266,35 +1312,23 @@ impl BrowserApp {
                 site_name,
                 url,
                 username,
-                mut password,
+                password,
                 note,
             } => {
                 if !self.is_private {
-                    self.password_import_status = None;
-                    let (msg, is_err) = if let Some(ref db) = self.db {
-                        match db.update_password_by_id(
-                            id,
-                            &site_name,
-                            &url,
-                            &username,
-                            password.as_deref(),
-                            &note,
-                            now_ms as i64,
-                        ) {
-                            Ok(true) => ("Şifre güncellendi.".to_string(), false),
-                            Ok(false) => ("Güncellenecek şifre bulunamadı.".to_string(), true),
-                            Err(err) => (format!("Güncelleme hatası: {err}"), true),
-                        }
-                    } else {
-                        ("Veritabanı kullanılamıyor.".to_string(), true)
+                    let action = VaultGatedAction::UpdatePassword {
+                        id,
+                        site: site_name,
+                        url,
+                        username,
+                        password,
+                        note,
                     };
-                    if let Some(ref mut p) = password {
-                        zeroize_string(p);
+                    if self.is_vault_unlocked() {
+                        self.execute_vault_gated_action(action);
+                    } else {
+                        self.deferred_ops.push(DeferredWinOp::VerifyVaultAndRun(action));
                     }
-                    self.internal_status_msgs
-                        .insert(PASSWORDS_PAGE_URL, msg.clone());
-                    self.refresh_password_match_cache();
-                    self.patch_open_passwords_tabs(Some((&msg, is_err)));
                 }
             }
             InternalPageMessage::RevealPassword { id } => {
@@ -1328,23 +1362,14 @@ impl BrowserApp {
             }
             InternalPageMessage::DeletePassword { id } => {
                 if !self.is_private {
-                    self.password_import_status = None;
-                    let (msg, is_err, deleted) = if let Some(ref db) = self.db {
-                        match db.delete_password(id) {
-                            Ok(true) => ("Şifre silindi.".to_string(), false, true),
-                            Ok(false) => ("Silinecek şifre bulunamadı.".to_string(), true, false),
-                            Err(err) => (format!("Silme hatası: {err}"), true, false),
-                        }
-                    } else {
-                        ("Veritabanı kullanılamıyor.".to_string(), true, false)
+                    let action = VaultGatedAction::DeletePassword {
+                        id,
+                        from_settings_page: true,
                     };
-                    self.internal_status_msgs
-                        .insert(PASSWORDS_PAGE_URL, msg.clone());
-                    self.refresh_password_match_cache();
-                    if deleted {
-                        self.remove_password_row_in_open_tabs(id, Some((&msg, is_err)));
+                    if self.is_vault_unlocked() {
+                        self.execute_vault_gated_action(action);
                     } else {
-                        self.patch_open_passwords_tabs(Some((&msg, is_err)));
+                        self.deferred_ops.push(DeferredWinOp::VerifyVaultAndRun(action));
                     }
                 }
             }
@@ -1371,16 +1396,14 @@ impl BrowserApp {
             }
             InternalPageMessage::ClearAllPasswords => {
                 if !self.is_private {
-                    self.password_import_status = None;
-                    if let Some(ref db) = self.db {
-                        let msg = match db.clear_passwords() {
-                            Ok(n) => format!("{n} şifre silindi."),
-                            Err(err) => format!("Silme hatası: {err}"),
-                        };
-                        self.internal_status_msgs.insert(PASSWORDS_PAGE_URL, msg);
+                    let action = VaultGatedAction::ClearAllPasswords {
+                        from_settings_page: true,
+                    };
+                    if self.is_vault_unlocked() {
+                        self.execute_vault_gated_action(action);
+                    } else {
+                        self.deferred_ops.push(DeferredWinOp::VerifyVaultAndRun(action));
                     }
-                    self.refresh_password_match_cache();
-                    self.refresh_open_internal_tabs(Some(PASSWORDS_PAGE_URL));
                 }
             }
             InternalPageMessage::SearchHistory { query } => {
@@ -1392,6 +1415,32 @@ impl BrowserApp {
                         let _ = db.delete_history_entry(&url);
                     }
                     self.remove_history_row_in_open_tabs(id, &url);
+                }
+            }
+            InternalPageMessage::DeleteHistoryDomain { domain, query } => {
+                if !self.is_private {
+                    let removed = self
+                        .db
+                        .as_ref()
+                        .and_then(|db| db.delete_history_by_domain(&domain).ok())
+                        .unwrap_or(0);
+                    if removed > 0 {
+                        self.show_toast(format!("{domain} geçmişinden {removed} kayıt silindi"));
+                    }
+                    let hist_tabs: Vec<TabId> = self
+                        .loaded_home_tabs
+                        .iter()
+                        .copied()
+                        .filter(|&tid| {
+                            self.session.tab(tid).is_some_and(|t| {
+                                t.lifecycle != TabLifecycleState::Sleeping
+                                    && canonical_internal_url(&t.url) == Some(HISTORY_PAGE_URL)
+                            })
+                        })
+                        .collect();
+                    for tid in hist_tabs {
+                        self.push_history_patch(tid, &query);
+                    }
                 }
             }
             InternalPageMessage::ClearBrowsingData {

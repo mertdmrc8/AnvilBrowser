@@ -3,6 +3,7 @@ mod tabs;
 mod text;
 
 pub use self::glass::decode_favicon_pixmap;
+pub use self::tabs::tab_group_palette;
 pub(crate) use self::glass::{
     build_rounded_rect_path, copy_rgba_to_bgra, draw_rounded_rect, fill_rect, intersect_rect,
     to_skia_color,
@@ -18,7 +19,7 @@ use std::sync::OnceLock;
 
 
 use crate::session::{
-    NavHistory, SplitPane, TabId, TabLifecycleState, TabState, Workspace, WorkspaceId,
+    NavHistory, SplitPane, TabGroup, TabId, TabLifecycleState, TabState, Workspace, WorkspaceId,
 };
 use crate::theme::{Color, ThemeTokens};
 use crate::url_input::extract_domain;
@@ -60,22 +61,30 @@ pub struct ChromeRenderState<'a> {
     pub layout: &'a ChromeLayout,
     pub dpi_scale: f32,
     pub tabs: &'a [TabState],
+    pub tab_groups: &'a [TabGroup],
     pub workspaces: &'a [Workspace],
     pub active_workspace_id: WorkspaceId,
+    pub audio_workspace_ids: &'a [WorkspaceId],
     pub active_tab_id: TabId,
     pub dragging_tab_id: Option<TabId>,
     pub drag_insert_slot: Option<usize>,
     pub drag_hover_workspace: Option<WorkspaceId>,
+    pub tab_drag_hover_bookmarks_bar: bool,
+    pub tab_drag_hover_bookmark_folder: Option<usize>,
+    pub drag_detach_ready: bool,
     pub tab_favicons: &'a HashMap<TabId, tiny_skia::Pixmap>,
     pub bookmark_bar_entries: &'a [BookmarkBarSlot],
     pub bookmark_drag_source_idx: Option<usize>,
     pub bookmark_drag_insert_x: Option<i32>,
+    pub bookmark_drag_hover_folder: Option<usize>,
     pub domain_favicons: &'a HashMap<String, Option<tiny_skia::Pixmap>>,
     pub split_focused_pane: Option<SplitPane>,
     pub url_display: &'a str,
     pub url_edit_active: bool,
     pub is_https: bool,
     pub is_bookmarked: bool,
+    pub is_reader_mode: bool,
+    pub media_hub_playing_count: usize,
     pub shield_count: u32,
     pub password_match_count: usize,
     pub adblock_paused_on_site: bool,
@@ -131,6 +140,7 @@ pub(super) fn sample_tabs() -> &'static [TabState] {
                 form_dirty: false,
                 lifecycle: TabLifecycleState::Active,
                 last_active_epoch_ms: 1000,
+                group_id: None,
             },
             TabState {
                 id: 2,
@@ -152,6 +162,7 @@ pub(super) fn sample_tabs() -> &'static [TabState] {
                 form_dirty: false,
                 lifecycle: TabLifecycleState::BackgroundLive,
                 last_active_epoch_ms: 900,
+                group_id: None,
             },
             TabState {
                 id: 3,
@@ -173,6 +184,7 @@ pub(super) fn sample_tabs() -> &'static [TabState] {
                 form_dirty: false,
                 lifecycle: TabLifecycleState::Sleeping,
                 last_active_epoch_ms: 100,
+                group_id: None,
             },
         ]
     })
@@ -189,6 +201,7 @@ pub(super) fn sample_workspaces() -> &'static [Workspace] {
                 tabs: Vec::new(),
                 active_tab: 1,
                 split: None,
+                groups: Vec::new(),
             },
             Workspace {
                 id: 2,
@@ -197,6 +210,7 @@ pub(super) fn sample_workspaces() -> &'static [Workspace] {
                 tabs: Vec::new(),
                 active_tab: 2,
                 split: None,
+                groups: Vec::new(),
             },
             Workspace {
                 id: 3,
@@ -205,6 +219,7 @@ pub(super) fn sample_workspaces() -> &'static [Workspace] {
                 tabs: Vec::new(),
                 active_tab: 3,
                 split: None,
+                groups: Vec::new(),
             },
         ]
     })
@@ -1136,6 +1151,11 @@ fn draw_top_bar(
         draw_downloads_button(pm, state, pal, dpi, icons, text);
     }
 
+    // Global Media Hub button (visible whenever >= 1 tab across any workspace plays audio or is muted).
+    if !layout.media_hub_btn.is_empty() {
+        draw_media_hub_button(pm, state, pal, dpi, icons, text);
+    }
+
     // Game / Flow focus mode bolt button.
     if !layout.game_mode_btn.is_empty() {
         draw_icon_button(
@@ -1220,6 +1240,29 @@ fn draw_top_bar(
             let ix = ws_rect.x + (ws_rect.w - ws_icon_sz as i32) / 2;
             let iy = ws_rect.y + (ws_rect.h - ws_icon_sz as i32) / 2;
             draw_icon(pm, icons, ws_icon, ws_icon_sz, icon_tint, ix, iy, ws_rect, 1.0);
+            if state.audio_workspace_ids.contains(&ws_id) {
+                let dot_sz = scale_px(6, dpi).max(5);
+                let ring = scale_px(1, dpi).max(1);
+                let outer = dot_sz + ring * 2;
+                let dx = (ws_rect.right() - dot_sz - scale_px(1, dpi)).max(ws_rect.x);
+                let dy = ws_rect.y + scale_px(1, dpi);
+                draw_rounded_rect_clipped(
+                    pm,
+                    Rect::new(dx - ring, dy - ring, outer, outer),
+                    outer as f32 * 0.5,
+                    Some(pal.surface_eff),
+                    None,
+                    top,
+                );
+                draw_rounded_rect_clipped(
+                    pm,
+                    Rect::new(dx, dy, dot_sz, dot_sz),
+                    dot_sz as f32 * 0.5,
+                    Some(theme.accent),
+                    None,
+                    top,
+                );
+            }
         }
     }
 
@@ -1369,6 +1412,140 @@ fn draw_top_bar(
             icons,
         );
     }
+
+    if state.drag_detach_ready {
+        draw_detach_banner(pm, state, pal, dpi, icons, text);
+    }
+}
+
+/// Returns `(pill_bg, pill_fg, pill_border, hard_offset_shadow)` for the floating
+/// tab tear-off banner with WCAG AA `>= 4.5:1` foreground contrast across all 8 curated themes
+/// (including `D1c` Swiss Warm Newsprint comic-paper ink outline + hard offset shadow).
+pub fn detach_banner_palette(theme: &ThemeTokens) -> (Color, Color, Color, Option<Color>) {
+    let pill_bg = theme.accent;
+    let pill_fg = theme.accent_fg();
+    if theme.id == crate::theme::ThemeId::SwissNewsprint {
+        (pill_bg, pill_fg, theme.fg, Some(theme.fg))
+    } else if theme.is_swiss() {
+        let border = Color::rgba(pill_fg.r, pill_fg.g, pill_fg.b, 0x45).opaque_over(pill_bg);
+        (pill_bg, pill_fg, border, None)
+    } else {
+        let border = Color::rgba(pill_fg.r, pill_fg.g, pill_fg.b, 0x40).opaque_over(pill_bg);
+        (pill_bg, pill_fg, border, None)
+    }
+}
+
+fn draw_detach_banner(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    state: &ChromeRenderState<'_>,
+    pal: &ChromePalette,
+    dpi: f32,
+    icons: &mut IconCache,
+    text: &mut TextPainter,
+) {
+    let top = state.layout.top_bar;
+    if top.is_empty() {
+        return;
+    }
+    let theme = state.theme;
+    let (pill_bg, pill_fg, pill_border, hard_shadow) = detach_banner_palette(theme);
+    let pad_outer = scale_px(8, dpi);
+    let max_w = (top.w - 2 * pad_outer).max(1);
+    let pill_w = scale_px(254, dpi).min(max_w);
+    let max_h = (top.h - scale_px(6, dpi)).max(16).min(top.h);
+    let pill_h = scale_px(28, dpi).min(max_h);
+    let pill_x = top.x + (top.w - pill_w) / 2;
+    let pill_y = top.y + (top.h - pill_h) / 2;
+    let pill_rect = Rect::new(pill_x, pill_y, pill_w, pill_h);
+    let pill_r = if theme.id == crate::theme::ThemeId::SwissNewsprint {
+        (theme.ctrl_radius * dpi).min(4.0 * dpi)
+    } else if pal.is_swiss {
+        (theme.ctrl_radius * dpi).min(pill_h as f32 * 0.5)
+    } else {
+        pill_h as f32 * 0.5
+    };
+
+    if let Some(shadow_col) = hard_shadow {
+        let off = scale_px(2, dpi).max(2);
+        let shadow_rect = Rect::new(pill_rect.x + off, pill_rect.y + off, pill_rect.w, pill_rect.h);
+        draw_rounded_rect_clipped(pm, shadow_rect, pill_r, Some(shadow_col), None, top);
+    } else if pal.is_glass {
+        let halo = Rect::new(
+            pill_rect.x - 2,
+            pill_rect.y - 2,
+            pill_rect.w + 4,
+            pill_rect.h + 4,
+        );
+        draw_rounded_rect_clipped(
+            pm,
+            halo,
+            pill_r + 2.0,
+            Some(scale_alpha(pill_bg, 0.28)),
+            None,
+            top,
+        );
+    }
+
+    let stroke_w = if theme.id == crate::theme::ThemeId::SwissNewsprint {
+        (1.6 * dpi).max(1.5)
+    } else {
+        1.0
+    };
+    draw_rounded_rect_clipped(
+        pm,
+        pill_rect,
+        pill_r,
+        Some(pill_bg),
+        Some((pill_border, stroke_w)),
+        top,
+    );
+    if pal.is_glass {
+        draw_specular_top_edge(
+            pm,
+            pill_rect,
+            pill_r,
+            scale_alpha(pal.specular_top, 0.85),
+            top,
+        );
+    }
+
+    let icon_sz = scale_px(13, dpi).max(10) as u32;
+    let pad_x = scale_px(11, dpi);
+    let ix = pill_rect.x + pad_x;
+    let iy = pill_rect.y + (pill_rect.h - icon_sz as i32) / 2;
+    if pill_rect.w >= scale_px(80, dpi) {
+        draw_icon(
+            pm,
+            icons,
+            IconId::WinRestore,
+            icon_sz,
+            pill_fg,
+            ix,
+            iy,
+            pill_rect,
+            1.0,
+        );
+    }
+    let tx = if pill_rect.w >= scale_px(80, dpi) {
+        ix + icon_sz as i32 + scale_px(6, dpi)
+    } else {
+        pill_rect.x + scale_px(4, dpi)
+    };
+    let tw = (pill_rect.right() - pad_x - tx).max(0);
+    if tw > 0 {
+        let label_rect = Rect::new(tx, pill_rect.y, tw, pill_rect.h);
+        text.draw_line(
+            pm,
+            "Ayrı pencerede açmak için bırakın",
+            label_rect,
+            11.0 * dpi,
+            pill_fg,
+            false,
+            true,
+            TextAlign::Left,
+            pill_rect,
+        );
+    }
 }
 
 fn draw_bookmarks_bar(
@@ -1398,6 +1575,22 @@ fn draw_bookmarks_bar(
     }
     // Subtle bottom hairline divider separating bookmarks bar from the webview gutter.
     fill_rect(pm, Rect::new(bar.x, bar.bottom() - 1, bar.w, 1), pal.border_eff);
+
+    if state.tab_drag_hover_bookmarks_bar && state.tab_drag_hover_bookmark_folder.is_none() {
+        let drop_rect = Rect::new(
+            bar.x + scale_px(2, dpi),
+            bar.y + scale_px(2, dpi),
+            (bar.w - scale_px(4, dpi)).max(1),
+            (bar.h - scale_px(4, dpi)).max(1),
+        );
+        draw_rounded_rect(
+            pm,
+            drop_rect,
+            chip_r,
+            Some(scale_alpha(theme.accent, 0.14)),
+            Some((theme.accent, (1.5 * dpi).max(1.5))),
+        );
+    }
 
     if state.bookmark_bar_entries.is_empty() {
         let pad_x = scale_px(10, dpi);
@@ -1437,8 +1630,32 @@ fn draw_bookmarks_bar(
         }
         let icon_sz = base_icon_sz.min(chip_rect.h.max(1)) as u32;
         let is_dragged = state.bookmark_drag_source_idx == Some(idx);
+        let is_folder_drop_target = state.bookmark_drag_hover_folder == Some(idx)
+            || state.tab_drag_hover_bookmark_folder == Some(idx);
         let hovered = state.hovered_target == HitTarget::BookmarkBarItem(idx);
-        if is_dragged {
+        if is_folder_drop_target {
+            let halo = Rect::new(
+                chip_rect.x - 1,
+                chip_rect.y - 1,
+                chip_rect.w + 2,
+                chip_rect.h + 2,
+            );
+            draw_rounded_rect_clipped(
+                pm,
+                halo,
+                chip_r + 1.0,
+                None,
+                Some((scale_alpha(theme.accent, 0.36), (2.2 * dpi).max(2.0))),
+                bar,
+            );
+            draw_rounded_rect(
+                pm,
+                chip_rect,
+                chip_r,
+                Some(pal.accent_soft_eff),
+                Some((theme.accent, (1.6 * dpi).max(1.5))),
+            );
+        } else if is_dragged {
             let (ft, fb) = pill_sheen(pal.accent_soft_eff, pal, 0.08);
             if pal.is_glass {
                 draw_glass_pill(
@@ -1614,15 +1831,17 @@ fn draw_bookmarks_bar(
         }
     }
 
-    if let Some(ins_x) = state.bookmark_drag_insert_x {
-        let bar_w = scale_px(2, dpi).max(2);
-        let pad_y = scale_px(3, dpi);
-        let ins_h = (bar.h - 2 * pad_y - 1).max(4);
-        let min_x = bar.x + scale_px(2, dpi);
-        let max_x = (bar.right() - scale_px(2, dpi) - bar_w).max(min_x);
-        let clamped_x = (ins_x - bar_w / 2).clamp(min_x, max_x);
-        let ins_rect = Rect::new(clamped_x, bar.y + pad_y, bar_w, ins_h);
-        draw_rounded_rect(pm, ins_rect, bar_w as f32 * 0.5, Some(theme.accent), None);
+    if state.bookmark_drag_hover_folder.is_none() {
+        if let Some(ins_x) = state.bookmark_drag_insert_x {
+            let bar_w = scale_px(2, dpi).max(2);
+            let pad_y = scale_px(3, dpi);
+            let ins_h = (bar.h - 2 * pad_y - 1).max(4);
+            let min_x = bar.x + scale_px(2, dpi);
+            let max_x = (bar.right() - scale_px(2, dpi) - bar_w).max(min_x);
+            let clamped_x = (ins_x - bar_w / 2).clamp(min_x, max_x);
+            let ins_rect = Rect::new(clamped_x, bar.y + pad_y, bar_w, ins_h);
+            draw_rounded_rect(pm, ins_rect, bar_w as f32 * 0.5, Some(theme.accent), None);
+        }
     }
 
     if !layout.bookmarks_bar_overflow.is_empty() {
@@ -1786,6 +2005,79 @@ fn draw_downloads_button(
             rect,
         );
     } else if state.downloads_completed_dot {
+        let dot_sz = scale_px(6, dpi).max(5);
+        let inset = scale_px(3, dpi);
+        let dx = (rect.right() - inset - dot_sz).max(rect.x);
+        let dy = rect.y + inset;
+        let dot_r = Rect::new(dx, dy, dot_sz, dot_sz);
+        draw_rounded_rect(
+            pm,
+            dot_r,
+            dot_sz as f32 * 0.5,
+            Some(theme.accent),
+            Some((pal.surface_eff, 1.0)),
+        );
+    }
+}
+
+fn draw_media_hub_button(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    state: &ChromeRenderState<'_>,
+    pal: &ChromePalette,
+    dpi: f32,
+    icons: &mut IconCache,
+    text: &mut TextPainter,
+) {
+    let rect = state.layout.media_hub_btn;
+    let theme = state.theme;
+    let playing = state.media_hub_playing_count > 0;
+    let hovered = state.hovered_target == HitTarget::MediaHub;
+    let icon_sz = scale_px(14, dpi).max(1) as u32;
+    draw_icon_button(
+        pm,
+        rect,
+        IconId::MediaHub,
+        icon_sz,
+        hovered,
+        playing,
+        state.motion.hover_alpha.clamp(0.0, 1.0),
+        theme,
+        pal,
+        theme.ctrl_radius * dpi,
+        state.layout.top_bar,
+        icons,
+    );
+    if state.media_hub_playing_count > 1 {
+        let label = if state.media_hub_playing_count > 9 {
+            "9+".to_string()
+        } else {
+            state.media_hub_playing_count.to_string()
+        };
+        let badge_h = scale_px(11, dpi).max(9);
+        let badge_w = if label.len() > 1 {
+            scale_px(14, dpi).max(badge_h)
+        } else {
+            badge_h
+        };
+        let badge = Rect::new(
+            (rect.right() - badge_w).max(rect.x),
+            rect.y,
+            badge_w.min(rect.w),
+            badge_h.min(rect.h),
+        );
+        draw_rounded_rect(pm, badge, badge.h as f32 * 0.5, Some(theme.accent), None);
+        text.draw_line(
+            pm,
+            &label,
+            badge,
+            7.5 * dpi,
+            pal.accent_fg,
+            true,
+            true,
+            TextAlign::Center,
+            rect,
+        );
+    } else if playing {
         let dot_sz = scale_px(6, dpi).max(5);
         let inset = scale_px(3, dpi);
         let dx = (rect.right() - inset - dot_sz).max(rect.x);
@@ -2089,6 +2381,51 @@ fn draw_url_box(
             1.0,
         );
         right_limit = right_limit.min(star_rect.x - scale_px(4, dpi));
+    }
+
+    let reader_rect = state.layout.url_reader_btn;
+    if !reader_rect.is_empty() {
+        let reader_hovered = state.hovered_target == HitTarget::UrlReader;
+        let reader_radius = (theme.ctrl_radius * dpi).min(reader_rect.h as f32 * 0.5);
+        if state.is_reader_mode {
+            draw_rounded_rect(
+                pm,
+                reader_rect,
+                reader_radius,
+                Some(pal.accent_soft_eff),
+                Some((pal.accent_border_eff, 1.0)),
+            );
+        } else if reader_hovered {
+            draw_rounded_rect(
+                pm,
+                reader_rect,
+                reader_radius,
+                Some(scale_alpha(pal.hover_eff, hover_a)),
+                None,
+            );
+        }
+        let reader_tint = if state.is_reader_mode {
+            theme.accent
+        } else if reader_hovered {
+            mix_color(theme.muted_fg, theme.fg, hover_a)
+        } else {
+            theme.muted_fg
+        };
+        let reader_icon_sz = scale_px(13, dpi).max(1) as u32;
+        let rx = reader_rect.x + (reader_rect.w - reader_icon_sz as i32) / 2;
+        let ry = reader_rect.y + (reader_rect.h - reader_icon_sz as i32) / 2;
+        draw_icon(
+            pm,
+            icons,
+            IconId::Reader,
+            reader_icon_sz,
+            reader_tint,
+            rx,
+            ry,
+            rect,
+            1.0,
+        );
+        right_limit = right_limit.min(reader_rect.x - scale_px(4, dpi));
     }
 
     // When `url_edit_active == true`, native Win32 EDIT overlays inside `url_box`;

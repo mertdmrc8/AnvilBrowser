@@ -68,22 +68,30 @@ impl<'a> ChromeRenderState<'a> {
             layout,
             dpi_scale: 1.0,
             tabs: sample_tabs(),
+            tab_groups: &[],
             workspaces: sample_workspaces(),
             active_workspace_id: 1,
+            audio_workspace_ids: &[],
             active_tab_id: 1,
             dragging_tab_id: None,
             drag_insert_slot: None,
             drag_hover_workspace: None,
+            tab_drag_hover_bookmarks_bar: false,
+            tab_drag_hover_bookmark_folder: None,
+            drag_detach_ready: false,
             tab_favicons: empty_favicons(),
             bookmark_bar_entries: &[],
             bookmark_drag_source_idx: None,
             bookmark_drag_insert_x: None,
+            bookmark_drag_hover_folder: None,
             domain_favicons: empty_domain_favicons(),
             split_focused_pane: layout.secondary_webview.map(|_| SplitPane::Left),
             url_display: "https://example.com/istanbul/şekerleme",
             url_edit_active: false,
             is_https: true,
             is_bookmarked: false,
+            is_reader_mode: false,
+            media_hub_playing_count: 0,
             shield_count: 42,
             password_match_count: 0,
             adblock_paused_on_site: false,
@@ -807,6 +815,101 @@ pub(super) fn draw_rounded_rect_clipped(
         fill,
         stroke,
     );
+    let src_tmp = tmp.data();
+    let dst_pm = pixmap.data_mut();
+    for y in visible.y..visible.bottom() {
+        let ty = (y - rect.y) as usize;
+        let src_off = (ty * tmp_w + tx) * 4;
+        let dst_off = (y as usize * pm_w + visible.x as usize) * 4;
+        dst_pm[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&src_tmp[src_off..src_off + row_bytes]);
+    }
+}
+
+pub(super) fn draw_dashed_rounded_rect_clipped(
+    pixmap: &mut tiny_skia::PixmapMut<'_>,
+    rect: Rect,
+    radius: f32,
+    fill: Option<Color>,
+    stroke: (Color, f32, f32, f32),
+    clip: Rect,
+) {
+    if rect.is_empty() || clip.is_empty() {
+        return;
+    }
+    let pm_rect = Rect::new(0, 0, pixmap.width() as i32, pixmap.height() as i32);
+    let visible = intersect_rect(intersect_rect(rect, clip), pm_rect);
+    if visible.is_empty() {
+        return;
+    }
+    let draw_into = |target: &mut tiny_skia::PixmapMut<'_>, r: Rect| {
+        if let Some(fill_color) = fill {
+            draw_rounded_rect(target, r, radius, Some(fill_color), None);
+        }
+        let (stroke_color, stroke_w, dash_on, dash_off) = stroke;
+        let sw = if stroke_w.is_finite() {
+            stroke_w.max(0.5)
+        } else {
+            1.5
+        };
+        if stroke_color.a > 0 && r.w as f32 > sw && r.h as f32 > sw {
+            let inset = sw * 0.5;
+            if let Some(path) = build_rounded_rect_path(
+                r.x as f32 + inset,
+                r.y as f32 + inset,
+                r.w as f32 - sw,
+                r.h as f32 - sw,
+                (radius - inset).max(0.0),
+            ) {
+                let mut paint = tiny_skia::Paint::default();
+                paint.set_color(to_skia_color(stroke_color));
+                paint.anti_alias = true;
+                let dash = tiny_skia::StrokeDash::new(
+                    vec![dash_on.max(1.0), dash_off.max(1.0)],
+                    0.0,
+                );
+                let skia_stroke = tiny_skia::Stroke {
+                    width: sw,
+                    dash,
+                    ..tiny_skia::Stroke::default()
+                };
+                target.stroke_path(
+                    &path,
+                    &paint,
+                    &skia_stroke,
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+            }
+        }
+    };
+    if rect.x >= clip.x
+        && rect.y >= clip.y
+        && rect.right() <= clip.right()
+        && rect.bottom() <= clip.bottom()
+    {
+        draw_into(pixmap, rect);
+        return;
+    }
+    let Some(mut tmp) = tiny_skia::Pixmap::new(rect.w as u32, rect.h as u32) else {
+        return;
+    };
+    let pm_w = pixmap.width() as usize;
+    let tmp_w = rect.w as usize;
+    let row_bytes = visible.w as usize * 4;
+    let tx = (visible.x - rect.x) as usize;
+    {
+        let src_pm = pixmap.data_mut();
+        let dst_tmp = tmp.data_mut();
+        for y in visible.y..visible.bottom() {
+            let ty = (y - rect.y) as usize;
+            let src_off = (y as usize * pm_w + visible.x as usize) * 4;
+            let dst_off = (ty * tmp_w + tx) * 4;
+            dst_tmp[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&src_pm[src_off..src_off + row_bytes]);
+        }
+    }
+    draw_into(&mut tmp.as_mut(), Rect::new(0, 0, rect.w, rect.h));
     let src_tmp = tmp.data();
     let dst_pm = pixmap.data_mut();
     for y in visible.y..visible.bottom() {

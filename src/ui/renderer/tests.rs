@@ -482,6 +482,7 @@ fn home_button_real_favicon_and_workspace_icons_render_properly() {
         form_dirty: false,
         lifecycle: TabLifecycleState::Active,
         last_active_epoch_ms: 1,
+        group_id: None,
     }];
     let mut home_tab_state = ChromeRenderState::sample(theme, &layout);
     home_tab_state.tabs = &home_tabs;
@@ -1368,4 +1369,210 @@ fn drag_insert_pos_handles_scrolled_offscreen_tabs_and_zoom_pill_respects_defaul
         buf_same, buf_diff,
         "100% zoom must render accented when default_zoom_percent is 125%"
     );
+}
+
+#[test]
+fn wave3_tab_group_palette_wcag_aa_and_chrome_renders_all_wave3_elements_across_8_themes() {
+    use crate::config::TabBarPosition;
+    use crate::session::{TabGroup, TabGroupColor};
+    use crate::theme::contrast_ratio;
+    use crate::ui::layout::{compute_layout_with_options, LayoutOptions, LayoutTabGroup};
+    use crate::ui::BookmarkBarSlot;
+
+    // 1. Every TabGroupColor across ALL 8 curated themes (including D1c SwissNewsprint) must meet WCAG AA >= 4.5:1.
+    for theme in all_themes() {
+        for &color in TabGroupColor::all() {
+            let (_dot, pill_bg, _border, label_fg) = tabs::tab_group_palette(color, theme);
+            let ratio = contrast_ratio(label_fg, pill_bg);
+            assert!(
+                ratio >= 4.5,
+                "TabGroupColor::{color:?} on theme {} has contrast {ratio:.2} < 4.5",
+                theme.name
+            );
+        }
+    }
+
+    // 2. Render Left Rail & Top Tabs with colored tab groups, cross-workspace audio badges,
+    //    Reader Mode active pill, Media Hub badge, and bookmark/tab drag-drop highlights across all 8 themes.
+    let mut renderer = ChromeRenderer::new();
+    let tabs_ids = [1u64, 2, 3, 4];
+    let workspaces = [1u64, 2];
+    let groups = vec![
+        TabGroup {
+            id: 10,
+            name: "PR #42".to_string(),
+            color: TabGroupColor::Blue,
+            collapsed: false,
+        },
+        TabGroup {
+            id: 11,
+            name: "Docs".to_string(),
+            color: TabGroupColor::Amber,
+            collapsed: true,
+        },
+    ];
+    let layout_groups = vec![
+        LayoutTabGroup {
+            id: 10,
+            name: "PR #42".to_string(),
+            collapsed: false,
+            tab_count: 2,
+        },
+        LayoutTabGroup {
+            id: 11,
+            name: "Docs".to_string(),
+            collapsed: true,
+            tab_count: 1,
+        },
+    ];
+    let audio_ws = [2u64];
+    let bm_slots = vec![
+        BookmarkBarSlot::Item(crate::storage::Bookmark {
+            id: 1,
+            url: "https://example.com".to_string(),
+            title: "Example".to_string(),
+            group_name: "Genel".to_string(),
+            created_ms: 0,
+        }),
+        BookmarkBarSlot::Folder {
+            group_name: "Geliştirme".to_string(),
+            items: vec![crate::storage::Bookmark {
+                id: 2,
+                url: "https://github.com".to_string(),
+                title: "GitHub".to_string(),
+                group_name: "Geliştirme".to_string(),
+                created_ms: 0,
+            }],
+        },
+    ];
+    let mut grouped_tabs = sample_tabs().to_vec();
+    while grouped_tabs.len() < 4 {
+        let mut extra = grouped_tabs[0].clone();
+        extra.id = (grouped_tabs.len() + 1) as u64;
+        grouped_tabs.push(extra);
+    }
+    grouped_tabs[0].group_id = Some(10);
+    grouped_tabs[1].group_id = Some(10);
+    grouped_tabs[2].group_id = Some(11);
+    grouped_tabs[3].group_id = None;
+
+    for pos in [TabBarPosition::Left, TabBarPosition::Top] {
+        let layout = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            true,
+            false,
+            None,
+            &tabs_ids,
+            0,
+            &workspaces,
+            LayoutOptions {
+                tab_bar_position: pos,
+                show_bookmark_star: true,
+                show_reader_btn: true,
+                show_media_hub: true,
+                show_bookmarks_bar: true,
+                bookmark_bar_widths_logical: vec![96, 108],
+                tab_groups: layout_groups.clone(),
+                tab_group_memberships: vec![(1, 10), (2, 10), (3, 11)],
+                ..LayoutOptions::default()
+            },
+        );
+
+        for theme in all_themes() {
+            let mut state = ChromeRenderState::sample(theme, &layout);
+            state.tabs = &grouped_tabs;
+            state.tab_groups = &groups;
+            state.audio_workspace_ids = &audio_ws;
+            state.is_reader_mode = true;
+            state.media_hub_playing_count = 2;
+            state.bookmark_bar_entries = &bm_slots;
+            state.bookmark_drag_hover_folder = Some(1);
+            let buf_active = renderer.render_to_bgra(1280, 720, &state).to_vec();
+            assert_eq!(buf_active.len(), 1280 * 720 * 4);
+
+            // Verify toggling reader mode, audio badge & drag highlight visibly changes pixels.
+            state.is_reader_mode = false;
+            state.audio_workspace_ids = &[];
+            state.bookmark_drag_hover_folder = None;
+            state.tab_drag_hover_bookmarks_bar = true;
+            state.tab_drag_hover_bookmark_folder = Some(1);
+            let buf_alt = renderer.render_to_bgra(1280, 720, &state).to_vec();
+            assert_ne!(
+                buf_active, buf_alt,
+                "Wave 3 visual states should alter rendered chrome on {:?} / {}",
+                pos, theme.name
+            );
+        }
+    }
+}
+
+#[test]
+fn wave3b_drag_detach_ready_banner_wcag_aa_and_visual_feedback_across_8_themes() {
+    use crate::config::TabBarPosition;
+    use crate::theme::contrast_ratio;
+    use crate::ui::layout::{compute_layout_with_options, LayoutOptions};
+
+    // 1. Floating detach pill meets WCAG AA >= 4.5:1 across all 8 curated themes,
+    //    and D1c SwissNewsprint includes comic-paper ink outline + hard offset shadow.
+    for theme in all_themes() {
+        let (pill_bg, pill_fg, pill_border, hard_shadow) = detach_banner_palette(theme);
+        let ratio = contrast_ratio(pill_fg, pill_bg);
+        assert!(
+            ratio >= 4.5,
+            "detach banner on theme {} has contrast {ratio:.2} < 4.5",
+            theme.name
+        );
+        if theme.id == ThemeId::SwissNewsprint {
+            assert_eq!(pill_border, theme.fg, "D1c detach pill must have ink outline");
+            assert_eq!(hard_shadow, Some(theme.fg), "D1c detach pill must have hard offset shadow");
+        } else {
+            assert_eq!(hard_shadow, None);
+        }
+    }
+
+    // 2. Rendering with drag_detach_ready=true visibly alters chrome (dashed tab + floating pill,
+    //    insertion bar hidden) for both Left and Top tab bars across all 8 themes.
+    let mut renderer = ChromeRenderer::new();
+    let tab_ids = [1u64, 2, 3];
+    let ws_ids = [1u64, 2, 3];
+
+    for pos in [TabBarPosition::Left, TabBarPosition::Top] {
+        let layout = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            true,
+            false,
+            None,
+            &tab_ids,
+            0,
+            &ws_ids,
+            LayoutOptions {
+                tab_bar_position: pos,
+                ..LayoutOptions::default()
+            },
+        );
+        for theme in all_themes() {
+            let mut normal_drag = ChromeRenderState::sample(theme, &layout);
+            normal_drag.dragging_tab_id = Some(1);
+            normal_drag.drag_insert_slot = Some(2);
+            normal_drag.drag_detach_ready = false;
+            let buf_normal = renderer.render_to_bgra(1280, 720, &normal_drag).to_vec();
+
+            let mut detach_drag = ChromeRenderState::sample(theme, &layout);
+            detach_drag.dragging_tab_id = Some(1);
+            detach_drag.drag_insert_slot = Some(2); // must be suppressed when drag_detach_ready=true
+            detach_drag.drag_detach_ready = true;
+            let buf_detach = renderer.render_to_bgra(1280, 720, &detach_drag).to_vec();
+
+            assert_eq!(buf_detach.len(), 1280 * 720 * 4);
+            assert_ne!(
+                buf_normal, buf_detach,
+                "drag_detach_ready=true must visibly render detach banner & dashed tab on {:?} / {}",
+                pos, theme.name
+            );
+        }
+    }
 }

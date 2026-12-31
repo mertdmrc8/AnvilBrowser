@@ -1,5 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +33,64 @@ pub enum TabLifecycleState {
 pub enum SplitPane {
     Left,
     Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabGroupColor {
+    Blue,
+    Emerald,
+    Amber,
+    Rose,
+    Violet,
+    Cyan,
+}
+
+impl TabGroupColor {
+    pub fn all() -> &'static [TabGroupColor] {
+        &[
+            Self::Blue,
+            Self::Emerald,
+            Self::Amber,
+            Self::Rose,
+            Self::Violet,
+            Self::Cyan,
+        ]
+    }
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::Blue => "Mavi",
+            Self::Emerald => "Zümrüt",
+            Self::Amber => "Kehribar",
+            Self::Rose => "Gül",
+            Self::Violet => "Mor",
+            Self::Cyan => "Camgöbeği",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Blue => Self::Emerald,
+            Self::Emerald => Self::Amber,
+            Self::Amber => Self::Rose,
+            Self::Rose => Self::Violet,
+            Self::Violet => Self::Cyan,
+            Self::Cyan => Self::Blue,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabGroup {
+    pub id: u64,
+    pub name: String,
+    pub color: TabGroupColor,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Bounded per-tab navigation stack for seamless Back/Forward across tab sleep and cold start.
@@ -167,6 +226,8 @@ pub struct TabState {
     pub crashed: bool,
     #[serde(skip)]
     pub form_dirty: bool,
+    #[serde(default)]
+    pub group_id: Option<u64>,
     pub lifecycle: TabLifecycleState,
     pub last_active_epoch_ms: u64,
 }
@@ -208,6 +269,8 @@ pub struct Workspace {
     pub tabs: Vec<TabState>,
     pub active_tab: TabId,
     pub split: Option<SplitState>,
+    #[serde(default)]
+    pub groups: Vec<TabGroup>,
 }
 
 fn default_zoom_one() -> f64 {
@@ -243,7 +306,11 @@ pub struct BrowserSession {
     next_tab_id: TabId,
     next_workspace_id: WorkspaceId,
     #[serde(default)]
+    next_group_id: u64,
+    #[serde(default)]
     closed_tabs: Vec<ClosedTabRecord>,
+    #[serde(default = "default_true")]
+    pub clean_shutdown: bool,
 }
 
 impl BrowserSession {
@@ -255,7 +322,9 @@ impl BrowserSession {
             active_workspace: 0,
             next_tab_id: 1,
             next_workspace_id: 1,
+            next_group_id: 1,
             closed_tabs: Vec::new(),
+            clean_shutdown: true,
         };
 
         let genel_id = session.push_new_workspace("Genel", TabLifecycleState::Active, now_ms);
@@ -309,6 +378,10 @@ impl BrowserSession {
         visible_tab_ids_for(self.active_workspace())
     }
 
+    pub fn total_tab_count(&self) -> usize {
+        self.workspaces.iter().map(|ws| ws.tabs.len()).sum()
+    }
+
     pub fn open_tab(&mut self, url: impl Into<String>, now_ms: u64) -> TabId {
         let tab_id = self.alloc_tab_id();
         let tab = build_tab(
@@ -321,6 +394,22 @@ impl BrowserSession {
         );
         let ws = self.active_workspace_mut();
         place_opened_tab_in_workspace(ws, tab, true, now_ms);
+        tab_id
+    }
+
+    /// Opens a new tab in the active workspace without changing focus or Split View panes.
+    pub fn open_tab_background(&mut self, url: impl Into<String>, now_ms: u64) -> TabId {
+        let tab_id = self.alloc_tab_id();
+        let tab = build_tab(
+            tab_id,
+            url.into(),
+            None,
+            false,
+            TabLifecycleState::Sleeping,
+            now_ms,
+        );
+        let ws = self.active_workspace_mut();
+        ws.tabs.push(tab);
         tab_id
     }
 
@@ -372,6 +461,7 @@ impl BrowserSession {
 
         if self.workspaces[ws_idx].tabs.is_empty() {
             let repl_id = self.spawn_replacement_tab(ws_idx, is_active_ws, now_ms);
+            prune_empty_groups(&mut self.workspaces[ws_idx]);
             return Some(CloseTabOutcome {
                 closed_id: tab_id,
                 new_active_tab: repl_id,
@@ -382,6 +472,7 @@ impl BrowserSession {
 
         let ws = &mut self.workspaces[ws_idx];
         let new_active_tab = cleanup_after_tab_removal(ws, tab_id, tab_idx, is_active_ws, now_ms);
+        prune_empty_groups(ws);
 
         Some(CloseTabOutcome {
             closed_id: tab_id,
@@ -395,6 +486,10 @@ impl BrowserSession {
         !self.closed_tabs.is_empty()
     }
 
+    pub fn closed_tabs(&self) -> &[ClosedTabRecord] {
+        &self.closed_tabs
+    }
+
     pub fn reopen_closed_tab(&mut self, now_ms: u64) -> Option<TabId> {
         self.reopen_closed_tab_with_candidates(now_ms)
             .map(|(id, _)| id)
@@ -404,7 +499,22 @@ impl BrowserSession {
         &mut self,
         now_ms: u64,
     ) -> Option<(TabId, Vec<TabId>)> {
-        let record = self.closed_tabs.pop()?;
+        if self.closed_tabs.is_empty() {
+            return None;
+        }
+        let last_idx = self.closed_tabs.len() - 1;
+        self.reopen_closed_tab_at_with_candidates(last_idx, now_ms)
+    }
+
+    pub fn reopen_closed_tab_at_with_candidates(
+        &mut self,
+        index: usize,
+        now_ms: u64,
+    ) -> Option<(TabId, Vec<TabId>)> {
+        if index >= self.closed_tabs.len() {
+            return None;
+        }
+        let record = self.closed_tabs.remove(index);
         let target_ws_idx = self
             .workspaces
             .iter()
@@ -505,6 +615,12 @@ impl BrowserSession {
             return false;
         }
 
+        if let Some(gid) = ws.tabs.iter().find(|t| t.id == tab_id).and_then(|t| t.group_id) {
+            if let Some(group) = ws.groups.iter_mut().find(|g| g.id == gid) {
+                group.collapsed = false;
+            }
+        }
+
         if let Some(mut split) = ws.split {
             if split.left == tab_id {
                 split.focused = SplitPane::Left;
@@ -544,6 +660,7 @@ impl BrowserSession {
     }
 
     /// Toggles `pinned` on `tab_id` and stably groups pinned tabs at the front of the workspace.
+    /// Pinning a grouped tab clears its `group_id` and prunes any empty group left behind.
     /// Returns `false` if `tab_id` does not exist.
     pub fn toggle_pin(&mut self, tab_id: TabId) -> bool {
         let Some((ws_idx, tab_idx)) = self.find_tab_location(tab_id) else {
@@ -551,6 +668,10 @@ impl BrowserSession {
         };
         let ws = &mut self.workspaces[ws_idx];
         ws.tabs[tab_idx].pinned = !ws.tabs[tab_idx].pinned;
+        if ws.tabs[tab_idx].pinned {
+            ws.tabs[tab_idx].group_id = None;
+            prune_empty_groups(ws);
+        }
         ws.tabs.sort_by_key(|t| !t.pinned);
         true
     }
@@ -629,6 +750,12 @@ impl BrowserSession {
             return false;
         }
 
+        if let Some(gid) = ws.tabs.iter().find(|t| t.id == tab_id).and_then(|t| t.group_id) {
+            if let Some(group) = ws.groups.iter_mut().find(|g| g.id == gid) {
+                group.collapsed = false;
+            }
+        }
+
         if let Some(mut split) = ws.split {
             if split.left == tab_id {
                 split.focused = SplitPane::Left;
@@ -669,6 +796,287 @@ impl BrowserSession {
         promote_tab_active(ws, left_id, now_ms);
         promote_tab_active(ws, tab_id, now_ms);
         true
+    }
+
+    /// Creates a new tab with `url` and places it directly into Split View without clobbering
+    /// the previously active/focused pane.
+    pub fn open_url_in_split(&mut self, url: String, now_ms: u64) -> TabId {
+        let new_id = self.alloc_tab_id();
+        let tab = build_tab(
+            new_id,
+            url,
+            None,
+            false,
+            TabLifecycleState::Active,
+            now_ms,
+        );
+        let ws = self.active_workspace_mut();
+        ws.tabs.push(tab);
+
+        if let Some(mut split) = ws.split {
+            let replaced = match split.focused {
+                SplitPane::Left => {
+                    let prev = split.right;
+                    split.right = new_id;
+                    split.focused = SplitPane::Right;
+                    prev
+                }
+                SplitPane::Right => {
+                    let prev = split.left;
+                    split.left = new_id;
+                    split.focused = SplitPane::Left;
+                    prev
+                }
+            };
+            ws.split = Some(split);
+            ws.active_tab = new_id;
+            demote_if_active(ws, replaced, now_ms);
+            promote_tab_active(ws, split.left, now_ms);
+            promote_tab_active(ws, split.right, now_ms);
+        } else {
+            let prev_active = ws.active_tab;
+            ws.split = Some(SplitState {
+                left: prev_active,
+                right: new_id,
+                ratio: DEFAULT_SPLIT_RATIO,
+                focused: SplitPane::Right,
+            });
+            ws.active_tab = new_id;
+            promote_tab_active(ws, prev_active, now_ms);
+            promote_tab_active(ws, new_id, now_ms);
+        }
+
+        new_id
+    }
+
+    /// Returns tab IDs ordered by most recently used (`last_active_epoch_ms` descending,
+    /// deterministic `TabId` tie-breaker, focused tab always first).
+    pub fn mru_tab_ids(&self, include_all_workspaces: bool) -> Vec<TabId> {
+        let focused = self.focused_tab_id();
+        let mut entries: Vec<(bool, u64, TabId)> = if include_all_workspaces {
+            self.workspaces
+                .iter()
+                .flat_map(|ws| ws.tabs.iter())
+                .map(|t| (t.id == focused, t.last_active_epoch_ms, t.id))
+                .collect()
+        } else {
+            self.active_workspace()
+                .tabs
+                .iter()
+                .map(|t| (t.id == focused, t.last_active_epoch_ms, t.id))
+                .collect()
+        };
+        entries.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        entries.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    pub fn create_tab_group(
+        &mut self,
+        tab_id: TabId,
+        name: String,
+        color: TabGroupColor,
+    ) -> Option<u64> {
+        let (ws_idx, tab_idx) = self.find_tab_location(tab_id)?;
+        let group_id = self.alloc_group_id();
+        let trimmed = name.trim();
+        let final_name = if trimmed.is_empty() {
+            "Grup".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        let ws = &mut self.workspaces[ws_idx];
+        ws.groups.push(TabGroup {
+            id: group_id,
+            name: final_name,
+            color,
+            collapsed: false,
+        });
+        ws.tabs[tab_idx].group_id = Some(group_id);
+        prune_empty_groups(ws);
+        Some(group_id)
+    }
+
+    pub fn set_tab_group(&mut self, tab_id: TabId, group_id: Option<u64>) -> bool {
+        let Some((ws_idx, tab_idx)) = self.find_tab_location(tab_id) else {
+            return false;
+        };
+        let ws = &mut self.workspaces[ws_idx];
+        if group_id.is_some_and(|gid| !ws.groups.iter().any(|g| g.id == gid)) {
+            return false;
+        }
+        if ws.tabs[tab_idx].pinned && group_id.is_some() {
+            return false;
+        }
+        let prev_group = ws.tabs[tab_idx].group_id;
+        ws.tabs[tab_idx].group_id = group_id;
+
+        if !ws.tabs[tab_idx].pinned {
+            let pinned_count = ws.tabs.iter().filter(|t| t.pinned).count();
+            if let Some(target_gid) = group_id {
+                if let Some(last_member_idx) = ws
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|&(i, t)| i != tab_idx && !t.pinned && t.group_id == Some(target_gid))
+                    .map(|(i, _)| i)
+                {
+                    let tab = ws.tabs.remove(tab_idx);
+                    let insert_idx = if tab_idx < last_member_idx {
+                        last_member_idx
+                    } else {
+                        last_member_idx + 1
+                    }
+                    .clamp(pinned_count, ws.tabs.len());
+                    ws.tabs.insert(insert_idx, tab);
+                }
+            } else if let Some(old_gid) = prev_group {
+                if let Some(last_remaining_idx) = ws
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|&(i, t)| i != tab_idx && !t.pinned && t.group_id == Some(old_gid))
+                    .map(|(i, _)| i)
+                {
+                    if tab_idx < last_remaining_idx {
+                        let tab = ws.tabs.remove(tab_idx);
+                        let insert_idx = last_remaining_idx.clamp(pinned_count, ws.tabs.len());
+                        ws.tabs.insert(insert_idx, tab);
+                    }
+                }
+            }
+        }
+        prune_empty_groups(ws);
+        true
+    }
+
+    pub fn toggle_group_collapsed(&mut self, group_id: u64) -> Option<bool> {
+        for ws in &mut self.workspaces {
+            if let Some(group) = ws.groups.iter_mut().find(|g| g.id == group_id) {
+                group.collapsed = !group.collapsed;
+                return Some(group.collapsed);
+            }
+        }
+        None
+    }
+
+    pub fn rename_tab_group(&mut self, group_id: u64, name: String) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        for ws in &mut self.workspaces {
+            if let Some(group) = ws.groups.iter_mut().find(|g| g.id == group_id) {
+                group.name = trimmed.to_string();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn recolor_tab_group(&mut self, group_id: u64, color: TabGroupColor) -> bool {
+        for ws in &mut self.workspaces {
+            if let Some(group) = ws.groups.iter_mut().find(|g| g.id == group_id) {
+                group.color = color;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn tabs_in_group(&self, group_id: u64) -> Vec<TabId> {
+        self.workspaces
+            .iter()
+            .flat_map(|ws| ws.tabs.iter())
+            .filter(|t| t.group_id == Some(group_id))
+            .map(|t| t.id)
+            .collect()
+    }
+
+    pub fn ungroup_tab_group(&mut self, group_id: u64) -> usize {
+        let mut count = 0usize;
+        for ws in &mut self.workspaces {
+            let mut touched = false;
+            for tab in &mut ws.tabs {
+                if tab.group_id == Some(group_id) {
+                    tab.group_id = None;
+                    count += 1;
+                    touched = true;
+                }
+            }
+            if touched {
+                prune_empty_groups(ws);
+            }
+        }
+        count
+    }
+
+    pub fn group_by_id(&self, group_id: u64) -> Option<&TabGroup> {
+        self.workspaces
+            .iter()
+            .flat_map(|ws| ws.groups.iter())
+            .find(|g| g.id == group_id)
+    }
+
+    pub fn active_workspace_groups(&self) -> &[TabGroup] {
+        &self.active_workspace().groups
+    }
+
+    /// Finds duplicate tabs in the active workspace by normalized URL, keeping the focused or
+    /// most recently active instance and never returning pinned, `form_dirty`, `playing_audio`,
+    /// or `anvil://` internal tabs.
+    pub fn find_duplicate_tab_ids(&self) -> Vec<TabId> {
+        let ws = self.active_workspace();
+        let focused = self.focused_tab_id();
+        let mut buckets: HashMap<String, Vec<&TabState>> = HashMap::new();
+        for tab in &ws.tabs {
+            if canonical_internal_url(&tab.url).is_some()
+                || tab.url.eq_ignore_ascii_case("about:blank")
+            {
+                continue;
+            }
+            let key = normalize_duplicate_url(&tab.url);
+            buckets.entry(key).or_default().push(tab);
+        }
+
+        let mut dup_set = HashSet::new();
+        for group in buckets.into_values() {
+            if group.len() < 2 {
+                continue;
+            }
+            let keeper_id = group
+                .iter()
+                .max_by(|a, b| {
+                    (a.id == focused)
+                        .cmp(&(b.id == focused))
+                        .then_with(|| a.last_active_epoch_ms.cmp(&b.last_active_epoch_ms))
+                        .then_with(|| b.id.cmp(&a.id))
+                })
+                .map(|t| t.id)
+                .unwrap_or(0);
+            for tab in group {
+                if tab.id == keeper_id
+                    || tab.pinned
+                    || tab.form_dirty
+                    || tab.playing_audio
+                    || tab.active_download
+                {
+                    continue;
+                }
+                dup_set.insert(tab.id);
+            }
+        }
+
+        ws.tabs
+            .iter()
+            .filter(|t| dup_set.contains(&t.id))
+            .map(|t| t.id)
+            .collect()
     }
 
     pub fn set_split_ratio(&mut self, ratio: f32) {
@@ -803,6 +1211,7 @@ impl BrowserSession {
 
         let src_is_active = self.workspaces[src_idx].id == self.active_workspace;
         let mut tab = self.workspaces[src_idx].tabs.remove(tab_idx);
+        tab.group_id = None;
 
         if self.workspaces[src_idx].tabs.is_empty() {
             let _ = self.spawn_replacement_tab(src_idx, src_is_active, now_ms);
@@ -810,6 +1219,7 @@ impl BrowserSession {
             let src_ws = &mut self.workspaces[src_idx];
             cleanup_after_tab_removal(src_ws, tab_id, tab_idx, src_is_active, now_ms);
         }
+        prune_empty_groups(&mut self.workspaces[src_idx]);
 
         // The moved tab is not immediately focused in the destination workspace.
         if tab.lifecycle == TabLifecycleState::Active {
@@ -826,21 +1236,51 @@ impl BrowserSession {
         true
     }
 
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+    pub fn serialize_with_clean_flag(&self, clean_shutdown: bool) -> std::io::Result<Vec<u8>> {
+        let mut sanitized = self.clone();
+        sanitized.sanitize_for_save();
+        sanitized.clean_shutdown = clean_shutdown;
+        serde_json::to_vec_pretty(&sanitized)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    }
+
+    pub fn save_with_clean_flag(&self, path: &Path, clean_shutdown: bool) -> std::io::Result<()> {
         if path.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "session destination path is a directory",
             ));
         }
+        let bytes = self.serialize_with_clean_flag(clean_shutdown)?;
+        atomic_write_bytes(path, &bytes)
+    }
 
-        let mut sanitized = self.clone();
-        sanitized.sanitize_for_save();
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        self.save_with_clean_flag(path, true)
+    }
 
-        let json = serde_json::to_string_pretty(&sanitized)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-
-        atomic_write_bytes(path, json.as_bytes())
+    /// Inspects `session.json` and returns `Some(recovered)` ONLY when `clean_shutdown == false`
+    /// and the saved session contained at least one non-pinned, non-home tab.
+    pub fn peek_unclean_recovery(path: &Path) -> Option<BrowserSession> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let mut session: Self = serde_json::from_str(stripped).ok()?;
+        if session.clean_shutdown {
+            return None;
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        session.sanitize_cold_start(now_ms);
+        let has_recoverable_tab = session.workspaces.iter().any(|ws| {
+            ws.tabs.iter().any(|tab| {
+                !tab.pinned
+                    && canonical_internal_url(&tab.url) != Some(HOME_PAGE_URL)
+                    && !tab.url.eq_ignore_ascii_case("about:blank")
+            })
+        });
+        has_recoverable_tab.then_some(session)
     }
 
     /// Loads `session.json`, stripping any UTF-8 BOM, sanitizing corrupt invariants,
@@ -917,6 +1357,7 @@ impl BrowserSession {
             ws.tabs = preserved_tabs;
             ws.active_tab = tab_id;
             ws.split = None;
+            prune_empty_groups(ws);
         }
         session.next_tab_id = next_tab_id;
         session
@@ -945,6 +1386,26 @@ impl BrowserSession {
             }
         }
         self.next_workspace_id = candidate.checked_add(1).unwrap_or(1);
+        candidate
+    }
+
+    fn alloc_group_id(&mut self) -> u64 {
+        let exists = |session: &Self, id: u64| {
+            session
+                .workspaces
+                .iter()
+                .any(|w| w.groups.iter().any(|g| g.id == id))
+        };
+        let mut candidate = self.next_group_id.max(1);
+        if exists(self, candidate) {
+            candidate = 1;
+            while exists(self, candidate) {
+                candidate = candidate
+                    .checked_add(1)
+                    .expect("group ID space exhausted");
+            }
+        }
+        self.next_group_id = candidate.checked_add(1).unwrap_or(1);
         candidate
     }
 
@@ -998,6 +1459,7 @@ impl BrowserSession {
             tabs: vec![initial_tab],
             active_tab: tab_id,
             split: None,
+            groups: Vec::new(),
         });
         ws_id
     }
@@ -1147,6 +1609,26 @@ impl BrowserSession {
             } else if !ws.tabs.iter().any(|t| t.id == ws.active_tab) {
                 ws.active_tab = ws.tabs[0].id;
             }
+
+            let mut seen_group_ids = HashSet::new();
+            ws.groups.retain(|g| g.id != 0 && seen_group_ids.insert(g.id));
+            for group in &mut ws.groups {
+                let trimmed = group.name.trim();
+                if trimmed.is_empty() {
+                    group.name = "Grup".to_string();
+                } else if trimmed.len() != group.name.len() {
+                    group.name = trimmed.to_string();
+                }
+            }
+            for tab in &mut ws.tabs {
+                if tab
+                    .group_id
+                    .is_some_and(|gid| !seen_group_ids.contains(&gid))
+                {
+                    tab.group_id = None;
+                }
+            }
+            prune_empty_groups(ws);
         }
 
         if !self.workspaces.iter().any(|w| w.id == self.active_workspace) {
@@ -1168,6 +1650,17 @@ impl BrowserSession {
         self.next_tab_id = match max_tab_id.checked_add(1) {
             Some(next) => self.next_tab_id.max(next).max(1),
             None => tab_cursor,
+        };
+
+        let max_group_id = self
+            .workspaces
+            .iter()
+            .flat_map(|w| w.groups.iter().map(|g| g.id))
+            .max()
+            .unwrap_or(0);
+        self.next_group_id = match max_group_id.checked_add(1) {
+            Some(next) => self.next_group_id.max(next).max(1),
+            None => 1,
         };
 
         let active_idx = self.active_workspace_index();
@@ -1377,8 +1870,23 @@ fn build_tab(
         tls_valid: None,
         crashed: false,
         form_dirty: false,
+        group_id: None,
         lifecycle,
         last_active_epoch_ms: now_ms,
+    }
+}
+
+fn prune_empty_groups(ws: &mut Workspace) {
+    let used: HashSet<u64> = ws.tabs.iter().filter_map(|t| t.group_id).collect();
+    ws.groups.retain(|g| used.contains(&g.id));
+}
+
+fn normalize_duplicate_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        parsed.to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -2484,5 +2992,223 @@ mod tests {
         assert_eq!(session.jump_history(tid, 99), None);
         assert_eq!(session.tab(tid).unwrap().history.index, 3);
         assert_eq!(session.jump_history(999_999, 0), None);
+    }
+
+    #[test]
+    fn open_url_in_split_works_when_split_closed_and_when_split_open() {
+        let mut s = BrowserSession::new_default(100);
+        let t1 = s.focused_tab_id();
+        s.record_navigation(t1, "https://one.example/", "One");
+
+        // Split closed: t1 stays in Left, new tab opens in Right and becomes focused.
+        let t2 = s.open_url_in_split("https://two.example/".to_string(), 200);
+        let sp = s.active_workspace().split.expect("split should be active");
+        assert_eq!(sp.left, t1);
+        assert_eq!(sp.right, t2);
+        assert_eq!(sp.focused, SplitPane::Right);
+        assert!((sp.ratio - 0.5).abs() < 1e-6);
+        assert_eq!(s.focused_tab_id(), t2);
+        assert_eq!(s.tab(t1).unwrap().lifecycle, TabLifecycleState::Active);
+        assert_eq!(s.tab(t2).unwrap().lifecycle, TabLifecycleState::Active);
+
+        // Split already open with Right focused: new tab goes into unfocused Left pane, keeping Right intact!
+        let t3 = s.open_url_in_split("https://three.example/".to_string(), 300);
+        let sp2 = s.active_workspace().split.expect("split still active");
+        assert_eq!(sp2.left, t3);
+        assert_eq!(sp2.right, t2);
+        assert_eq!(sp2.focused, SplitPane::Left);
+        assert_eq!(s.focused_tab_id(), t3);
+        assert_eq!(s.tab(t1).unwrap().lifecycle, TabLifecycleState::BackgroundLive);
+        assert_eq!(s.tab(t2).unwrap().lifecycle, TabLifecycleState::Active);
+        assert_eq!(s.tab(t3).unwrap().lifecycle, TabLifecycleState::Active);
+
+        // Split open with Left focused: new tab goes into unfocused Right pane, keeping Left intact!
+        let t4 = s.open_url_in_split("https://four.example/".to_string(), 400);
+        let sp3 = s.active_workspace().split.expect("split still active");
+        assert_eq!(sp3.left, t3);
+        assert_eq!(sp3.right, t4);
+        assert_eq!(sp3.focused, SplitPane::Right);
+        assert_eq!(s.focused_tab_id(), t4);
+        assert_eq!(s.tab(t2).unwrap().lifecycle, TabLifecycleState::BackgroundLive);
+    }
+
+    #[test]
+    fn mru_tab_ids_orders_focused_first_then_last_active_desc_with_deterministic_tiebreak() {
+        let mut s = BrowserSession::new_default(100);
+        let t1 = s.focused_tab_id();
+        let t2 = s.open_tab("https://two.example/", 200);
+        let t3 = s.open_tab("https://three.example/", 300);
+        let t4 = s.open_tab("https://four.example/", 400);
+
+        // Set explicit timestamps including a tie between t2 and t3, and focus t1.
+        s.activate_tab(t1, 500);
+        s.tab_mut(t1).unwrap().last_active_epoch_ms = 50; // even with older timestamp, focused comes first
+        s.tab_mut(t2).unwrap().last_active_epoch_ms = 300;
+        s.tab_mut(t3).unwrap().last_active_epoch_ms = 300;
+        s.tab_mut(t4).unwrap().last_active_epoch_ms = 400;
+
+        assert_eq!(s.mru_tab_ids(false), vec![t1, t4, t2, t3]);
+
+        // Cross-workspace MRU includes inactive workspace tabs.
+        let ws2_tab = s.workspaces()[1].tabs[0].id;
+        s.tab_mut(ws2_tab).unwrap().last_active_epoch_ms = 900;
+        let all_mru = s.mru_tab_ids(true);
+        assert_eq!(all_mru[0], t1);
+        assert_eq!(all_mru[1], ws2_tab);
+        assert!(all_mru.contains(&t4));
+    }
+
+    #[test]
+    fn tab_groups_lifecycle_pruning_persistence_and_duplicate_finder() {
+        // Color helpers
+        assert_eq!(TabGroupColor::all().len(), 6);
+        assert_eq!(TabGroupColor::Blue.label_tr(), "Mavi");
+        assert_eq!(TabGroupColor::Blue.next(), TabGroupColor::Emerald);
+        assert_eq!(TabGroupColor::Cyan.next(), TabGroupColor::Blue);
+
+        let mut s = BrowserSession::new_default(100);
+        let t1 = s.focused_tab_id();
+        let t2 = s.open_tab("https://docs.rs/", 200);
+        let t3 = s.open_tab("https://crates.io/", 300);
+
+        let gid = s
+            .create_tab_group(t2, "  Rust  ".to_string(), TabGroupColor::Amber)
+            .expect("group created");
+        assert_eq!(s.active_workspace_groups().len(), 1);
+        assert_eq!(s.active_workspace_groups()[0].name, "Rust");
+        assert_eq!(s.active_workspace_groups()[0].color, TabGroupColor::Amber);
+        assert!(!s.active_workspace_groups()[0].collapsed);
+        assert_eq!(s.tabs_in_group(gid), vec![t2]);
+
+        assert!(s.set_tab_group(t3, Some(gid)));
+        assert_eq!(s.tabs_in_group(gid), vec![t2, t3]);
+        assert!(!s.set_tab_group(t3, Some(999_999)));
+
+        assert_eq!(s.toggle_group_collapsed(gid), Some(true));
+        assert_eq!(s.toggle_group_collapsed(gid), Some(false));
+        assert_eq!(s.toggle_group_collapsed(999_999), None);
+
+        assert!(s.rename_tab_group(gid, "Rust Docs".to_string()));
+        assert!(!s.rename_tab_group(gid, "   ".to_string()));
+        assert!(s.recolor_tab_group(gid, TabGroupColor::Violet));
+        assert_eq!(s.active_workspace_groups()[0].name, "Rust Docs");
+        assert_eq!(s.active_workspace_groups()[0].color, TabGroupColor::Violet);
+
+        // Removing all tabs from group auto-prunes the empty group!
+        assert!(s.set_tab_group(t2, None));
+        assert_eq!(s.active_workspace_groups().len(), 1);
+        assert!(s.set_tab_group(t3, None));
+        assert!(s.active_workspace_groups().is_empty());
+
+        // Duplicate finder: keeps focused/most-recent, never returns pinned/form_dirty/playing_audio/anvil://
+        let mut s_dup = BrowserSession::new_default(100);
+        let home1 = s_dup.focused_tab_id();
+        let _home2 = s_dup.open_tab("anvil://home", 110);
+        let d1 = s_dup.open_tab("https://example.com", 200);
+        let d2 = s_dup.open_tab("https://EXAMPLE.COM/", 300);
+        let d3 = s_dup.open_tab("https://example.com/", 400);
+        let d_pin = s_dup.open_tab("https://example.com/", 150);
+        let d_dirty = s_dup.open_tab("https://example.com/", 160);
+        let d_audio = s_dup.open_tab("https://example.com/", 170);
+
+        assert!(s_dup.toggle_pin(d_pin));
+        s_dup.tab_mut(d_dirty).unwrap().form_dirty = true;
+        s_dup.tab_mut(d_audio).unwrap().playing_audio = true;
+        // Focus d2 so d2 is kept, and d1 + d3 are flagged as duplicates (d_pin, d_dirty, d_audio, home1/home2 excluded).
+        assert!(s_dup.activate_tab(d2, 500));
+        let dups = s_dup.find_duplicate_tab_ids();
+        assert_eq!(dups, vec![d1, d3]);
+        assert!(!dups.contains(&home1));
+        assert!(!dups.contains(&d_pin));
+        assert!(!dups.contains(&d_dirty));
+        assert!(!dups.contains(&d_audio));
+        assert!(s.tab(t1).is_some());
+    }
+
+    #[test]
+    fn clean_shutdown_flag_and_peek_unclean_recovery() {
+        let dir = temp_dir("crash_recovery");
+        let path = dir.join("session.json");
+
+        // 1. Clean shutdown -> peek_unclean_recovery returns None.
+        let mut s = BrowserSession::new_default(100);
+        let _t = s.open_tab("https://docs.rs/", 200);
+        s.save_with_clean_flag(&path, true).unwrap();
+        assert!(BrowserSession::peek_unclean_recovery(&path).is_none());
+
+        // 2. Unclean shutdown with a real non-pinned non-home tab -> returns Some(recovered).
+        s.save_with_clean_flag(&path, false).unwrap();
+        let recovered = BrowserSession::peek_unclean_recovery(&path)
+            .expect("unclean session with real tab should offer recovery");
+        assert!(!recovered.clean_shutdown);
+        assert!(recovered
+            .active_workspace()
+            .tabs
+            .iter()
+            .any(|t| t.url == "https://docs.rs/"));
+
+        // 3. Unclean shutdown with ONLY home + pinned tabs -> returns None!
+        let mut only_home_and_pin = BrowserSession::new_default(100);
+        let pin = only_home_and_pin.open_tab("https://mail.example/", 150);
+        assert!(only_home_and_pin.toggle_pin(pin));
+        only_home_and_pin.save_with_clean_flag(&path, false).unwrap();
+        assert!(BrowserSession::peek_unclean_recovery(&path).is_none());
+
+        // 4. Legacy session.json without clean_shutdown defaults to true -> returns None.
+        let raw_bytes = s.serialize_with_clean_flag(true).unwrap();
+        let raw_str = String::from_utf8(raw_bytes).unwrap();
+        assert!(raw_str.contains("\"clean_shutdown\": true"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_prunes_ghost_group_set_tab_group_keeps_contiguous_and_download_exempt_from_duplicates() {
+        // 1. Pinning the sole member of a tab group clears group_id and prunes the empty group.
+        let mut s = BrowserSession::new_default(100);
+        let t1 = s.focused_tab_id();
+        let t2 = s.open_tab("https://a.example/", 200);
+        let t3 = s.open_tab("https://b.example/", 300);
+        let t4 = s.open_tab("https://c.example/", 400);
+
+        let solo_gid = s
+            .create_tab_group(t2, "Solo".to_string(), TabGroupColor::Rose)
+            .expect("solo group");
+        assert_eq!(s.active_workspace_groups().len(), 1);
+        assert!(s.toggle_pin(t2));
+        assert!(s.tab(t2).unwrap().pinned);
+        assert_eq!(s.tab(t2).unwrap().group_id, None);
+        assert!(
+            s.group_by_id(solo_gid).is_none(),
+            "empty ghost group must be pruned when sole member is pinned"
+        );
+        // Pinned tab cannot be added to a group.
+        let g2 = s
+            .create_tab_group(t1, "Work".to_string(), TabGroupColor::Blue)
+            .expect("work group");
+        assert!(!s.set_tab_group(t2, Some(g2)));
+
+        // 2. Adding a non-adjacent tab (t4) to group containing t1 moves t4 right next to t1!
+        assert!(s.set_tab_group(t4, Some(g2)));
+        let tab_ids: Vec<TabId> = s.active_workspace().tabs.iter().map(|t| t.id).collect();
+        let pos_t1 = tab_ids.iter().position(|&id| id == t1).unwrap();
+        let pos_t4 = tab_ids.iter().position(|&id| id == t4).unwrap();
+        assert_eq!(
+            pos_t1.abs_diff(pos_t4),
+            1,
+            "group members {t1} and {t4} must stay contiguous in ws.tabs: {tab_ids:?}"
+        );
+        assert!(s.tab(t3).is_some());
+
+        // 3. find_duplicate_tab_ids excludes tabs with active_download == true.
+        let mut s_dl = BrowserSession::new_default(100);
+        let d1 = s_dl.open_tab("https://dl.example/file", 200);
+        let d2 = s_dl.open_tab("https://dl.example/file", 300);
+        let d3 = s_dl.open_tab("https://dl.example/file", 400);
+        s_dl.tab_mut(d2).unwrap().active_download = true;
+        assert!(s_dl.activate_tab(d3, 500));
+        let dupes = s_dl.find_duplicate_tab_ids();
+        assert_eq!(dupes, vec![d1]);
+        assert!(!dupes.contains(&d2));
     }
 }

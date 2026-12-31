@@ -10,7 +10,15 @@ const ALLOWED_LOCAL_EXTENSIONS: &[&str] = &["html", "htm", "pdf"];
 pub struct LaunchArgs {
     pub is_private: bool,
     pub force_new_window: bool,
+    pub window_pos: Option<(i32, i32)>,
     pub open_urls: Vec<String>,
+}
+
+fn parse_window_pos_pair(raw: &str) -> Option<(i32, i32)> {
+    let (xs, ys) = raw.trim().split_once(',')?;
+    let x = xs.trim().parse::<i32>().ok()?;
+    let y = ys.trim().parse::<i32>().ok()?;
+    Some((x, y))
 }
 
 /// Parses process command-line arguments (skipping `argv[0]`) into structured launch flags
@@ -22,31 +30,43 @@ where
 {
     let mut parsed = LaunchArgs::default();
     let mut after_double_dash = false;
+    let mut iter = args.into_iter().skip(1);
 
-    for raw_arg in args.into_iter().skip(1) {
+    while let Some(raw_arg) = iter.next() {
         let arg = raw_arg.as_ref().trim();
         if arg.is_empty() {
             continue;
         }
         if !after_double_dash {
-            match arg {
-                "--" => {
-                    after_double_dash = true;
-                    continue;
+            if arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if arg == "--private" {
+                parsed.is_private = true;
+                continue;
+            }
+            if arg == "--new-window" {
+                parsed.force_new_window = true;
+                continue;
+            }
+            if arg == "--window-pos" {
+                if let Some(val) = iter.next() {
+                    if let Some(pos) = parse_window_pos_pair(val.as_ref()) {
+                        parsed.window_pos = Some(pos);
+                    }
                 }
-                "--private" => {
-                    parsed.is_private = true;
-                    continue;
+                continue;
+            }
+            if let Some(rest) = arg.strip_prefix("--window-pos=") {
+                if let Some(pos) = parse_window_pos_pair(rest) {
+                    parsed.window_pos = Some(pos);
                 }
-                "--new-window" => {
-                    parsed.force_new_window = true;
-                    continue;
-                }
-                _ if arg.starts_with('-') => {
-                    // Ignore unknown flags safely.
-                    continue;
-                }
-                _ => {}
+                continue;
+            }
+            if arg.starts_with('-') {
+                // Ignore unknown flags safely.
+                continue;
             }
         }
 
@@ -473,5 +493,74 @@ mod tests {
             decode_copydata_urls(COPYDATA_OPEN_URLS_MAGIC, &oversized),
             None
         );
+    }
+
+    #[test]
+    fn parse_launch_args_handles_window_pos_and_detached_urls() {
+        // Positive coordinates + detached https URL after `--`.
+        let parsed = parse_launch_args([
+            "anvil-browser.exe",
+            "--new-window",
+            "--window-pos",
+            "420,180",
+            "--",
+            "https://example.com/tab",
+        ]);
+        assert!(!parsed.is_private);
+        assert!(parsed.force_new_window);
+        assert_eq!(parsed.window_pos, Some((420, 180)));
+        assert_eq!(parsed.open_urls, vec!["https://example.com/tab".to_string()]);
+
+        // Negative multi-monitor coordinates (left/top monitor) + private mode + anvil:// routes.
+        let neg = parse_launch_args([
+            "anvil-browser.exe",
+            "--private",
+            "--window-pos",
+            "-1440,-120",
+            "--",
+            "anvil://home",
+            "anvil://settings",
+            "anvil://history",
+            "anvil://downloads",
+            "anvil://passwords",
+            "http://localhost:3000/app",
+        ]);
+        assert!(neg.is_private);
+        assert_eq!(neg.window_pos, Some((-1440, -120)));
+        assert_eq!(
+            neg.open_urls,
+            vec![
+                "anvil://home".to_string(),
+                "anvil://settings".to_string(),
+                "anvil://history".to_string(),
+                "anvil://downloads".to_string(),
+                "anvil://passwords".to_string(),
+                "http://localhost:3000/app".to_string(),
+            ]
+        );
+
+        // Equals syntax works too.
+        let eq_pos = parse_launch_args([
+            "anvil-browser.exe",
+            "--new-window",
+            "--window-pos=-320,90",
+            "--",
+            "https://rust-lang.org/",
+        ]);
+        assert_eq!(eq_pos.window_pos, Some((-320, 90)));
+        assert_eq!(eq_pos.open_urls, vec!["https://rust-lang.org/".to_string()]);
+
+        // Malformed --window-pos values are ignored cleanly without crashing.
+        for bad in [
+            vec!["anvil-browser.exe", "--window-pos"],
+            vec!["anvil-browser.exe", "--window-pos", "abc,120"],
+            vec!["anvil-browser.exe", "--window-pos", "420"],
+            vec!["anvil-browser.exe", "--window-pos", "1,2,3"],
+            vec!["anvil-browser.exe", "--window-pos=not-a-pair"],
+            vec!["anvil-browser.exe", "--window-pos", "9999999999999,10"],
+        ] {
+            let p = parse_launch_args(bad);
+            assert_eq!(p.window_pos, None);
+        }
     }
 }

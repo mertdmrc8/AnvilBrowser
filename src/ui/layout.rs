@@ -18,6 +18,8 @@ const SPLIT_GAP_LOGICAL: i32 = 6;
 const URL_MAX_WIDTH_LOGICAL: i32 = 560;
 pub(crate) const TAB_ROW_HEIGHT_LOGICAL: i32 = 34;
 pub(crate) const TAB_ROW_GAP_LOGICAL: i32 = 4;
+pub(crate) const GROUP_HEADER_HEIGHT_LOGICAL: i32 = 24;
+pub(crate) const GROUP_HEADER_NARROW_HEIGHT_LOGICAL: i32 = 22;
 pub(crate) const NEW_TAB_HEIGHT_LOGICAL: i32 = 32;
 pub(crate) const SPLIT_HEADER_HEIGHT_LOGICAL: i32 = 26;
 const SPLIT_HEADER_BTN_SIZE_LOGICAL: i32 = 20;
@@ -72,6 +74,14 @@ impl Rect {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutTabGroup {
+    pub id: u64,
+    pub name: String,
+    pub collapsed: bool,
+    pub tab_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutOptions {
     pub tab_bar_position: TabBarPosition,
     pub show_home_button: bool,
@@ -80,14 +90,18 @@ pub struct LayoutOptions {
     pub show_passwords_btn: bool,
     pub show_zoom_pill: bool,
     pub show_downloads_btn: bool,
+    pub show_media_hub: bool,
     pub show_game_mode_btn: bool,
     pub show_bookmark_star: bool,
+    pub show_reader_btn: bool,
     pub url_security_pill_width_logical: i32,
     pub is_private: bool,
     pub show_bookmarks_bar: bool,
     pub bookmark_bar_widths_logical: Vec<i32>,
     pub audio_tab_ids: Vec<TabId>,
     pub pinned_tab_ids: Vec<TabId>,
+    pub tab_groups: Vec<LayoutTabGroup>,
+    pub tab_group_memberships: Vec<(TabId, u64)>,
     pub sidebar_width_override_logical: Option<i32>,
 }
 
@@ -101,14 +115,18 @@ impl Default for LayoutOptions {
             show_passwords_btn: false,
             show_zoom_pill: false,
             show_downloads_btn: false,
+            show_media_hub: false,
             show_game_mode_btn: false,
             show_bookmark_star: false,
+            show_reader_btn: false,
             url_security_pill_width_logical: 0,
             is_private: false,
             show_bookmarks_bar: false,
             bookmark_bar_widths_logical: Vec::new(),
             audio_tab_ids: Vec::new(),
             pinned_tab_ids: Vec::new(),
+            tab_groups: Vec::new(),
+            tab_group_memberships: Vec::new(),
             sidebar_width_override_logical: None,
         }
     }
@@ -131,11 +149,13 @@ pub struct ChromeLayout {
     pub home_btn: Rect,
     pub url_box: Rect,
     pub url_security_btn: Rect,
+    pub url_reader_btn: Rect,
     pub url_bookmark_btn: Rect,
     pub shield_btn: Rect,
     pub zoom_btn: Rect,
     pub passwords_btn: Rect,
     pub downloads_btn: Rect,
+    pub media_hub_btn: Rect,
     pub game_mode_btn: Rect,
     pub split_btn: Rect,
     pub ram_btn: Rect,
@@ -146,6 +166,7 @@ pub struct ChromeLayout {
     pub tab_list_clip: Rect,
     pub tab_rects: Vec<(TabId, Rect, Rect)>,
     pub tab_mute_rects: Vec<(TabId, Rect)>,
+    pub tab_group_rects: Vec<(u64, Rect)>,
     pub new_tab_btn: Rect,
     pub workspace_rects: Vec<(WorkspaceId, Rect)>,
     pub settings_btn: Rect,
@@ -172,12 +193,14 @@ pub enum HitTarget {
     Reload,
     Home,
     UrlSecurity,
+    UrlReader,
     UrlBox,
     UrlBookmark,
     Shield,
     ZoomPill,
     Passwords,
     Downloads,
+    MediaHub,
     GameMode,
     SplitToggle,
     RamPill,
@@ -188,6 +211,7 @@ pub enum HitTarget {
     Tab(TabId),
     TabMute(TabId),
     TabClose(TabId),
+    TabGroupHeader(u64),
     NewTab,
     Workspace(WorkspaceId),
     Settings,
@@ -339,6 +363,37 @@ pub fn compute_url_security_btn(
     }
 }
 
+/// Computes the Reader Mode toggle button rectangle tucked immediately left of
+/// `url_bookmark_btn` inside the right end of `url_box` when `show_reader_btn` is enabled
+/// and `url_box` has sufficient room (`>= 172` logical px).
+pub fn compute_url_reader_btn(
+    url_box: Rect,
+    dpi_scale: f32,
+    show_reader_btn: bool,
+    url_bookmark_btn: Rect,
+    is_private: bool,
+) -> Rect {
+    if !show_reader_btn || url_box.is_empty() || url_box.w < scale_px(172, dpi_scale) {
+        return Rect::ZERO;
+    }
+    let btn_sz = scale_px(20, dpi_scale).min((url_box.h - scale_px(4, dpi_scale)).max(1));
+    let right_edge = if !url_bookmark_btn.is_empty() {
+        url_bookmark_btn.x - scale_px(2, dpi_scale)
+    } else if is_private && url_box.w >= scale_px(170, dpi_scale) {
+        url_box.right() - scale_px(9, dpi_scale) - scale_px(42, dpi_scale) - scale_px(6, dpi_scale)
+    } else {
+        url_box.right() - scale_px(4, dpi_scale)
+    };
+    let x = right_edge - btn_sz;
+    let y = url_box.y + (url_box.h - btn_sz) / 2;
+    let min_x = url_box.x + scale_px(52, dpi_scale);
+    if btn_sz <= 0 || x <= min_x {
+        Rect::ZERO
+    } else {
+        Rect::new(x, y, btn_sz, btn_sz)
+    }
+}
+
 /// Computes the bookmark star button rectangle tucked inside the right end of `url_box`
 /// when `show_bookmark_star` is enabled and `url_box` is wide enough (`>= 140` logical px).
 pub fn compute_url_bookmark_btn(
@@ -426,11 +481,13 @@ pub fn compute_layout_with_options(
             home_btn: Rect::ZERO,
             url_box: Rect::ZERO,
             url_security_btn: Rect::ZERO,
+            url_reader_btn: Rect::ZERO,
             url_bookmark_btn: Rect::ZERO,
             shield_btn: Rect::ZERO,
             zoom_btn: Rect::ZERO,
             passwords_btn: Rect::ZERO,
             downloads_btn: Rect::ZERO,
+            media_hub_btn: Rect::ZERO,
             game_mode_btn: Rect::ZERO,
             split_btn: Rect::ZERO,
             ram_btn: Rect::ZERO,
@@ -441,6 +498,7 @@ pub fn compute_layout_with_options(
             tab_list_clip: Rect::ZERO,
             tab_rects: Vec::new(),
             tab_mute_rects: Vec::new(),
+            tab_group_rects: Vec::new(),
             new_tab_btn: Rect::ZERO,
             workspace_rects: Vec::new(),
             settings_btn: Rect::ZERO,
@@ -468,6 +526,8 @@ pub fn compute_layout_with_options(
             tab_scroll_offset,
             &options.audio_tab_ids,
             &options.pinned_tab_ids,
+            &options.tab_groups,
+            &options.tab_group_memberships,
         );
 
         let rem_h = h.saturating_sub(top_tab_strip.bottom());
@@ -506,11 +566,23 @@ pub fn compute_layout_with_options(
             dpi_scale,
             options.show_bookmark_star,
         );
+        let url_reader_btn = compute_url_reader_btn(
+            toolbar_items.url_box,
+            dpi_scale,
+            options.show_reader_btn,
+            url_bookmark_btn,
+            options.is_private,
+        );
+        let url_right_guard = if !url_reader_btn.is_empty() {
+            url_reader_btn
+        } else {
+            url_bookmark_btn
+        };
         let url_security_btn = compute_url_security_btn(
             toolbar_items.url_box,
             dpi_scale,
             options.url_security_pill_width_logical,
-            url_bookmark_btn,
+            url_right_guard,
             options.is_private,
         );
 
@@ -530,11 +602,13 @@ pub fn compute_layout_with_options(
             home_btn: toolbar_items.home_btn,
             url_box: toolbar_items.url_box,
             url_security_btn,
+            url_reader_btn,
             url_bookmark_btn,
             shield_btn: toolbar_items.shield_btn,
             zoom_btn: toolbar_items.zoom_btn,
             passwords_btn: toolbar_items.passwords_btn,
             downloads_btn: toolbar_items.downloads_btn,
+            media_hub_btn: toolbar_items.media_hub_btn,
             game_mode_btn: toolbar_items.game_mode_btn,
             split_btn: toolbar_items.split_btn,
             ram_btn: toolbar_items.ram_btn,
@@ -545,6 +619,7 @@ pub fn compute_layout_with_options(
             tab_list_clip: strip_items.tab_list_clip,
             tab_rects: strip_items.tab_rects,
             tab_mute_rects: strip_items.tab_mute_rects,
+            tab_group_rects: strip_items.tab_group_rects,
             new_tab_btn: strip_items.new_tab_btn,
             workspace_rects: toolbar_items.workspace_rects,
             settings_btn: toolbar_items.settings_btn,
@@ -588,6 +663,8 @@ pub fn compute_layout_with_options(
         options.show_workspaces,
         &options.audio_tab_ids,
         &options.pinned_tab_ids,
+        &options.tab_groups,
+        &options.tab_group_memberships,
     );
 
     let bookmarks_bar = if options.show_bookmarks_bar {
@@ -627,11 +704,23 @@ pub fn compute_layout_with_options(
         dpi_scale,
         options.show_bookmark_star,
     );
+    let url_reader_btn = compute_url_reader_btn(
+        top_items.url_box,
+        dpi_scale,
+        options.show_reader_btn,
+        url_bookmark_btn,
+        options.is_private,
+    );
+    let url_right_guard = if !url_reader_btn.is_empty() {
+        url_reader_btn
+    } else {
+        url_bookmark_btn
+    };
     let url_security_btn = compute_url_security_btn(
         top_items.url_box,
         dpi_scale,
         options.url_security_pill_width_logical,
-        url_bookmark_btn,
+        url_right_guard,
         options.is_private,
     );
 
@@ -651,11 +740,13 @@ pub fn compute_layout_with_options(
         home_btn: top_items.home_btn,
         url_box: top_items.url_box,
         url_security_btn,
+        url_reader_btn,
         url_bookmark_btn,
         shield_btn: top_items.shield_btn,
         zoom_btn: top_items.zoom_btn,
         passwords_btn: top_items.passwords_btn,
         downloads_btn: top_items.downloads_btn,
+        media_hub_btn: top_items.media_hub_btn,
         game_mode_btn: top_items.game_mode_btn,
         split_btn: top_items.split_btn,
         ram_btn: top_items.ram_btn,
@@ -666,6 +757,7 @@ pub fn compute_layout_with_options(
         tab_list_clip: rail_items.tab_list_clip,
         tab_rects: rail_items.tab_rects,
         tab_mute_rects: rail_items.tab_mute_rects,
+        tab_group_rects: rail_items.tab_group_rects,
         new_tab_btn: rail_items.new_tab_btn,
         workspace_rects: rail_items.workspace_rects,
         settings_btn: rail_items.settings_btn,
@@ -703,6 +795,11 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
             return HitTarget::NewTab;
         }
         if layout.tab_list_clip.contains(x, y) {
+            for &(group_id, group_rect) in &layout.tab_group_rects {
+                if group_rect.contains(x, y) {
+                    return HitTarget::TabGroupHeader(group_id);
+                }
+            }
             for &(tab_id, tab_rect, close_rect) in &layout.tab_rects {
                 if close_rect.contains(x, y) {
                     return HitTarget::TabClose(tab_id);
@@ -729,12 +826,14 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
             (layout.reload_btn, HitTarget::Reload),
             (layout.home_btn, HitTarget::Home),
             (layout.url_security_btn, HitTarget::UrlSecurity),
+            (layout.url_reader_btn, HitTarget::UrlReader),
             (layout.url_bookmark_btn, HitTarget::UrlBookmark),
             (layout.url_box, HitTarget::UrlBox),
             (layout.shield_btn, HitTarget::Shield),
             (layout.zoom_btn, HitTarget::ZoomPill),
             (layout.passwords_btn, HitTarget::Passwords),
             (layout.downloads_btn, HitTarget::Downloads),
+            (layout.media_hub_btn, HitTarget::MediaHub),
             (layout.game_mode_btn, HitTarget::GameMode),
             (layout.split_btn, HitTarget::SplitToggle),
             (layout.ram_btn, HitTarget::RamPill),
@@ -795,12 +894,14 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
         (layout.reload_btn, HitTarget::Reload),
         (layout.home_btn, HitTarget::Home),
         (layout.url_security_btn, HitTarget::UrlSecurity),
+        (layout.url_reader_btn, HitTarget::UrlReader),
         (layout.url_bookmark_btn, HitTarget::UrlBookmark),
         (layout.url_box, HitTarget::UrlBox),
         (layout.shield_btn, HitTarget::Shield),
         (layout.zoom_btn, HitTarget::ZoomPill),
         (layout.passwords_btn, HitTarget::Passwords),
         (layout.downloads_btn, HitTarget::Downloads),
+        (layout.media_hub_btn, HitTarget::MediaHub),
         (layout.game_mode_btn, HitTarget::GameMode),
         (layout.split_btn, HitTarget::SplitToggle),
         (layout.ram_btn, HitTarget::RamPill),
@@ -830,6 +931,11 @@ pub fn hit_test(layout: &ChromeLayout, x: i32, y: i32) -> HitTarget {
     }
 
     if layout.tab_list_clip.contains(x, y) {
+        for &(group_id, group_rect) in &layout.tab_group_rects {
+            if group_rect.contains(x, y) {
+                return HitTarget::TabGroupHeader(group_id);
+            }
+        }
         for &(tab_id, tab_rect, close_rect) in &layout.tab_rects {
             if close_rect.contains(x, y) {
                 return HitTarget::TabClose(tab_id);
@@ -914,27 +1020,71 @@ pub fn compute_active_tab_scroll_target(
     current_scroll: i32,
     dpi_scale: f32,
 ) -> i32 {
+    compute_active_tab_scroll_target_with_groups(
+        layout,
+        tab_ids,
+        pinned_tab_ids,
+        &[],
+        &[],
+        target_tab_id,
+        current_scroll,
+        dpi_scale,
+    )
+}
+
+/// Group-aware variant of [`compute_active_tab_scroll_target`] that computes positions using
+/// `build_tab_strip_sequence`, accurately accounting for group headers and hidden collapsed tabs.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_active_tab_scroll_target_with_groups(
+    layout: &ChromeLayout,
+    tab_ids: &[TabId],
+    pinned_tab_ids: &[TabId],
+    tab_groups: &[LayoutTabGroup],
+    tab_group_memberships: &[(TabId, u64)],
+    target_tab_id: TabId,
+    current_scroll: i32,
+    dpi_scale: f32,
+) -> i32 {
     if layout.max_tab_scroll <= 0 || layout.tab_list_clip.is_empty() {
         return current_scroll.clamp(0, layout.max_tab_scroll);
     }
     let clip = layout.tab_list_clip;
+    let seq = build_tab_strip_sequence(
+        tab_ids,
+        pinned_tab_ids,
+        tab_groups,
+        tab_group_memberships,
+    );
     let (tab_start, tab_end, clip_span) = if layout.is_top_tabs {
         let gap = scale_px(TOP_TAB_GAP_LOGICAL, dpi_scale).max(0) as i64;
         let pinned_w = scale_px(TOP_TAB_PINNED_WIDTH_LOGICAL, dpi_scale).max(1) as i64;
         let min_tab_w = scale_px(TOP_TAB_MIN_WIDTH_LOGICAL, dpi_scale).max(1) as i64;
         let max_tab_w = scale_px(TOP_TAB_MAX_WIDTH_LOGICAL, dpi_scale).max(min_tab_w as i32) as i64;
-        let n = tab_ids.len() as i64;
-        let pinned_count = tab_ids
-            .iter()
-            .filter(|id| pinned_tab_ids.contains(id))
-            .count() as i64;
-        let normal_count = n - pinned_count;
-        let total_gaps = (n.saturating_sub(1)) * gap;
-        let pinned_total = pinned_count * pinned_w;
+        let mut fixed_w_total = 0i64;
+        let mut normal_count = 0i64;
+        for &item in &seq {
+            match item {
+                TabStripItem::GroupHeader(gid) => {
+                    let chip_log = tab_groups
+                        .iter()
+                        .find(|g| g.id == gid)
+                        .map_or(56, top_tab_group_chip_logical_width);
+                    fixed_w_total += scale_px(chip_log, dpi_scale).max(1) as i64;
+                }
+                TabStripItem::Tab(tid) => {
+                    if pinned_tab_ids.contains(&tid) {
+                        fixed_w_total += pinned_w;
+                    } else {
+                        normal_count += 1;
+                    }
+                }
+            }
+        }
+        let total_gaps = (seq.len().saturating_sub(1) as i64) * gap;
         let normal_w = if normal_count == 0 {
             min_tab_w
         } else {
-            let rem = (clip.w as i64 - total_gaps - pinned_total).max(0);
+            let rem = (clip.w as i64 - total_gaps - fixed_w_total).max(0);
             let fit = rem / normal_count;
             if fit >= min_tab_w {
                 fit.min(max_tab_w)
@@ -944,31 +1094,67 @@ pub fn compute_active_tab_scroll_target(
         };
         let mut cur = 0i64;
         let mut found = None;
-        for &tid in tab_ids {
-            let w = if pinned_tab_ids.contains(&tid) {
-                pinned_w
-            } else {
-                normal_w
-            };
-            if tid == target_tab_id {
-                found = Some((cur, cur + w));
-                break;
+        for &item in &seq {
+            match item {
+                TabStripItem::GroupHeader(gid) => {
+                    let chip_log = tab_groups
+                        .iter()
+                        .find(|g| g.id == gid)
+                        .map_or(56, top_tab_group_chip_logical_width);
+                    let w = scale_px(chip_log, dpi_scale).max(1) as i64;
+                    cur += w + gap;
+                }
+                TabStripItem::Tab(tid) => {
+                    let w = if pinned_tab_ids.contains(&tid) {
+                        pinned_w
+                    } else {
+                        normal_w
+                    };
+                    if tid == target_tab_id {
+                        found = Some((cur, cur + w));
+                        break;
+                    }
+                    cur += w + gap;
+                }
             }
-            cur += w + gap;
         }
         let Some((s, e)) = found else {
             return current_scroll.clamp(0, layout.max_tab_scroll);
         };
         (s, e, clip.w as i64)
     } else {
-        let Some(idx) = tab_ids.iter().position(|&id| id == target_tab_id) else {
-            return current_scroll.clamp(0, layout.max_tab_scroll);
-        };
+        let rail_wide_enough = layout.left_rail.w >= scale_px(130, dpi_scale);
+        let group_hdr_h = scale_px(
+            if rail_wide_enough {
+                GROUP_HEADER_HEIGHT_LOGICAL
+            } else {
+                GROUP_HEADER_NARROW_HEIGHT_LOGICAL
+            },
+            dpi_scale,
+        )
+        .max(1) as i64;
         let row_h = scale_px(TAB_ROW_HEIGHT_LOGICAL, dpi_scale).max(1) as i64;
         let row_gap = scale_px(TAB_ROW_GAP_LOGICAL, dpi_scale).max(0) as i64;
-        let stride = row_h + row_gap;
-        let s = (idx as i64) * stride;
-        (s, s + row_h, clip.h as i64)
+        let mut cur = 0i64;
+        let mut found = None;
+        for &item in &seq {
+            match item {
+                TabStripItem::GroupHeader(_) => {
+                    cur += group_hdr_h + row_gap;
+                }
+                TabStripItem::Tab(tid) => {
+                    if tid == target_tab_id {
+                        found = Some((cur, cur + row_h));
+                        break;
+                    }
+                    cur += row_h + row_gap;
+                }
+            }
+        }
+        let Some((s, e)) = found else {
+            return current_scroll.clamp(0, layout.max_tab_scroll);
+        };
+        (s, e, clip.h as i64)
     };
 
     let cur_scroll = current_scroll.clamp(0, layout.max_tab_scroll) as i64;
@@ -993,6 +1179,7 @@ struct TopBarItems {
     zoom_btn: Rect,
     passwords_btn: Rect,
     downloads_btn: Rect,
+    media_hub_btn: Rect,
     game_mode_btn: Rect,
     split_btn: Rect,
     ram_btn: Rect,
@@ -1013,6 +1200,7 @@ enum TopSlotKind {
     ZoomPill,
     Passwords,
     Downloads,
+    MediaHub,
     GameMode,
     Split,
     Ram,
@@ -1043,6 +1231,7 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32, options: &LayoutOptions) -> Top
         zoom_btn: Rect::ZERO,
         passwords_btn: Rect::ZERO,
         downloads_btn: Rect::ZERO,
+        media_hub_btn: Rect::ZERO,
         game_mode_btn: Rect::ZERO,
         split_btn: Rect::ZERO,
         ram_btn: Rect::ZERO,
@@ -1169,6 +1358,14 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32, options: &LayoutOptions) -> Top
             active: options.show_downloads_btn,
         },
         TopSlot {
+            kind: TopSlotKind::MediaHub,
+            is_left: false,
+            width: sq,
+            priority: 13,
+            full_height: false,
+            active: options.show_media_hub,
+        },
+        TopSlot {
             kind: TopSlotKind::Passwords,
             is_left: false,
             width: sq,
@@ -1289,6 +1486,7 @@ fn layout_top_bar(top_bar: Rect, dpi_scale: f32, options: &LayoutOptions) -> Top
             TopSlotKind::ZoomPill => out.zoom_btn = rect,
             TopSlotKind::Passwords => out.passwords_btn = rect,
             TopSlotKind::Downloads => out.downloads_btn = rect,
+            TopSlotKind::MediaHub => out.media_hub_btn = rect,
             TopSlotKind::GameMode => out.game_mode_btn = rect,
             TopSlotKind::Split => out.split_btn = rect,
             TopSlotKind::Ram => out.ram_btn = rect,
@@ -1353,6 +1551,73 @@ fn required_top_bar_width(slots: &[TopSlot], pad: i32, gap: i32) -> i32 {
     total.clamp(0, i32::MAX as i64) as i32
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabStripItem {
+    GroupHeader(u64),
+    Tab(TabId),
+}
+
+fn build_tab_strip_sequence(
+    tab_ids: &[TabId],
+    pinned_tab_ids: &[TabId],
+    tab_groups: &[LayoutTabGroup],
+    tab_group_memberships: &[(TabId, u64)],
+) -> Vec<TabStripItem> {
+    if tab_groups.is_empty() {
+        return tab_ids.iter().copied().map(TabStripItem::Tab).collect();
+    }
+    let mut seq = Vec::with_capacity(tab_ids.len() + tab_groups.len());
+    for &tid in tab_ids {
+        if pinned_tab_ids.contains(&tid) {
+            seq.push(TabStripItem::Tab(tid));
+        }
+    }
+    let mut emitted_groups = Vec::with_capacity(tab_groups.len());
+    for &tid in tab_ids {
+        if pinned_tab_ids.contains(&tid) {
+            continue;
+        }
+        let gid_opt = tab_group_memberships
+            .iter()
+            .find(|&&(id, _)| id == tid)
+            .map(|&(_, gid)| gid)
+            .filter(|gid| tab_groups.iter().any(|g| g.id == *gid));
+        if let Some(gid) = gid_opt {
+            if emitted_groups.contains(&gid) {
+                continue;
+            }
+            emitted_groups.push(gid);
+            seq.push(TabStripItem::GroupHeader(gid));
+            let collapsed = tab_groups
+                .iter()
+                .find(|g| g.id == gid)
+                .is_some_and(|g| g.collapsed);
+            if !collapsed {
+                for &member_tid in tab_ids {
+                    if pinned_tab_ids.contains(&member_tid) {
+                        continue;
+                    }
+                    if tab_group_memberships
+                        .iter()
+                        .any(|&(id, mg)| id == member_tid && mg == gid)
+                    {
+                        seq.push(TabStripItem::Tab(member_tid));
+                    }
+                }
+            }
+        } else {
+            seq.push(TabStripItem::Tab(tid));
+        }
+    }
+    seq
+}
+
+fn top_tab_group_chip_logical_width(group: &LayoutTabGroup) -> i32 {
+    let base_chars = group.name.trim().chars().count().clamp(1, 16) as i32;
+    let extra = if group.collapsed { 26 } else { 14 };
+    (22 + (base_chars * 13 + 1) / 2 + extra).clamp(48, 128)
+}
+
 struct TopTabStripItems {
     win_min_btn: Rect,
     win_max_btn: Rect,
@@ -1360,10 +1625,12 @@ struct TopTabStripItems {
     tab_list_clip: Rect,
     tab_rects: Vec<(TabId, Rect, Rect)>,
     tab_mute_rects: Vec<(TabId, Rect)>,
+    tab_group_rects: Vec<(u64, Rect)>,
     new_tab_btn: Rect,
     max_tab_scroll: i32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_top_tab_strip(
     strip: Rect,
     dpi_scale: f32,
@@ -1371,6 +1638,8 @@ fn layout_top_tab_strip(
     tab_scroll_offset: i32,
     audio_tab_ids: &[TabId],
     pinned_tab_ids: &[TabId],
+    tab_groups: &[LayoutTabGroup],
+    tab_group_memberships: &[(TabId, u64)],
 ) -> TopTabStripItems {
     let mut out = TopTabStripItems {
         win_min_btn: Rect::ZERO,
@@ -1379,6 +1648,7 @@ fn layout_top_tab_strip(
         tab_list_clip: Rect::ZERO,
         tab_rects: Vec::with_capacity(tab_ids.len()),
         tab_mute_rects: Vec::with_capacity(audio_tab_ids.len()),
+        tab_group_rects: Vec::with_capacity(tab_groups.len()),
         new_tab_btn: Rect::ZERO,
         max_tab_scroll: 0,
     };
@@ -1443,27 +1713,46 @@ fn layout_top_tab_strip(
     let max_tab_w = scale_px(TOP_TAB_MAX_WIDTH_LOGICAL, dpi_scale).max(min_tab_w);
     let pinned_w = scale_px(TOP_TAB_PINNED_WIDTH_LOGICAL, dpi_scale).max(1);
 
-    let n = tab_ids.len() as i64;
-    let pinned_count = tab_ids
-        .iter()
-        .filter(|id| pinned_tab_ids.contains(id))
-        .count() as i64;
-    let normal_count = n - pinned_count;
-    let total_gaps = (n - 1) * (gap as i64);
-    let pinned_total_w = pinned_count * (pinned_w as i64);
+    let seq = build_tab_strip_sequence(
+        tab_ids,
+        pinned_tab_ids,
+        tab_groups,
+        tab_group_memberships,
+    );
+    let mut fixed_w_total = 0i64;
+    let mut normal_count = 0i64;
+    for &item in &seq {
+        match item {
+            TabStripItem::GroupHeader(gid) => {
+                let chip_log = tab_groups
+                    .iter()
+                    .find(|g| g.id == gid)
+                    .map_or(56, top_tab_group_chip_logical_width);
+                fixed_w_total += scale_px(chip_log, dpi_scale).max(1) as i64;
+            }
+            TabStripItem::Tab(tid) => {
+                if pinned_tab_ids.contains(&tid) {
+                    fixed_w_total += pinned_w as i64;
+                } else {
+                    normal_count += 1;
+                }
+            }
+        }
+    }
+    let total_gaps = (seq.len().saturating_sub(1) as i64) * (gap as i64);
 
     let (normal_tab_w, total_content_w, clip_w) = if normal_count == 0 {
-        let total = pinned_total_w + total_gaps;
+        let total = fixed_w_total + total_gaps;
         (min_tab_w, total, (total as i32).min(avail_for_tabs))
     } else {
-        let rem_for_normal = (avail_for_tabs as i64 - total_gaps - pinned_total_w).max(0);
+        let rem_for_normal = (avail_for_tabs as i64 - total_gaps - fixed_w_total).max(0);
         let fit_normal_w = rem_for_normal / normal_count;
         if fit_normal_w >= min_tab_w as i64 {
             let w = fit_normal_w.min(max_tab_w as i64) as i32;
-            let total = pinned_total_w + normal_count * (w as i64) + total_gaps;
+            let total = fixed_w_total + normal_count * (w as i64) + total_gaps;
             (w, total, (total as i32).min(avail_for_tabs))
         } else {
-            let total = pinned_total_w + normal_count * (min_tab_w as i64) + total_gaps;
+            let total = fixed_w_total + normal_count * (min_tab_w as i64) + total_gaps;
             (min_tab_w, total, avail_for_tabs)
         }
     };
@@ -1489,49 +1778,87 @@ fn layout_top_tab_strip(
     let mute_compact_sz = scale_px(13, dpi_scale).max(10);
     let mute_gap = scale_px(2, dpi_scale);
 
+    for &tid in tab_ids {
+        out.tab_rects.push((tid, Rect::ZERO, Rect::ZERO));
+    }
+
+    let group_chip_h = (tab_h - scale_px(4, dpi_scale)).max(1);
+    let group_chip_y = tab_y + (tab_h - group_chip_h) / 2;
+
     let mut cur_x = (out.tab_list_clip.x as i64) - scroll;
-    for &tab_id in tab_ids {
-        let is_pinned = pinned_tab_ids.contains(&tab_id);
-        let tab_w = if is_pinned { pinned_w } else { normal_tab_w };
-        let raw_x = cur_x;
-        cur_x += (tab_w as i64) + (gap as i64);
-        let tab_rect = clip_horizontal(out.tab_list_clip, raw_x, tab_y, tab_w, tab_h);
-        let close_rect = if !is_pinned
-            && !tab_rect.is_empty()
-            && tab_w >= close_sz + 2 * close_pad
-            && tab_h >= close_sz
-        {
-            let raw_close_x = raw_x + (tab_w - close_pad - close_sz) as i64;
-            let close_y = tab_y + (tab_h - close_sz) / 2;
-            clip_horizontal(tab_rect, raw_close_x, close_y, close_sz, close_sz)
-        } else {
-            Rect::ZERO
-        };
-        if !tab_rect.is_empty() && audio_tab_ids.contains(&tab_id) {
-            if is_pinned && tab_w >= mute_compact_sz && tab_h >= mute_compact_sz {
-                let raw_mute_x = raw_x + (tab_w - mute_compact_sz) as i64;
-                let mute_rect =
-                    clip_horizontal(tab_rect, raw_mute_x, tab_y, mute_compact_sz, mute_compact_sz);
-                if !mute_rect.is_empty() {
-                    out.tab_mute_rects.push((tab_id, mute_rect));
+    for item in seq {
+        match item {
+            TabStripItem::GroupHeader(gid) => {
+                let chip_log = tab_groups
+                    .iter()
+                    .find(|g| g.id == gid)
+                    .map_or(56, top_tab_group_chip_logical_width);
+                let chip_w = scale_px(chip_log, dpi_scale).max(1);
+                let raw_x = cur_x;
+                cur_x += (chip_w as i64) + (gap as i64);
+                let gr = clip_horizontal(
+                    out.tab_list_clip,
+                    raw_x,
+                    group_chip_y,
+                    chip_w,
+                    group_chip_h,
+                );
+                if !gr.is_empty() {
+                    out.tab_group_rects.push((gid, gr));
                 }
-            } else if tab_h >= mute_sz {
-                let raw_mute_right = if !close_rect.is_empty() {
-                    raw_x + (tab_w - close_pad - close_sz - mute_gap) as i64
+            }
+            TabStripItem::Tab(tab_id) => {
+                let is_pinned = pinned_tab_ids.contains(&tab_id);
+                let tab_w = if is_pinned { pinned_w } else { normal_tab_w };
+                let raw_x = cur_x;
+                cur_x += (tab_w as i64) + (gap as i64);
+                let tab_rect = clip_horizontal(out.tab_list_clip, raw_x, tab_y, tab_w, tab_h);
+                let close_rect = if !is_pinned
+                    && !tab_rect.is_empty()
+                    && tab_w >= close_sz + 2 * close_pad
+                    && tab_h >= close_sz
+                {
+                    let raw_close_x = raw_x + (tab_w - close_pad - close_sz) as i64;
+                    let close_y = tab_y + (tab_h - close_sz) / 2;
+                    clip_horizontal(tab_rect, raw_close_x, close_y, close_sz, close_sz)
                 } else {
-                    raw_x + (tab_w - close_pad) as i64
+                    Rect::ZERO
                 };
-                let raw_mute_x = raw_mute_right - mute_sz as i64;
-                if raw_mute_x >= raw_x + scale_px(24, dpi_scale) as i64 {
-                    let mute_y = tab_y + (tab_h - mute_sz) / 2;
-                    let mute_rect = clip_horizontal(tab_rect, raw_mute_x, mute_y, mute_sz, mute_sz);
-                    if !mute_rect.is_empty() {
-                        out.tab_mute_rects.push((tab_id, mute_rect));
+                if !tab_rect.is_empty() && audio_tab_ids.contains(&tab_id) {
+                    if is_pinned && tab_w >= mute_compact_sz && tab_h >= mute_compact_sz {
+                        let raw_mute_x = raw_x + (tab_w - mute_compact_sz) as i64;
+                        let mute_rect = clip_horizontal(
+                            tab_rect,
+                            raw_mute_x,
+                            tab_y,
+                            mute_compact_sz,
+                            mute_compact_sz,
+                        );
+                        if !mute_rect.is_empty() {
+                            out.tab_mute_rects.push((tab_id, mute_rect));
+                        }
+                    } else if tab_h >= mute_sz {
+                        let raw_mute_right = if !close_rect.is_empty() {
+                            raw_x + (tab_w - close_pad - close_sz - mute_gap) as i64
+                        } else {
+                            raw_x + (tab_w - close_pad) as i64
+                        };
+                        let raw_mute_x = raw_mute_right - mute_sz as i64;
+                        if raw_mute_x >= raw_x + scale_px(24, dpi_scale) as i64 {
+                            let mute_y = tab_y + (tab_h - mute_sz) / 2;
+                            let mute_rect =
+                                clip_horizontal(tab_rect, raw_mute_x, mute_y, mute_sz, mute_sz);
+                            if !mute_rect.is_empty() {
+                                out.tab_mute_rects.push((tab_id, mute_rect));
+                            }
+                        }
                     }
+                }
+                if let Some(slot) = out.tab_rects.iter_mut().find(|(id, _, _)| *id == tab_id) {
+                    *slot = (tab_id, tab_rect, close_rect);
                 }
             }
         }
-        out.tab_rects.push((tab_id, tab_rect, close_rect));
     }
 
     if reserve_plus > 0 {
@@ -1558,6 +1885,7 @@ struct TopModeToolbarItems {
     zoom_btn: Rect,
     passwords_btn: Rect,
     downloads_btn: Rect,
+    media_hub_btn: Rect,
     game_mode_btn: Rect,
     split_btn: Rect,
     ram_btn: Rect,
@@ -1578,6 +1906,7 @@ enum ToolbarSlotKind {
     Split,
     GameMode,
     Downloads,
+    MediaHub,
     Passwords,
     ZoomPill,
     Shield,
@@ -1608,6 +1937,7 @@ fn layout_top_mode_toolbar(
         zoom_btn: Rect::ZERO,
         passwords_btn: Rect::ZERO,
         downloads_btn: Rect::ZERO,
+        media_hub_btn: Rect::ZERO,
         game_mode_btn: Rect::ZERO,
         split_btn: Rect::ZERO,
         ram_btn: Rect::ZERO,
@@ -1631,7 +1961,7 @@ fn layout_top_mode_toolbar(
 
     // Order: left cluster left-to-right, right cluster right-to-left.
     // Visually left-to-right on right: [workspaces...] [shield] [zoom?] [passwords?] [downloads?] [game?] [split] [ram?] [settings] [menu]
-    let slot_cap = 13 + if options.show_workspaces { workspace_ids.len() } else { 0 };
+    let slot_cap = 14 + if options.show_workspaces { workspace_ids.len() } else { 0 };
     let mut slots = Vec::with_capacity(slot_cap);
     slots.extend([
         ToolbarSlot {
@@ -1703,6 +2033,13 @@ fn layout_top_mode_toolbar(
             width: sq,
             priority: 15,
             active: options.show_downloads_btn,
+        },
+        ToolbarSlot {
+            kind: ToolbarSlotKind::MediaHub,
+            is_left: false,
+            width: sq,
+            priority: 14,
+            active: options.show_media_hub,
         },
         ToolbarSlot {
             kind: ToolbarSlotKind::Passwords,
@@ -1851,6 +2188,7 @@ fn layout_top_mode_toolbar(
             ToolbarSlotKind::Split => out.split_btn = rect,
             ToolbarSlotKind::GameMode => out.game_mode_btn = rect,
             ToolbarSlotKind::Downloads => out.downloads_btn = rect,
+            ToolbarSlotKind::MediaHub => out.media_hub_btn = rect,
             ToolbarSlotKind::Passwords => out.passwords_btn = rect,
             ToolbarSlotKind::ZoomPill => out.zoom_btn = rect,
             ToolbarSlotKind::Shield => out.shield_btn = rect,
@@ -1903,6 +2241,7 @@ struct LeftRailItems {
     tab_list_clip: Rect,
     tab_rects: Vec<(TabId, Rect, Rect)>,
     tab_mute_rects: Vec<(TabId, Rect)>,
+    tab_group_rects: Vec<(u64, Rect)>,
     new_tab_btn: Rect,
     workspace_rects: Vec<(WorkspaceId, Rect)>,
     settings_btn: Rect,
@@ -1921,6 +2260,8 @@ fn layout_left_rail(
     show_workspaces: bool,
     audio_tab_ids: &[TabId],
     pinned_tab_ids: &[TabId],
+    tab_groups: &[LayoutTabGroup],
+    tab_group_memberships: &[(TabId, u64)],
 ) -> LeftRailItems {
     // Gate solely on geometry to match `paint()` (`sidebar_w >= 130`) on the exact same animation frame.
     let rail_wide_enough = rail_logical_w >= 130;
@@ -1928,6 +2269,7 @@ fn layout_left_rail(
         tab_list_clip: Rect::ZERO,
         tab_rects: Vec::with_capacity(tab_ids.len()),
         tab_mute_rects: Vec::with_capacity(audio_tab_ids.len()),
+        tab_group_rects: Vec::with_capacity(tab_groups.len()),
         new_tab_btn: Rect::ZERO,
         workspace_rects: Vec::with_capacity(workspace_ids.len()),
         settings_btn: Rect::ZERO,
@@ -2046,11 +2388,35 @@ fn layout_left_rail(
         Rect::ZERO
     };
 
-    let stride = (row_h as i64) + (row_gap as i64);
-    let total_content_h = if tab_ids.is_empty() {
+    let seq = build_tab_strip_sequence(
+        tab_ids,
+        pinned_tab_ids,
+        tab_groups,
+        tab_group_memberships,
+    );
+    let group_hdr_h = scale_px(
+        if rail_wide_enough {
+            GROUP_HEADER_HEIGHT_LOGICAL
+        } else {
+            GROUP_HEADER_NARROW_HEIGHT_LOGICAL
+        },
+        dpi_scale,
+    )
+    .max(1);
+    let total_content_h = if seq.is_empty() {
         0
     } else {
-        ((tab_ids.len() as i64) * stride - (row_gap as i64)).max(0)
+        let mut total = 0i64;
+        for (i, &item) in seq.iter().enumerate() {
+            if i > 0 {
+                total += row_gap as i64;
+            }
+            total += match item {
+                TabStripItem::GroupHeader(_) => group_hdr_h as i64,
+                TabStripItem::Tab(_) => row_h as i64,
+            };
+        }
+        total
     };
     out.max_tab_scroll = if max_tab_list_clip.is_empty() {
         0
@@ -2061,7 +2427,7 @@ fn layout_left_rail(
     };
 
     if can_fit_new_tab {
-        let natural_y = if tab_ids.is_empty() || max_tab_list_clip.is_empty() {
+        let natural_y = if seq.is_empty() || max_tab_list_clip.is_empty() {
             avail_top
         } else {
             ((max_tab_list_clip.y as i64) + total_content_h + (row_gap as i64))
@@ -2091,68 +2457,97 @@ fn layout_left_rail(
     let mute_collapsed_size = scale_px(13, dpi_scale).max(10);
     let mute_gap = scale_px(2, dpi_scale);
 
-    for (idx, &tab_id) in tab_ids.iter().enumerate() {
-        let raw_y = (out.tab_list_clip.y as i64) + (idx as i64) * stride - scroll;
-        let tab_rect = clip_vertical(out.tab_list_clip, raw_y, row_h);
-        let close_rect = if rail_wide_enough
-            && !pinned_tab_ids.contains(&tab_id)
-            && !tab_rect.is_empty()
-            && tab_rect.w >= close_size + 2 * close_pad
-        {
-            let raw_close_y = raw_y + ((row_h - close_size) / 2) as i64;
-            let clipped_v = clip_vertical(tab_rect, raw_close_y, close_size);
-            if clipped_v.is_empty() {
-                Rect::ZERO
-            } else {
-                Rect::new(
-                    tab_rect.right() - close_pad - close_size,
-                    clipped_v.y,
-                    close_size,
-                    clipped_v.h,
-                )
+    for &tid in tab_ids {
+        out.tab_rects.push((tid, Rect::ZERO, Rect::ZERO));
+    }
+
+    let mut cur_y = (out.tab_list_clip.y as i64) - scroll;
+    for item in seq {
+        match item {
+            TabStripItem::GroupHeader(gid) => {
+                let raw_y = cur_y;
+                cur_y += (group_hdr_h as i64) + (row_gap as i64);
+                let gr = clip_vertical(out.tab_list_clip, raw_y, group_hdr_h);
+                if !gr.is_empty() {
+                    out.tab_group_rects.push((gid, gr));
+                }
             }
-        } else {
-            Rect::ZERO
-        };
-        if !tab_rect.is_empty() && audio_tab_ids.contains(&tab_id) {
-            let mute_rect = if rail_wide_enough {
-                let min_w = close_size + mute_size + mute_gap + 2 * close_pad + scale_px(24, dpi_scale);
-                if tab_rect.w >= min_w {
-                    let raw_mute_y = raw_y + ((row_h - mute_size) / 2) as i64;
-                    let clipped_v = clip_vertical(tab_rect, raw_mute_y, mute_size);
+            TabStripItem::Tab(tab_id) => {
+                let raw_y = cur_y;
+                cur_y += (row_h as i64) + (row_gap as i64);
+                let tab_rect = clip_vertical(out.tab_list_clip, raw_y, row_h);
+                let close_rect = if rail_wide_enough
+                    && !pinned_tab_ids.contains(&tab_id)
+                    && !tab_rect.is_empty()
+                    && tab_rect.w >= close_size + 2 * close_pad
+                {
+                    let raw_close_y = raw_y + ((row_h - close_size) / 2) as i64;
+                    let clipped_v = clip_vertical(tab_rect, raw_close_y, close_size);
                     if clipped_v.is_empty() {
                         Rect::ZERO
                     } else {
-                        let mute_right = if !close_rect.is_empty() {
-                            close_rect.x - mute_gap
-                        } else {
-                            tab_rect.right() - close_pad
-                        };
-                        Rect::new(mute_right - mute_size, clipped_v.y, mute_size, clipped_v.h)
+                        Rect::new(
+                            tab_rect.right() - close_pad - close_size,
+                            clipped_v.y,
+                            close_size,
+                            clipped_v.h,
+                        )
                     }
                 } else {
                     Rect::ZERO
+                };
+                if !tab_rect.is_empty() && audio_tab_ids.contains(&tab_id) {
+                    let mute_rect = if rail_wide_enough {
+                        let min_w = close_size
+                            + mute_size
+                            + mute_gap
+                            + 2 * close_pad
+                            + scale_px(24, dpi_scale);
+                        if tab_rect.w >= min_w {
+                            let raw_mute_y = raw_y + ((row_h - mute_size) / 2) as i64;
+                            let clipped_v = clip_vertical(tab_rect, raw_mute_y, mute_size);
+                            if clipped_v.is_empty() {
+                                Rect::ZERO
+                            } else {
+                                let mute_right = if !close_rect.is_empty() {
+                                    close_rect.x - mute_gap
+                                } else {
+                                    tab_rect.right() - close_pad
+                                };
+                                Rect::new(
+                                    mute_right - mute_size,
+                                    clipped_v.y,
+                                    mute_size,
+                                    clipped_v.h,
+                                )
+                            }
+                        } else {
+                            Rect::ZERO
+                        }
+                    } else if tab_rect.w >= mute_collapsed_size {
+                        let clipped_v = clip_vertical(tab_rect, raw_y, mute_collapsed_size);
+                        if clipped_v.is_empty() {
+                            Rect::ZERO
+                        } else {
+                            Rect::new(
+                                tab_rect.right() - mute_collapsed_size,
+                                clipped_v.y,
+                                mute_collapsed_size,
+                                clipped_v.h,
+                            )
+                        }
+                    } else {
+                        Rect::ZERO
+                    };
+                    if !mute_rect.is_empty() {
+                        out.tab_mute_rects.push((tab_id, mute_rect));
+                    }
                 }
-            } else if tab_rect.w >= mute_collapsed_size {
-                let clipped_v = clip_vertical(tab_rect, raw_y, mute_collapsed_size);
-                if clipped_v.is_empty() {
-                    Rect::ZERO
-                } else {
-                    Rect::new(
-                        tab_rect.right() - mute_collapsed_size,
-                        clipped_v.y,
-                        mute_collapsed_size,
-                        clipped_v.h,
-                    )
+                if let Some(slot) = out.tab_rects.iter_mut().find(|(id, _, _)| *id == tab_id) {
+                    *slot = (tab_id, tab_rect, close_rect);
                 }
-            } else {
-                Rect::ZERO
-            };
-            if !mute_rect.is_empty() {
-                out.tab_mute_rects.push((tab_id, mute_rect));
             }
         }
-        out.tab_rects.push((tab_id, tab_rect, close_rect));
     }
 
     out
@@ -3937,5 +4332,259 @@ mod tests {
         assert_eq!(normal_boundary.w, 104);
         assert_eq!(private_boundary.w, 22);
         assert_eq!(private_sec.w, 104);
+    }
+
+    #[test]
+    fn wave3_url_reader_media_hub_and_collapsible_tab_groups_layout_and_hit_test() {
+        let tabs = [1u64, 2, 3];
+        let workspaces = [1u64, 2];
+
+        for pos in [TabBarPosition::Left, TabBarPosition::Top] {
+            // 1. UrlReader button sits left of url_bookmark_btn and takes priority over UrlBox.
+            let with_reader = compute_layout_with_options(
+                1280,
+                720,
+                1.0,
+                true,
+                false,
+                None,
+                &tabs,
+                0,
+                &workspaces,
+                LayoutOptions {
+                    tab_bar_position: pos,
+                    show_bookmark_star: true,
+                    show_reader_btn: true,
+                    show_media_hub: true,
+                    ..LayoutOptions::default()
+                },
+            );
+            assert!(
+                !with_reader.url_reader_btn.is_empty(),
+                "url_reader_btn should be visible on wide window ({pos:?})"
+            );
+            assert!(with_reader.url_reader_btn.right() <= with_reader.url_bookmark_btn.x);
+            assert!(with_reader.url_security_btn.right() < with_reader.url_reader_btn.x);
+            let (rx, ry) = rect_center(with_reader.url_reader_btn);
+            assert_eq!(hit_test(&with_reader, rx, ry), HitTarget::UrlReader);
+
+            // 2. MediaHub button appears dynamically when show_media_hub is true.
+            assert!(
+                !with_reader.media_hub_btn.is_empty(),
+                "media_hub_btn should be visible when show_media_hub is true ({pos:?})"
+            );
+            let (mx, my) = rect_center(with_reader.media_hub_btn);
+            assert_eq!(hit_test(&with_reader, mx, my), HitTarget::MediaHub);
+            assert!(
+                with_reader.url_box.right() <= with_reader.media_hub_btn.x,
+                "url_box must not overlap media_hub_btn ({pos:?})"
+            );
+
+            let without_extras = compute_layout_with_options(
+                1280,
+                720,
+                1.0,
+                true,
+                false,
+                None,
+                &tabs,
+                0,
+                &workspaces,
+                LayoutOptions {
+                    tab_bar_position: pos,
+                    show_bookmark_star: true,
+                    show_reader_btn: false,
+                    show_media_hub: false,
+                    ..LayoutOptions::default()
+                },
+            );
+            assert!(without_extras.url_reader_btn.is_empty());
+            assert!(without_extras.media_hub_btn.is_empty());
+
+            // 3. Expanded & collapsed TabGroup headers + member tab visibility.
+            let expanded = compute_layout_with_options(
+                1280,
+                720,
+                1.0,
+                true,
+                false,
+                None,
+                &tabs,
+                0,
+                &workspaces,
+                LayoutOptions {
+                    tab_bar_position: pos,
+                    tab_groups: vec![LayoutTabGroup {
+                        id: 10,
+                        name: "PR #42".to_string(),
+                        collapsed: false,
+                        tab_count: 2,
+                    }],
+                    tab_group_memberships: vec![(1, 10), (2, 10)],
+                    ..LayoutOptions::default()
+                },
+            );
+            assert_eq!(expanded.tab_rects.len(), tabs.len());
+            assert_eq!(expanded.tab_group_rects.len(), 1);
+            let (gid, grect) = expanded.tab_group_rects[0];
+            assert_eq!(gid, 10);
+            assert!(!grect.is_empty());
+            let (gx, gy) = rect_center(grect);
+            assert_eq!(hit_test(&expanded, gx, gy), HitTarget::TabGroupHeader(10));
+            assert!(!expanded.tab_rects[0].1.is_empty());
+            assert!(!expanded.tab_rects[1].1.is_empty());
+            assert!(!expanded.tab_rects[2].1.is_empty());
+
+            let collapsed = compute_layout_with_options(
+                1280,
+                720,
+                1.0,
+                true,
+                false,
+                None,
+                &tabs,
+                2,
+                &workspaces,
+                LayoutOptions {
+                    tab_bar_position: pos,
+                    tab_groups: vec![LayoutTabGroup {
+                        id: 10,
+                        name: "PR #42".to_string(),
+                        collapsed: true,
+                        tab_count: 2,
+                    }],
+                    tab_group_memberships: vec![(1, 10), (2, 10)],
+                    ..LayoutOptions::default()
+                },
+            );
+            assert_eq!(collapsed.tab_rects.len(), tabs.len());
+            assert_eq!(collapsed.tab_group_rects.len(), 1);
+            let (cgx, cgy) = rect_center(collapsed.tab_group_rects[0].1);
+            assert_eq!(hit_test(&collapsed, cgx, cgy), HitTarget::TabGroupHeader(10));
+            assert!(
+                collapsed.tab_rects[0].1.is_empty() && collapsed.tab_rects[1].1.is_empty(),
+                "collapsed group members should have Rect::ZERO ({pos:?})"
+            );
+            assert!(
+                !collapsed.tab_rects[2].1.is_empty(),
+                "ungrouped tab should remain visible when group is collapsed ({pos:?})"
+            );
+        }
+
+        // Narrow URL box hides UrlReader cleanly so URL text never collapses.
+        assert!(
+            compute_url_reader_btn(Rect::new(0, 0, 140, 26), 1.0, true, Rect::ZERO, false)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn active_tab_scroll_target_accounts_for_group_headers_and_collapsed_tabs() {
+        let tabs: Vec<TabId> = (1..=16).collect();
+        let workspaces = [1u64];
+        let collapsed_groups = vec![LayoutTabGroup {
+            id: 1,
+            name: "Hidden".to_string(),
+            collapsed: true,
+            tab_count: 6,
+        }];
+        let expanded_groups = vec![LayoutTabGroup {
+            id: 1,
+            name: "Expanded".to_string(),
+            collapsed: false,
+            tab_count: 6,
+        }];
+        let memberships: Vec<(TabId, u64)> = (1..=6).map(|id| (id, 1)).collect();
+
+        // Compact 1280x420 window guarantees Left Rail overflows and scrolls.
+        let collapsed_layout = compute_layout_with_options(
+            1280,
+            420,
+            1.0,
+            true,
+            false,
+            None,
+            &tabs,
+            0,
+            &workspaces,
+            LayoutOptions {
+                tab_bar_position: TabBarPosition::Left,
+                tab_groups: collapsed_groups.clone(),
+                tab_group_memberships: memberships.clone(),
+                ..LayoutOptions::default()
+            },
+        );
+        assert!(collapsed_layout.max_tab_scroll > 0);
+        // Tab 7 is the first ungrouped tab after a collapsed 6-tab group -> sits right after
+        // the single group header near y=0, so starting from scroll=max_tab_scroll must pull back near 0!
+        let with_collapsed = compute_active_tab_scroll_target_with_groups(
+            &collapsed_layout,
+            &tabs,
+            &[],
+            &collapsed_groups,
+            &memberships,
+            7,
+            collapsed_layout.max_tab_scroll,
+            1.0,
+        );
+        assert!(
+            with_collapsed < 60,
+            "expected scroll near top when preceding group is collapsed, got {with_collapsed}"
+        );
+
+        let expanded_layout = compute_layout_with_options(
+            1280,
+            420,
+            1.0,
+            true,
+            false,
+            None,
+            &tabs,
+            0,
+            &workspaces,
+            LayoutOptions {
+                tab_bar_position: TabBarPosition::Left,
+                tab_groups: expanded_groups.clone(),
+                tab_group_memberships: memberships.clone(),
+                ..LayoutOptions::default()
+            },
+        );
+        let plain_layout = compute_layout_with_options(
+            1280,
+            420,
+            1.0,
+            true,
+            false,
+            None,
+            &tabs,
+            0,
+            &workspaces,
+            LayoutOptions {
+                tab_bar_position: TabBarPosition::Left,
+                ..LayoutOptions::default()
+            },
+        );
+        let expanded_scroll = compute_active_tab_scroll_target_with_groups(
+            &expanded_layout,
+            &tabs,
+            &[],
+            &expanded_groups,
+            &memberships,
+            16,
+            0,
+            1.0,
+        );
+        let plain_scroll = compute_active_tab_scroll_target(
+            &plain_layout,
+            &tabs,
+            &[],
+            16,
+            0,
+            1.0,
+        );
+        assert!(
+            expanded_scroll > plain_scroll,
+            "expanded group header should increase scroll offset ({expanded_scroll} vs {plain_scroll})"
+        );
     }
 }

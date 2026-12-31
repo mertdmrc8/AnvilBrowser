@@ -21,6 +21,7 @@ fn sample_popover_data() -> PopoverData {
         adblock_refreshing: false,
         update_status_text: "Güncel sürümü kullanıyorsunuz".to_string(),
         update_available_version: None,
+        update_missing_sha256: false,
         update_busy: false,
         update_restart_ready: false,
         is_bookmarked: false,
@@ -61,6 +62,7 @@ fn sample_popover_data() -> PopoverData {
         target_tab_can_sleep: true,
         target_tab_is_visible: false,
         target_tab_can_split: true,
+        can_detach_to_window: true,
         target_has_right_tabs: true,
         target_has_other_tabs: true,
         can_reopen_closed: true,
@@ -82,6 +84,11 @@ fn sample_popover_data() -> PopoverData {
             },
         ],
         command_palette_query: String::new(),
+        tab_search_open: Vec::new(),
+        tab_search_closed: Vec::new(),
+        media_hub_items: Vec::new(),
+        target_tab_group_id: None,
+        active_workspace_groups: Vec::new(),
         active_workspace_id: 1,
         workspaces: vec![
             (1, "Genel".to_string(), "GN".to_string()),
@@ -118,12 +125,14 @@ fn sample_popover_data() -> PopoverData {
                 title: "Example Tab".to_string(),
                 url: "https://example.com/".to_string(),
                 tab_id: Some(2),
+                custom_action: None,
             },
             AutocompleteEntry {
                 kind_label: "Yer İmi".to_string(),
                 title: "Rust".to_string(),
                 url: "https://rust-lang.org/".to_string(),
                 tab_id: None,
+                custom_action: None,
             },
         ],
         matching_passwords: vec![PasswordSummary {
@@ -418,6 +427,7 @@ fn popover_hit_testing_covers_all_six_settings_categories_passwords_and_menus() 
     assert!(ctx_actions.contains(&PopupAction::TogglePinTab(7)));
     assert!(ctx_actions.contains(&PopupAction::SleepTabNow(7)));
     assert!(ctx_actions.contains(&PopupAction::OpenTabInSplit(7)));
+    assert!(ctx_actions.contains(&PopupAction::MoveTabToNewWindow(7)));
     assert!(ctx_actions.contains(&PopupAction::MoveTabWorkspace(7, 2)));
     assert!(ctx_actions.contains(&PopupAction::MoveTabWorkspace(7, 3)));
     assert!(ctx_actions.contains(&PopupAction::DuplicateTab(7)));
@@ -1572,4 +1582,475 @@ fn popover_edit_input_syncs_st_kind_for_bookmark_and_workspace_actions() {
     );
     let ws_actions = collect_actions_for(&ws_kind, &data, 1.0);
     assert!(ws_actions.contains(&PopupAction::RenameWorkspace(2, "Geliştirme".to_string())));
+}
+
+#[test]
+fn wave2_missing_sha256_save_password_url_context_and_shortcuts_menu_actions() {
+    // 1. Flaw #12 UI: Missing SHA-256 displays "Sürüm Sayfasını Aç" -> PopupAction::OpenReleasePage.
+    let mut data = sample_popover_data();
+    data.update_available_version = Some("0.10.0".to_string());
+    data.update_missing_sha256 = true;
+    let upd_actions = collect_actions_for(
+        &PopupKind::SettingsDrawer(SettingsCategory::Updates),
+        &data,
+        1.0,
+    );
+    assert!(upd_actions.contains(&PopupAction::OpenReleasePage));
+    assert!(!upd_actions.contains(&PopupAction::InstallUpdate));
+
+    // 2. UX #2: SavePasswordPopover emits ConfirmSaveCapturedPassword, NeverSavePasswordForDomain, Dismiss.
+    let save_kind = PopupKind::SavePasswordPopover(SavePasswordModel {
+        host: "example.com".to_string(),
+        username: "alice@example.com".to_string(),
+        password_mask: "••••••••".to_string(),
+        is_update: false,
+    });
+    let save_actions = collect_actions_for(&save_kind, &data, 1.0);
+    assert!(save_actions.contains(&PopupAction::ConfirmSaveCapturedPassword));
+    assert!(save_actions.contains(&PopupAction::NeverSavePasswordForDomain(
+        "example.com".to_string()
+    )));
+    assert!(save_actions.contains(&PopupAction::Dismiss));
+    let (sw, sh) = popover_preferred_size(&save_kind, &data, 1.0);
+    let save_buf = render_popover_bgra(&save_kind, &data, theme_by_id(ThemeId::SunsetGlass), 1.0, sw as u32, sh as u32, None);
+    assert_eq!(save_buf.len(), (sw * sh * 4) as usize);
+
+    // 3. UX #4: UrlBarContextMenu and TabContextMenu CopyCleanTabUrl.
+    let url_ctx = PopupKind::UrlBarContextMenu(UrlBarContextModel {
+        has_selection: true,
+        has_text: true,
+        can_paste: true,
+        can_copy_clean: true,
+    });
+    let url_actions = collect_actions_for(&url_ctx, &data, 1.0);
+    assert!(url_actions.contains(&PopupAction::UrlBarCut));
+    assert!(url_actions.contains(&PopupAction::UrlBarCopy));
+    assert!(url_actions.contains(&PopupAction::UrlBarCopyClean));
+    assert!(url_actions.contains(&PopupAction::UrlBarPaste));
+    assert!(url_actions.contains(&PopupAction::UrlBarPasteAndGo));
+    assert!(url_actions.contains(&PopupAction::UrlBarSelectAll));
+
+    let tab_actions = collect_actions_for(&PopupKind::TabContextMenu(7), &data, 1.0);
+    assert!(tab_actions.contains(&PopupAction::CopyCleanTabUrl(7)));
+
+    // 4. UX #10: MainMenu includes OpenShortcuts.
+    let main_actions = collect_actions_for(&PopupKind::MainMenu, &data, 1.0);
+    assert!(main_actions.contains(&PopupAction::OpenShortcuts));
+}
+
+#[test]
+fn wave3_tab_switcher_tab_search_media_hub_tab_group_and_omnibox_popovers() {
+    use super::host_procs::sync_popover_edit_input;
+
+    let mut data = sample_popover_data();
+    data.active_workspace_groups = vec![
+        (
+            42,
+            "PR #42".to_string(),
+            crate::session::TabGroupColor::Emerald,
+        ),
+        (
+            43,
+            "Araştırma".to_string(),
+            crate::session::TabGroupColor::Violet,
+        ),
+    ];
+    data.target_tab_group_id = Some(42);
+
+    // 1. UX #3a: Visual MRU TabSwitcher with 14 tabs keeps selected card visible & renders across all 8 themes.
+    let switcher_items: Vec<TabSwitcherEntry> = (1..=14u64)
+        .map(|i| TabSwitcherEntry {
+            tab_id: i,
+            title: format!("Sekme {i}"),
+            domain: format!("site{i}.example.com"),
+            is_sleeping: i % 4 == 0,
+            playing_audio: i == 2,
+            muted: i == 3,
+            preview_path: None,
+        })
+        .collect();
+    let switcher_kind = PopupKind::TabSwitcher {
+        items: switcher_items,
+        selected: 11,
+    };
+    let switcher_actions = collect_actions_for(&switcher_kind, &data, 1.0);
+    assert!(
+        switcher_actions.contains(&PopupAction::SwitchToTab(12)),
+        "sliding window must include selected tab_id=12"
+    );
+    let (sw, sh) = popover_preferred_size(&switcher_kind, &data, 1.0);
+    for theme in all_themes() {
+        let buf = render_popover_bgra(&switcher_kind, &data, theme, 1.0, sw as u32, sh as u32, None);
+        assert_eq!(buf.len(), (sw * sh * 4) as usize);
+    }
+
+    // 2. UX #3b: Cross-Workspace TabSearch has NO 8-item cap, supports scroll, inline close & closed tabs.
+    data.tab_search_open = (1..=15u64)
+        .map(|i| TabSearchOpenEntry {
+            tab_id: i,
+            workspace_id: if i <= 8 { 1 } else { 2 },
+            workspace_name: if i <= 8 { "Genel".to_string() } else { "İş".to_string() },
+            title: format!("Açık Sekme {i}"),
+            domain: format!("app{i}.example.com"),
+            url: format!("https://app{i}.example.com"),
+            is_active: i == 1,
+            is_sleeping: i == 5,
+            playing_audio: i == 9,
+            muted: false,
+        })
+        .collect();
+    data.tab_search_closed = vec![
+        TabSearchClosedEntry {
+            closed_index: 0,
+            title: "Kapatılan Sayfa A".to_string(),
+            domain: "a.example.com".to_string(),
+            url: "https://a.example.com".to_string(),
+        },
+        TabSearchClosedEntry {
+            closed_index: 1,
+            title: "Kapatılan Sayfa B".to_string(),
+            domain: "b.example.com".to_string(),
+            url: "https://b.example.com".to_string(),
+        },
+    ];
+    let mut search_kind = PopupKind::TabSearch {
+        query: String::new(),
+    };
+    let (tsw, tsh) = popover_preferred_size(&search_kind, &data, 1.0);
+    let (ts_regions, ts_max_scroll, _) =
+        build_popover_regions_with_scroll(&search_kind, &data, tsw, tsh, 1.0, 0);
+    assert!(ts_max_scroll > 0, "15 open + 2 closed tabs should scroll");
+    let ts_actions: Vec<PopupAction> = ts_regions.into_iter().filter_map(|r| r.action).collect();
+    for id in 1..=15u64 {
+        let ws_id = if id <= 8 { 1 } else { 2 };
+        assert!(ts_actions.contains(&PopupAction::FocusMediaTab(ws_id, id)));
+        assert!(ts_actions.contains(&PopupAction::CloseTabFromSearch(id)));
+    }
+    assert!(ts_actions.contains(&PopupAction::ReopenClosedTabAt(0)));
+    assert!(ts_actions.contains(&PopupAction::ReopenClosedTabAt(1)));
+    assert_eq!(
+        sync_popover_edit_input(&mut search_kind, "İş".to_string()),
+        Some(PopupAction::TabSearchQuery("İş".to_string()))
+    );
+    assert_eq!(
+        search_kind,
+        PopupKind::TabSearch {
+            query: "İş".to_string()
+        }
+    );
+
+    // 3. UX #6: Global MediaHubPopover emits Focus, Mute, Play/Pause, PiP across all 8 themes.
+    data.media_hub_items = vec![
+        MediaHubEntry {
+            tab_id: 21,
+            workspace_id: 1,
+            workspace_name: "Genel".to_string(),
+            title: "Lo-fi Stream".to_string(),
+            domain: "youtube.com".to_string(),
+            playing_audio: true,
+            muted: false,
+        },
+        MediaHubEntry {
+            tab_id: 22,
+            workspace_id: 2,
+            workspace_name: "İş".to_string(),
+            title: "Team Standup".to_string(),
+            domain: "meet.google.com".to_string(),
+            playing_audio: false,
+            muted: true,
+        },
+    ];
+    let media_actions = collect_actions_for(&PopupKind::MediaHubPopover, &data, 1.0);
+    assert!(media_actions.contains(&PopupAction::FocusMediaTab(1, 21)));
+    assert!(media_actions.contains(&PopupAction::ToggleMuteTab(21)));
+    assert!(media_actions.contains(&PopupAction::ToggleMediaPlayback(21)));
+    assert!(media_actions.contains(&PopupAction::RequestMediaPip(21)));
+    assert!(media_actions.contains(&PopupAction::FocusMediaTab(2, 22)));
+    let (mw, mh) = popover_preferred_size(&PopupKind::MediaHubPopover, &data, 1.0);
+    for theme in all_themes() {
+        let buf = render_popover_bgra(
+            &PopupKind::MediaHubPopover,
+            &data,
+            theme,
+            1.0,
+            mw as u32,
+            mh as u32,
+            None,
+        );
+        assert_eq!(buf.len(), (mw * mh * 4) as usize);
+    }
+
+    // 4. UX #9: TabGroupContextMenu (normal + rename EDIT) and TabContextMenu group + duplicates.
+    let group_ctx = PopupKind::TabGroupContextMenu {
+        group_id: 42,
+        renaming: false,
+        name_draft: "PR #42".to_string(),
+    };
+    let group_actions = collect_actions_for(&group_ctx, &data, 1.0);
+    for &color in crate::session::TabGroupColor::all() {
+        assert!(group_actions.contains(&PopupAction::SetTabGroupColor(42, color)));
+    }
+    assert!(group_actions.contains(&PopupAction::BeginRenameTabGroup(42)));
+    assert!(group_actions.contains(&PopupAction::CycleTabGroupColor(42)));
+    assert!(group_actions.contains(&PopupAction::SleepTabGroup(42)));
+    assert!(group_actions.contains(&PopupAction::UngroupTabGroup(42)));
+    assert!(group_actions.contains(&PopupAction::CloseTabGroup(42)));
+
+    let mut group_rename = PopupKind::TabGroupContextMenu {
+        group_id: 42,
+        renaming: true,
+        name_draft: "PR #42".to_string(),
+    };
+    assert_eq!(
+        sync_popover_edit_input(&mut group_rename, "Release v0.10".to_string()),
+        Some(PopupAction::TabGroupRenameInput("Release v0.10".to_string()))
+    );
+    let rename_actions = collect_actions_for(&group_rename, &data, 1.0);
+    assert!(rename_actions.contains(&PopupAction::RenameTabGroup(
+        42,
+        "Release v0.10".to_string()
+    )));
+
+    let tab_actions = collect_actions_for(&PopupKind::TabContextMenu(7), &data, 1.0);
+    assert!(tab_actions.contains(&PopupAction::AddTabToNewGroup(7)));
+    assert!(tab_actions.contains(&PopupAction::SetTabGroup(7, None)));
+    assert!(tab_actions.contains(&PopupAction::SetTabGroup(7, Some(43))));
+    assert!(tab_actions.contains(&PopupAction::CloseDuplicateTabs));
+
+    let main_actions = collect_actions_for(&PopupKind::MainMenu, &data, 1.0);
+    assert!(main_actions.contains(&PopupAction::OpenTabSearch));
+
+    // 5. UX #8: Autocomplete custom actions for Calculator, Bang shortcut, and Search suggestion.
+    data.autocomplete_items = vec![
+        AutocompleteEntry {
+            kind_label: "Hesapla".to_string(),
+            title: "= 42".to_string(),
+            url: "6 * 7".to_string(),
+            tab_id: None,
+            custom_action: Some(PopupAction::CopyText("42".to_string())),
+        },
+        AutocompleteEntry {
+            kind_label: "Kısayol".to_string(),
+            title: "!gh — GitHub".to_string(),
+            url: "GitHub araması".to_string(),
+            tab_id: None,
+            custom_action: Some(PopupAction::FillUrlEdit("!gh ".to_string())),
+        },
+        AutocompleteEntry {
+            kind_label: "Öneri".to_string(),
+            title: "rust programming language".to_string(),
+            url: "https://duckduckgo.com/?q=rust+programming+language".to_string(),
+            tab_id: None,
+            custom_action: None,
+        },
+    ];
+    let ac_actions = collect_actions_for(&PopupKind::Autocomplete, &data, 1.0);
+    assert!(ac_actions.contains(&PopupAction::CopyText("42".to_string())));
+    assert!(ac_actions.contains(&PopupAction::FillUrlEdit("!gh ".to_string())));
+    assert!(ac_actions.contains(&PopupAction::Navigate(
+        "https://duckduckgo.com/?q=rust+programming+language".to_string()
+    )));
+}
+
+#[test]
+fn wave3b_tab_context_menu_move_to_new_window_enabled_and_disabled_states() {
+    use crate::session::BrowserSession;
+
+    // 1. Enabled when can_detach_to_window == true (total_tab_count > 1 && !active_download).
+    let mut data = sample_popover_data();
+    data.can_detach_to_window = true;
+    let (w, h) = popover_preferred_size(&PopupKind::TabContextMenu(7), &data, 1.0);
+    let (regs_enabled, _, _) =
+        build_popover_regions_with_scroll(&PopupKind::TabContextMenu(7), &data, w, h, 1.0, 0);
+    assert!(regs_enabled.iter().any(|r| {
+        r.action == Some(PopupAction::MoveTabToNewWindow(7))
+            && matches!(
+                &r.kind,
+                RegionKind::MenuRow { label, disabled, .. }
+                    if label == "Yeni Pencereye Taşı" && !disabled
+            )
+    }));
+
+    // 2. Disabled when can_detach_to_window == false (e.g. total_tab_count == 1 or active_download == true).
+    let mut disabled_data = data.clone();
+    disabled_data.can_detach_to_window = false;
+    let (regs_disabled, _, _) = build_popover_regions_with_scroll(
+        &PopupKind::TabContextMenu(7),
+        &disabled_data,
+        w,
+        h,
+        1.0,
+        0,
+    );
+    assert!(regs_disabled.iter().any(|r| {
+        r.action.is_none()
+            && matches!(
+                &r.kind,
+                RegionKind::MenuRow { label, disabled, .. }
+                    if label == "Yeni Pencereye Taşı" && *disabled
+            )
+    }));
+
+    // 3. Verify the exact eligibility rule against BrowserSession (single tab vs multi-tab vs active_download).
+    let mut session = BrowserSession::new_default(1000);
+    // Reduce to 1 workspace with 1 tab -> total_tab_count() == 1 -> cannot detach.
+    while session.workspaces().len() > 1 {
+        let ws_id = session.workspaces().last().unwrap().id;
+        let _ = session.delete_workspace(ws_id, 1001);
+    }
+    assert_eq!(session.total_tab_count(), 1);
+    let t1 = session.focused_tab_id();
+    let can_detach = |s: &BrowserSession, tid| {
+        s.total_tab_count() > 1 && s.tab(tid).is_some_and(|t| !t.active_download)
+    };
+    assert!(!can_detach(&session, t1), "single tab must not be detachable");
+
+    let t2 = session.open_tab("https://example.com".to_string(), 1002);
+    assert_eq!(session.total_tab_count(), 2);
+    assert!(can_detach(&session, t2), "multi-tab without download must be detachable");
+
+    session.tab_mut(t2).unwrap().active_download = true;
+    assert!(
+        !can_detach(&session, t2),
+        "tab with active_download must not be detachable"
+    );
+}
+
+#[test]
+fn tab_context_menu_scrolls_kapat_into_view_at_clamped_768p_hidpi() {
+    let mut data = sample_popover_data();
+    data.active_workspace_groups = vec![
+        (10, "İş".to_string(), crate::session::TabGroupColor::Blue),
+        (11, "Araştırma".to_string(), crate::session::TabGroupColor::Emerald),
+    ];
+    data.target_tab_group_id = Some(10);
+
+    let dpi = 1.5;
+    let (pref_w, pref_h) = popover_preferred_size(&PopupKind::TabContextMenu(7), &data, dpi);
+    // Simulate a 768p monitor at 150% DPI clamping the popover height well below preferred height.
+    let clamped_h = (pref_h / 2).max(320);
+    assert!(
+        clamped_h < pref_h,
+        "clamped height {clamped_h} must be smaller than preferred height {pref_h}"
+    );
+    let (_, max_scroll, content_clip) = build_popover_regions_with_scroll(
+        &PopupKind::TabContextMenu(7),
+        &data,
+        pref_w,
+        clamped_h,
+        dpi,
+        0,
+    );
+    assert!(
+        content_clip.is_some(),
+        "TabContextMenu must expose a scrollable content_clip"
+    );
+    assert!(
+        max_scroll > 0,
+        "clamped TabContextMenu at 150% DPI must be scrollable (max_scroll={max_scroll})"
+    );
+
+    // At scroll == max_scroll, the bottom "Kapat" action must be visible and hit-testable.
+    let (scrolled_regs, _, clip) = build_popover_regions_with_scroll(
+        &PopupKind::TabContextMenu(7),
+        &data,
+        pref_w,
+        clamped_h,
+        dpi,
+        max_scroll,
+    );
+    let clip_rect = clip.expect("content_clip");
+    let close_reg = scrolled_regs
+        .iter()
+        .find(|r| r.action == Some(PopupAction::CloseTab(7)))
+        .expect("CloseTab region present");
+    assert!(
+        close_reg.rect.y >= clip_rect.y && close_reg.rect.bottom() <= clip_rect.bottom(),
+        "Kapat {:?} must fit inside clip {:?} when scrolled to max_scroll={max_scroll}",
+        close_reg.rect,
+        clip_rect
+    );
+    let cx = close_reg.rect.x + close_reg.rect.w / 2;
+    let cy = close_reg.rect.y + close_reg.rect.h / 2;
+    assert_eq!(
+        hit_test_popover_scrolled(
+            &PopupKind::TabContextMenu(7),
+            &data,
+            pref_w,
+            clamped_h,
+            dpi,
+            max_scroll,
+            cx,
+            cy,
+        ),
+        Some(PopupAction::CloseTab(7))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn tab_search_keyboard_selection_excludes_inline_close_button() {
+    let mut data = sample_popover_data();
+    data.tab_search_open = vec![
+        TabSearchOpenEntry {
+            tab_id: 1,
+            workspace_id: 1,
+            workspace_name: "Genel".to_string(),
+            title: "First Tab".to_string(),
+            domain: "first.example".to_string(),
+            url: "https://first.example/".to_string(),
+            is_active: true,
+            is_sleeping: false,
+            playing_audio: false,
+            muted: false,
+        },
+        TabSearchOpenEntry {
+            tab_id: 2,
+            workspace_id: 1,
+            workspace_name: "Genel".to_string(),
+            title: "Second Tab".to_string(),
+            domain: "second.example".to_string(),
+            url: "https://second.example/".to_string(),
+            is_active: false,
+            is_sleeping: false,
+            playing_audio: false,
+            muted: false,
+        },
+    ];
+    data.tab_search_closed = vec![TabSearchClosedEntry {
+        closed_index: 0,
+        title: "Closed Tab".to_string(),
+        domain: "closed.example".to_string(),
+        url: "https://closed.example/".to_string(),
+    }];
+
+    let kind = PopupKind::TabSearch {
+        query: String::new(),
+    };
+    let (w, h) = popover_preferred_size(&kind, &data, 1.0);
+    let (regions, _, _) = build_popover_regions_with_scroll(&kind, &data, w, h, 1.0, 0);
+
+    // Inline close buttons MUST still exist for mouse clicks.
+    assert!(regions
+        .iter()
+        .any(|r| r.action == Some(PopupAction::CloseTabFromSearch(1))));
+    assert!(regions
+        .iter()
+        .any(|r| r.action == Some(PopupAction::CloseTabFromSearch(2))));
+
+    // Keyboard interactive cycle MUST exclude CloseTabFromSearch so Down + Enter switches to Tab 2.
+    let kb_indices = super::host_procs::interactive_region_indices(&kind, &regions);
+    let kb_actions: Vec<Option<PopupAction>> = kb_indices
+        .iter()
+        .map(|&i| regions[i].action.clone())
+        .collect();
+    assert!(
+        !kb_actions
+            .iter()
+            .any(|a| matches!(a, Some(PopupAction::CloseTabFromSearch(_)))),
+        "keyboard cycling must never land on CloseTabFromSearch: {kb_actions:?}"
+    );
+    assert_eq!(kb_actions[0], Some(PopupAction::FocusMediaTab(1, 1)));
+    assert_eq!(kb_actions[1], Some(PopupAction::FocusMediaTab(1, 2)));
+    assert_eq!(kb_actions[2], Some(PopupAction::ReopenClosedTabAt(0)));
 }

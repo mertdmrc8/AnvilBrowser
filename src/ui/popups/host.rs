@@ -56,8 +56,8 @@ pub(super) const STATUS_PILL_ALPHA: u8 = 242;
 
 use super::host_procs::{
     color_to_colorref, find_edit_subclass_proc, find_wnd_proc, hover_wnd_proc,
-    move_state_selection, palette_edit_subclass_proc, popover_wnd_proc, read_hwnd_text,
-    status_wnd_proc,
+    interactive_region_indices, move_state_selection, palette_edit_subclass_proc,
+    popover_wnd_proc, read_hwnd_text, status_wnd_proc,
 };
 
 pub(super) const FIND_EDIT_CTRL_ID: usize = 2001;
@@ -1074,11 +1074,12 @@ impl PopupHost {
             return;
         }
         let is_auto = matches!(kind, PopupKind::Autocomplete);
-        let is_palette = matches!(kind, PopupKind::CommandPalette);
+        let is_palette = matches!(kind, PopupKind::CommandPalette | PopupKind::TabSearch { .. });
         let is_bookmark = matches!(kind, PopupKind::BookmarkPopover(_));
         let is_ws_rename = matches!(
             kind,
             PopupKind::WorkspaceContextMenu { renaming: true, .. }
+                | PopupKind::TabGroupContextMenu { renaming: true, .. }
         );
         let uses_edit = is_palette || is_bookmark || is_ws_rename;
         let (pref_w, pref_h) = if is_auto {
@@ -1102,7 +1103,21 @@ impl PopupHost {
         let (regions, max_scroll, _) =
             build_popover_regions_with_scroll(&kind, &data, w as i32, h as i32, dpi_scale, 0);
         let init_sel = if is_palette {
-            regions.iter().position(|r| r.action.is_some())
+            interactive_region_indices(&kind, &regions).into_iter().next()
+        } else if matches!(kind, PopupKind::TabSwitcher { .. }) {
+            regions.iter().position(|r| {
+                matches!(
+                    r.kind,
+                    super::RegionKind::TabSwitcherCard {
+                        is_selected: true,
+                        ..
+                    }
+                )
+            })
+        } else if matches!(kind, PopupKind::PasswordsPopover) {
+            regions
+                .iter()
+                .position(|r| matches!(r.action, Some(PopupAction::AutofillPassword(_))))
         } else {
             None
         };
@@ -1162,11 +1177,13 @@ impl PopupHost {
                 }
                 let cue_text = match &kind {
                     PopupKind::CommandPalette => "Komut, sekme veya yer imi ara...",
+                    PopupKind::TabSearch { .. } => "Açık ve kapatılan sekmelerde ara...",
                     PopupKind::BookmarkPopover(bm) if bm.creating_folder => "Yeni klasör adı...",
                     PopupKind::BookmarkPopover(_) => "Yer imi başlığı...",
                     PopupKind::WorkspaceContextMenu { renaming: true, .. } => {
                         "Çalışma alanı adı..."
                     }
+                    PopupKind::TabGroupContextMenu { renaming: true, .. } => "Grup adı...",
                     _ => "",
                 };
                 let cue = HSTRING::from(cue_text);
@@ -1191,7 +1208,13 @@ impl PopupHost {
                             renaming: true,
                             name_draft,
                             ..
+                        }
+                        | PopupKind::TabGroupContextMenu {
+                            renaming: true,
+                            name_draft,
+                            ..
                         } => name_draft.as_str(),
+                        PopupKind::TabSearch { query } => query.as_str(),
                         _ => "",
                     };
                     st.palette_suppress_en_change = true;
@@ -1270,6 +1293,8 @@ impl PopupHost {
                             let _ = SendMessageW(pe, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
                         }
                     }
+                } else {
+                    let _ = SetFocus(Some(self.popover_hwnd));
                 }
             }
         }
@@ -1309,25 +1334,38 @@ impl PopupHost {
                 }) => Some((*workspace_id, *renaming)),
                 _ => None,
             };
+            let prev_grp_renaming = match st.kind.as_ref() {
+                Some(PopupKind::TabGroupContextMenu {
+                    group_id,
+                    renaming,
+                    ..
+                }) => Some((*group_id, *renaming)),
+                _ => None,
+            };
             if let Some(expected) = only_kind {
                 if matches!(
                     expected,
                     PopupKind::DownloadsPopover(_)
+                        | PopupKind::MediaHubPopover
                         | PopupKind::BookmarkPopover(_)
                         | PopupKind::BookmarkFolderPopover { .. }
                         | PopupKind::PermissionPopover(_)
                         | PopupKind::WorkspaceContextMenu { .. }
+                        | PopupKind::TabGroupContextMenu { .. }
+                        | PopupKind::TabSwitcher { .. }
+                        | PopupKind::TabSearch { .. }
                 ) {
                     st.kind = Some(expected.clone());
                 }
             }
             let kind = st.kind.as_ref()?;
             let is_auto = matches!(kind, PopupKind::Autocomplete);
-            let is_palette = matches!(kind, PopupKind::CommandPalette);
+            let is_palette = matches!(kind, PopupKind::CommandPalette | PopupKind::TabSearch { .. });
             let is_bookmark = matches!(kind, PopupKind::BookmarkPopover(_));
             let is_ws_rename = matches!(
                 kind,
                 PopupKind::WorkspaceContextMenu { renaming: true, .. }
+                    | PopupKind::TabGroupContextMenu { renaming: true, .. }
             );
             let uses_edit = is_palette || is_bookmark || is_ws_rename;
             let (pref_w, pref_h) = if is_auto {
@@ -1354,11 +1392,17 @@ impl PopupHost {
             let style_dirty = theme.id != prev_theme_id
                 || (dpi_scale - prev_dpi).abs() > 0.001
                 || st.palette_edit_style.font.get() == 0;
-            let query_changed = is_palette
-                && st
+            let query_changed = match kind {
+                PopupKind::CommandPalette => st
                     .data
                     .as_ref()
-                    .is_none_or(|d| d.command_palette_query != data.command_palette_query);
+                    .is_none_or(|d| d.command_palette_query != data.command_palette_query),
+                PopupKind::TabSearch { .. } => st.data.as_ref().is_none_or(|d| {
+                    d.tab_search_open != data.tab_search_open
+                        || d.tab_search_closed != data.tab_search_closed
+                }),
+                _ => false,
+            };
             let req_scroll = if query_changed { 0 } else { st.scroll_offset };
             let (regions, max_scroll, _) = build_popover_regions_with_scroll(
                 kind,
@@ -1369,8 +1413,18 @@ impl PopupHost {
                 req_scroll,
             );
             let scroll_offset = req_scroll.clamp(0, max_scroll);
-            if query_changed {
-                st.selected_idx = regions.iter().position(|r| r.action.is_some());
+            if matches!(kind, PopupKind::TabSwitcher { .. }) {
+                st.selected_idx = regions.iter().position(|r| {
+                    matches!(
+                        r.kind,
+                        super::RegionKind::TabSwitcherCard {
+                            is_selected: true,
+                            ..
+                        }
+                    )
+                });
+            } else if query_changed {
+                st.selected_idx = interactive_region_indices(kind, &regions).into_iter().next();
                 st.hovered_idx = None;
                 st.wheel_accum = 0;
             } else if st
@@ -1386,7 +1440,7 @@ impl PopupHost {
                         .apply(st.palette_edit_hwnd, theme, dpi_scale);
                 }
                 if is_palette && st.selected_idx.is_none() {
-                    st.selected_idx = regions.iter().position(|r| r.action.is_some());
+                    st.selected_idx = interactive_region_indices(kind, &regions).into_iter().next();
                 }
                 if let PopupKind::BookmarkPopover(bm) = kind {
                     if prev_bm_creating != Some(bm.creating_folder) {
@@ -1426,6 +1480,31 @@ impl PopupHost {
                 {
                     if prev_ws_renaming != Some((*workspace_id, true)) {
                         let cue = HSTRING::from("Çalışma alanı adı...");
+                        st.palette_suppress_en_change = true;
+                        unsafe {
+                            let _ = SendMessageW(
+                                st.palette_edit_hwnd,
+                                EM_SETCUEBANNER,
+                                Some(WPARAM(1)),
+                                Some(LPARAM(cue.as_ptr() as isize)),
+                            );
+                            let _ = SetWindowTextW(
+                                st.palette_edit_hwnd,
+                                &HSTRING::from(name_draft.as_str()),
+                            );
+                        }
+                        st.palette_suppress_en_change = false;
+                        refocus_bm_edit = true;
+                    }
+                }
+                if let PopupKind::TabGroupContextMenu {
+                    group_id,
+                    renaming: true,
+                    name_draft,
+                } = kind
+                {
+                    if prev_grp_renaming != Some((*group_id, true)) {
+                        let cue = HSTRING::from("Grup adı...");
                         st.palette_suppress_en_change = true;
                         unsafe {
                             let _ = SendMessageW(
@@ -1704,13 +1783,21 @@ impl PopupHost {
                     PopupKind::SettingsDrawer(_) if !settings_anchor.is_empty() => {
                         settings_anchor
                     }
-                    PopupKind::CommandPalette if !palette_anchor.is_empty() => palette_anchor,
+                    PopupKind::CommandPalette | PopupKind::TabSearch { .. }
+                        if !palette_anchor.is_empty() =>
+                    {
+                        palette_anchor
+                    }
                     _ => return None,
                 };
                 let data = st.data.as_ref()?;
                 st.anchor_rect = new_anchor;
                 let (raw_w, pref_h) = popover_preferred_size(kind, data, dpi_scale);
-                let pref_w = if matches!(kind, PopupKind::CommandPalette) && new_anchor.w > 0 {
+                let pref_w = if matches!(
+                    kind,
+                    PopupKind::CommandPalette | PopupKind::TabSearch { .. }
+                ) && new_anchor.w > 0
+                {
                     raw_w.min(new_anchor.w.max(scale_px(200, dpi_scale)))
                 } else {
                     raw_w
@@ -1720,7 +1807,10 @@ impl PopupHost {
                 st.anim.cancel();
                 let w = target.w.max(1) as u32;
                 let h = target.h.max(1) as u32;
-                let is_palette = matches!(kind, PopupKind::CommandPalette);
+                let is_palette = matches!(
+                    kind,
+                    PopupKind::CommandPalette | PopupKind::TabSearch { .. }
+                );
                 let style_dirty =
                     st.theme_id != theme.id || (dpi_scale - st.dpi_scale).abs() > 0.001;
                 let needs_render = w != st.width || h != st.height || style_dirty;
@@ -1861,6 +1951,34 @@ impl PopupHost {
         } else {
             None
         }
+    }
+
+    pub fn current_tab_switcher_tab_id(&self) -> Option<crate::session::TabId> {
+        if self.destroyed.get() || !self.popover_open_flag.get() {
+            return None;
+        }
+        with_state::<PopoverState, _>(self.popover_hwnd, |st| {
+            if let Some(PopupKind::TabSwitcher { items, selected }) = st.kind.as_ref() {
+                items.get(*selected).or_else(|| items.first()).map(|e| e.tab_id)
+            } else {
+                None
+            }
+        })
+        .flatten()
+    }
+
+    pub fn current_tab_switcher_selected(&self) -> Option<usize> {
+        if self.destroyed.get() || !self.popover_open_flag.get() {
+            return None;
+        }
+        with_state::<PopoverState, _>(self.popover_hwnd, |st| {
+            if let Some(PopupKind::TabSwitcher { selected, .. }) = st.kind.as_ref() {
+                Some(*selected)
+            } else {
+                None
+            }
+        })
+        .flatten()
     }
 
     pub fn recently_deactivated_kind(&self, kind: &PopupKind) -> bool {

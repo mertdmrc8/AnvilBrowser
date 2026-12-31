@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Once, RwLock};
+use std::sync::{Arc, Mutex, Once, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -14,9 +14,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, ICoreWebView2Deferral,
     ICoreWebView2DownloadOperation, ICoreWebView2Environment, ICoreWebView2Environment10,
     ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Profile2,
-    ICoreWebView2Profile4, ICoreWebView2Settings4, ICoreWebView2_12, ICoreWebView2_13,
-    ICoreWebView2_14, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_19, ICoreWebView2_2,
-    ICoreWebView2_25, ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_BROWSING_DATA_KINDS,
+    ICoreWebView2Profile4, ICoreWebView2Settings4, ICoreWebView2WebResourceRequestedEventArgs2,
+    ICoreWebView2_11, ICoreWebView2_12, ICoreWebView2_13, ICoreWebView2_14, ICoreWebView2_15,
+    ICoreWebView2_16, ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_22, ICoreWebView2_25,
+    ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_BROWSING_DATA_KINDS,
     COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY,
     COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE, COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES,
     COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
@@ -45,7 +46,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
     COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT,
+    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_NONE,
 };
 use webview2_com::{
     take_pwstr,
@@ -80,13 +83,15 @@ use crate::ui::layout::Rect;
 
 use super::helpers::{
     build_cosmetic_inject_js, build_dirty_edit_tracker_doc_created_js,
-    build_early_adblock_doc_created_js, build_find_count_js, build_find_js,
-    build_force_dark_css_js, build_remove_all_cosmetic_js, build_remove_early_cosmetic_js,
-    build_screenshot_preview_rgba, build_sleep_probe_js, classify_document_request,
-    generate_home_bridge_nonce, inject_home_bridge_nonce_script, is_exact_or_subdomain,
-    map_resource_context, normalize_permission_origin, parse_find_match_count_json,
-    parse_sleep_probe_json, percent_decode_utf8, resize_preview_jpeg, sanitize_download_filename,
-    should_abort_sleep_for_dirty_form, should_navigate_on_wake, write_screenshot_unique,
+    build_early_adblock_doc_created_js, build_exit_reader_mode_js, build_find_count_js,
+    build_find_js, build_force_dark_css_js, build_reader_mode_js, build_remove_all_cosmetic_js,
+    build_remove_early_cosmetic_js, build_request_pip_js, build_screenshot_preview_rgba,
+    build_sleep_probe_js, build_toggle_media_playback_js, classify_document_request,
+    generate_home_bridge_nonce, generate_session_random_hex32, inject_home_bridge_nonce_script,
+    is_exact_or_subdomain, map_resource_context, normalize_permission_origin,
+    parse_find_match_count_json, parse_sleep_probe_json, percent_decode_utf8, resize_preview_jpeg,
+    sanitize_download_filename, should_abort_sleep_for_dirty_form, should_navigate_on_wake,
+    write_screenshot_unique,
 };
 
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -318,6 +323,7 @@ pub(super) struct SharedAdblockContext {
     pub(super) paused_domains: Arc<RwLock<Arc<BTreeSet<String>>>>,
     pub(super) adblock_enabled: Arc<AtomicBool>,
     pub(super) force_dark_domains: Arc<RwLock<Arc<BTreeSet<String>>>>,
+    pub(super) worker_block_dedup: Arc<Mutex<VecDeque<(String, Instant)>>>,
 }
 
 pub(super) struct PendingTabRequest {
@@ -365,6 +371,7 @@ pub(super) struct TabTokens {
     pub(super) download: Option<i64>,
     pub(super) audio: Option<i64>,
     pub(super) favicon_changed: Option<i64>,
+    pub(super) context_menu: Option<i64>,
 }
 
 pub(super) struct LiveTab {
@@ -377,6 +384,8 @@ pub(super) struct LiveTab {
     pub(super) tokens: TabTokens,
     pub(super) doc_created_script_id: Rc<RefCell<Option<String>>>,
     pub(super) doc_created_script_gen: Rc<Cell<u64>>,
+    pub(super) pw_capture_script_id: Rc<RefCell<Option<String>>>,
+    pub(super) pw_capture_script_gen: Rc<Cell<u64>>,
     pub(super) is_home_page: Rc<Cell<bool>>,
     pub(super) pending_home_loads: Rc<Cell<u32>>,
     pub(super) home_bridge_nonce: Rc<RefCell<Option<String>>>,
@@ -459,6 +468,9 @@ pub struct WebViewManager {
     pub(super) download_dir: Arc<RwLock<Option<PathBuf>>>,
     pub(super) viewport_corner_radius: i32,
     pub(super) defer_corner_rgn: bool,
+    pub(super) search_engine_label: Rc<RefCell<String>>,
+    pub(super) pw_capture_nonce: Rc<String>,
+    pub(super) pw_capture_script: Option<String>,
 }
 
 impl WebViewManager {
@@ -482,6 +494,7 @@ impl WebViewManager {
                 paused_domains,
                 adblock_enabled,
                 force_dark_domains: Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
+                worker_block_dedup: Arc::new(Mutex::new(VecDeque::new())),
             },
             event_tx,
             wake_ui,
@@ -513,6 +526,9 @@ impl WebViewManager {
             download_dir: Arc::new(RwLock::new(None)),
             viewport_corner_radius: 0,
             defer_corner_rgn: false,
+            search_engine_label: Rc::new(RefCell::new("Google".to_string())),
+            pw_capture_nonce: Rc::new(generate_session_random_hex32()),
+            pw_capture_script: None,
         }
     }
 
@@ -1435,6 +1451,7 @@ impl WebViewManager {
     }
 
     pub fn sync_adblock_scripts(&mut self) {
+        let enabled = self.adblock_ctx.adblock_enabled.load(Ordering::Relaxed);
         for tab in self.tabs.values() {
             refresh_doc_created_adblock_script(
                 &tab.webview,
@@ -1442,6 +1459,106 @@ impl WebViewManager {
                 &tab.doc_created_script_id,
                 &tab.doc_created_script_gen,
             );
+            if !enabled && !tab.is_home_page.get() {
+                let rm = HSTRING::from(build_remove_all_cosmetic_js());
+                unsafe {
+                    let _ = tab.webview.ExecuteScript(&rm, None);
+                }
+            }
+        }
+    }
+
+    pub fn set_search_engine_label(&mut self, label: String) {
+        let trimmed = label.trim();
+        *self.search_engine_label.borrow_mut() = if trimmed.is_empty() {
+            "Google".to_string()
+        } else {
+            trimmed.to_string()
+        };
+    }
+
+    pub fn pw_capture_nonce(&self) -> &str {
+        self.pw_capture_nonce.as_str()
+    }
+
+    pub fn set_password_capture_script(&mut self, script: Option<String>) {
+        // Strictly never install password capture scripts in private browsing mode.
+        let effective = if self.is_private {
+            None
+        } else {
+            script.filter(|s| !s.trim().is_empty())
+        };
+        self.pw_capture_script = effective;
+        for tab in self.tabs.values() {
+            refresh_doc_created_pw_capture_script(
+                &tab.webview,
+                self.is_private,
+                self.pw_capture_script.as_deref(),
+                &tab.pw_capture_script_id,
+                &tab.pw_capture_script_gen,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enter_reader_mode(
+        &self,
+        tab_id: TabId,
+        bg: &str,
+        surface: &str,
+        fg: &str,
+        muted: &str,
+        accent: &str,
+        border: &str,
+    ) -> bool {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return false;
+        };
+        if tab.is_home_page.get() {
+            return false;
+        }
+        let js = HSTRING::from(build_reader_mode_js(
+            bg,
+            surface,
+            fg,
+            muted,
+            accent,
+            border,
+            self.pw_capture_nonce.as_str(),
+        ));
+        unsafe { tab.webview.ExecuteScript(&js, None) }.is_ok()
+    }
+
+    pub fn exit_reader_mode(&self, tab_id: TabId) {
+        if let Some(tab) = self.tabs.get(&tab_id) {
+            let js = HSTRING::from(build_exit_reader_mode_js());
+            unsafe {
+                let _ = tab.webview.ExecuteScript(&js, None);
+            }
+        }
+    }
+
+    pub fn toggle_media_playback(&self, tab_id: TabId) {
+        if let Some(tab) = self.tabs.get(&tab_id) {
+            if tab.is_home_page.get() {
+                return;
+            }
+            let js = HSTRING::from(build_toggle_media_playback_js());
+            unsafe {
+                let _ = tab.webview.ExecuteScript(&js, None);
+            }
+        }
+    }
+
+    pub fn request_picture_in_picture(&self, tab_id: TabId) {
+        if let Some(tab) = self.tabs.get(&tab_id) {
+            if tab.is_home_page.get() {
+                return;
+            }
+            let js = HSTRING::from(build_request_pip_js());
+            unsafe {
+                let _ = tab.webview.ExecuteScript(&js, None);
+            }
         }
     }
 
@@ -2057,6 +2174,8 @@ impl WebViewManager {
         let cached_source_url = Rc::new(RefCell::new(String::new()));
         let doc_created_script_id = Rc::new(RefCell::new(None));
         let doc_created_script_gen = Rc::new(Cell::new(0u64));
+        let pw_capture_script_id = Rc::new(RefCell::new(None));
+        let pw_capture_script_gen = Rc::new(Cell::new(0u64));
 
         apply_default_background_color(&controller, self.default_bg.get());
         let (pw_auto, gen_auto) = self.autofill_state.get();
@@ -2079,6 +2198,13 @@ impl WebViewManager {
             &self.adblock_ctx,
             &doc_created_script_id,
             &doc_created_script_gen,
+        );
+        refresh_doc_created_pw_capture_script(
+            &webview,
+            self.is_private,
+            self.pw_capture_script.as_deref(),
+            &pw_capture_script_id,
+            &pw_capture_script_gen,
         );
         {
             let tracker_js = HSTRING::from(build_dirty_edit_tracker_doc_created_js());
@@ -2114,6 +2240,8 @@ impl WebViewManager {
             Rc::clone(&pending_home_cell),
             Rc::clone(&home_nonce_cell),
             Rc::clone(&cached_source_url),
+            &self.search_engine_label,
+            &self.pw_capture_nonce,
         );
 
         apply_bounds(&controller, req.bounds);
@@ -2132,6 +2260,8 @@ impl WebViewManager {
                 tokens,
                 doc_created_script_id,
                 doc_created_script_gen,
+                pw_capture_script_id,
+                pw_capture_script_gen,
                 is_home_page: is_home_cell,
                 pending_home_loads: pending_home_cell,
                 home_bridge_nonce: home_nonce_cell,
@@ -2854,6 +2984,76 @@ pub(super) fn refresh_doc_created_adblock_script(
     }
 }
 
+pub(super) fn refresh_doc_created_pw_capture_script(
+    webview: &ICoreWebView2,
+    is_private: bool,
+    script: Option<&str>,
+    script_id_cell: &Rc<RefCell<Option<String>>>,
+    script_gen_cell: &Rc<Cell<u64>>,
+) {
+    let my_gen = script_gen_cell.get().wrapping_add(1).max(1);
+    script_gen_cell.set(my_gen);
+    if let Some(old_id) = script_id_cell.borrow_mut().take() {
+        let wide_id = HSTRING::from(old_id.as_str());
+        unsafe {
+            let _ = webview.RemoveScriptToExecuteOnDocumentCreated(&wide_id);
+        }
+    }
+    if is_private {
+        return;
+    }
+    let Some(js) = script.filter(|s| !s.trim().is_empty()) else {
+        return;
+    };
+    let slot = Rc::clone(script_id_cell);
+    let gen_ref = Rc::clone(script_gen_cell);
+    let wv_clone = webview.clone();
+    let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+        move |hr, id| {
+            if hr.is_ok() && !id.is_empty() {
+                if gen_ref.get() == my_gen {
+                    *slot.borrow_mut() = Some(id);
+                } else {
+                    let stale = HSTRING::from(id.as_str());
+                    unsafe {
+                        let _ = wv_clone.RemoveScriptToExecuteOnDocumentCreated(&stale);
+                    }
+                }
+            }
+            Ok(())
+        },
+    ));
+    let wide_js = HSTRING::from(js);
+    unsafe {
+        let _ = webview.AddScriptToExecuteOnDocumentCreated(&wide_js, &handler);
+    }
+}
+
+const WORKER_BLOCK_DEDUP_WINDOW: Duration = Duration::from_millis(250);
+const WORKER_BLOCK_DEDUP_MAX_ENTRIES: usize = 64;
+
+fn should_count_worker_block(
+    dedup: &Mutex<VecDeque<(String, Instant)>>,
+    req_url: &str,
+    now: Instant,
+) -> bool {
+    let mut guard = dedup.lock().unwrap_or_else(|e| e.into_inner());
+    while guard
+        .front()
+        .is_some_and(|(_, ts)| now.saturating_duration_since(*ts) >= WORKER_BLOCK_DEDUP_WINDOW)
+    {
+        guard.pop_front();
+    }
+    if guard.iter().any(|(u, _)| u == req_url) {
+        return false;
+    }
+    if guard.len() >= WORKER_BLOCK_DEDUP_MAX_ENTRIES {
+        guard.pop_front();
+    }
+    guard.push_back((req_url.to_string(), now));
+    true
+}
+
 pub(super) fn apply_autofill_to_webview(
     webview: &ICoreWebView2,
     password_autosave: bool,
@@ -2939,11 +3139,23 @@ pub(super) fn attach_adblock_handler(
     event_tx: &Sender<WebViewEvent>,
     wake_ui: &Arc<dyn Fn() + Send + Sync>,
 ) -> i64 {
-    unsafe {
-        let _ = webview.AddWebResourceRequestedFilter(
-            w!("*"),
-            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-        );
+    let filter_added = webview.cast::<ICoreWebView2_22>().is_ok_and(|wv22| {
+        unsafe {
+            wv22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                w!("*"),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+            )
+        }
+        .is_ok()
+    });
+    if !filter_added {
+        unsafe {
+            let _ = webview.AddWebResourceRequestedFilter(
+                w!("*"),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            );
+        }
     }
     let env_clone = env.clone();
     let ctx = adblock_ctx.clone();
@@ -2956,6 +3168,10 @@ pub(super) fn attach_adblock_handler(
         let Some(args) = args else {
             return Ok(());
         };
+        // Avoid duplicate work or double-counting when another handler already set a response.
+        if unsafe { args.Response() }.is_ok() {
+            return Ok(());
+        }
         let Ok(req) = (unsafe { args.Request() }) else {
             return Ok(());
         };
@@ -2967,6 +3183,17 @@ pub(super) fn attach_adblock_handler(
         if req_url.is_empty() {
             return Ok(());
         }
+        let is_worker_source = args
+            .cast::<ICoreWebView2WebResourceRequestedEventArgs2>()
+            .ok()
+            .and_then(|args2| {
+                let mut sk = COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_NONE;
+                unsafe { args2.RequestedSourceKind(&mut sk) }.ok().map(|()| sk)
+            })
+            .is_some_and(|sk| {
+                sk != COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_NONE
+                    && sk != COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT
+            });
         let mut resource_ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT(0);
         unsafe {
             let _ = args.ResourceContext(&mut resource_ctx);
@@ -3043,8 +3270,20 @@ pub(super) fn attach_adblock_handler(
                     let _ = args.SetResponse(&resp);
                 }
                 if let Some(tid) = tab_id {
-                    let _ = tx.send(WebViewEvent::AdBlocked(tid));
-                    wake();
+                    let should_count = if is_worker_source {
+                        !source_url.is_empty()
+                            && should_count_worker_block(
+                                &ctx.worker_block_dedup,
+                                &req_url,
+                                Instant::now(),
+                            )
+                    } else {
+                        true
+                    };
+                    if should_count {
+                        let _ = tx.send(WebViewEvent::AdBlocked(tid));
+                        wake();
+                    }
                 }
             }
         }
@@ -3267,6 +3506,11 @@ pub(super) fn teardown_live_tab(tab: LiveTab) {
         if let Some(tok) = tab.tokens.favicon_changed {
             if let Ok(wv15) = tab.webview.cast::<ICoreWebView2_15>() {
                 let _ = wv15.remove_FaviconChanged(tok);
+            }
+        }
+        if let Some(tok) = tab.tokens.context_menu {
+            if let Ok(wv11) = tab.webview.cast::<ICoreWebView2_11>() {
+                let _ = wv11.remove_ContextMenuRequested(tok);
             }
         }
         let _ = tab.controller.Close();
@@ -3584,5 +3828,69 @@ mod tests {
             "https://www.docs.example.org/guide",
             &stored
         ));
+    }
+
+    #[test]
+    fn worker_block_dedup_search_engine_label_and_private_pw_capture_guards() {
+        let dedup = Mutex::new(VecDeque::new());
+        let t0 = Instant::now();
+        assert!(should_count_worker_block(&dedup, "https://ads.test/sw.js", t0));
+        assert!(!should_count_worker_block(
+            &dedup,
+            "https://ads.test/sw.js",
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(should_count_worker_block(
+            &dedup,
+            "https://ads.test/other.js",
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(should_count_worker_block(
+            &dedup,
+            "https://ads.test/sw.js",
+            t0 + Duration::from_millis(300)
+        ));
+
+        let (tx, _rx) = mpsc::channel();
+        let mut normal_mgr = WebViewManager::new(
+            AppPaths::from_base(std::env::temp_dir().join("anvil_wave1b_normal")),
+            false,
+            Arc::new(RwLock::new(Arc::new(AdblockService::new_empty()))),
+            Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
+            Arc::new(AtomicBool::new(true)),
+            tx.clone(),
+            Arc::new(|| {}),
+        );
+        assert_eq!(normal_mgr.search_engine_label.borrow().as_str(), "Google");
+        normal_mgr.set_search_engine_label("DuckDuckGo".to_string());
+        assert_eq!(normal_mgr.search_engine_label.borrow().as_str(), "DuckDuckGo");
+        normal_mgr.set_search_engine_label("   ".to_string());
+        assert_eq!(normal_mgr.search_engine_label.borrow().as_str(), "Google");
+
+        assert_eq!(normal_mgr.pw_capture_nonce().len(), 32);
+        normal_mgr.set_password_capture_script(Some("console.log('cap');".to_string()));
+        assert!(normal_mgr.pw_capture_script.is_some());
+        normal_mgr.set_password_capture_script(None);
+        assert!(normal_mgr.pw_capture_script.is_none());
+
+        assert!(!normal_mgr.enter_reader_mode(999, "#000", "#111", "#fff", "#aaa", "#09f", "#333"));
+        normal_mgr.exit_reader_mode(999);
+        normal_mgr.toggle_media_playback(999);
+        normal_mgr.request_picture_in_picture(999);
+
+        let mut private_mgr = WebViewManager::new(
+            AppPaths::from_base(std::env::temp_dir().join("anvil_wave1b_private")),
+            true,
+            Arc::new(RwLock::new(Arc::new(AdblockService::new_empty()))),
+            Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
+            Arc::new(AtomicBool::new(true)),
+            tx,
+            Arc::new(|| {}),
+        );
+        private_mgr.set_password_capture_script(Some("console.log('cap');".to_string()));
+        assert!(
+            private_mgr.pw_capture_script.is_none(),
+            "private mode must strictly never store or install password capture scripts"
+        );
     }
 }

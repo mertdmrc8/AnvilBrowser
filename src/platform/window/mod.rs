@@ -30,7 +30,9 @@ pub fn take_relaunch_requested() -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) use self::win32_helpers::{ctrl_alt_produces_char, load_app_icon};
+pub(crate) use self::win32_helpers::{
+    ctrl_alt_produces_char, load_app_icon, map_vk_to_char_with_shift,
+};
 
 #[cfg(windows)]
 pub fn run_browser_window_with_args(
@@ -44,6 +46,7 @@ pub fn run_browser_window(is_private: bool) -> Result<(), String> {
     run_browser_window_with_args(crate::single_instance::LaunchArgs {
         is_private,
         force_new_window: false,
+        window_pos: None,
         open_urls: Vec::new(),
     })
 }

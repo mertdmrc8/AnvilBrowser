@@ -5,48 +5,52 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, RwLock};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2_12,
+    ICoreWebView2, ICoreWebView2ContextMenuItem, ICoreWebView2Controller,
+    ICoreWebView2Environment, ICoreWebView2Environment9, ICoreWebView2_11, ICoreWebView2_12,
     ICoreWebView2_14, ICoreWebView2_15, ICoreWebView2_2, ICoreWebView2_4, ICoreWebView2_8,
-    COREWEBVIEW2_DOWNLOAD_STATE,
-    COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
-    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
-    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
-    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PROCESS_FAILED_KIND,
-    COREWEBVIEW2_WEB_ERROR_STATUS,
+    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
+    COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+    COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PERMISSION_KIND,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_WEB_ERROR_STATUS,
 };
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler, ContainsFullScreenElementChangedEventHandler,
-    CreateCoreWebView2ControllerCompletedHandler, DOMContentLoadedEventHandler,
-    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, FaviconChangedEventHandler, FocusChangedEventHandler,
-    GetFaviconCompletedHandler, IsDocumentPlayingAudioChangedEventHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, PermissionRequestedEventHandler,
-    ProcessFailedEventHandler, ServerCertificateErrorDetectedEventHandler,
-    SourceChangedEventHandler, StateChangedEventHandler, StatusBarTextChangedEventHandler,
-    WebMessageReceivedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
+    ContainsFullScreenElementChangedEventHandler, ContextMenuRequestedEventHandler,
+    CreateCoreWebView2ControllerCompletedHandler, CustomItemSelectedEventHandler,
+    DOMContentLoadedEventHandler, DocumentTitleChangedEventHandler, DownloadStartingEventHandler,
+    FaviconChangedEventHandler, FocusChangedEventHandler, GetFaviconCompletedHandler,
+    IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
+    StateChangedEventHandler, StatusBarTextChangedEventHandler, WebMessageReceivedEventHandler,
     WindowCloseRequestedEventHandler,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MapVirtualKeyW, MAPVK_VK_TO_CHAR, VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU,
-    VK_SHIFT,
+    GetKeyState, VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, SetWindowTextW,
 };
-use windows_core::{BOOL, HSTRING, Interface, PWSTR};
+use windows_core::{w, BOOL, HSTRING, Interface, PWSTR};
 
 use crate::session::TabId;
 
 use super::helpers::{
     deduplicate_download_path_with_reserved, format_popup_title, is_allowed_external_protocol,
     is_allowed_home_message_source, is_certificate_error_status, is_navigate_to_string_data_url,
-    is_oauth_or_popup_request_ex, is_safe_popup_or_tab_uri, normalize_permission_origin,
+    is_oauth_or_popup_request_ex, is_safe_popup_or_tab_uri, is_valid_context_menu_link_uri,
+    normalize_context_menu_selection, normalize_permission_origin,
+    parse_verified_password_capture_message, parse_verified_reader_closed_message,
     sanitize_download_filename, unwrap_verified_home_message, update_home_flag_on_nav_starting,
 };
 
 const MAX_FAVICON_BYTES: usize = 1024 * 1024;
-use super::WebViewEvent;
+const MAX_PW_CAPTURE_MESSAGE_BYTES: usize = 8 * 1024;
+use super::{SecretString, WebViewContextMenuAction, WebViewEvent};
 
 use super::host::*;
 use super::popups::*;
@@ -79,6 +83,8 @@ pub(super) fn wire_tab_handlers(
     pending_home_loads: Rc<Cell<u32>>,
     home_bridge_nonce: Rc<RefCell<Option<String>>>,
     cached_source_url: Rc<RefCell<String>>,
+    search_engine_label: &Rc<RefCell<String>>,
+    pw_capture_nonce: &Rc<String>,
 ) -> TabTokens {
     let mut accelerator_token = 0i64;
     {
@@ -116,12 +122,7 @@ pub(super) fn wire_tab_handlers(
                 return Ok(());
             }
             let mapped_char = if ctrl && !alt {
-                let ch_bits = unsafe { MapVirtualKeyW(vk_raw, MAPVK_VK_TO_CHAR) };
-                if ch_bits == 0 || (ch_bits & 0x8000_0000) != 0 {
-                    None
-                } else {
-                    char::from_u32(ch_bits & 0xFFFF)
-                }
+                crate::platform::window::map_vk_to_char_with_shift(vk_raw, shift)
             } else {
                 None
             };
@@ -555,44 +556,100 @@ pub(super) fn wire_tab_handlers(
         let wake = Arc::clone(wake_ui);
         let is_home_for_msg = Rc::clone(&is_home_page);
         let nonce_for_msg = Rc::clone(&home_bridge_nonce);
+        let cached_src_for_msg = Rc::clone(&cached_source_url);
+        let pw_nonce_for_msg = Rc::clone(pw_capture_nonce);
         let handler = WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
-            // Security guard: accept WebMessage ONLY from NavigateToString internal pages
-            // armed by navigate_to_html AND carrying the matching per-tab random bridge nonce.
             let Some(wv) = sender else {
                 return Ok(());
             };
-            let wv_source = read_webview_source(&wv);
-            if !is_allowed_home_message_source(is_home_for_msg.get(), &wv_source) {
-                return Ok(());
-            }
             let Some(args) = args else {
                 return Ok(());
             };
             let mut arg_source_raw = PWSTR::null();
-            if unsafe { args.Source(&mut arg_source_raw) }.is_ok() {
-                let arg_source = take_pwstr(arg_source_raw);
-                if !is_allowed_home_message_source(true, &arg_source) {
-                    return Ok(());
-                }
-            } else {
+            if unsafe { args.Source(&mut arg_source_raw) }.is_err() {
                 return Ok(());
             }
-            let max_envelope_bytes = MAX_WEB_MESSAGE_BYTES * 6 + 256;
-            let mut msg_raw = PWSTR::null();
-            if unsafe { args.TryGetWebMessageAsString(&mut msg_raw) }.is_ok() {
-                let raw_json = take_pwstr(msg_raw);
-                if raw_json.is_empty() || raw_json.len() > max_envelope_bytes {
+            let arg_source = take_pwstr(arg_source_raw);
+            let wv_source = read_webview_source(&wv);
+
+            if is_home_for_msg.get() {
+                // Security guard: accept internal-page WebMessage ONLY from NavigateToString
+                // pages armed by navigate_to_html AND carrying the matching per-tab random nonce.
+                if !is_allowed_home_message_source(true, &wv_source)
+                    || !is_allowed_home_message_source(true, &arg_source)
+                {
                     return Ok(());
                 }
-                let payload = {
-                    let expected = nonce_for_msg.borrow();
-                    unwrap_verified_home_message(&raw_json, expected.as_deref())
-                };
-                let Some(payload) = payload else {
-                    return Ok(());
-                };
-                if !payload.is_empty() && payload.len() <= MAX_WEB_MESSAGE_BYTES {
-                    let _ = tx.send(WebViewEvent::WebMessage(tab_id, payload));
+                let max_envelope_bytes = MAX_WEB_MESSAGE_BYTES * 6 + 256;
+                let mut msg_raw = PWSTR::null();
+                if unsafe { args.TryGetWebMessageAsString(&mut msg_raw) }.is_ok() {
+                    let raw_json = take_pwstr(msg_raw);
+                    if raw_json.is_empty() || raw_json.len() > max_envelope_bytes {
+                        return Ok(());
+                    }
+                    let payload = {
+                        let expected = nonce_for_msg.borrow();
+                        unwrap_verified_home_message(&raw_json, expected.as_deref())
+                    };
+                    let Some(payload) = payload else {
+                        return Ok(());
+                    };
+                    if !payload.is_empty() && payload.len() <= MAX_WEB_MESSAGE_BYTES {
+                        let _ = tx.send(WebViewEvent::WebMessage(tab_id, payload));
+                        wake();
+                    }
+                }
+                return Ok(());
+            }
+
+            // Non-home web pages: read structured-cloned JS object via `WebMessageAsJson`
+            // (never `TryGetWebMessageAsString`, which returns E_INVALIDARG for JS objects).
+            // Accept ONLY nonce-verified Reader Mode close notices (all windows) and
+            // nonce-verified HTTPS password captures (non-private windows only).
+            let top_url = if !wv_source.is_empty() {
+                wv_source
+            } else {
+                cached_src_for_msg.borrow().clone()
+            };
+            let mut msg_raw = PWSTR::null();
+            if unsafe { args.WebMessageAsJson(&mut msg_raw) }.is_ok() {
+                let mut raw_json = take_pwstr(msg_raw);
+                let mut reader_closed = false;
+                let mut parsed_capture = None;
+                if !raw_json.is_empty() && raw_json.len() <= MAX_PW_CAPTURE_MESSAGE_BYTES {
+                    if parse_verified_reader_closed_message(
+                        &raw_json,
+                        pw_nonce_for_msg.as_str(),
+                        &top_url,
+                        &arg_source,
+                    ) {
+                        reader_closed = true;
+                    } else if !is_private {
+                        parsed_capture = parse_verified_password_capture_message(
+                            &raw_json,
+                            pw_nonce_for_msg.as_str(),
+                            &top_url,
+                            &arg_source,
+                        );
+                    }
+                }
+                // SAFETY: Overwriting bytes with ASCII 0x00 preserves UTF-8 validity before clearing.
+                unsafe {
+                    crate::passwords::zeroize_bytes(raw_json.as_bytes_mut());
+                }
+                raw_json.clear();
+
+                if reader_closed {
+                    let _ = tx.send(WebViewEvent::ReaderModeClosed(tab_id));
+                    wake();
+                } else if let Some(cap) = parsed_capture {
+                    let _ = tx.send(WebViewEvent::PasswordCaptureCandidate {
+                        tab_id,
+                        origin: cap.origin,
+                        url: cap.url,
+                        username: cap.username,
+                        password: SecretString::new(cap.password),
+                    });
                     wake();
                 }
             }
@@ -602,6 +659,175 @@ pub(super) fn wire_tab_handlers(
             let _ = webview.add_WebMessageReceived(&handler, &mut web_message_token);
         }
     }
+
+    let context_menu_token = webview.cast::<ICoreWebView2_11>().ok().and_then(|wv11| {
+        let env9 = env.cast::<ICoreWebView2Environment9>().ok()?;
+        let is_home_ctx = Rc::clone(&is_home_page);
+        let engine_label_ctx = Rc::clone(search_engine_label);
+        let tx_ctx = event_tx.clone();
+        let wake_ctx = Arc::clone(wake_ui);
+        let mut token = 0i64;
+        let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+            if is_home_ctx.get() {
+                return Ok(());
+            }
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let Ok(target) = (unsafe { args.ContextMenuTarget() }) else {
+                return Ok(());
+            };
+            let Ok(items) = (unsafe { args.MenuItems() }) else {
+                return Ok(());
+            };
+
+            let mut has_link = BOOL::default();
+            let link_uri =
+                if unsafe { target.HasLinkUri(&mut has_link) }.is_ok() && has_link.as_bool() {
+                    let mut raw = PWSTR::null();
+                    if unsafe { target.LinkUri(&mut raw) }.is_ok() {
+                        let u = take_pwstr(raw);
+                        is_valid_context_menu_link_uri(&u).then_some(u)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+            let mut has_sel = BOOL::default();
+            let selection =
+                if unsafe { target.HasSelection(&mut has_sel) }.is_ok() && has_sel.as_bool() {
+                    let mut raw = PWSTR::null();
+                    if unsafe { target.SelectionText(&mut raw) }.is_ok() {
+                        normalize_context_menu_selection(&take_pwstr(raw))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+            if link_uri.is_none() && selection.is_none() {
+                return Ok(());
+            }
+
+            // Remove Edge's redundant built-in "searchWeb" item when showing Anvil's engine search.
+            if selection.is_some() {
+                let mut existing_count = 0u32;
+                if unsafe { items.Count(&mut existing_count) }.is_ok() {
+                    for idx in (0..existing_count).rev() {
+                        if let Ok(item) = unsafe { items.GetValueAtIndex(idx) } {
+                            let mut name_raw = PWSTR::null();
+                            if unsafe { item.Name(&mut name_raw) }.is_ok()
+                                && take_pwstr(name_raw).eq_ignore_ascii_case("searchWeb")
+                            {
+                                unsafe {
+                                    let _ = items.RemoveValueAtIndex(idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let make_cmd_item =
+                |label: &str,
+                 action: WebViewContextMenuAction|
+                 -> Option<ICoreWebView2ContextMenuItem> {
+                    let label_w = HSTRING::from(label);
+                    let item = unsafe {
+                        env9.CreateContextMenuItem(
+                            &label_w,
+                            None,
+                            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                        )
+                    }
+                    .ok()?;
+                    let tx_item = tx_ctx.clone();
+                    let wake_item = Arc::clone(&wake_ctx);
+                    let sel_handler = CustomItemSelectedEventHandler::create(Box::new(
+                        move |_, _| {
+                            let _ = tx_item.send(WebViewEvent::ContextMenuAction {
+                                tab_id,
+                                action: action.clone(),
+                            });
+                            wake_item();
+                            Ok(())
+                        },
+                    ));
+                    let mut sel_tok = 0i64;
+                    if unsafe { item.add_CustomItemSelected(&sel_handler, &mut sel_tok) }.is_err() {
+                        return None;
+                    }
+                    Some(item)
+                };
+
+            let mut insert_idx = 0u32;
+            if let Some(uri) = link_uri {
+                let link_entries = [
+                    (
+                        "Bölünmüş Görünümde Aç",
+                        WebViewContextMenuAction::OpenInSplit(uri.clone()),
+                    ),
+                    (
+                        "Arka Planda Yeni Sekmede Aç",
+                        WebViewContextMenuAction::OpenInBackgroundTab(uri.clone()),
+                    ),
+                    (
+                        "Gizli Pencerede Aç",
+                        WebViewContextMenuAction::OpenInPrivate(uri.clone()),
+                    ),
+                    (
+                        "Temiz Bağlantıyı Kopyala",
+                        WebViewContextMenuAction::CopyCleanLink(uri),
+                    ),
+                ];
+                for (label, action) in link_entries {
+                    if let Some(item) = make_cmd_item(label, action) {
+                        if unsafe { items.InsertValueAtIndex(insert_idx, &item) }.is_ok() {
+                            insert_idx += 1;
+                        }
+                    }
+                }
+            }
+
+            if let Some(sel) = selection {
+                let engine_name = engine_label_ctx.borrow().clone();
+                let search_label = format!("{engine_name} ile Ara");
+                if let Some(item) = make_cmd_item(
+                    &search_label,
+                    WebViewContextMenuAction::SearchSelection(sel),
+                ) {
+                    if unsafe { items.InsertValueAtIndex(insert_idx, &item) }.is_ok() {
+                        insert_idx += 1;
+                    }
+                }
+            }
+
+            if insert_idx > 0 {
+                let mut total_count = 0u32;
+                if unsafe { items.Count(&mut total_count) }.is_ok() && total_count > insert_idx {
+                    if let Ok(sep) = unsafe {
+                        env9.CreateContextMenuItem(
+                            w!(""),
+                            None,
+                            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
+                        )
+                    } {
+                        unsafe {
+                            let _ = items.InsertValueAtIndex(insert_idx, &sep);
+                        }
+                    }
+                }
+            }
+
+            Ok(())
+        }));
+        unsafe { wv11.add_ContextMenuRequested(&handler, &mut token) }
+            .is_ok()
+            .then_some(token)
+    });
 
     let favicon_changed_token = webview.cast::<ICoreWebView2_15>().ok().map(|wv15| {
         let tx = event_tx.clone();
@@ -1122,6 +1348,7 @@ pub(super) fn wire_tab_handlers(
         download: download_token,
         audio: audio_token,
         favicon_changed: favicon_changed_token,
+        context_menu: context_menu_token,
     }
 }
 

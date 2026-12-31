@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use crate::config::{
     AnimationSpeed, NewTabBehavior, SearchEngine, Settings, StartupBehavior, TabBarPosition,
 };
-use crate::session::{TabId, WorkspaceId};
+use crate::session::{TabGroupColor, TabId, WorkspaceId};
 use crate::storage::{Bookmark, DownloadEntry, HistoryEntry};
 use crate::theme::ThemeId;
 use crate::ui::icons::IconId;
@@ -46,7 +46,7 @@ pub(super) const HOVER_CARD_GAP_LOGICAL: i32 = 8;
 pub(super) const ANCHOR_GAP_LOGICAL: i32 = 4;
 pub(super) const MAX_PREVIEW_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) const MAX_LIBRARY_ITEMS: usize = 8;
-pub(super) const MAX_AUTOCOMPLETE_ITEMS: usize = 6;
+pub(super) const MAX_AUTOCOMPLETE_ITEMS: usize = 8;
 pub(super) const MAX_NEVER_SLEEP_CHIPS: usize = 16;
 pub(super) const MAX_SAVED_PASSWORD_ROWS: usize = 50;
 pub(super) const MAX_MATCHING_PASSWORD_ROWS: usize = 8;
@@ -209,6 +209,67 @@ pub fn format_bytes_tr(bytes: u64) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavePasswordModel {
+    pub host: String,
+    pub username: String,
+    /// Masked display only (e.g. `"••••••••"`). Never holds plaintext password.
+    pub password_mask: String,
+    pub is_update: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlBarContextModel {
+    pub has_selection: bool,
+    pub has_text: bool,
+    pub can_paste: bool,
+    pub can_copy_clean: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabSwitcherEntry {
+    pub tab_id: TabId,
+    pub title: String,
+    pub domain: String,
+    pub is_sleeping: bool,
+    pub playing_audio: bool,
+    pub muted: bool,
+    pub preview_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabSearchOpenEntry {
+    pub tab_id: TabId,
+    pub workspace_id: WorkspaceId,
+    pub workspace_name: String,
+    pub title: String,
+    pub domain: String,
+    pub url: String,
+    pub is_active: bool,
+    pub is_sleeping: bool,
+    pub playing_audio: bool,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabSearchClosedEntry {
+    pub closed_index: usize,
+    pub title: String,
+    pub domain: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaHubEntry {
+    pub tab_id: TabId,
+    pub workspace_id: WorkspaceId,
+    pub workspace_name: String,
+    pub title: String,
+    pub domain: String,
+    pub playing_audio: bool,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupKind {
     ShieldMenu,
     SiteInfoPopover,
@@ -217,6 +278,8 @@ pub enum PopupKind {
     MainMenu,
     SettingsDrawer(SettingsCategory),
     PasswordsPopover,
+    SavePasswordPopover(SavePasswordModel),
+    UrlBarContextMenu(UrlBarContextModel),
     BookmarkPopover(BookmarkPopoverModel),
     BookmarkFolderPopover {
         title: String,
@@ -224,11 +287,17 @@ pub enum PopupKind {
     },
     BookmarkContextMenu(Bookmark),
     DownloadsPopover(DownloadsPopoverModel),
+    MediaHubPopover,
     PermissionPopover(PermissionPopoverModel),
     ScreenshotPreview(ScreenshotPreviewModel),
     LibraryDrawer(LibraryTab),
     Autocomplete,
     TabContextMenu(TabId),
+    TabGroupContextMenu {
+        group_id: u64,
+        renaming: bool,
+        name_draft: String,
+    },
     NavHistoryMenu {
         forward: bool,
         entries: Vec<(usize, String)>,
@@ -239,6 +308,13 @@ pub enum PopupKind {
         name_draft: String,
     },
     CommandPalette,
+    TabSwitcher {
+        items: Vec<TabSwitcherEntry>,
+        selected: usize,
+    },
+    TabSearch {
+        query: String,
+    },
     FindBar,
 }
 
@@ -248,6 +324,7 @@ impl PopupKind {
     pub fn same_slot(&self, other: &PopupKind) -> bool {
         match (self, other) {
             (PopupKind::DownloadsPopover(_), PopupKind::DownloadsPopover(_)) => true,
+            (PopupKind::MediaHubPopover, PopupKind::MediaHubPopover) => true,
             (PopupKind::BookmarkPopover(a), PopupKind::BookmarkPopover(b)) => a.url == b.url,
             (
                 PopupKind::BookmarkFolderPopover { title: a, .. },
@@ -260,6 +337,8 @@ impl PopupKind {
                 a.request_id == b.request_id
             }
             (PopupKind::ScreenshotPreview(_), PopupKind::ScreenshotPreview(_)) => true,
+            (PopupKind::SavePasswordPopover(_), PopupKind::SavePasswordPopover(_)) => true,
+            (PopupKind::UrlBarContextMenu(_), PopupKind::UrlBarContextMenu(_)) => true,
             (
                 PopupKind::NavHistoryMenu { forward: a, .. },
                 PopupKind::NavHistoryMenu { forward: b, .. },
@@ -268,6 +347,12 @@ impl PopupKind {
                 PopupKind::WorkspaceContextMenu { workspace_id: a, .. },
                 PopupKind::WorkspaceContextMenu { workspace_id: b, .. },
             ) => a == b,
+            (
+                PopupKind::TabGroupContextMenu { group_id: a, .. },
+                PopupKind::TabGroupContextMenu { group_id: b, .. },
+            ) => a == b,
+            (PopupKind::TabSwitcher { .. }, PopupKind::TabSwitcher { .. }) => true,
+            (PopupKind::TabSearch { .. }, PopupKind::TabSearch { .. }) => true,
             _ => self == other,
         }
     }
@@ -307,15 +392,18 @@ pub enum PopupAction {
     ZoomReset,
     CheckForUpdates,
     InstallUpdate,
+    OpenReleasePage,
     RestartBrowser,
     SleepAllInactive,
     TogglePinTab(TabId),
     ToggleMuteTab(TabId),
     ReloadTab(TabId),
     CopyTabUrl(TabId),
+    CopyCleanTabUrl(TabId),
     BookmarkTab(TabId),
     SleepTabNow(TabId),
     OpenTabInSplit(TabId),
+    MoveTabToNewWindow(TabId),
     MoveTabWorkspace(TabId, WorkspaceId),
     SwitchWorkspace(WorkspaceId),
     SleepWorkspaceInactiveTabs(WorkspaceId),
@@ -338,6 +426,28 @@ pub enum PopupAction {
     SwitchToTab(TabId),
     OpenLibrary(LibraryTab),
     OpenCommandPalette,
+    OpenTabSearch,
+    TabSearchQuery(String),
+    CloseTabFromSearch(TabId),
+    ReopenClosedTabAt(usize),
+    TabSwitcherSelect(usize),
+    ToggleReaderMode,
+    FocusMediaTab(WorkspaceId, TabId),
+    ToggleMediaPlayback(TabId),
+    RequestMediaPip(TabId),
+    FillUrlEdit(String),
+    AddTabToNewGroup(TabId),
+    SetTabGroup(TabId, Option<u64>),
+    BeginRenameTabGroup(u64),
+    TabGroupRenameInput(String),
+    RenameTabGroup(u64, String),
+    CycleTabGroupColor(u64),
+    SetTabGroupColor(u64, TabGroupColor),
+    SleepTabGroup(u64),
+    UngroupTabGroup(u64),
+    CloseTabGroup(u64),
+    CloseDuplicateTabs,
+    OpenShortcuts,
     CommandPaletteQuery(String),
     OpenSettings,
     SetSettingsCategory(SettingsCategory),
@@ -364,6 +474,14 @@ pub enum PopupAction {
     ClearAllPasswords,
     AutofillPassword(i64),
     CopyPassword(i64),
+    ConfirmSaveCapturedPassword,
+    NeverSavePasswordForDomain(String),
+    UrlBarCut,
+    UrlBarCopy,
+    UrlBarCopyClean,
+    UrlBarPaste,
+    UrlBarPasteAndGo,
+    UrlBarSelectAll,
     RemoveAdblockPausedDomain(String),
     ToggleClearHistoryOnExit,
     ClearHistoryNow,
@@ -457,6 +575,7 @@ pub struct AutocompleteEntry {
     pub title: String,
     pub url: String,
     pub tab_id: Option<TabId>,
+    pub custom_action: Option<PopupAction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -476,6 +595,7 @@ pub struct PopoverData {
     pub adblock_refreshing: bool,
     pub update_status_text: String,
     pub update_available_version: Option<String>,
+    pub update_missing_sha256: bool,
     pub update_busy: bool,
     pub update_restart_ready: bool,
     pub is_bookmarked: bool,
@@ -496,12 +616,18 @@ pub struct PopoverData {
     pub target_tab_can_sleep: bool,
     pub target_tab_is_visible: bool,
     pub target_tab_can_split: bool,
+    pub can_detach_to_window: bool,
     pub target_has_right_tabs: bool,
     pub target_has_other_tabs: bool,
     pub can_reopen_closed: bool,
     pub target_is_focused: bool,
     pub command_palette_items: Vec<CommandEntry>,
     pub command_palette_query: String,
+    pub tab_search_open: Vec<TabSearchOpenEntry>,
+    pub tab_search_closed: Vec<TabSearchClosedEntry>,
+    pub media_hub_items: Vec<MediaHubEntry>,
+    pub target_tab_group_id: Option<u64>,
+    pub active_workspace_groups: Vec<(u64, String, TabGroupColor)>,
     pub active_workspace_id: WorkspaceId,
     pub workspaces: Vec<(WorkspaceId, String, String)>,
     pub bookmarks: Vec<Bookmark>,
@@ -612,6 +738,19 @@ pub(super) enum RegionKind {
         value: String,
     },
     CardBg,
+    TabSwitcherCard {
+        title: String,
+        domain: String,
+        is_sleeping: bool,
+        playing_audio: bool,
+        muted: bool,
+        preview_path: Option<PathBuf>,
+        is_selected: bool,
+    },
+    TabGroupColorSwatch {
+        color: TabGroupColor,
+        selected: bool,
+    },
     DownloadProgressBar {
         percent: Option<u8>,
         paused: bool,

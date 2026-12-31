@@ -1440,6 +1440,12 @@ fn download_and_install_worker(
             "Kurulu sürüm yalnızca Setup paketi ile güncellenebilir.".to_string(),
         );
     }
+    let Some(expected_sha256) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) else {
+        return UpdateEvent::DownloadError(
+            "Güvenlik reddi: SHA-256 doğrulama özeti eksik; otomatik indirme iptal edildi. Lütfen sürümü tarayıcıdan indirip elle kurun."
+                .to_string(),
+        );
+    };
 
     let agent = build_download_agent();
     let ua = format!("AnvilBrowser/{CURRENT_VERSION}");
@@ -1491,7 +1497,7 @@ fn download_and_install_worker(
             reader,
             &setup_path,
             expected_len,
-            expected_sha256,
+            Some(expected_sha256),
             cancel,
             on_progress,
         ) {
@@ -1530,7 +1536,7 @@ fn download_and_install_worker(
         reader,
         &new_path,
         expected_len,
-        expected_sha256,
+        Some(expected_sha256),
         cancel,
         on_progress,
     ) {
@@ -2097,5 +2103,31 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  AnvilBrowser-S
         let clipped = sanitize_release_notes(&"a".repeat(2000), 120);
         assert!(clipped.chars().count() <= 120);
         assert!(clipped.ends_with("..."));
+    }
+
+    #[test]
+    fn download_worker_rejects_missing_sha256_before_network() {
+        let url = "https://github.com/mertdmrc8/AnvilBrowser/releases/download/v9.9.9/AnvilBrowser-Setup-v9.9.9.exe";
+        let cancel = AtomicBool::new(false);
+        for missing in [None, Some(""), Some("   \t\n ")] {
+            let mut progress_called = false;
+            let ev = download_and_install_worker(url, true, missing, 0, &cancel, |_, _| {
+                progress_called = true;
+            });
+            assert!(!progress_called, "must fail fast before any download");
+            match ev {
+                UpdateEvent::DownloadError(msg) => {
+                    assert!(
+                        msg.contains("SHA-256"),
+                        "expected SHA-256 error, got: {msg}"
+                    );
+                    assert!(
+                        !msg.contains("Bağlantı hatası"),
+                        "must not reach network layer: {msg}"
+                    );
+                }
+                other => panic!("expected DownloadError, got {other:?}"),
+            }
+        }
     }
 }
