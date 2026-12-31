@@ -574,6 +574,7 @@ pub struct WebViewManager {
     pub(super) download_dir: Arc<RwLock<Option<PathBuf>>>,
     pub(super) viewport_corner_radius: i32,
     pub(super) defer_corner_rgn: bool,
+    pub(super) window_minimized: bool,
     pub(super) search_engine_label: Rc<RefCell<String>>,
     pub(super) pw_capture_nonce: Rc<String>,
     pub(super) pw_capture_script: Option<String>,
@@ -636,6 +637,7 @@ impl WebViewManager {
             download_dir: Arc::new(RwLock::new(None)),
             viewport_corner_radius: 0,
             defer_corner_rgn: false,
+            window_minimized: false,
             search_engine_label: Rc::new(RefCell::new("Google".to_string())),
             pw_capture_nonce: Rc::new(generate_session_random_hex32()),
             pw_capture_script: None,
@@ -652,7 +654,7 @@ impl WebViewManager {
         let r = radius_px.max(0);
         let changed = r != self.viewport_corner_radius;
         self.viewport_corner_radius = r;
-        if changed {
+        if changed && !self.window_minimized {
             for tab in self.tabs.values_mut() {
                 if tab.visible {
                     apply_tab_corner_rgn(tab, r);
@@ -662,10 +664,77 @@ impl WebViewManager {
     }
 
     pub fn refresh_tab_corner_rgn(&mut self, tab_id: TabId) {
+        if self.window_minimized {
+            return;
+        }
         let r = self.viewport_corner_radius;
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
             if tab.visible {
                 apply_tab_corner_rgn(tab, r);
+            }
+        }
+    }
+
+    /// Synchronizes live WebView2 controllers with the host window's minimized/restored state.
+    ///
+    /// On minimize: hides visible controllers via `SetIsVisible(false)` WITHOUT calling
+    /// `SetBounds(0, 0, 0, 0)`, preventing Chromium's DirectComposition swapchain from stalling
+    /// when the window is restored from the taskbar.
+    /// On restore: reapplies non-empty bounds, transitions `SetIsVisible(false -> true)` to wake
+    /// the Viz compositor, calls `NotifyParentWindowPositionChanged()`, and refreshes corner regions.
+    pub fn set_window_minimized(&mut self, minimized: bool) {
+        if self.window_minimized == minimized {
+            return;
+        }
+        self.window_minimized = minimized;
+        let r = self.viewport_corner_radius;
+        let defer_rgn = self.defer_corner_rgn;
+        if minimized {
+            for tab in self.tabs.values_mut() {
+                if tab.visible {
+                    unsafe {
+                        let _ = tab.controller.SetIsVisible(false);
+                    }
+                    tab.child_hwnd = None;
+                    tab.last_rgn = None;
+                }
+            }
+        } else {
+            for tab in self.tabs.values_mut() {
+                if tab.visible {
+                    if tab.bounds.w > 0 && tab.bounds.h > 0 {
+                        apply_bounds(&tab.controller, tab.bounds);
+                    }
+                    set_controller_visibility_and_memory(
+                        &tab.controller,
+                        &tab.webview,
+                        true,
+                        false,
+                    );
+                    unsafe {
+                        let _ = tab.controller.NotifyParentWindowPositionChanged();
+                    }
+                    tab.child_hwnd = None;
+                    tab.last_rgn = None;
+                    if !defer_rgn && tab.bounds.w > 0 && tab.bounds.h > 0 {
+                        apply_tab_corner_rgn(tab, r);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Notifies visible WebView2 controllers when the parent window moves or reactivates
+    /// so DirectComposition surfaces, popups, and `<select>` menus stay aligned.
+    pub fn notify_parent_window_position_changed(&self) {
+        if self.window_minimized {
+            return;
+        }
+        for tab in self.tabs.values() {
+            if tab.visible {
+                unsafe {
+                    let _ = tab.controller.NotifyParentWindowPositionChanged();
+                }
             }
         }
     }
@@ -800,12 +869,24 @@ impl WebViewManager {
             tab.active_sleep_op.store(0, Ordering::Release);
             tab.sleep_op = None;
             tab.visible = true;
-            tab.bounds = bounds;
-            apply_bounds(&tab.controller, bounds);
+            if bounds.w > 0 && bounds.h > 0 {
+                tab.bounds = bounds;
+                if !self.window_minimized {
+                    apply_bounds(&tab.controller, bounds);
+                }
+            }
             apply_zoom(&tab.controller, safe_zoom);
             apply_muted(&tab.webview, muted);
-            set_controller_visibility_and_memory(&tab.controller, &tab.webview, true, false);
-            apply_tab_corner_rgn(tab, self.viewport_corner_radius);
+            let effective_visible = !self.window_minimized;
+            set_controller_visibility_and_memory(
+                &tab.controller,
+                &tab.webview,
+                effective_visible,
+                false,
+            );
+            if effective_visible && !self.defer_corner_rgn {
+                apply_tab_corner_rgn(tab, self.viewport_corner_radius);
+            }
             let current_url = read_webview_source(&tab.webview);
             if is_internal_url(&url) {
                 // Do not pass internal `anvil://*` routes to Chromium Navigate(); caller invokes navigate_to_html.
@@ -878,9 +959,17 @@ impl WebViewManager {
     }
 
     pub fn set_tab_bounds(&mut self, tab_id: TabId, bounds: Rect) {
+        if bounds.w <= 0 || bounds.h <= 0 {
+            return;
+        }
         let r = self.viewport_corner_radius;
         let defer_rgn = self.defer_corner_rgn;
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            if self.window_minimized {
+                tab.bounds = bounds;
+                tab.last_rgn = None;
+                return;
+            }
             let desired_rgn = (r > 0).then_some((bounds.w, bounds.h, r));
             let rgn_up_to_date = defer_rgn || !tab.visible || tab.last_rgn == desired_rgn;
             if tab.bounds == bounds && rgn_up_to_date {
@@ -902,6 +991,7 @@ impl WebViewManager {
 
     pub fn set_tab_visible(&mut self, tab_id: TabId, visible: bool, low_memory: bool) {
         let r = self.viewport_corner_radius;
+        let effective_visible = visible && !self.window_minimized;
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
             tab.visible = visible;
             if visible {
@@ -913,10 +1003,10 @@ impl WebViewManager {
             set_controller_visibility_and_memory(
                 &tab.controller,
                 &tab.webview,
-                visible,
+                effective_visible,
                 low_memory,
             );
-            if visible {
+            if effective_visible && !self.defer_corner_rgn {
                 apply_tab_corner_rgn(tab, r);
             }
         } else if let Some(req) = self.creating_tabs.get_mut(&tab_id) {
@@ -1906,7 +1996,13 @@ impl WebViewManager {
     }
 
     pub fn focus_tab(&mut self, tab_id: TabId) {
+        if self.window_minimized {
+            return;
+        }
         if let Some(tab) = self.tabs.get(&tab_id) {
+            if !tab.visible {
+                return;
+            }
             unsafe {
                 let _ = tab
                     .controller
@@ -2424,9 +2520,17 @@ impl WebViewManager {
             &self.pw_capture_nonce,
         );
 
-        apply_bounds(&controller, req.bounds);
+        if req.bounds.w > 0 && req.bounds.h > 0 && !self.window_minimized {
+            apply_bounds(&controller, req.bounds);
+        }
         apply_zoom(&controller, sanitize_zoom(req.zoom_factor));
-        set_controller_visibility_and_memory(&controller, &webview, req.visible, req.low_memory);
+        let effective_visible = req.visible && !self.window_minimized;
+        set_controller_visibility_and_memory(
+            &controller,
+            &webview,
+            effective_visible,
+            req.low_memory,
+        );
 
         if let Some(old) = self.tabs.insert(
             tab_id,
@@ -2454,7 +2558,7 @@ impl WebViewManager {
         ) {
             teardown_live_tab(old);
         }
-        if req.visible {
+        if effective_visible && !self.defer_corner_rgn {
             let r = self.viewport_corner_radius;
             if let Some(tab) = self.tabs.get_mut(&tab_id) {
                 apply_tab_corner_rgn(tab, r);

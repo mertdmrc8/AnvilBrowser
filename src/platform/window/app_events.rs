@@ -2120,7 +2120,8 @@ impl BrowserApp {
         {
             self.start_adblock_refresh_background();
         }
-        if self.active_permission_request.is_none()
+        if !minimized
+            && self.active_permission_request.is_none()
             && !self.pending_permission_queue.is_empty()
             && self.last_popover_kind.is_none()
             && !self.popup_open_flag.get()

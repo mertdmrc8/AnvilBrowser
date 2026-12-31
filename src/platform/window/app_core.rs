@@ -698,6 +698,7 @@ pub(crate) struct BrowserApp {
     pub(super) html_fullscreen: bool,
     pub(super) html_fullscreen_tab: Option<TabId>,
     pub(super) was_maximized: bool,
+    pub(super) is_minimized: bool,
     pub(super) saved_placement: Option<WINDOWPLACEMENT>,
     pub(super) saved_style: Option<isize>,
     pub(super) ram_monitor: AsyncRamMonitor,
@@ -1123,6 +1124,7 @@ impl BrowserApp {
             html_fullscreen: false,
             html_fullscreen_tab: None,
             was_maximized: false,
+            is_minimized: false,
             saved_placement: None,
             saved_style: None,
             ram_monitor,
@@ -1518,6 +1520,13 @@ impl BrowserApp {
     }
 
     pub(super) fn ensure_anim_timer(&mut self) {
+        if self.is_minimized {
+            if self.anim_timer_running {
+                self.anim_timer_running = false;
+                self.deferred_ops.push(DeferredWinOp::StopAnimTimer);
+            }
+            return;
+        }
         if !self.popup_animations_enabled() {
             let prev_scroll = self.tab_scroll_offset;
             self.motion.snap_all();
@@ -1631,6 +1640,13 @@ impl BrowserApp {
     }
 
     pub(super) fn on_anim_timer(&mut self) {
+        if self.is_minimized || unsafe { IsIconic(self.hwnd).as_bool() } {
+            if self.anim_timer_running {
+                self.anim_timer_running = false;
+                self.deferred_ops.push(DeferredWinOp::StopAnimTimer);
+            }
+            return;
+        }
         let now = Instant::now();
         let mut dl_btn_dirty = false;
         if let Some(until) = self.downloads_completed_until {
@@ -2712,6 +2728,9 @@ impl BrowserApp {
     }
 
     pub(super) fn apply_webview_bounds_for_active_workspace(&mut self) {
+        if self.is_minimized || self.client_w <= 0 || self.client_h <= 0 {
+            return;
+        }
         let corner_r = self.viewport_corner_radius_px();
         self.webview
             .set_defer_corner_rgn(self.motion.sidebar_progress.is_active());
@@ -2878,13 +2897,16 @@ impl BrowserApp {
     }
 
     pub(super) fn invalidate(&self) {
+        if self.is_minimized {
+            return;
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
     pub(super) fn invalidate_rect(&self, rect: Rect) {
-        if rect.is_empty() {
+        if self.is_minimized || rect.is_empty() {
             return;
         }
         let rc = RECT {
@@ -3345,6 +3367,9 @@ impl BrowserApp {
     }
 
     pub(super) fn apply_dwm_attributes(&mut self) {
+        if self.is_minimized || unsafe { IsIconic(self.hwnd).as_bool() } {
+            return;
+        }
         let theme = self.theme();
         let dark_mode: i32 = i32::from(theme.is_dark);
         let maximized = self.was_maximized || unsafe { IsZoomed(self.hwnd).as_bool() };

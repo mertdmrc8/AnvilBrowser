@@ -41,8 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, CS_DBLCLKS, GWL_STYLE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZEWE, MINMAXINFO,
-    MSG, NCCALCSIZE_PARAMS, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    MSG, NCCALCSIZE_PARAMS, PM_REMOVE, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
     SW_SHOW, SW_SHOWMAXIMIZED, WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP,
     WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA,
     WM_CTLCOLOREDIT, WM_DESTROY,
@@ -1867,6 +1867,12 @@ pub(super) fn exec_deferred_ops(
     }
 }
 
+/// Returns `true` when a `WM_SIZE` notification represents a minimized or zero-area window
+/// whose layout and WebView2 controller bounds must NOT be overwritten with `(0, 0)`.
+pub(crate) fn is_minimized_wm_size(size_type: u32, is_iconic: bool, w: i32, h: i32) -> bool {
+    size_type == SIZE_MINIMIZED || is_iconic || w <= 0 || h <= 0
+}
+
 unsafe extern "system" fn main_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2208,23 +2214,59 @@ unsafe extern "system" fn main_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
+            let mut painted = false;
             let _ = with_ctx(hwnd, |ctx| {
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                    app.paint(hdc, ps.rcPaint);
+                    if !app.is_minimized {
+                        app.paint(hdc, ps.rcPaint);
+                    }
+                    painted = true;
                 }
             });
             let _ = EndPaint(hwnd, &ps);
+            if !painted && !IsIconic(hwnd).as_bool() {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             LRESULT(0)
         }
         WM_SIZE => {
+            let size_type = wparam.0 as u32;
             let w = (lparam.0 & 0xFFFF) as u16 as i32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u16 as i32;
+            let iconic = IsIconic(hwnd).as_bool();
+            if is_minimized_wm_size(size_type, iconic, w, h) {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        app.is_minimized = true;
+                        if app.anim_timer_running {
+                            app.anim_timer_running = false;
+                            app.deferred_ops.push(DeferredWinOp::StopAnimTimer);
+                        }
+                        if app.url_edit_active {
+                            app.cancel_url_edit(false);
+                        }
+                        app.set_last_popover_kind(None);
+                        app.pending_hover = None;
+                        app.hovered_preview_tab = None;
+                        app.hovered_tooltip_target = HitTarget::None;
+                        app.deferred_ops.push(DeferredWinOp::HideAllPopups);
+                        app.webview.set_window_minimized(true);
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
+                    }
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
+                return LRESULT(0);
+            }
             let is_max = IsZoomed(hwnd).as_bool();
             let repo_info = with_ctx(hwnd, |ctx| {
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                    let was_minimized = std::mem::replace(&mut app.is_minimized, false);
                     app.client_w = w;
                     app.client_h = h;
-                    if is_max != app.was_maximized {
+                    if is_max != app.was_maximized || was_minimized {
                         app.was_maximized = is_max;
                         app.apply_dwm_attributes();
                     }
@@ -2245,6 +2287,16 @@ unsafe extern "system" fn main_wnd_proc(
                     app.hovered_tooltip_target = HitTarget::None;
                     app.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
                     app.sync_layout_and_views();
+                    if was_minimized {
+                        app.webview.set_window_minimized(false);
+                        app.ensure_visible_tabs_mounted();
+                        if app.is_downloads_animating()
+                            || app.motion.is_animating()
+                            || !app.tab_loading_progress.is_empty()
+                        {
+                            app.ensure_anim_timer();
+                        }
+                    }
                     let scroll_snap = app.tab_scroll_offset as f32;
                     app.motion.tab_scroll.snap(scroll_snap);
                     app.sync_active_tab_indicator_target(false);
@@ -2272,8 +2324,15 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_MOVE => {
+            if IsIconic(hwnd).as_bool() {
+                return LRESULT(0);
+            }
             let repo_info = with_ctx(hwnd, |ctx| {
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                    if app.is_minimized {
+                        return None;
+                    }
+                    app.webview.notify_parent_window_position_changed();
                     let keep_open = matches!(
                         app.last_popover_kind,
                         Some(
@@ -3067,6 +3126,38 @@ unsafe extern "system" fn main_wnd_proc(
                     let _ = with_ctx(hwnd, |ctx| {
                         ctx.popup_host.hide_popover();
                     });
+                }
+            } else if !IsIconic(hwnd).as_bool() {
+                // Belt-and-suspenders recovery when reactivating from taskbar / Alt+Tab /
+                // virtual desktop switch so WebView2 compositor never remains paused.
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        if app.is_minimized {
+                            let mut rc = RECT::default();
+                            if GetClientRect(hwnd, &mut rc).is_ok() {
+                                let w = rc.right - rc.left;
+                                let h = rc.bottom - rc.top;
+                                if w > 0 && h > 0 {
+                                    app.is_minimized = false;
+                                    app.client_w = w;
+                                    app.client_h = h;
+                                    app.was_maximized = IsZoomed(hwnd).as_bool();
+                                    app.apply_dwm_attributes();
+                                    app.sync_layout_and_views();
+                                    app.webview.set_window_minimized(false);
+                                    app.ensure_visible_tabs_mounted();
+                                    app.sync_status_pill();
+                                    app.invalidate();
+                                    return app.take_deferred_ops();
+                                }
+                            }
+                        } else {
+                            app.webview.notify_parent_window_position_changed();
+                        }
+                    }
+                    Vec::new()
+                }) {
+                    run_deferred_ops(hwnd, ops);
                 }
             }
             LRESULT(0)

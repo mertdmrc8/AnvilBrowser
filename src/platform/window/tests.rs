@@ -1850,3 +1850,18 @@ fn v0103_set_gpu_acceleration_message_allowed_only_on_settings_route() {
         );
     }
 }
+
+#[test]
+fn v0104_minimized_wm_size_detection_covers_size_minimized_iconic_and_zero_dims() {
+    use super::wnd_proc::is_minimized_wm_size;
+    use windows::Win32::UI::WindowsAndMessaging::{SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED};
+
+    assert!(is_minimized_wm_size(SIZE_MINIMIZED, true, 0, 0));
+    assert!(is_minimized_wm_size(SIZE_MINIMIZED, false, 1280, 800));
+    assert!(is_minimized_wm_size(SIZE_RESTORED, true, 1280, 800));
+    assert!(is_minimized_wm_size(SIZE_RESTORED, false, 0, 800));
+    assert!(is_minimized_wm_size(SIZE_RESTORED, false, 1280, 0));
+    assert!(is_minimized_wm_size(SIZE_RESTORED, false, -1, 800));
+    assert!(!is_minimized_wm_size(SIZE_RESTORED, false, 1280, 800));
+    assert!(!is_minimized_wm_size(SIZE_MAXIMIZED, false, 1920, 1040));
+}
