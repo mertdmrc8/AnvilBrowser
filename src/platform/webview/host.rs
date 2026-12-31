@@ -121,6 +121,8 @@ pub(super) const HRESULT_ERROR_INVALID_STATE: i32 = 0x8007_139Fu32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)` — returned if `TargetCompatibleBrowserVersion`
 /// exceeds the installed Evergreen runtime.
 pub(super) const HRESULT_ERROR_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
+/// `E_INVALIDARG` — returned if WebView2 rejects a custom environment options argument/version.
+pub(super) const HRESULT_E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 
 /// Ordered list of `AdditionalBrowserArguments` candidates to try when initializing WebView2.
 ///
@@ -142,30 +144,56 @@ pub(crate) fn build_env_option_candidates(
     out
 }
 
-/// Extracts the dotted numeric version prefix (e.g. `"145.0.3800.47"` from `"145.0.3800.47 beta"`)
-/// for `ICoreWebView2EnvironmentOptions::SetTargetCompatibleBrowserVersion`, preventing failures
-/// on machines whose installed Evergreen WebView2 Runtime is older than `webview2-com-sys`'s
-/// compile-time `CORE_WEBVIEW_TARGET_PRODUCT_VERSION`.
+/// Extracts the 4-component dotted numeric version prefix (e.g. `"145.0.3800.47"` from
+/// `"145.0.3800.47 beta"`) for `ICoreWebView2EnvironmentOptions::SetTargetCompatibleBrowserVersion`,
+/// preventing failures on machines whose installed Evergreen WebView2 Runtime is older than
+/// `webview2-com-sys`'s compile-time `CORE_WEBVIEW_TARGET_PRODUCT_VERSION`.
 pub(crate) fn normalize_target_browser_version(runtime_version: &str) -> String {
     let first = runtime_version
         .split_whitespace()
         .next()
         .unwrap_or("")
         .trim();
-    if first.is_empty()
-        || !first
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-    {
-        String::new()
-    } else {
+    let mut count = 0usize;
+    let all_valid = !first.is_empty()
+        && first.split('.').all(|part| {
+            count += 1;
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && part.parse::<u32>().is_ok()
+        });
+    if all_valid && count == 4 {
         first.to_string()
+    } else {
+        String::new()
     }
 }
 
-pub(crate) fn is_retryable_env_init_hr(hr_code: i32, used_custom_options: bool) -> bool {
-    hr_code == HRESULT_ERROR_INVALID_STATE
-        || (used_custom_options && hr_code == HRESULT_ERROR_FILE_NOT_FOUND)
+/// Chooses the next candidate index to retry after `CreateCoreWebView2EnvironmentWithOptions`
+/// fails with `hr_code` at `current_idx`.
+///
+/// - `ERROR_INVALID_STATE`: advance sequentially to match an already-running process on the
+///   same `UserDataFolder`.
+/// - `ERROR_FILE_NOT_FOUND` / `E_INVALIDARG` when custom options were supplied: jump directly
+///   to the `None` (default WebView2 options) fallback without repeating custom-option attempts.
+pub(crate) fn next_env_init_attempt_idx(
+    candidates: &[Option<&'static str>],
+    current_idx: usize,
+    hr_code: i32,
+) -> Option<usize> {
+    let used_custom_options = candidates.get(current_idx).copied().flatten().is_some();
+    if hr_code == HRESULT_ERROR_INVALID_STATE {
+        (current_idx + 1 < candidates.len()).then_some(current_idx + 1)
+    } else if used_custom_options
+        && (hr_code == HRESULT_ERROR_FILE_NOT_FOUND || hr_code == HRESULT_E_INVALIDARG)
+    {
+        candidates
+            .iter()
+            .position(Option::is_none)
+            .filter(|&idx| idx > current_idx)
+    } else {
+        None
+    }
 }
 
 fn create_env_options(
@@ -521,6 +549,7 @@ pub struct WebViewManager {
     pub(super) environment: Option<ICoreWebView2Environment>,
     pub(super) env_initializing: bool,
     pub(super) env_init_gen: u64,
+    pub(super) env_init_mode: GpuAccelerationMode,
     pub(super) env_target_version: String,
     pub(super) gpu_acceleration: GpuAccelerationMode,
     pub(super) browser_pid: Option<u32>,
@@ -582,6 +611,7 @@ impl WebViewManager {
             environment: None,
             env_initializing: false,
             env_init_gen: 0,
+            env_init_mode: GpuAccelerationMode::Auto,
             env_target_version: String::new(),
             gpu_acceleration: GpuAccelerationMode::Auto,
             browser_pid: None,
@@ -652,9 +682,12 @@ impl WebViewManager {
             self.emit_event(WebViewEvent::EnvironmentFailed(err.clone()));
         })?;
         self.env_target_version = normalize_target_browser_version(&runtime_version);
+        self.env_init_mode = self.gpu_acceleration;
         self.env_init_gen = self.env_init_gen.wrapping_add(1).max(1);
         let gen = self.env_init_gen;
-        self.start_env_init_attempt(gen, 0)
+        self.start_env_init_attempt(gen, 0).inspect_err(|err| {
+            self.emit_event(WebViewEvent::EnvironmentFailed(err.clone()));
+        })
     }
 
     fn resolve_user_data_path(&self) -> Result<PathBuf, String> {
@@ -673,11 +706,14 @@ impl WebViewManager {
     fn start_env_init_attempt(&mut self, gen: u64, start_idx: usize) -> Result<(), String> {
         let user_data_path = self.resolve_user_data_path()?;
         let user_data_dir = HSTRING::from(user_data_path.as_os_str());
-        let candidates = build_env_option_candidates(self.gpu_acceleration);
+        let candidates = build_env_option_candidates(self.env_init_mode);
 
-        for (idx, candidate_args) in candidates.iter().enumerate().skip(start_idx) {
+        let mut idx = start_idx;
+        while idx < candidates.len() {
+            let candidate_args = candidates[idx];
             let weak_q = Rc::downgrade(&self.internal_queue);
             let wake_ui = Arc::clone(&self.wake_ui);
+            let attempt_idx = idx;
             let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
                 move |hr, env| {
                     let result = match (hr, env) {
@@ -696,7 +732,7 @@ impl WebViewManager {
                         &wake_ui,
                         InternalMsg::EnvCreated {
                             gen,
-                            attempt_idx: idx,
+                            attempt_idx,
                             result,
                         },
                     ) {
@@ -723,9 +759,8 @@ impl WebViewManager {
                 Err(err) => {
                     self.env_initializing = false;
                     let code = err.code().0;
-                    if is_retryable_env_init_hr(code, candidate_args.is_some())
-                        && idx + 1 < candidates.len()
-                    {
+                    if let Some(next_idx) = next_env_init_attempt_idx(&candidates, idx, code) {
+                        idx = next_idx;
                         continue;
                     }
                     return Err(format!(
@@ -1963,19 +1998,14 @@ impl WebViewManager {
                     match result {
                         Ok(env) => self.handle_env_created(env),
                         Err((hr_code, err)) => {
-                            let candidates = build_env_option_candidates(self.gpu_acceleration);
-                            let used_custom = candidates
-                                .get(attempt_idx)
-                                .copied()
-                                .flatten()
-                                .is_some();
-                            let can_retry = hr_code.is_some_and(|code| {
-                                is_retryable_env_init_hr(code, used_custom)
-                            }) && attempt_idx + 1 < candidates.len();
+                            let candidates = build_env_option_candidates(self.env_init_mode);
+                            let next_idx = hr_code.and_then(|code| {
+                                next_env_init_attempt_idx(&candidates, attempt_idx, code)
+                            });
                             self.env_initializing = false;
-                            if can_retry {
+                            if let Some(next_idx) = next_idx {
                                 if let Err(retry_err) =
-                                    self.start_env_init_attempt(gen, attempt_idx + 1)
+                                    self.start_env_init_attempt(gen, next_idx)
                                 {
                                     self.emit_event(WebViewEvent::EnvironmentFailed(retry_err));
                                 }
