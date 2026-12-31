@@ -45,7 +45,7 @@ pub const HOVER_CARD_HEIGHT_LOGICAL: i32 = 174;
 pub(super) const HOVER_CARD_GAP_LOGICAL: i32 = 8;
 pub(super) const ANCHOR_GAP_LOGICAL: i32 = 4;
 pub(super) const MAX_PREVIEW_FILE_BYTES: u64 = 4 * 1024 * 1024;
-pub(super) const MAX_LIBRARY_ITEMS: usize = 8;
+pub(super) const MAX_LIBRARY_ITEMS: usize = 50;
 pub(super) const MAX_AUTOCOMPLETE_ITEMS: usize = 8;
 pub(super) const MAX_NEVER_SLEEP_CHIPS: usize = 16;
 pub(super) const MAX_SAVED_PASSWORD_ROWS: usize = 50;
@@ -404,6 +404,7 @@ pub enum PopupAction {
     SleepTabNow(TabId),
     OpenTabInSplit(TabId),
     MoveTabToNewWindow(TabId),
+    MergeTabToOtherWindow(TabId),
     MoveTabWorkspace(TabId, WorkspaceId),
     SwitchWorkspace(WorkspaceId),
     SleepWorkspaceInactiveTabs(WorkspaceId),
@@ -617,6 +618,7 @@ pub struct PopoverData {
     pub target_tab_is_visible: bool,
     pub target_tab_can_split: bool,
     pub can_detach_to_window: bool,
+    pub can_merge_to_other_window: bool,
     pub target_has_right_tabs: bool,
     pub target_has_other_tabs: bool,
     pub can_reopen_closed: bool,

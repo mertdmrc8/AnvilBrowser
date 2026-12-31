@@ -36,7 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetWindowLongPtrW,
     IsChild, IsIconic, IsWindow, IsZoomed, KillTimer, LoadCursorW,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
-    SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+    SetWindowTextW, ShowWindow,
     TranslateMessage, CS_DBLCLKS, GWL_STYLE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZEWE, MINMAXINFO,
@@ -59,7 +60,10 @@ use crate::config::{
 };
 use crate::passwords::{self};
 use crate::platform::webview::check_webview2_runtime_version;
-use crate::single_instance::{decode_copydata_urls, LaunchArgs, MAX_COPYDATA_BYTES};
+use crate::single_instance::{
+    consume_detach_tab_payload_file, decode_copydata_urls, decode_transferred_tab, LaunchArgs,
+    MAX_COPYDATA_BYTES,
+};
 use crate::theme::{theme_by_id, ThemeId, ThemeTokens};
 use crate::ui::anim::ChromeMotionState;
 use crate::ui::dialog::{show_modal_dialog, DialogSpec, DialogTone};
@@ -287,30 +291,29 @@ fn show_tracked_message_box(hwnd: HWND, title: &str, text: &str, is_error: bool)
 }
 
 pub(super) fn count_meaningful_open_tabs(session: &crate::session::BrowserSession) -> usize {
-    let active_ws_id = session.active_workspace_id();
-    let mut total = 0usize;
-    for ws in session.workspaces() {
-        if ws.id == active_ws_id || ws.tabs.len() > 1 {
-            total += ws.tabs.len();
-        } else if let Some(tab) = ws.tabs.first() {
-            let trimmed = tab.url.trim();
-            let is_placeholder = trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("about:blank")
-                || trimmed.eq_ignore_ascii_case(crate::config::HOME_PAGE_URL);
-            if !is_placeholder {
-                total += 1;
-            }
-        }
-    }
-    total
+    session.meaningful_open_tab_count()
 }
 
 pub(super) fn should_clear_history_on_exit(
     is_private: bool,
     is_secondary_window: bool,
     clear_history_on_exit: bool,
+    closing_after_merge: bool,
 ) -> bool {
-    !is_private && !is_secondary_window && clear_history_on_exit
+    !is_private && !is_secondary_window && !closing_after_merge && clear_history_on_exit
+}
+
+pub(super) fn can_accept_copydata(
+    shutting_down: bool,
+    modal_depth: u32,
+    closing_after_merge: bool,
+    updating_shutdown: bool,
+) -> bool {
+    !shutting_down && modal_depth == 0 && !closing_after_merge && !updating_shutdown
+}
+
+pub(super) fn is_secondary_launch(args: &LaunchArgs) -> bool {
+    args.force_new_window || args.detach_tab_file.is_some()
 }
 
 pub(super) fn build_close_confirm_prompt(
@@ -602,6 +605,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
     let hover_visible_flag = popup_host.hover_visible_flag();
     let find_visible_flag = popup_host.find_visible_flag();
 
+    let is_secondary_window = is_secondary_launch(&args);
     let mut app = BrowserApp::new(
         hwnd,
         url_edit,
@@ -613,7 +617,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         find_visible_flag,
         paths,
         is_private,
-        args.force_new_window,
+        is_secondary_window,
         dpi_scale,
         client_w,
         client_h,
@@ -623,8 +627,17 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
     app.was_maximized = start_maximized;
     app.apply_dwm_attributes();
     let glass_active = Rc::clone(&app.glass_active_flag);
-    app.init_webview_and_initial_tabs();
-    app.apply_launch_urls(&args.open_urls);
+    let startup_detach_payload = args
+        .detach_tab_file
+        .as_deref()
+        .and_then(consume_detach_tab_payload_file);
+    if let Some(detach_payload) = startup_detach_payload {
+        app.apply_transferred_tab_on_startup(detach_payload);
+        app.init_webview_and_initial_tabs();
+    } else {
+        app.init_webview_and_initial_tabs();
+        app.apply_launch_urls(&args.open_urls);
+    }
     let show_cmd = if start_maximized {
         SW_SHOWMAXIMIZED
     } else {
@@ -1489,6 +1502,17 @@ pub(super) fn exec_deferred_ops(
             DeferredWinOp::CancelTabSwitcherCtrlTimer => unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_ID_TAB_SWITCHER_CTRL);
             },
+            DeferredWinOp::ArmExternalDropExpiryTimer => unsafe {
+                SetTimer(
+                    Some(hwnd),
+                    TIMER_ID_EXTERNAL_DROP_EXPIRY,
+                    EXTERNAL_DROP_EXPIRY_MS,
+                    None,
+                );
+            },
+            DeferredWinOp::CancelExternalDropExpiryTimer => unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_EXTERNAL_DROP_EXPIRY);
+            },
             DeferredWinOp::FocusUrlEdit => unsafe {
                 if IsWindow(Some(url_edit)).as_bool() {
                     let _ = SetFocus(Some(url_edit));
@@ -1578,6 +1602,42 @@ pub(super) fn exec_deferred_ops(
                     let next_ops = with_ctx(hwnd, |ctx| {
                         if let Ok(mut app) = ctx.app.try_borrow_mut() {
                             app.finish_detach_tab_to_new_window(tab_id, drop_screen_pos);
+                            app.take_deferred_ops()
+                        } else {
+                            Vec::new()
+                        }
+                    });
+                    if let Some(nops) = next_ops {
+                        exec_deferred_ops(hwnd, url_edit, popup_host, nops);
+                    }
+                }
+            }
+            DeferredWinOp::ConfirmMergeDirtyTab {
+                tab_id,
+                target_hwnd,
+                drop_screen_pos,
+            } => {
+                let (theme, dpi, anims) = dialog_context(hwnd);
+                let confirmed = show_tracked_modal_dialog(
+                    hwnd,
+                    &DialogSpec {
+                        title: "Kaydedilmemiş Form Verisi",
+                        message: "Kaydedilmemiş form verisi olabilir. Sekmeyi diğer pencereye birleştirmek istiyor musunuz?",
+                        tone: DialogTone::Warning,
+                        primary_label: "Birleştir",
+                        secondary_label: Some("İptal"),
+                        default_secondary: true,
+                        checkbox_label: None,
+                        animations_enabled: anims,
+                    },
+                    theme,
+                    dpi,
+                )
+                .confirmed;
+                if confirmed {
+                    let next_ops = with_ctx(hwnd, |ctx| {
+                        if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                            app.finish_merge_tab_to_window(tab_id, target_hwnd, drop_screen_pos);
                             app.take_deferred_ops()
                         } else {
                             Vec::new()
@@ -1825,6 +1885,33 @@ unsafe extern "system" fn main_wnd_proc(
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         return LRESULT(0);
     }
+    if msg != 0 && msg == tab_drag_hover_msg_id() {
+        let hovering = wparam.0 != 0;
+        if let Some(ops) = with_ctx(hwnd, |ctx| {
+            if ctx.shutting_down.get() {
+                return Vec::new();
+            }
+            if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                if app.external_tab_drag_hover != hovering {
+                    app.external_tab_drag_hover = hovering;
+                    app.invalidate();
+                }
+                if hovering {
+                    app.deferred_ops
+                        .push(DeferredWinOp::ArmExternalDropExpiryTimer);
+                } else {
+                    app.deferred_ops
+                        .push(DeferredWinOp::CancelExternalDropExpiryTimer);
+                }
+                app.take_deferred_ops()
+            } else {
+                Vec::new()
+            }
+        }) {
+            run_deferred_ops(hwnd, ops);
+        }
+        return LRESULT(0);
+    }
     if matches!(
         msg,
         WM_TIMER
@@ -2055,7 +2142,13 @@ unsafe extern "system" fn main_wnd_proc(
                     let Ok(app) = ctx.app.try_borrow() else {
                         return IDC_ARROW;
                     };
-                    if app.tab_drag.as_ref().is_some_and(|d| d.active && d.detach_ready) {
+                    if app
+                        .tab_drag
+                        .as_ref()
+                        .is_some_and(|d| d.active && d.merge_target_hwnd.is_some())
+                    {
+                        IDC_HAND
+                    } else if app.tab_drag.as_ref().is_some_and(|d| d.active && d.detach_ready) {
                         IDC_SIZEALL
                     } else if app.dragging_split || app.hovered_target == HitTarget::SplitDivider {
                         IDC_SIZEWE
@@ -2594,20 +2687,65 @@ unsafe extern "system" fn main_wnd_proc(
                 let len = cds.cbData as usize;
                 if !cds.lpData.is_null() && len > 0 && len <= MAX_COPYDATA_BYTES {
                     let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, len);
-                    if let Some(urls) = decode_copydata_urls(cds.dwData, bytes) {
-                        if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Some(payload) = decode_transferred_tab(cds.dwData, bytes) {
+                        let accepted = with_ctx(hwnd, |ctx| {
+                            if ctx.shutting_down.get() || ctx.modal_depth.get() > 0 {
+                                return None;
+                            }
                             if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                                if !can_accept_copydata(
+                                    ctx.shutting_down.get(),
+                                    ctx.modal_depth.get(),
+                                    app.closing_after_merge,
+                                    app.updating_shutdown,
+                                ) {
+                                    return None;
+                                }
+                                app.accept_merged_tab(payload);
+                                Some(app.take_deferred_ops())
+                            } else {
+                                None
+                            }
+                        })
+                        .flatten();
+                        if let Some(ops) = accepted {
+                            run_deferred_ops(hwnd, ops);
+                            if IsIconic(hwnd).as_bool() {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                            }
+                            let _ = SetForegroundWindow(hwnd);
+                            return LRESULT(1);
+                        }
+                        return LRESULT(0);
+                    }
+                    if let Some(urls) = decode_copydata_urls(cds.dwData, bytes) {
+                        let accepted = with_ctx(hwnd, |ctx| {
+                            if ctx.shutting_down.get() || ctx.modal_depth.get() > 0 {
+                                return None;
+                            }
+                            if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                                if !can_accept_copydata(
+                                    ctx.shutting_down.get(),
+                                    ctx.modal_depth.get(),
+                                    app.closing_after_merge,
+                                    app.updating_shutdown,
+                                ) {
+                                    return None;
+                                }
                                 for url in urls {
                                     app.open_new_tab(url);
                                 }
-                                app.take_deferred_ops()
+                                Some(app.take_deferred_ops())
                             } else {
-                                Vec::new()
+                                None
                             }
-                        }) {
+                        })
+                        .flatten();
+                        if let Some(ops) = accepted {
                             run_deferred_ops(hwnd, ops);
+                            return LRESULT(1);
                         }
-                        return LRESULT(1);
+                        return LRESULT(0);
                     }
                 }
             }
@@ -2773,6 +2911,16 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Some(ops) = committed {
                     run_deferred_ops(hwnd, ops);
                 }
+            } else if wparam.0 == TIMER_ID_EXTERNAL_DROP_EXPIRY {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_EXTERNAL_DROP_EXPIRY);
+                let _ = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        if app.external_tab_drag_hover {
+                            app.external_tab_drag_hover = false;
+                            app.invalidate();
+                        }
+                    }
+                });
             }
             LRESULT(0)
         }
@@ -2995,6 +3143,7 @@ unsafe extern "system" fn main_wnd_proc(
                             app.is_private,
                             app.is_secondary_window,
                             app.settings.clear_history_on_exit,
+                            app.closing_after_merge,
                         ) {
                             if let Some(ref db) = app.db {
                                 let _ = db.clear_history();
@@ -3080,7 +3229,7 @@ unsafe extern "system" fn main_wnd_proc(
                             total_tabs,
                             has_active_dl,
                             app.settings.confirm_close_multiple_tabs,
-                            app.updating_shutdown,
+                            app.updating_shutdown || app.closing_after_merge,
                         )
                     })
                     .unwrap_or((1, false, true, false))
@@ -3130,6 +3279,7 @@ unsafe extern "system" fn main_wnd_proc(
                         app.is_private,
                         app.is_secondary_window,
                         app.settings.clear_history_on_exit,
+                        app.closing_after_merge,
                     ) {
                         if let Some(ref db) = app.db {
                             let _ = db.clear_history();

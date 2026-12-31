@@ -63,6 +63,7 @@ fn sample_popover_data() -> PopoverData {
         target_tab_is_visible: false,
         target_tab_can_split: true,
         can_detach_to_window: true,
+        can_merge_to_other_window: false,
         target_has_right_tabs: true,
         target_has_other_tabs: true,
         can_reopen_closed: true,
@@ -1891,22 +1892,30 @@ fn wave3b_tab_context_menu_move_to_new_window_enabled_and_disabled_states() {
             )
     }));
 
-    // 3. Verify the exact eligibility rule against BrowserSession (single tab vs multi-tab vs active_download).
+    // 3. Verify the exact eligibility rule against BrowserSession using meaningful_open_tab_count:
+    //    default 3-workspace session with 1 tab in Genel has total_tab_count()==3 but
+    //    meaningful_open_tab_count()==1, so single-tab detach MUST be blocked while merge IS allowed!
     let mut session = BrowserSession::new_default(1000);
-    // Reduce to 1 workspace with 1 tab -> total_tab_count() == 1 -> cannot detach.
-    while session.workspaces().len() > 1 {
-        let ws_id = session.workspaces().last().unwrap().id;
-        let _ = session.delete_workspace(ws_id, 1001);
-    }
-    assert_eq!(session.total_tab_count(), 1);
+    assert_eq!(session.total_tab_count(), 3);
+    assert_eq!(session.meaningful_open_tab_count(), 1);
     let t1 = session.focused_tab_id();
     let can_detach = |s: &BrowserSession, tid| {
-        s.total_tab_count() > 1 && s.tab(tid).is_some_and(|t| !t.active_download)
+        s.meaningful_open_tab_count() > 1 && s.tab(tid).is_some_and(|t| !t.active_download)
     };
-    assert!(!can_detach(&session, t1), "single tab must not be detachable");
+    let can_merge = |s: &BrowserSession, tid, has_other_window: bool| {
+        has_other_window && s.tab(tid).is_some_and(|t| !t.active_download)
+    };
+    assert!(
+        !can_detach(&session, t1),
+        "single-tab window with 3 default workspaces must NOT be detachable"
+    );
+    assert!(
+        can_merge(&session, t1, true),
+        "single-tab window MUST still be mergeable into another open window"
+    );
 
     let t2 = session.open_tab("https://example.com".to_string(), 1002);
-    assert_eq!(session.total_tab_count(), 2);
+    assert_eq!(session.meaningful_open_tab_count(), 2);
     assert!(can_detach(&session, t2), "multi-tab without download must be detachable");
 
     session.tab_mut(t2).unwrap().active_download = true;
@@ -1914,6 +1923,30 @@ fn wave3b_tab_context_menu_move_to_new_window_enabled_and_disabled_states() {
         !can_detach(&session, t2),
         "tab with active_download must not be detachable"
     );
+    assert!(
+        !can_merge(&session, t2, true),
+        "tab with active_download must not be mergeable"
+    );
+
+    // 4. Verify "Diğer Pencereye Birleştir" menu row visibility & action in TabContextMenu.
+    let mut merge_data = sample_popover_data();
+    merge_data.can_detach_to_window = false;
+    merge_data.can_merge_to_other_window = true;
+    let (mw, mh) = popover_preferred_size(&PopupKind::TabContextMenu(7), &merge_data, 1.0);
+    let (regs_merge, _, _) =
+        build_popover_regions_with_scroll(&PopupKind::TabContextMenu(7), &merge_data, mw, mh, 1.0, 0);
+    assert!(regs_merge.iter().any(|r| {
+        r.action == Some(PopupAction::MergeTabToOtherWindow(7))
+            && matches!(
+                &r.kind,
+                RegionKind::MenuRow { label, disabled, .. }
+                    if label == "Diğer Pencereye Birleştir" && !disabled
+            )
+    }));
+    // When no other window exists (can_merge_to_other_window == false), row is hidden.
+    assert!(!regs_enabled.iter().any(|r| {
+        r.action == Some(PopupAction::MergeTabToOtherWindow(7))
+    }));
 }
 
 #[test]
@@ -2053,4 +2086,110 @@ fn tab_search_keyboard_selection_excludes_inline_close_button() {
     assert_eq!(kb_actions[0], Some(PopupAction::FocusMediaTab(1, 1)));
     assert_eq!(kb_actions[1], Some(PopupAction::FocusMediaTab(1, 2)));
     assert_eq!(kb_actions[2], Some(PopupAction::ReopenClosedTabAt(0)));
+}
+
+#[test]
+fn library_drawer_scrolls_up_to_50_items_across_history_bookmarks_and_downloads() {
+    let mut data = sample_popover_data();
+    data.history = (1..=60i64)
+        .map(|i| HistoryEntry {
+            id: i,
+            url: format!("https://video.example.com/watch?v={i}"),
+            title: format!("Video #{i}"),
+            visit_count: if i % 2 == 0 { 2 } else { 1 },
+            last_visited_ms: 100_000 - i,
+        })
+        .collect();
+    data.bookmarks = (1..=35i64)
+        .map(|i| Bookmark {
+            id: i,
+            url: format!("https://bm{i}.example.com/"),
+            title: format!("Bookmark #{i}"),
+            group_name: "Genel".to_string(),
+            created_ms: 100_000 - i,
+        })
+        .collect();
+    data.downloads = (1..=30i64)
+        .map(|i| DownloadEntry {
+            id: i,
+            url: format!("https://dl.example.com/file-{i}.zip"),
+            filename: format!("file-{i}.zip"),
+            dest_path: format!(r"C:\Downloads\file-{i}.zip"),
+            status: "completed".to_string(),
+            created_ms: 100_000 - i,
+            bytes_received: 1024,
+            total_bytes: Some(1024),
+        })
+        .collect();
+
+    // 1. History tab: caps at 50 (not 8!), exposes content_clip & max_scroll > 0, and item #50 is reachable at max_scroll.
+    let hist_kind = PopupKind::LibraryDrawer(LibraryTab::History);
+    let (w, h) = popover_preferred_size(&hist_kind, &data, 1.0);
+    let (regs0, max_scroll, clip_opt) =
+        build_popover_regions_with_scroll(&hist_kind, &data, w, h, 1.0, 0);
+    let clip = clip_opt.expect("LibraryDrawer(History) must have scrollable content_clip");
+    assert!(max_scroll > 0, "50 history items must scroll");
+    let nav_count = regs0
+        .iter()
+        .filter(|r| {
+            matches!(
+                &r.action,
+                Some(PopupAction::Navigate(u)) if u.starts_with("https://video.example.com/")
+            )
+        })
+        .count();
+    assert_eq!(nav_count, 50, "LibraryDrawer must expose up to 50 items");
+
+    let (regs_end, _, _) =
+        build_popover_regions_with_scroll(&hist_kind, &data, w, h, 1.0, max_scroll);
+    let item50 = regs_end
+        .iter()
+        .find(|r| {
+            r.action
+                == Some(PopupAction::Navigate(
+                    "https://video.example.com/watch?v=50".to_string(),
+                ))
+        })
+        .expect("50th history item must exist");
+    assert!(
+        item50.rect.y >= clip.y && item50.rect.bottom() <= clip.bottom(),
+        "50th item {:?} must scroll into clip {:?}",
+        item50.rect,
+        clip
+    );
+    let hit50 = hit_test_popover_scrolled(
+        &hist_kind,
+        &data,
+        w,
+        h,
+        1.0,
+        max_scroll,
+        item50.rect.x + item50.rect.w / 2,
+        item50.rect.y + item50.rect.h / 2,
+    );
+    assert_eq!(
+        hit50,
+        Some(PopupAction::Navigate(
+            "https://video.example.com/watch?v=50".to_string()
+        ))
+    );
+
+    // 2. Bookmarks & Downloads tabs also scroll cleanly and render without panics.
+    for tab in [LibraryTab::Bookmarks, LibraryTab::Downloads] {
+        let kind = PopupKind::LibraryDrawer(tab);
+        let (_, ms, c) = build_popover_regions_with_scroll(&kind, &data, w, h, 1.0, 0);
+        assert!(c.is_some(), "LibraryDrawer({tab:?}) must expose content_clip");
+        assert!(ms > 0, "LibraryDrawer({tab:?}) must be scrollable");
+        let buf = render_popover_bgra_scrolled(
+            &kind,
+            &data,
+            theme_by_id(ThemeId::default()),
+            1.0,
+            w as u32,
+            h as u32,
+            None,
+            ms,
+        );
+        assert_eq!(buf.len(), (w * h * 4) as usize);
+    }
 }

@@ -79,6 +79,8 @@ impl<'a> ChromeRenderState<'a> {
             tab_drag_hover_bookmarks_bar: false,
             tab_drag_hover_bookmark_folder: None,
             drag_detach_ready: false,
+            drag_merge_ready: false,
+            external_tab_drop_target: false,
             tab_favicons: empty_favicons(),
             bookmark_bar_entries: &[],
             bookmark_drag_source_idx: None,

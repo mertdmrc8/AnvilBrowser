@@ -396,10 +396,14 @@ impl BrowserApp {
             }
             None => (false, false, false, false, false, false, false, false, false, false),
         };
-        let can_detach_to_window = self.session.total_tab_count() > 1
+        let can_detach_to_window = self.session.meaningful_open_tab_count() > 1
             && target_tab
                 .and_then(|tid| self.session.tab(tid))
                 .is_some_and(|t| !t.active_download);
+        let can_merge_to_other_window = target_tab
+            .and_then(|tid| self.session.tab(tid))
+            .is_some_and(|t| !t.active_download)
+            && find_any_other_anvil_window(self.hwnd, self.is_private).is_some();
         let can_reopen_closed = self.session.can_reopen_closed_tab();
         let command_palette_items = if matches!(self.last_popover_kind, Some(PopupKind::CommandPalette)) {
             self.build_command_palette_items(&self.command_palette_query)
@@ -435,8 +439,8 @@ impl BrowserApp {
         } else if let Some(ref db) = self.db {
             (
                 db.list_bookmarks().unwrap_or_default(),
-                db.search_history("", 16).unwrap_or_default(),
-                db.list_downloads(16).unwrap_or_default(),
+                db.search_history("", 50).unwrap_or_default(),
+                db.list_downloads(50).unwrap_or_default(),
             )
         } else {
             (Vec::new(), Vec::new(), Vec::new())
@@ -525,6 +529,7 @@ impl BrowserApp {
             target_tab_is_visible: target_is_visible,
             target_tab_can_split: target_can_split,
             can_detach_to_window,
+            can_merge_to_other_window,
             target_has_right_tabs,
             target_has_other_tabs,
             can_reopen_closed,
@@ -2059,6 +2064,15 @@ impl BrowserApp {
                 self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.detach_tab_to_new_window(tab_id, None);
+            }
+            PopupAction::MergeTabToOtherWindow(tab_id) => {
+                self.set_last_popover_kind(None);
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                if let Some(target_hwnd) = find_any_other_anvil_window(self.hwnd, self.is_private) {
+                    self.merge_tab_to_window(tab_id, target_hwnd, None);
+                } else {
+                    self.show_toast("Birleştirilecek başka pencere bulunamadı");
+                }
             }
             PopupAction::MoveTabWorkspace(tab_id, ws_id) => {
                 let now_ms = now_epoch_ms();

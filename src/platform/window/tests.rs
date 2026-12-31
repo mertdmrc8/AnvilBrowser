@@ -950,7 +950,7 @@ fn close_confirm_prompt_warns_on_multiple_tabs_and_active_downloads_and_skips_up
     // Disabled multi-tab confirmation skips warning when no downloads are active.
     assert!(build_close_confirm_prompt(6, false, false, false).is_none());
 
-    // Auto-updater shutdown never blocks on confirmation.
+    // Auto-updater or post-merge auto-close shutdown never blocks on confirmation.
     assert!(build_close_confirm_prompt(12, true, true, true).is_none());
 }
 
@@ -1722,10 +1722,105 @@ fn preserved_password_meta_search_suggestions_and_secondary_exit_guards() {
         None
     );
 
-    // 3. Secondary & private windows must never trigger clear_history_on_exit wipe.
-    assert!(should_clear_history_on_exit(false, false, true));
-    assert!(!should_clear_history_on_exit(false, false, false));
-    assert!(!should_clear_history_on_exit(false, true, true));
-    assert!(!should_clear_history_on_exit(true, false, true));
-    assert!(!should_clear_history_on_exit(true, true, true));
+    // 3. Secondary, private, & closing-after-merge windows must never trigger clear_history_on_exit wipe.
+    assert!(should_clear_history_on_exit(false, false, true, false));
+    assert!(!should_clear_history_on_exit(false, false, false, false));
+    assert!(!should_clear_history_on_exit(false, true, true, false));
+    assert!(!should_clear_history_on_exit(true, false, true, false));
+    assert!(!should_clear_history_on_exit(true, true, true, false));
+    assert!(!should_clear_history_on_exit(false, false, true, true));
+}
+
+#[test]
+fn v0101_copydata_guard_detach_secondary_and_spa_history_dedup() {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use crate::single_instance::LaunchArgs;
+    use crate::storage::BrowserDb;
+    use super::app_core::record_history_visit_with_db;
+    use super::wnd_proc::{can_accept_copydata, is_secondary_launch};
+
+    // 1. WM_COPYDATA guard rejects dying/modal/updating/closing-after-merge windows.
+    assert!(can_accept_copydata(false, 0, false, false));
+    assert!(!can_accept_copydata(true, 0, false, false));
+    assert!(!can_accept_copydata(false, 1, false, false));
+    assert!(!can_accept_copydata(false, 0, true, false));
+    assert!(!can_accept_copydata(false, 0, false, true));
+
+    // 2. --detach-tab-file implies is_secondary_window even without --new-window.
+    let base_args = LaunchArgs::default();
+    assert!(!is_secondary_launch(&base_args));
+    let new_win_args = LaunchArgs {
+        force_new_window: true,
+        ..LaunchArgs::default()
+    };
+    assert!(is_secondary_launch(&new_win_args));
+    let detach_args = LaunchArgs {
+        detach_tab_file: Some(PathBuf::from("anvil-detach-1-1.json")),
+        ..LaunchArgs::default()
+    };
+    assert!(is_secondary_launch(&detach_args));
+
+    // 3. SPA UrlChanged + NavigationCompleted history deduplication & title update.
+    let db = BrowserDb::open_in_memory().expect("in-memory db");
+    let mut last_rec: HashMap<crate::session::TabId, (String, u64)> = HashMap::new();
+
+    // Internal pages are never recorded.
+    record_history_visit_with_db(&mut last_rec, &db, 1, "anvil://home", "Yeni Sekme", 1_000);
+    assert!(db.search_history("", 10).unwrap().is_empty());
+
+    // First SPA pushState UrlChanged records visit_count = 1.
+    record_history_visit_with_db(
+        &mut last_rec,
+        &db,
+        1,
+        "https://www.youtube.com/watch?v=abc123",
+        "",
+        10_000,
+    );
+    // NavigationCompleted 800ms later for same URL (or same base + #hash) refreshes title without bumping count.
+    record_history_visit_with_db(
+        &mut last_rec,
+        &db,
+        1,
+        "https://www.youtube.com/watch?v=abc123",
+        "Rust Conf Keynote",
+        10_800,
+    );
+    record_history_visit_with_db(
+        &mut last_rec,
+        &db,
+        1,
+        "https://www.youtube.com/watch?v=abc123#t=30",
+        "Rust Conf Keynote",
+        11_200,
+    );
+    let rows = db.search_history("", 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title, "Rust Conf Keynote");
+    assert_eq!(rows[0].visit_count, 1);
+
+    // Navigating to a second SPA route on the same tab records immediately even within 5s.
+    record_history_visit_with_db(
+        &mut last_rec,
+        &db,
+        1,
+        "https://www.youtube.com/watch?v=xyz789",
+        "Next Video",
+        12_000,
+    );
+    assert_eq!(db.search_history("", 10).unwrap().len(), 2);
+
+    // Revisiting the same URL after > 5s increments visit_count.
+    record_history_visit_with_db(
+        &mut last_rec,
+        &db,
+        1,
+        "https://www.youtube.com/watch?v=xyz789",
+        "Next Video",
+        20_000,
+    );
+    let updated = db.search_history("Next Video", 10).unwrap();
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].visit_count, 2);
 }

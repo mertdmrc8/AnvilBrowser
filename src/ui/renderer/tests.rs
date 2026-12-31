@@ -1576,3 +1576,79 @@ fn wave3b_drag_detach_ready_banner_wcag_aa_and_visual_feedback_across_8_themes()
         }
     }
 }
+
+#[test]
+fn v0101_drag_merge_ready_and_external_drop_target_banners_wcag_aa_across_8_themes() {
+    use crate::config::TabBarPosition;
+    use crate::theme::contrast_ratio;
+    use crate::ui::layout::{compute_layout_with_options, LayoutOptions};
+
+    // 1. All 8 themes keep WCAG AA >= 4.5:1 on the transfer banner palette,
+    //    with D1c comic-paper ink outline & hard offset shadow intact.
+    for theme in all_themes() {
+        let (pill_bg, pill_fg, pill_border, hard_shadow) = detach_banner_palette(theme);
+        let ratio = contrast_ratio(pill_fg, pill_bg);
+        assert!(
+            ratio >= 4.5,
+            "merge/drop banner on theme {} has contrast {ratio:.2} < 4.5",
+            theme.name
+        );
+        if theme.id == ThemeId::SwissNewsprint {
+            assert_eq!(pill_border, theme.fg);
+            assert_eq!(hard_shadow, Some(theme.fg));
+        }
+    }
+
+    // 2. Both `drag_merge_ready` (source window) and `external_tab_drop_target` (target window)
+    //    visibly render distinct feedback across Left & Top tab bars on all 8 themes.
+    let mut renderer = ChromeRenderer::new();
+    let tab_ids = [1u64, 2, 3];
+    let ws_ids = [1u64, 2, 3];
+
+    for pos in [TabBarPosition::Left, TabBarPosition::Top] {
+        let layout = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            true,
+            false,
+            None,
+            &tab_ids,
+            0,
+            &ws_ids,
+            LayoutOptions {
+                tab_bar_position: pos,
+                ..LayoutOptions::default()
+            },
+        );
+        for theme in all_themes() {
+            let mut base = ChromeRenderState::sample(theme, &layout);
+            base.dragging_tab_id = Some(1);
+            base.drag_insert_slot = Some(2);
+            let buf_base = renderer.render_to_bgra(1280, 720, &base).to_vec();
+
+            let mut merge_src = ChromeRenderState::sample(theme, &layout);
+            merge_src.dragging_tab_id = Some(1);
+            merge_src.drag_insert_slot = Some(2);
+            merge_src.drag_merge_ready = true;
+            let buf_merge_src = renderer.render_to_bgra(1280, 720, &merge_src).to_vec();
+            assert_ne!(
+                buf_base, buf_merge_src,
+                "drag_merge_ready=true must visibly alter chrome on {:?} / {}",
+                pos, theme.name
+            );
+
+            let idle = ChromeRenderState::sample(theme, &layout);
+            let buf_idle = renderer.render_to_bgra(1280, 720, &idle).to_vec();
+
+            let mut drop_tgt = ChromeRenderState::sample(theme, &layout);
+            drop_tgt.external_tab_drop_target = true;
+            let buf_drop_tgt = renderer.render_to_bgra(1280, 720, &drop_tgt).to_vec();
+            assert_ne!(
+                buf_idle, buf_drop_tgt,
+                "external_tab_drop_target=true must visibly render target banner & drop border on {:?} / {}",
+                pos, theme.name
+            );
+        }
+    }
+}

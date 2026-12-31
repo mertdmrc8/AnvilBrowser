@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use windows::Win32::Foundation::{
-    HWND, LPARAM, RECT, WPARAM,
+    HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    InvalidateRect, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
+    InvalidateRect, ScreenToClient, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB,
     DIB_RGB_COLORS, HDC, SRCCOPY,
 };
@@ -25,7 +25,7 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowPlacement, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
     SetWindowPos, GWL_STYLE, HWND_TOP, SHOW_WINDOW_CMD, SWP_NOACTIVATE, SW_SHOWMAXIMIZED,
-    WINDOWPLACEMENT, WM_APP, WS_MAXIMIZE, WS_THICKFRAME,
+    WINDOWPLACEMENT, WM_APP, WM_CLOSE, WS_MAXIMIZE, WS_THICKFRAME,
 };
 
 use crate::adblock_engine::AdblockService;
@@ -79,11 +79,13 @@ pub(super) const TIMER_ID_SHIELD_THROTTLE: usize = 7;
 pub(super) const TIMER_ID_SIDEBAR_HOVER_EXPAND: usize = 8;
 pub(super) const TIMER_ID_SIDEBAR_HOVER_COLLAPSE: usize = 9;
 pub(super) const TIMER_ID_TAB_SWITCHER_CTRL: usize = 10;
+pub(super) const TIMER_ID_EXTERNAL_DROP_EXPIRY: usize = 11;
 pub(super) const MAINTENANCE_INTERVAL_MS: u32 = 2000;
 pub(super) const HOVER_PREVIEW_DELAY_MS: u32 = 80;
 pub(super) const SIDEBAR_HOVER_EXPAND_MS: u32 = 120;
 pub(super) const SIDEBAR_HOVER_COLLAPSE_MS: u32 = 220;
 pub(super) const TAB_SWITCHER_CTRL_POLL_MS: u32 = 40;
+pub(super) const EXTERNAL_DROP_EXPIRY_MS: u32 = 3_000;
 pub(super) const ANIM_FRAME_MS: u32 = 16;
 pub(super) const CLIPBOARD_CLEAR_MS: u32 = 30_000;
 pub(super) const TOAST_HIDE_MS: u32 = 4_000;
@@ -167,14 +169,18 @@ pub(super) struct TabDragState {
     pub(super) hover_bookmarks_bar: bool,
     pub(super) hover_bookmark_folder: Option<usize>,
     pub(super) detach_ready: bool,
+    pub(super) merge_target_hwnd: Option<HWND>,
+    pub(super) merge_hover_last_ping: Option<Instant>,
 }
 
 /// Spawns a new independent AnvilBrowser process for a detached tab, optionally positioned
-/// at `drop_screen_pos`. Passes `--` before `url` so URLs beginning with `-` can never inject flags.
+/// at `drop_screen_pos` and handing off full tab state via `detach_tab_file`. Passes `--` before
+/// `url` so URLs beginning with `-` can never inject flags.
 pub(super) fn spawn_detached_tab_window(
     url: &str,
     is_private: bool,
     drop_screen_pos: Option<(i32, i32)>,
+    detach_tab_file: Option<&Path>,
 ) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -187,6 +193,9 @@ pub(super) fn spawn_detached_tab_window(
     }
     if let Some((x, y)) = drop_screen_pos {
         cmd.arg("--window-pos").arg(format!("{x},{y}"));
+    }
+    if let Some(payload_path) = detach_tab_file {
+        cmd.arg("--detach-tab-file").arg(payload_path);
     }
     let trimmed = url.trim();
     if !trimmed.is_empty() {
@@ -524,11 +533,18 @@ pub(super) enum DeferredWinOp {
     CancelSidebarHoverCollapseTimer,
     ArmTabSwitcherCtrlTimer,
     CancelTabSwitcherCtrlTimer,
+    ArmExternalDropExpiryTimer,
+    CancelExternalDropExpiryTimer,
     FocusUrlEdit,
     SetUrlEditTextAndFocusEnd(String),
     ConfirmCloseTab(TabId),
     ConfirmDetachDirtyTab {
         tab_id: TabId,
+        drop_screen_pos: Option<(i32, i32)>,
+    },
+    ConfirmMergeDirtyTab {
+        tab_id: TabId,
+        target_hwnd: HWND,
         drop_screen_pos: Option<(i32, i32)>,
     },
     ConfirmDeleteWorkspace {
@@ -596,6 +612,7 @@ pub(crate) struct BrowserApp {
         RefCell<HashMap<String, (std::time::SystemTime, Option<String>)>>,
     pub(super) download_size_cache: RefCell<HashMap<String, Option<u64>>>,
     pub(super) last_preview_capture: HashMap<TabId, (Instant, String)>,
+    pub(super) last_recorded_history: HashMap<TabId, (String, u64)>,
     pub(super) last_shield_paint: Option<Instant>,
     pub(super) shield_paint_pending: bool,
     pub(super) pending_autocomplete_query: Option<String>,
@@ -603,6 +620,8 @@ pub(crate) struct BrowserApp {
     pub(super) update_state: UpdateUiState,
     pub(super) update_check_silent: bool,
     pub(super) updating_shutdown: bool,
+    pub(super) closing_after_merge: bool,
+    pub(super) external_tab_drag_hover: bool,
     pub(super) update_tx: mpsc::Sender<UpdateEvent>,
     pub(super) update_rx: Receiver<UpdateEvent>,
     pub(super) update_cancel: Arc<AtomicBool>,
@@ -716,6 +735,36 @@ pub(super) struct WindowContext {
 }
 
 
+/// Records a history visit in `db` for `tab_id` unless the same fragment-stripped URL was already
+/// recorded for this tab within the last 5 seconds (in which case only the title is refreshed so
+/// `UrlChanged` + `NavigationCompleted` do not double-count `visit_count`).
+pub(super) fn record_history_visit_with_db(
+    last_recorded: &mut HashMap<TabId, (String, u64)>,
+    db: &BrowserDb,
+    tab_id: TabId,
+    url: &str,
+    title: &str,
+    now_ms: u64,
+) {
+    if extract_domain(url).is_none() {
+        return;
+    }
+    let key = url.split('#').next().unwrap_or(url);
+    let is_recent_dup = last_recorded
+        .get(&tab_id)
+        .is_some_and(|(prev_key, prev_ms)| {
+            prev_key == key && now_ms.saturating_sub(*prev_ms) <= 5_000
+        });
+    if is_recent_dup {
+        if !title.trim().is_empty() {
+            let _ = db.update_history_title(url, title);
+        }
+        return;
+    }
+    let _ = db.add_history(url, title, now_ms as i64);
+    last_recorded.insert(tab_id, (key.to_string(), now_ms));
+}
+
 impl BrowserApp {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -788,23 +837,27 @@ impl BrowserApp {
                     ),
                     StartupBehavior::OpenHomepage => {
                         let start_url = settings.resolved_homepage_url();
-                        let s = BrowserSession::load_workspaces_fresh_start(
+                        let s = BrowserSession::load_workspaces_fresh_start_ex(
                             &paths.session_file(),
                             &start_url,
                             settings.default_zoom_factor(),
                             now_ms,
+                            !settings.clear_history_on_exit,
                         );
-                        (s, false)
+                        let dirty = !s.closed_tabs().is_empty();
+                        (s, dirty)
                     }
                     StartupBehavior::OpenNewTab => {
                         let start_url = settings.resolved_new_tab_url();
-                        let s = BrowserSession::load_workspaces_fresh_start(
+                        let s = BrowserSession::load_workspaces_fresh_start_ex(
                             &paths.session_file(),
                             &start_url,
                             settings.default_zoom_factor(),
                             now_ms,
+                            !settings.clear_history_on_exit,
                         );
-                        (s, false)
+                        let dirty = !s.closed_tabs().is_empty();
+                        (s, dirty)
                     }
                 }
             };
@@ -984,6 +1037,7 @@ impl BrowserApp {
             home_favicon_cache: RefCell::new(HashMap::new()),
             download_size_cache: RefCell::new(HashMap::new()),
             last_preview_capture: HashMap::new(),
+            last_recorded_history: HashMap::new(),
             last_shield_paint: None,
             shield_paint_pending: false,
             pending_autocomplete_query: None,
@@ -991,6 +1045,8 @@ impl BrowserApp {
             update_state: UpdateUiState::Idle,
             update_check_silent: false,
             updating_shutdown: false,
+            closing_after_merge: false,
+            external_tab_drag_hover: false,
             update_tx,
             update_rx,
             update_cancel: Arc::new(AtomicBool::new(false)),
@@ -2442,6 +2498,125 @@ impl BrowserApp {
         }
     }
 
+    pub(super) fn apply_transferred_tab_on_startup(
+        &mut self,
+        payload: crate::single_instance::TransferredTabPayload,
+    ) {
+        let first_tab = self.session.focused_tab_id();
+        if !self.session.apply_transferred_tab_to(first_tab, &payload) {
+            return;
+        }
+        if let Some(tab) = self.session.tab_mut(first_tab) {
+            if payload.title.trim().is_empty() {
+                if let Some(route) = canonical_internal_url(&tab.url) {
+                    tab.title = Self::internal_page_title(route).to_string();
+                }
+            }
+            if tab.history.entries.len() > 1 {
+                self.history_desynced_tabs.insert(first_tab);
+            }
+        }
+        if let Some(url) = self.session.tab(first_tab).map(|t| t.url.clone()) {
+            if !is_internal_url(&url) {
+                self.load_tab_favicon_from_cache(first_tab, &url);
+            }
+        }
+        self.sync_layout_and_views();
+        self.sync_active_tab_indicator_target(false);
+        self.sync_url_display();
+        self.refresh_password_match_cache();
+        self.refresh_bookmark_star_state();
+        self.invalidate();
+    }
+
+    pub(super) fn accept_merged_tab(
+        &mut self,
+        payload: crate::single_instance::TransferredTabPayload,
+    ) {
+        self.external_tab_drag_hover = false;
+        self.deferred_ops
+            .push(DeferredWinOp::CancelExternalDropExpiryTimer);
+        self.dismiss_tab_scoped_popovers();
+
+        let insert_index = if payload.screen_x != i32::MIN && payload.screen_y != i32::MIN {
+            let mut pt = POINT {
+                x: payload.screen_x,
+                y: payload.screen_y,
+            };
+            if unsafe { ScreenToClient(self.hwnd, &mut pt).as_bool() } {
+                let is_top = self.layout.is_top_tabs;
+                self.layout
+                    .tab_rects
+                    .iter()
+                    .find(|(_, r, _)| !r.is_empty() && r.contains(pt.x, pt.y))
+                    .and_then(|&(target_tid, rect, _)| {
+                        let pos = self
+                            .session
+                            .active_workspace()
+                            .tabs
+                            .iter()
+                            .position(|t| t.id == target_tid)?;
+                        let after_half = if is_top {
+                            pt.x >= rect.x + rect.w / 2
+                        } else {
+                            pt.y >= rect.y + rect.h / 2
+                        };
+                        Some(if after_half { pos + 1 } else { pos })
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let now_ms = now_epoch_ms();
+        let old_visible = self.session.visible_tab_ids();
+        self.capture_visible_previews(&old_visible);
+        let new_id = self
+            .session
+            .insert_transferred_tab(&payload, insert_index, now_ms);
+        if let Some(tab) = self.session.tab_mut(new_id) {
+            if payload.title.trim().is_empty() {
+                if let Some(route) = canonical_internal_url(&tab.url) {
+                    tab.title = Self::internal_page_title(route).to_string();
+                }
+            }
+            if tab.history.entries.len() > 1 {
+                self.history_desynced_tabs.insert(new_id);
+            }
+        }
+        self.session_dirty = true;
+        self.loaded_home_tabs.remove(&new_id);
+        if let Some(url) = self.session.tab(new_id).map(|t| t.url.clone()) {
+            if !is_internal_url(&url) {
+                self.load_tab_favicon_from_cache(new_id, &url);
+            }
+        }
+        let new_visible = self.session.visible_tab_ids();
+        for prev_id in old_visible {
+            if !new_visible.contains(&prev_id) {
+                self.webview.set_tab_visible(prev_id, false, true);
+            }
+        }
+        self.exit_html_fullscreen_if_tab_hidden();
+        self.sync_layout_and_views();
+        self.ensure_active_tab_scrolled_into_view();
+        self.motion.trigger_tab_switch_pulse();
+        self.ensure_anim_timer();
+        self.sync_active_tab_indicator_target(true);
+        self.ensure_visible_tabs_mounted();
+        self.reset_find_match_count_if_visible();
+        self.sync_url_display();
+        self.refresh_password_match_cache();
+        self.refresh_bookmark_star_state();
+        self.sync_status_pill();
+        self.flush_session_if_primary();
+        self.show_toast("Sekme bu pencereye birleştirildi");
+        self.focus_active_webview_if_unobscured();
+        self.invalidate();
+    }
+
     pub(super) fn recompute_chrome_layout_only(&mut self) {
         let ws = self.session.active_workspace();
         let tab_ids: Vec<TabId> = ws.tabs.iter().map(|t| t.id).collect();
@@ -2887,6 +3062,7 @@ impl BrowserApp {
             tab_drag_hover_bookmarks_bar,
             tab_drag_hover_bookmark_folder,
             drag_detach_ready,
+            drag_merge_ready,
         ) = match self.tab_drag.as_ref() {
             Some(d) if d.active => (
                 Some(d.tab_id),
@@ -2895,8 +3071,9 @@ impl BrowserApp {
                 d.hover_bookmarks_bar,
                 d.hover_bookmark_folder,
                 d.detach_ready,
+                d.merge_target_hwnd.is_some(),
             ),
-            _ => (None, None, None, false, None, false),
+            _ => (None, None, None, false, None, false, false),
         };
 
         let audio_workspace_ids: Vec<WorkspaceId> = self
@@ -2954,6 +3131,8 @@ impl BrowserApp {
             tab_drag_hover_bookmarks_bar,
             tab_drag_hover_bookmark_folder,
             drag_detach_ready,
+            drag_merge_ready,
+            external_tab_drop_target: self.external_tab_drag_hover,
             tab_favicons: &self.tab_favicons,
             bookmark_bar_entries: &self.bookmark_bar_entries,
             bookmark_drag_source_idx,
@@ -3094,6 +3273,16 @@ impl BrowserApp {
         }
     }
 
+    pub(super) fn flush_session_if_primary(&mut self) {
+        if !self.is_private && !self.is_secondary_window && !self.closing_after_merge {
+            if let Ok(bytes) = self.session.serialize_with_clean_flag(false) {
+                self.disk_io.save_session(self.paths.session_file(), bytes);
+            }
+            self.session_dirty = false;
+            self.last_session_save = Instant::now();
+        }
+    }
+
     pub(super) fn save_state_if_normal(&mut self) {
         if !self.is_private && !self.is_secondary_window {
             self.capture_window_geometry();
@@ -3101,8 +3290,10 @@ impl BrowserApp {
                 self.disk_io
                     .save_settings(self.paths.settings_file(), json.into_bytes());
             }
-            if let Ok(bytes) = self.session.serialize_with_clean_flag(false) {
-                self.disk_io.save_session(self.paths.session_file(), bytes);
+            if !self.closing_after_merge {
+                if let Ok(bytes) = self.session.serialize_with_clean_flag(false) {
+                    self.disk_io.save_session(self.paths.session_file(), bytes);
+                }
             }
             self.session_dirty = false;
             self.last_session_save = Instant::now();
@@ -3117,13 +3308,38 @@ impl BrowserApp {
             if !self.is_secondary_window {
                 self.capture_window_geometry();
                 let _ = self.settings.save(&self.paths.settings_file());
-                let _ = self
-                    .session
-                    .save_with_clean_flag(&self.paths.session_file(), true);
+                if !self.closing_after_merge {
+                    let _ = self
+                        .session
+                        .save_with_clean_flag(&self.paths.session_file(), true);
+                }
             }
             self.session_dirty = false;
             self.last_session_save = Instant::now();
         }
+    }
+
+    pub(super) fn record_history_visit_if_needed(
+        &mut self,
+        tab_id: TabId,
+        url: &str,
+        title: &str,
+        now_ms: u64,
+    ) {
+        if self.is_private {
+            return;
+        }
+        let Some(ref db) = self.db else {
+            return;
+        };
+        record_history_visit_with_db(
+            &mut self.last_recorded_history,
+            db,
+            tab_id,
+            url,
+            title,
+            now_ms,
+        );
     }
 
     pub(super) fn apply_dwm_attributes(&mut self) {
@@ -3565,6 +3781,16 @@ impl BrowserApp {
     }
 
     pub(super) fn close_tab_by_id_ex(&mut self, tab_id: TabId, force_pinned: bool, skip_dl_confirm: bool) {
+        self.close_tab_by_id_full(tab_id, force_pinned, skip_dl_confirm, true);
+    }
+
+    pub(super) fn close_tab_by_id_full(
+        &mut self,
+        tab_id: TabId,
+        force_pinned: bool,
+        skip_dl_confirm: bool,
+        record_closed: bool,
+    ) {
         let Some(tab) = self.session.tab(tab_id) else {
             return;
         };
@@ -3577,7 +3803,7 @@ impl BrowserApp {
         }
         self.session_dirty = true;
         let now_ms = now_epoch_ms();
-        let Some(outcome) = self.session.close_tab(tab_id, now_ms) else {
+        let Some(outcome) = self.session.close_tab_ex(tab_id, now_ms, record_closed) else {
             return;
         };
         self.sleep.cancel_grace(tab_id);
@@ -3592,6 +3818,7 @@ impl BrowserApp {
         self.tab_status_text.remove(&tab_id);
         self.tab_loading_progress.remove(&tab_id);
         self.last_preview_capture.remove(&tab_id);
+        self.last_recorded_history.remove(&tab_id);
         let mut interrupted_any = false;
         for track in self.download_rows.values() {
             if track.tab_id == tab_id && track.in_progress {
@@ -3923,6 +4150,7 @@ impl BrowserApp {
                 self.tab_status_text.remove(&tid);
                 self.tab_loading_progress.remove(&tid);
                 self.last_preview_capture.remove(&tid);
+                self.last_recorded_history.remove(&tid);
                 self.pending_nav_dir.remove(&tid);
                 self.history_desynced_tabs.remove(&tid);
                 self.pending_history_jump.remove(&tid);
@@ -4365,12 +4593,33 @@ impl BrowserApp {
         }
     }
 
+    pub(super) fn build_transferred_tab_payload(
+        &self,
+        tab_id: TabId,
+        screen_pos: Option<(i32, i32)>,
+    ) -> Option<crate::single_instance::TransferredTabPayload> {
+        let tab = self.session.tab(tab_id)?;
+        let (screen_x, screen_y) = screen_pos.unwrap_or((i32::MIN, i32::MIN));
+        Some(crate::single_instance::TransferredTabPayload {
+            url: tab.url.clone(),
+            title: tab.title.clone(),
+            pinned: tab.pinned,
+            muted: tab.muted,
+            zoom_factor: tab.zoom_factor,
+            scroll_y: tab.scroll_y,
+            history_entries: tab.history.entries.clone(),
+            history_index: tab.history.index,
+            screen_x,
+            screen_y,
+        })
+    }
+
     pub(super) fn detach_tab_to_new_window(
         &mut self,
         tab_id: TabId,
         drop_screen_pos: Option<(i32, i32)>,
     ) {
-        if self.session.total_tab_count() <= 1 {
+        if self.session.meaningful_open_tab_count() <= 1 {
             self.show_toast("Penceredeki son sekme ayrılamaz");
             return;
         }
@@ -4396,7 +4645,7 @@ impl BrowserApp {
         tab_id: TabId,
         drop_screen_pos: Option<(i32, i32)>,
     ) {
-        if self.session.total_tab_count() <= 1 {
+        if self.session.meaningful_open_tab_count() <= 1 {
             self.show_toast("Penceredeki son sekme ayrılamaz");
             return;
         }
@@ -4411,14 +4660,99 @@ impl BrowserApp {
             self.show_toast("Aktif indirme devam ederken sekme ayrılamaz");
             return;
         }
-        if !spawn_detached_tab_window(&tab_url, self.is_private, drop_screen_pos) {
+        let payload_file = self
+            .build_transferred_tab_payload(tab_id, drop_screen_pos)
+            .and_then(|p| crate::single_instance::write_detach_tab_payload_file(&p));
+        if !spawn_detached_tab_window(
+            &tab_url,
+            self.is_private,
+            drop_screen_pos,
+            payload_file.as_deref(),
+        ) {
+            if let Some(path) = payload_file {
+                let _ = std::fs::remove_file(path);
+            }
             self.show_toast("Yeni pencere açılamadı");
             return;
         }
-        self.close_tab_by_id_ex(tab_id, true, true);
+        self.close_tab_by_id_full(tab_id, true, true, false);
+        self.flush_session_if_primary();
         self.exit_html_fullscreen_if_tab_hidden();
         self.reset_find_match_count_if_visible();
         self.show_toast("Sekme yeni pencereye taşındı");
+    }
+
+    pub(super) fn merge_tab_to_window(
+        &mut self,
+        tab_id: TabId,
+        target_hwnd: HWND,
+        drop_screen_pos: Option<(i32, i32)>,
+    ) {
+        let Some(tab) = self.session.tab(tab_id) else {
+            return;
+        };
+        if tab.active_download {
+            self.show_toast("Aktif indirme devam ederken sekme birleştirilemez");
+            return;
+        }
+        if tab.form_dirty {
+            self.deferred_ops.push(DeferredWinOp::ConfirmMergeDirtyTab {
+                tab_id,
+                target_hwnd,
+                drop_screen_pos,
+            });
+            return;
+        }
+        self.finish_merge_tab_to_window(tab_id, target_hwnd, drop_screen_pos);
+    }
+
+    pub(super) fn finish_merge_tab_to_window(
+        &mut self,
+        tab_id: TabId,
+        target_hwnd: HWND,
+        drop_screen_pos: Option<(i32, i32)>,
+    ) {
+        let Some(active_download) = self.session.tab(tab_id).map(|t| t.active_download) else {
+            return;
+        };
+        if active_download {
+            self.show_toast("Aktif indirme devam ederken sekme birleştirilemez");
+            return;
+        }
+        let was_last_meaningful = self.session.meaningful_open_tab_count() <= 1;
+        let Some(payload) = self.build_transferred_tab_payload(tab_id, drop_screen_pos) else {
+            return;
+        };
+        if !send_merge_tab_copydata(self.hwnd, target_hwnd, self.is_private, &payload) {
+            self.show_toast("Sekme diğer pencereye birleştirilemedi");
+            return;
+        }
+        if was_last_meaningful {
+            self.sleep.cancel_grace(tab_id);
+            self.webview.close_tab(tab_id);
+            self.pending_nav_dir.remove(&tab_id);
+            self.history_desynced_tabs.remove(&tab_id);
+            self.pending_history_jump.remove(&tab_id);
+            self.loaded_home_tabs.remove(&tab_id);
+            self.reader_mode_tabs.remove(&tab_id);
+            self.tab_favicons.remove(&tab_id);
+            self.crashed_tab_info.remove(&tab_id);
+            self.tab_status_text.remove(&tab_id);
+            self.tab_loading_progress.remove(&tab_id);
+            self.last_preview_capture.remove(&tab_id);
+            self.last_recorded_history.remove(&tab_id);
+            self.clear_pending_permissions_for_tabs(&[tab_id]);
+            self.closing_after_merge = true;
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        } else {
+            self.close_tab_by_id_full(tab_id, true, true, false);
+            self.flush_session_if_primary();
+            self.exit_html_fullscreen_if_tab_hidden();
+            self.reset_find_match_count_if_visible();
+            self.show_toast("Sekme diğer pencereye birleştirildi");
+        }
     }
 
     pub(super) fn set_animation_speed(&mut self, speed: AnimationSpeed) {

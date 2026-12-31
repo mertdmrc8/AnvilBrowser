@@ -72,6 +72,8 @@ pub struct ChromeRenderState<'a> {
     pub tab_drag_hover_bookmarks_bar: bool,
     pub tab_drag_hover_bookmark_folder: Option<usize>,
     pub drag_detach_ready: bool,
+    pub drag_merge_ready: bool,
+    pub external_tab_drop_target: bool,
     pub tab_favicons: &'a HashMap<TabId, tiny_skia::Pixmap>,
     pub bookmark_bar_entries: &'a [BookmarkBarSlot],
     pub bookmark_drag_source_idx: Option<usize>,
@@ -1413,14 +1415,46 @@ fn draw_top_bar(
         );
     }
 
-    if state.drag_detach_ready {
-        draw_detach_banner(pm, state, pal, dpi, icons, text);
+    if state.external_tab_drop_target {
+        draw_tab_transfer_banner(
+            pm,
+            state,
+            pal,
+            dpi,
+            icons,
+            text,
+            "Sekmeyi bu pencereye bırakın",
+            238,
+        );
+    } else if state.drag_merge_ready {
+        draw_tab_transfer_banner(
+            pm,
+            state,
+            pal,
+            dpi,
+            icons,
+            text,
+            "Diğer pencereye birleştirmek için bırakın",
+            296,
+        );
+    } else if state.drag_detach_ready {
+        draw_tab_transfer_banner(
+            pm,
+            state,
+            pal,
+            dpi,
+            icons,
+            text,
+            "Ayrı pencerede açmak için bırakın",
+            254,
+        );
     }
 }
 
 /// Returns `(pill_bg, pill_fg, pill_border, hard_offset_shadow)` for the floating
-/// tab tear-off banner with WCAG AA `>= 4.5:1` foreground contrast across all 8 curated themes
-/// (including `D1c` Swiss Warm Newsprint comic-paper ink outline + hard offset shadow).
+/// tab tear-off / cross-window merge banner with WCAG AA `>= 4.5:1` foreground contrast across
+/// all 8 curated themes (including `D1c` Swiss Warm Newsprint comic-paper ink outline + hard
+/// offset shadow).
 pub fn detach_banner_palette(theme: &ThemeTokens) -> (Color, Color, Color, Option<Color>) {
     let pill_bg = theme.accent;
     let pill_fg = theme.accent_fg();
@@ -1435,13 +1469,16 @@ pub fn detach_banner_palette(theme: &ThemeTokens) -> (Color, Color, Color, Optio
     }
 }
 
-fn draw_detach_banner(
+#[allow(clippy::too_many_arguments)]
+fn draw_tab_transfer_banner(
     pm: &mut tiny_skia::PixmapMut<'_>,
     state: &ChromeRenderState<'_>,
     pal: &ChromePalette,
     dpi: f32,
     icons: &mut IconCache,
     text: &mut TextPainter,
+    label: &str,
+    pill_w_logical: i32,
 ) {
     let top = state.layout.top_bar;
     if top.is_empty() {
@@ -1451,7 +1488,7 @@ fn draw_detach_banner(
     let (pill_bg, pill_fg, pill_border, hard_shadow) = detach_banner_palette(theme);
     let pad_outer = scale_px(8, dpi);
     let max_w = (top.w - 2 * pad_outer).max(1);
-    let pill_w = scale_px(254, dpi).min(max_w);
+    let pill_w = scale_px(pill_w_logical, dpi).min(max_w);
     let max_h = (top.h - scale_px(6, dpi)).max(16).min(top.h);
     let pill_h = scale_px(28, dpi).min(max_h);
     let pill_x = top.x + (top.w - pill_w) / 2;
@@ -1536,7 +1573,7 @@ fn draw_detach_banner(
         let label_rect = Rect::new(tx, pill_rect.y, tw, pill_rect.h);
         text.draw_line(
             pm,
-            "Ayrı pencerede açmak için bırakın",
+            label,
             label_rect,
             11.0 * dpi,
             pill_fg,
