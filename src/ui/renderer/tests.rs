@@ -1652,3 +1652,40 @@ fn v0101_drag_merge_ready_and_external_drop_target_banners_wcag_aa_across_8_them
         }
     }
 }
+
+#[test]
+fn v0102_tiny_tab_list_clip_overflow_never_panics_in_clamp() {
+    use crate::config::TabBarPosition;
+    use crate::ui::{compute_layout_with_options, LayoutOptions};
+
+    let mut renderer = ChromeRenderer::new();
+    let theme = theme_by_id(ThemeId::SwissNocturne);
+    for pos in [TabBarPosition::Left, TabBarPosition::Top] {
+        let opts = LayoutOptions {
+            tab_bar_position: pos,
+            ..LayoutOptions::default()
+        };
+        let mut layout = compute_layout_with_options(
+            320,
+            240,
+            1.0,
+            false,
+            false,
+            None,
+            &[1, 2, 3],
+            0,
+            &[1, 2, 3],
+            opts,
+        );
+        // Reproduce exact crash geometry from last_crash.log: min=24.0 > max=14.0
+        layout.max_tab_scroll = 120;
+        layout.tab_list_clip = match pos {
+            TabBarPosition::Top => Rect::new(layout.top_tab_strip.x, layout.top_tab_strip.y, 14, 24),
+            TabBarPosition::Left => Rect::new(layout.left_rail.x, layout.left_rail.y, 32, 14),
+        };
+        let mut state = ChromeRenderState::sample(theme, &layout);
+        state.tab_scroll_offset = 40;
+        let buf = renderer.render_to_bgra(320, 240, &state);
+        assert_eq!(buf.len(), 320 * 240 * 4);
+    }
+}

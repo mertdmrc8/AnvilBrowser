@@ -1010,9 +1010,11 @@ pub(super) fn draw_top_tab_strip(
             }
             let thumb_h = scale_px(2, dpi).max(2);
             let total_w = (clip.w + layout.max_tab_scroll).max(1);
+            let max_thumb_w = (clip.w as f32).max(1.0);
+            let min_thumb_w = (scale_px(24, dpi) as f32).min(max_thumb_w);
             let thumb_w = ((clip.w as f32 / total_w as f32) * clip.w as f32)
                 .round()
-                .clamp(scale_px(24, dpi) as f32, clip.w as f32) as i32;
+                .clamp(min_thumb_w, max_thumb_w) as i32;
             let travel = (clip.w - thumb_w).max(0);
             let ratio = state.tab_scroll_offset.clamp(0, layout.max_tab_scroll) as f32
                 / layout.max_tab_scroll as f32;
@@ -2024,9 +2026,11 @@ pub(super) fn draw_left_rail(
                 let thumb_w = scale_px(2, dpi).max(2).min(gutter_w - 1);
                 let thumb_x = clip.right() + ((gutter_w - thumb_w) / 2).max(1);
                 let total_h = (clip.h + layout.max_tab_scroll).max(1);
+                let max_thumb_h = (clip.h as f32).max(1.0);
+                let min_thumb_h = (scale_px(24, dpi) as f32).min(max_thumb_h);
                 let thumb_h = ((clip.h as f32 / total_h as f32) * clip.h as f32)
                     .round()
-                    .clamp(scale_px(24, dpi) as f32, clip.h as f32) as i32;
+                    .clamp(min_thumb_h, max_thumb_h) as i32;
                 let travel = (clip.h - thumb_h).max(0);
                 let ratio = state.tab_scroll_offset.clamp(0, layout.max_tab_scroll) as f32
                     / layout.max_tab_scroll as f32;

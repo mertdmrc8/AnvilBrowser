@@ -750,9 +750,11 @@ pub(super) fn render_popover_bgra_scrolled_sel_into(
                 let track_h = (clip.h - 2 * track_pad).max(20);
                 let track_x = clip.right() - scale_px(8, dpi);
                 let total_h = clip.h + max_scroll;
+                let max_thumb_h = (track_h as f32).max(1.0);
+                let min_thumb_h = (scale_px(28, dpi) as f32).min(max_thumb_h);
                 let thumb_h = ((clip.h as f32 / total_h.max(1) as f32) * track_h as f32)
                     .round()
-                    .clamp(scale_px(28, dpi) as f32, track_h as f32) as i32;
+                    .clamp(min_thumb_h, max_thumb_h) as i32;
                 let travel = (track_h - thumb_h).max(0);
                 let thumb_y = track_y
                     + ((clamped_scroll as f32 / max_scroll as f32) * travel as f32).round() as i32;
@@ -1028,12 +1030,22 @@ pub(super) fn draw_single_region(
             } else {
                 theme.accent
             };
-            let fill_w = match *percent {
-                Some(pct) => ((r.w as f32) * (pct.min(100) as f32 / 100.0))
-                    .round()
-                    .clamp(if pct > 0 { 2.0 } else { 0.0 }, r.w as f32)
-                    as i32,
-                None => ((r.w as f32) * 0.35).round().clamp(4.0, r.w as f32) as i32,
+            let max_w = (r.w as f32).max(0.0);
+            let fill_w = if max_w < 1.0 {
+                0
+            } else {
+                match *percent {
+                    Some(pct) => {
+                        let min_w = if pct > 0 { 2.0_f32.min(max_w) } else { 0.0 };
+                        ((r.w as f32) * (pct.min(100) as f32 / 100.0))
+                            .round()
+                            .clamp(min_w, max_w) as i32
+                    }
+                    None => {
+                        let min_w = 4.0_f32.min(max_w);
+                        ((r.w as f32) * 0.35).round().clamp(min_w, max_w) as i32
+                    }
+                }
             };
             if fill_w > 0 {
                 draw_rounded_rect(
