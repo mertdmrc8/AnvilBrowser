@@ -515,7 +515,7 @@ pub(super) fn draw_top_tab_strip(
                 }
             }
             if is_dragged {
-                if state.drag_detach_ready {
+                if state.drag_detach_ready || state.drag_merge_ready {
                     let halo = Rect::new(
                         unclipped_tab.x - 1,
                         unclipped_tab.y - 1,
@@ -914,8 +914,8 @@ pub(super) fn draw_top_tab_strip(
             }
         }
         // Crisp 2px glowing vertical accent insertion bar during tab drag in Top Tab Strip
-        // (hidden when cursor is pulled out into tear-off detach mode).
-        if !state.drag_detach_ready {
+        // (hidden when cursor is pulled out into tear-off detach or cross-window merge mode).
+        if !state.drag_detach_ready && !state.drag_merge_ready {
             if let Some(slot) = state.drag_insert_slot {
                 let bar_w = scale_px(2, dpi).max(2);
                 if let Some(ins_x) =
@@ -943,6 +943,44 @@ pub(super) fn draw_top_tab_strip(
                     );
                 }
             }
+        }
+        // Glowing accent drop-zone border when another AnvilBrowser window drags a tab over us.
+        if state.external_tab_drop_target && !clip.is_empty() {
+            let inset = scale_px(2, dpi).max(1);
+            let zone = Rect::new(
+                clip.x + inset,
+                clip.y + inset,
+                (clip.w - 2 * inset).max(4),
+                (clip.h - 2 * inset).max(4),
+            );
+            let zone_r = (theme.ctrl_radius * dpi).min(zone.h as f32 * 0.35);
+            let halo = Rect::new(
+                (zone.x - 1).max(clip.x),
+                (zone.y - 1).max(clip.y),
+                (zone.w + 2).min(clip.w),
+                (zone.h + 2).min(clip.h),
+            );
+            draw_rounded_rect_clipped(
+                pm,
+                halo,
+                zone_r + 1.0,
+                Some(scale_alpha(theme.accent, 0.14)),
+                Some((scale_alpha(theme.accent, 0.42), (3.0 * dpi).max(2.5))),
+                clip,
+            );
+            let border_col = if theme.id == crate::theme::ThemeId::SwissNewsprint {
+                theme.fg
+            } else {
+                theme.accent
+            };
+            draw_rounded_rect_clipped(
+                pm,
+                zone,
+                zone_r,
+                None,
+                Some((border_col, (2.0 * dpi).max(1.8))),
+                clip,
+            );
         }
         // Horizontal overflow fade masks + thin scroll thumb indicator for Top Tabs.
         if layout.max_tab_scroll > 0 {
@@ -1396,7 +1434,7 @@ pub(super) fn draw_left_rail(
                 }
             }
             if is_dragged {
-                if state.drag_detach_ready {
+                if state.drag_detach_ready || state.drag_merge_ready {
                     let halo = Rect::new(
                         unclipped_tab.x - 1,
                         unclipped_tab.y - 1,
@@ -1889,8 +1927,8 @@ pub(super) fn draw_left_rail(
         }
 
         // Crisp 2px glowing horizontal accent insertion bar during tab drag in Left Rail
-        // (hidden when cursor is pulled out into tear-off detach mode).
-        if !state.drag_detach_ready {
+        // (hidden when cursor is pulled out into tear-off detach or cross-window merge mode).
+        if !state.drag_detach_ready && !state.drag_merge_ready {
             if let Some(slot) = state.drag_insert_slot {
                 let bar_h = scale_px(2, dpi).max(2);
                 if let Some(ins_y) =
@@ -1918,6 +1956,44 @@ pub(super) fn draw_left_rail(
                     );
                 }
             }
+        }
+        // Glowing accent drop-zone border when another AnvilBrowser window drags a tab over us.
+        if state.external_tab_drop_target && !clip.is_empty() {
+            let inset = scale_px(2, dpi).max(1);
+            let zone = Rect::new(
+                clip.x + inset,
+                clip.y + inset,
+                (clip.w - 2 * inset).max(4),
+                (clip.h - 2 * inset).max(4),
+            );
+            let zone_r = (theme.ctrl_radius * dpi).min(8.0 * dpi);
+            let halo = Rect::new(
+                (zone.x - 1).max(clip.x),
+                (zone.y - 1).max(clip.y),
+                (zone.w + 2).min(clip.w),
+                (zone.h + 2).min(clip.h),
+            );
+            draw_rounded_rect_clipped(
+                pm,
+                halo,
+                zone_r + 1.0,
+                Some(scale_alpha(theme.accent, 0.14)),
+                Some((scale_alpha(theme.accent, 0.42), (3.0 * dpi).max(2.5))),
+                clip,
+            );
+            let border_col = if theme.id == crate::theme::ThemeId::SwissNewsprint {
+                theme.fg
+            } else {
+                theme.accent
+            };
+            draw_rounded_rect_clipped(
+                pm,
+                zone,
+                zone_r,
+                None,
+                Some((border_col, (2.0 * dpi).max(1.8))),
+                clip,
+            );
         }
 
         // Subtle vertical overflow fade masks + thin scroll thumb along rail right gutter.

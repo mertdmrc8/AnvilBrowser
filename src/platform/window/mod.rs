@@ -47,6 +47,7 @@ pub fn run_browser_window(is_private: bool) -> Result<(), String> {
         is_private,
         force_new_window: false,
         window_pos: None,
+        detach_tab_file: None,
         open_urls: Vec::new(),
     })
 }

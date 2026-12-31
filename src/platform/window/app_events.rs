@@ -2124,7 +2124,23 @@ impl BrowserApp {
             .map(|(_, r, _)| *r)
     }
 
+    fn clear_merge_target_hover(drag: &mut TabDragState) -> bool {
+        drag.merge_hover_last_ping = None;
+        if let Some(old) = drag.merge_target_hwnd.take() {
+            send_tab_drag_hover(old, false, 0, 0);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn on_mouse_move(&mut self, x: i32, y: i32) {
+        if self.external_tab_drag_hover {
+            self.external_tab_drag_hover = false;
+            self.deferred_ops
+                .push(DeferredWinOp::CancelExternalDropExpiryTimer);
+            self.invalidate();
+        }
         if !self.tracking_mouse_leave {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2243,6 +2259,9 @@ impl BrowserApp {
                                 ))
                             .then_some(idx)
                         });
+                    if Self::clear_merge_target_hover(&mut drag) {
+                        needs_paint = true;
+                    }
                     if !drag.hover_bookmarks_bar
                         || drag.hover_bookmark_folder != hovered_bm_folder
                         || drag.hover_workspace.is_some()
@@ -2278,6 +2297,9 @@ impl BrowserApp {
                     _ => None,
                 };
                 if next_hover_ws.is_some() {
+                    if Self::clear_merge_target_hover(&mut drag) {
+                        needs_paint = true;
+                    }
                     if drag.hover_workspace != next_hover_ws
                         || drag.insert_before_idx.is_some()
                         || drag.detach_ready
@@ -2300,7 +2322,55 @@ impl BrowserApp {
                         .session
                         .tab(drag.tab_id)
                         .is_some_and(|t| t.active_download);
-                    let can_detach = self.session.total_tab_count() > 1
+                    let mut screen_pt = POINT { x, y };
+                    let target_win = if !tab_has_active_dl
+                        && unsafe { ClientToScreen(self.hwnd, &mut screen_pt).as_bool() }
+                    {
+                        find_anvil_drop_target_window(
+                            self.hwnd,
+                            self.is_private,
+                            screen_pt.x,
+                            screen_pt.y,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(target_hwnd) = target_win {
+                        if drag.detach_ready || drag.insert_before_idx.is_some() {
+                            drag.detach_ready = false;
+                            drag.insert_before_idx = None;
+                            needs_paint = true;
+                        }
+                        let now = Instant::now();
+                        if drag.merge_target_hwnd != Some(target_hwnd) {
+                            if let Some(old) = drag.merge_target_hwnd.replace(target_hwnd) {
+                                send_tab_drag_hover(old, false, 0, 0);
+                            }
+                            send_tab_drag_hover(target_hwnd, true, screen_pt.x, screen_pt.y);
+                            drag.merge_hover_last_ping = Some(now);
+                            needs_paint = true;
+                        } else if drag
+                            .merge_hover_last_ping
+                            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+                        {
+                            send_tab_drag_hover(target_hwnd, true, screen_pt.x, screen_pt.y);
+                            drag.merge_hover_last_ping = Some(now);
+                        }
+                        if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
+                            unsafe {
+                                SetCursor(Some(cursor));
+                            }
+                        }
+                        self.tab_drag = Some(drag);
+                        if needs_paint {
+                            self.invalidate();
+                        }
+                        return;
+                    }
+                    if Self::clear_merge_target_hover(&mut drag) {
+                        needs_paint = true;
+                    }
+                    let can_detach = self.session.meaningful_open_tab_count() > 1
                         && !tab_has_active_dl
                         && should_detach_tab_drag(
                             x,
@@ -2729,6 +2799,8 @@ impl BrowserApp {
                     hover_bookmarks_bar: false,
                     hover_bookmark_folder: None,
                     detach_ready: false,
+                    merge_target_hwnd: None,
+                    merge_hover_last_ping: None,
                 });
                 unsafe {
                     SetCapture(self.hwnd);
@@ -2917,9 +2989,21 @@ impl BrowserApp {
                 let _ = ReleaseCapture();
             }
         }
-        if let Some(drag) = tdrag_opt {
+        if let Some(mut drag) = tdrag_opt {
+            let merge_target = drag.merge_target_hwnd.take();
+            if let Some(target_hwnd) = merge_target {
+                send_tab_drag_hover(target_hwnd, false, 0, 0);
+            }
             if !canceled && drag.active {
-                if drag.detach_ready {
+                if let Some(target_hwnd) = merge_target {
+                    let mut pt = POINT { x: pt_x, y: pt_y };
+                    let drop_pos = if unsafe { ClientToScreen(self.hwnd, &mut pt).as_bool() } {
+                        Some((pt.x, pt.y))
+                    } else {
+                        None
+                    };
+                    self.merge_tab_to_window(drag.tab_id, target_hwnd, drop_pos);
+                } else if drag.detach_ready {
                     let mut pt = POINT { x: pt_x, y: pt_y };
                     let drop_pos = if unsafe { ClientToScreen(self.hwnd, &mut pt).as_bool() } {
                         Some((
@@ -3236,6 +3320,11 @@ impl BrowserApp {
         self.active_permission_request = None;
         self.pending_permission_queue.clear();
         self.private_completed_downloads.clear();
+        if let Some(drag) = self.tab_drag.take() {
+            if let Some(target_hwnd) = drag.merge_target_hwnd {
+                send_tab_drag_hover(target_hwnd, false, 0, 0);
+            }
+        }
         if let Some(hash) = self.last_copied_pw_sha256.take() {
             clear_clipboard_if_matches_sha256(self.hwnd, &hash);
         }
@@ -3250,6 +3339,7 @@ impl BrowserApp {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_SIDEBAR_HOVER_EXPAND);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_SIDEBAR_HOVER_COLLAPSE);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_TAB_SWITCHER_CTRL);
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_EXTERNAL_DROP_EXPIRY);
         }
         if let Some(ref db) = self.db {
             db.checkpoint_and_optimize();

@@ -33,6 +33,7 @@ fn main() {
     if should_cleanup {
         anvil_browser::updater::cleanup_old_binary();
         anvil_browser::platform::webview::sweep_orphaned_private_temp_dirs();
+        anvil_browser::single_instance::sweep_stale_detach_tab_files();
     }
 
     if let Err(err) = anvil_browser::platform::window::run_browser_window_with_args(args) {

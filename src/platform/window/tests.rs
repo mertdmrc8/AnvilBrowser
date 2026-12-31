@@ -950,7 +950,7 @@ fn close_confirm_prompt_warns_on_multiple_tabs_and_active_downloads_and_skips_up
     // Disabled multi-tab confirmation skips warning when no downloads are active.
     assert!(build_close_confirm_prompt(6, false, false, false).is_none());
 
-    // Auto-updater shutdown never blocks on confirmation.
+    // Auto-updater or post-merge auto-close shutdown never blocks on confirmation.
     assert!(build_close_confirm_prompt(12, true, true, true).is_none());
 }
 

@@ -552,7 +552,7 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
             } else {
                 0
             };
-            let detach_section = 10 + 30;
+            let detach_section = 10 + 30 + if data.can_merge_to_other_window { 30 } else { 0 };
             let existing_groups = data
                 .active_workspace_groups
                 .iter()
@@ -3625,6 +3625,17 @@ pub(super) fn build_popover_regions_with_scroll(
                     .then_some(PopupAction::MoveTabToNewWindow(tid)),
                 false,
             );
+            if data.can_merge_to_other_window {
+                push_ctx(
+                    &mut list_regions,
+                    &mut y,
+                    IconId::WinRestore,
+                    "Diğer Pencereye Birleştir",
+                    "",
+                    Some(PopupAction::MergeTabToOtherWindow(tid)),
+                    false,
+                );
+            }
 
             let others: Vec<&(WorkspaceId, String, String)> = data
                 .workspaces

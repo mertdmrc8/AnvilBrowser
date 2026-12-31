@@ -382,6 +382,135 @@ impl BrowserSession {
         self.workspaces.iter().map(|ws| ws.tabs.len()).sum()
     }
 
+    /// Counts open tabs excluding untouched default placeholder tabs (`anvil://home`,
+    /// `about:blank`, or empty) in inactive workspaces.
+    pub fn meaningful_open_tab_count(&self) -> usize {
+        let active_ws_id = self.active_workspace;
+        let mut total = 0usize;
+        for ws in &self.workspaces {
+            if ws.id == active_ws_id || ws.tabs.len() > 1 {
+                total += ws.tabs.len();
+            } else if let Some(tab) = ws.tabs.first() {
+                let trimmed = tab.url.trim();
+                let is_placeholder = trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("about:blank")
+                    || trimmed.eq_ignore_ascii_case(DEFAULT_NEW_TAB_URL);
+                if !is_placeholder {
+                    total += 1;
+                }
+            }
+        }
+        total
+    }
+
+    /// Inserts and activates a cross-window transferred tab with its full state (`title`,
+    /// `pinned`, `muted`, `zoom_factor`, `scroll_y`, and `NavHistory`) at an optional target
+    /// index in the active workspace while respecting the pinned-tab boundary.
+    pub fn insert_transferred_tab(
+        &mut self,
+        payload: &crate::single_instance::TransferredTabPayload,
+        insert_index: Option<usize>,
+        now_ms: u64,
+    ) -> TabId {
+        let tab_id = self.alloc_tab_id();
+        let mut tab = build_tab(
+            tab_id,
+            payload.url.clone(),
+            (!payload.title.trim().is_empty()).then(|| payload.title.clone()),
+            payload.pinned,
+            TabLifecycleState::Active,
+            now_ms,
+        );
+        tab.muted = payload.muted;
+        tab.zoom_factor = sanitize_zoom_factor(payload.zoom_factor);
+        tab.scroll_y = if payload.scroll_y.is_finite() && payload.scroll_y >= 0.0 {
+            payload.scroll_y.min(1_000_000.0)
+        } else {
+            0.0
+        };
+        let mut history = NavHistory {
+            entries: payload.history_entries.clone(),
+            index: payload.history_index,
+        };
+        history.sanitize(&tab.url);
+        tab.history = history;
+
+        let ws = self.active_workspace_mut();
+        let pinned_count = ws.tabs.iter().filter(|t| t.pinned).count();
+        let idx = if tab.pinned {
+            insert_index.map_or(pinned_count, |i| i.min(pinned_count))
+        } else {
+            insert_index.map_or(ws.tabs.len(), |i| i.clamp(pinned_count, ws.tabs.len()))
+        };
+        ws.tabs.insert(idx, tab);
+
+        if let Some(mut split) = ws.split {
+            let replaced = match split.focused {
+                SplitPane::Left => {
+                    let prev = split.left;
+                    split.left = tab_id;
+                    prev
+                }
+                SplitPane::Right => {
+                    let prev = split.right;
+                    split.right = tab_id;
+                    prev
+                }
+            };
+            ws.split = Some(split);
+            ws.active_tab = tab_id;
+            demote_if_active(ws, replaced, now_ms);
+        } else {
+            let prev = ws.active_tab;
+            ws.active_tab = tab_id;
+            demote_if_active(ws, prev, now_ms);
+        }
+        promote_tab_active(ws, tab_id, now_ms);
+        tab_id
+    }
+
+    /// Applies a [`crate::single_instance::TransferredTabPayload`] onto an existing tab (e.g.
+    /// the initial startup tab of a freshly spawned detached window), preserving its full state
+    /// and navigation history without leaving a phantom `anvil://home` Back entry.
+    pub fn apply_transferred_tab_to(
+        &mut self,
+        tab_id: TabId,
+        payload: &crate::single_instance::TransferredTabPayload,
+    ) -> bool {
+        let Some((ws_idx, tab_idx)) = self.find_tab_location(tab_id) else {
+            return false;
+        };
+        let url = normalize_url(payload.url.clone());
+        let title = resolve_title(&url, &payload.title);
+        let mut history = NavHistory {
+            entries: payload.history_entries.clone(),
+            index: payload.history_index,
+        };
+        history.sanitize(&url);
+        let scroll_y = if payload.scroll_y.is_finite() && payload.scroll_y >= 0.0 {
+            payload.scroll_y.min(1_000_000.0)
+        } else {
+            0.0
+        };
+        let zoom_factor = sanitize_zoom_factor(payload.zoom_factor);
+
+        let ws = &mut self.workspaces[ws_idx];
+        let tab = &mut ws.tabs[tab_idx];
+        tab.url = url;
+        tab.title = title;
+        tab.pinned = payload.pinned;
+        tab.muted = payload.muted;
+        tab.zoom_factor = zoom_factor;
+        tab.scroll_y = scroll_y;
+        tab.history = history;
+        if tab.pinned {
+            tab.group_id = None;
+            prune_empty_groups(ws);
+        }
+        ws.tabs.sort_by_key(|t| !t.pinned);
+        true
+    }
+
     pub fn open_tab(&mut self, url: impl Into<String>, now_ms: u64) -> TabId {
         let tab_id = self.alloc_tab_id();
         let tab = build_tab(
@@ -440,6 +569,15 @@ impl BrowserSession {
     }
 
     pub fn close_tab(&mut self, tab_id: TabId, now_ms: u64) -> Option<CloseTabOutcome> {
+        self.close_tab_ex(tab_id, now_ms, true)
+    }
+
+    pub fn close_tab_ex(
+        &mut self,
+        tab_id: TabId,
+        now_ms: u64,
+        record_closed: bool,
+    ) -> Option<CloseTabOutcome> {
         let (ws_idx, tab_idx) = self.find_tab_location(tab_id)?;
         let is_active_ws = self.workspaces[ws_idx].id == self.active_workspace;
         let ws_id = self.workspaces[ws_idx].id;
@@ -447,7 +585,9 @@ impl BrowserSession {
         let removed = self.workspaces[ws_idx].tabs.remove(tab_idx);
         let preview_to_delete = removed.preview_path.clone();
 
-        if !(removed.url == DEFAULT_NEW_TAB_URL && removed.history.entries.len() <= 1) {
+        if record_closed
+            && !(removed.url == DEFAULT_NEW_TAB_URL && removed.history.entries.len() <= 1)
+        {
             self.push_closed_tab(ClosedTabRecord {
                 workspace_id: ws_id,
                 url: removed.url,
@@ -3210,5 +3350,103 @@ mod tests {
         let dupes = s_dl.find_duplicate_tab_ids();
         assert_eq!(dupes, vec![d1]);
         assert!(!dupes.contains(&d2));
+    }
+
+    #[test]
+    fn close_tab_ex_without_record_does_not_pollute_closed_tabs() {
+        let mut s = BrowserSession::new_default(100);
+        let t2 = s.open_tab("https://example.com/detach-me", 200);
+        let t3 = s.open_tab("https://example.com/close-me", 300);
+
+        // Detach/merge close passes record_closed = false -> closed_tabs stays empty.
+        assert!(s.close_tab_ex(t2, 310, false).is_some());
+        assert!(
+            s.closed_tabs().is_empty(),
+            "detach/merge close must NOT pollute closed_tabs"
+        );
+        assert!(!s.can_reopen_closed_tab());
+
+        // Normal user close passes record_closed = true -> recorded in closed_tabs.
+        assert!(s.close_tab(t3, 320).is_some());
+        assert_eq!(s.closed_tabs().len(), 1);
+        assert_eq!(s.closed_tabs()[0].url, "https://example.com/close-me");
+    }
+
+    #[test]
+    fn meaningful_open_tab_count_ignores_inactive_workspace_placeholders() {
+        let mut s = BrowserSession::new_default(100);
+        // Default session has 3 workspaces (Genel, Video / Flow, Oyun), total_tab_count == 3,
+        // but only 1 meaningful open tab (single-tab window must NOT detach into a copy!).
+        assert_eq!(s.total_tab_count(), 3);
+        assert_eq!(s.meaningful_open_tab_count(), 1);
+
+        // Navigating the active tab alone still keeps meaningful_open_tab_count == 1.
+        let t1 = s.focused_tab_id();
+        s.record_navigation(t1, "https://example.com/only-tab", "Only Tab");
+        assert_eq!(s.meaningful_open_tab_count(), 1);
+
+        // Opening a 2nd tab in active workspace raises meaningful_open_tab_count to 2 -> detachable!
+        let _t2 = s.open_tab("https://example.com/second", 200);
+        assert_eq!(s.meaningful_open_tab_count(), 2);
+    }
+
+    #[test]
+    fn transferred_tab_insert_and_startup_apply_preserve_full_state() {
+        use crate::single_instance::TransferredTabPayload;
+
+        let payload = TransferredTabPayload {
+            url: "https://example.com/docs/v2".to_string(),
+            title: "Anvil Docs v2".to_string(),
+            pinned: true,
+            muted: true,
+            zoom_factor: 1.35,
+            scroll_y: 612.25,
+            history_entries: vec![
+                "https://example.com/".to_string(),
+                "https://example.com/docs/v1".to_string(),
+                "https://example.com/docs/v2".to_string(),
+            ],
+            history_index: 2,
+            screen_x: 300,
+            screen_y: 40,
+        };
+
+        // 1. Merge into an existing window (`insert_transferred_tab`) preserves all fields and
+        //    respects pinned boundary.
+        let mut target = BrowserSession::new_default(100);
+        let _u1 = target.open_tab("https://unpinned.example/", 150);
+        let merged_id = target.insert_transferred_tab(&payload, Some(99), 200);
+        assert_eq!(target.focused_tab_id(), merged_id);
+        let merged = target.tab(merged_id).expect("merged tab exists");
+        assert_eq!(merged.url, "https://example.com/docs/v2");
+        assert_eq!(merged.title, "Anvil Docs v2");
+        assert!(merged.pinned);
+        assert!(merged.muted);
+        assert!((merged.zoom_factor - 1.35).abs() < f64::EPSILON);
+        assert!((merged.scroll_y - 612.25).abs() < f64::EPSILON);
+        assert_eq!(merged.history.entries, payload.history_entries);
+        assert_eq!(merged.history.index, 2);
+        assert!(merged.history.can_go_back());
+        // Pinned tab must be placed before unpinned tabs even if insert_index was 99.
+        assert_eq!(target.active_workspace().tabs[0].id, merged_id);
+
+        // 2. Startup handoff (`apply_transferred_tab_to`) preserves full state with no phantom
+        //    `anvil://home` Back entry.
+        let mut detached = BrowserSession::new_default(500);
+        let first_id = detached.focused_tab_id();
+        assert!(detached.apply_transferred_tab_to(first_id, &payload));
+        let applied = detached.tab(first_id).expect("first tab exists");
+        assert_eq!(applied.url, "https://example.com/docs/v2");
+        assert_eq!(applied.title, "Anvil Docs v2");
+        assert!(applied.pinned);
+        assert!(applied.muted);
+        assert!((applied.zoom_factor - 1.35).abs() < f64::EPSILON);
+        assert!((applied.scroll_y - 612.25).abs() < f64::EPSILON);
+        assert_eq!(applied.history.entries, payload.history_entries);
+        assert_eq!(applied.history.index, 2);
+        assert!(
+            !applied.history.entries.iter().any(|u| u == DEFAULT_NEW_TAB_URL),
+            "detached startup tab must have no phantom anvil://home Back entry"
+        );
     }
 }

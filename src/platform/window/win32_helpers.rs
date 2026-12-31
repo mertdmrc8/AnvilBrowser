@@ -1232,6 +1232,233 @@ pub(super) fn prepare_update_close_msg_id() -> u32 {
     })
 }
 
+pub(super) fn tab_drag_hover_msg_id() -> u32 {
+    static MSG_ID: OnceLock<u32> = OnceLock::new();
+    *MSG_ID.get_or_init(|| unsafe {
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(w!(
+            "AnvilBrowser_TabDragHover_v1"
+        ))
+    })
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+
+    let mut cloaked: u32 = 0;
+    let res = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    res.is_ok() && cloaked != 0
+}
+
+fn expected_window_class_for_mode(is_private: bool) -> &'static str {
+    if is_private {
+        super::PRIVATE_WINDOW_CLASS_NAME
+    } else {
+        super::MAIN_WINDOW_CLASS_NAME
+    }
+}
+
+/// Finds the topmost visible non-minimized AnvilBrowser window at `(screen_x, screen_y)`
+/// matching the exact same privacy mode (`normal <-> normal` or `private <-> private`).
+///
+/// Traverses top-level windows in Z-order: skips invisible, minimized, cloaked UWP, click-through
+/// layered overlays, and popup windows owned by `self_hwnd`. If `self_hwnd` itself or any
+/// unrelated/opposite-mode window covers `(screen_x, screen_y)` above a candidate target,
+/// returns `None`.
+pub(super) fn find_anvil_drop_target_window(
+    self_hwnd: HWND,
+    is_private: bool,
+    screen_x: i32,
+    screen_y: i32,
+) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect, IsIconic,
+        IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    };
+    use windows_core::BOOL;
+
+    struct Probe {
+        self_hwnd: HWND,
+        expected_class: &'static str,
+        screen_x: i32,
+        screen_y: i32,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let probe = &mut *(lparam.0 as *mut Probe);
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        if is_window_cloaked(hwnd) {
+            return BOOL(1);
+        }
+        if hwnd != probe.self_hwnd {
+            if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                if owner == probe.self_hwnd {
+                    return BOOL(1);
+                }
+            }
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_TRANSPARENT.0) != 0 && (ex_style & WS_EX_LAYERED.0) != 0 {
+                return BOOL(1);
+            }
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return BOOL(1);
+        }
+        if rc.right <= rc.left || rc.bottom <= rc.top {
+            return BOOL(1);
+        }
+        if probe.screen_x < rc.left
+            || probe.screen_x >= rc.right
+            || probe.screen_y < rc.top
+            || probe.screen_y >= rc.bottom
+        {
+            return BOOL(1);
+        }
+        // First topmost window containing `(screen_x, screen_y)` decides the result.
+        if hwnd == probe.self_hwnd {
+            return BOOL(0);
+        }
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut buf);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&buf[..len as usize]);
+            if cls == probe.expected_class {
+                probe.found = Some(hwnd);
+            }
+        }
+        BOOL(0)
+    }
+
+    let mut probe = Probe {
+        self_hwnd,
+        expected_class: expected_window_class_for_mode(is_private),
+        screen_x,
+        screen_y,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut probe as *mut Probe as isize));
+    }
+    probe.found
+}
+
+/// Finds the topmost visible other AnvilBrowser window matching the exact same privacy mode
+/// (`normal <-> normal` or `private <-> private`), preferring non-minimized windows first.
+pub(super) fn find_any_other_anvil_window(self_hwnd: HWND, is_private: bool) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, IsIconic, IsWindowVisible,
+    };
+    use windows_core::BOOL;
+
+    struct Probe {
+        self_hwnd: HWND,
+        expected_class: &'static str,
+        first_visible: Option<HWND>,
+        first_minimized: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let probe = &mut *(lparam.0 as *mut Probe);
+        if hwnd == probe.self_hwnd || !IsWindowVisible(hwnd).as_bool() || is_window_cloaked(hwnd) {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut buf);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&buf[..len as usize]);
+            if cls == probe.expected_class {
+                if !IsIconic(hwnd).as_bool() {
+                    probe.first_visible = Some(hwnd);
+                    return BOOL(0);
+                } else if probe.first_minimized.is_none() {
+                    probe.first_minimized = Some(hwnd);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut probe = Probe {
+        self_hwnd,
+        expected_class: expected_window_class_for_mode(is_private),
+        first_visible: None,
+        first_minimized: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut probe as *mut Probe as isize));
+    }
+    probe.first_visible.or(probe.first_minimized)
+}
+
+/// Posts a non-blocking cross-process tab-drag hover highlight update to `target`.
+pub(super) fn send_tab_drag_hover(target: HWND, hovering: bool, screen_x: i32, screen_y: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    let msg_id = tab_drag_hover_msg_id();
+    if msg_id == 0 || target.0.is_null() {
+        return;
+    }
+    let packed = ((screen_x as i16 as u16) as usize) | (((screen_y as i16 as u16) as usize) << 16);
+    unsafe {
+        let _ = PostMessageW(
+            Some(target),
+            msg_id,
+            WPARAM(usize::from(hovering)),
+            LPARAM(packed as isize),
+        );
+    }
+}
+
+/// Synchronously transfers a validated [`crate::single_instance::TransferredTabPayload`] to
+/// `target_hwnd` via `WM_COPYDATA` (`COPYDATA_MERGE_TAB_MAGIC`) with a 2-second timeout.
+/// Returns `true` only when `target_hwnd` accepted and processed the tab (`result == 1`).
+pub(super) fn send_merge_tab_copydata(
+    sender_hwnd: HWND,
+    target_hwnd: HWND,
+    payload: &crate::single_instance::TransferredTabPayload,
+) -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_COPYDATA,
+    };
+
+    if target_hwnd.0.is_null() || target_hwnd == sender_hwnd {
+        return false;
+    }
+    let Some(bytes) = crate::single_instance::encode_transferred_tab(payload) else {
+        return false;
+    };
+    let cds = COPYDATASTRUCT {
+        dwData: crate::single_instance::COPYDATA_MERGE_TAB_MAGIC,
+        cbData: bytes.len() as u32,
+        lpData: bytes.as_ptr() as *mut c_void,
+    };
+    let mut result = 0usize;
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            target_hwnd,
+            WM_COPYDATA,
+            WPARAM(sender_hwnd.0 as usize),
+            LPARAM(&cds as *const COPYDATASTRUCT as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            2000,
+            Some(&mut result),
+        )
+    };
+    sent.0 != 0 && result == 1
+}
+
 /// Broadcasts `AnvilBrowser_PrepareUpdateClose_v1` to all sibling AnvilBrowser top-level windows
 /// (both normal and private windows, excluding `self_hwnd`) so they set `updating_shutdown = true`
 /// and close cleanly before Inno Setup runs without hanging on multi-tab confirmation dialogs.

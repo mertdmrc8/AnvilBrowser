@@ -63,6 +63,7 @@ fn sample_popover_data() -> PopoverData {
         target_tab_is_visible: false,
         target_tab_can_split: true,
         can_detach_to_window: true,
+        can_merge_to_other_window: false,
         target_has_right_tabs: true,
         target_has_other_tabs: true,
         can_reopen_closed: true,
@@ -1891,22 +1892,30 @@ fn wave3b_tab_context_menu_move_to_new_window_enabled_and_disabled_states() {
             )
     }));
 
-    // 3. Verify the exact eligibility rule against BrowserSession (single tab vs multi-tab vs active_download).
+    // 3. Verify the exact eligibility rule against BrowserSession using meaningful_open_tab_count:
+    //    default 3-workspace session with 1 tab in Genel has total_tab_count()==3 but
+    //    meaningful_open_tab_count()==1, so single-tab detach MUST be blocked while merge IS allowed!
     let mut session = BrowserSession::new_default(1000);
-    // Reduce to 1 workspace with 1 tab -> total_tab_count() == 1 -> cannot detach.
-    while session.workspaces().len() > 1 {
-        let ws_id = session.workspaces().last().unwrap().id;
-        let _ = session.delete_workspace(ws_id, 1001);
-    }
-    assert_eq!(session.total_tab_count(), 1);
+    assert_eq!(session.total_tab_count(), 3);
+    assert_eq!(session.meaningful_open_tab_count(), 1);
     let t1 = session.focused_tab_id();
     let can_detach = |s: &BrowserSession, tid| {
-        s.total_tab_count() > 1 && s.tab(tid).is_some_and(|t| !t.active_download)
+        s.meaningful_open_tab_count() > 1 && s.tab(tid).is_some_and(|t| !t.active_download)
     };
-    assert!(!can_detach(&session, t1), "single tab must not be detachable");
+    let can_merge = |s: &BrowserSession, tid, has_other_window: bool| {
+        has_other_window && s.tab(tid).is_some_and(|t| !t.active_download)
+    };
+    assert!(
+        !can_detach(&session, t1),
+        "single-tab window with 3 default workspaces must NOT be detachable"
+    );
+    assert!(
+        can_merge(&session, t1, true),
+        "single-tab window MUST still be mergeable into another open window"
+    );
 
     let t2 = session.open_tab("https://example.com".to_string(), 1002);
-    assert_eq!(session.total_tab_count(), 2);
+    assert_eq!(session.meaningful_open_tab_count(), 2);
     assert!(can_detach(&session, t2), "multi-tab without download must be detachable");
 
     session.tab_mut(t2).unwrap().active_download = true;
@@ -1914,6 +1923,30 @@ fn wave3b_tab_context_menu_move_to_new_window_enabled_and_disabled_states() {
         !can_detach(&session, t2),
         "tab with active_download must not be detachable"
     );
+    assert!(
+        !can_merge(&session, t2, true),
+        "tab with active_download must not be mergeable"
+    );
+
+    // 4. Verify "Diğer Pencereye Birleştir" menu row visibility & action in TabContextMenu.
+    let mut merge_data = sample_popover_data();
+    merge_data.can_detach_to_window = false;
+    merge_data.can_merge_to_other_window = true;
+    let (mw, mh) = popover_preferred_size(&PopupKind::TabContextMenu(7), &merge_data, 1.0);
+    let (regs_merge, _, _) =
+        build_popover_regions_with_scroll(&PopupKind::TabContextMenu(7), &merge_data, mw, mh, 1.0, 0);
+    assert!(regs_merge.iter().any(|r| {
+        r.action == Some(PopupAction::MergeTabToOtherWindow(7))
+            && matches!(
+                &r.kind,
+                RegionKind::MenuRow { label, disabled, .. }
+                    if label == "Diğer Pencereye Birleştir" && !disabled
+            )
+    }));
+    // When no other window exists (can_merge_to_other_window == false), row is hidden.
+    assert!(!regs_enabled.iter().any(|r| {
+        r.action == Some(PopupAction::MergeTabToOtherWindow(7))
+    }));
 }
 
 #[test]
