@@ -584,8 +584,9 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                 }
                 return LRESULT(0);
             }
-            if vk == 0x28 || vk == 0x26 || vk == 0x09 {
+            if vk == 0x28 || vk == 0x26 || vk == 0x09 || vk == 0x25 || vk == 0x27 {
                 let delta = if vk == 0x26
+                    || vk == 0x25
                     || (vk == 0x09 && GetKeyState(VK_SHIFT.0 as i32) < 0)
                 {
                     -1
@@ -593,6 +594,48 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                     1
                 };
                 let dirty = with_state::<PopoverState, _>(hwnd, |st| {
+                    if let Some(PopupKind::TabSwitcher { items, selected }) = st.kind.as_mut() {
+                        if !items.is_empty() {
+                            let len = items.len() as isize;
+                            *selected = (*selected as isize + delta).rem_euclid(len) as usize;
+                            let next_sel = *selected;
+                            if let Some(ref data) = st.data {
+                                let (regions, _, _) = build_popover_regions_with_scroll(
+                                    st.kind.as_ref().unwrap(),
+                                    data,
+                                    st.width as i32,
+                                    st.height as i32,
+                                    st.dpi_scale,
+                                    st.scroll_offset,
+                                );
+                                st.selected_idx = regions.iter().position(|r| {
+                                    matches!(
+                                        r.kind,
+                                        super::RegionKind::TabSwitcherCard {
+                                            is_selected: true,
+                                            ..
+                                        }
+                                    )
+                                });
+                                let theme = theme_by_id(st.theme_id);
+                                render_popover_bgra_scrolled_sel_into(
+                                    st.kind.as_ref().unwrap(),
+                                    data,
+                                    theme,
+                                    st.dpi_scale,
+                                    st.width,
+                                    st.height,
+                                    st.hovered_idx,
+                                    st.selected_idx,
+                                    st.scroll_offset,
+                                    &mut st.bgra,
+                                );
+                                let _ = next_sel;
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
                     move_state_selection(st, delta)
                 })
                 .unwrap_or(false);
@@ -957,6 +1000,7 @@ pub(super) unsafe extern "system" fn palette_edit_subclass_proc(
                     Some(
                         PopupKind::BookmarkPopover(_)
                             | PopupKind::WorkspaceContextMenu { renaming: true, .. }
+                            | PopupKind::TabGroupContextMenu { renaming: true, .. }
                     )
                 )
             })
@@ -1001,6 +1045,17 @@ pub(super) unsafe extern "system" fn palette_edit_subclass_proc(
                         let _ = st
                             .action_tx
                             .send(PopupAction::RenameWorkspace(workspace_id, text));
+                        (st.wake_ui)();
+                    } else if let Some(PopupKind::TabGroupContextMenu {
+                        group_id,
+                        renaming: true,
+                        ..
+                    }) = st.kind
+                    {
+                        let text = read_hwnd_text(hwnd);
+                        let _ = st
+                            .action_tx
+                            .send(PopupAction::RenameTabGroup(group_id, text));
                         (st.wake_ui)();
                     } else {
                         trigger_selected_popover_state(st, true);
@@ -1132,6 +1187,10 @@ pub(super) fn read_hwnd_text(hwnd: HWND) -> String {
 pub(super) fn sync_popover_edit_input(kind: &mut PopupKind, text: String) -> Option<PopupAction> {
     match kind {
         PopupKind::CommandPalette => Some(PopupAction::CommandPaletteQuery(text)),
+        PopupKind::TabSearch { query } => {
+            *query = text.clone();
+            Some(PopupAction::TabSearchQuery(text))
+        }
         PopupKind::BookmarkPopover(bm) => {
             if bm.creating_folder {
                 bm.new_folder_name = text.clone();
@@ -1147,6 +1206,14 @@ pub(super) fn sync_popover_edit_input(kind: &mut PopupKind, text: String) -> Opt
         } => {
             *name_draft = text.clone();
             Some(PopupAction::WorkspaceRenameInput(text))
+        }
+        PopupKind::TabGroupContextMenu {
+            renaming: true,
+            name_draft,
+            ..
+        } => {
+            *name_draft = text.clone();
+            Some(PopupAction::TabGroupRenameInput(text))
         }
         _ => None,
     }

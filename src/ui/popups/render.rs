@@ -634,7 +634,7 @@ pub(super) fn render_popover_bgra_scrolled_sel_into(
             pixmap,
             clip_scratch,
             bgra,
-            ..
+            preview_cache,
         } = &mut *r;
         if !PopupRenderer::ensure_pixmap(pixmap, width, height) {
             out.clear();
@@ -682,6 +682,7 @@ pub(super) fn render_popover_bgra_scrolled_sel_into(
                     draw_single_region(
                         &mut spm,
                         chrome,
+                        preview_cache,
                         &reg.kind,
                         preview_src,
                         rect,
@@ -713,6 +714,7 @@ pub(super) fn render_popover_bgra_scrolled_sel_into(
             draw_single_region(
                 &mut pm,
                 chrome,
+                preview_cache,
                 &reg.kind,
                 preview_src,
                 rect,
@@ -808,6 +810,7 @@ pub fn render_popover_bgra(
 pub(super) fn draw_single_region(
     pm: &mut tiny_skia::PixmapMut<'_>,
     renderer: &mut ChromeRenderer,
+    preview_cache: &[(PreviewCacheKey, tiny_skia::Pixmap)],
     kind: &RegionKind,
     preview_src: Option<(u32, u32, &[u8])>,
     r: Rect,
@@ -843,6 +846,169 @@ pub(super) fn draw_single_region(
         }
         RegionKind::CardBg => {
             draw_rounded_rect(pm, r, ctrl_r, Some(input_bg), Some((pop_border, 1.0)));
+        }
+        RegionKind::TabSwitcherCard {
+            title,
+            domain,
+            is_sleeping,
+            playing_audio,
+            muted,
+            preview_path,
+            is_selected,
+        } => {
+            let bg = if *is_selected {
+                accent_soft
+            } else if hovered {
+                hover_bg
+            } else {
+                input_bg
+            };
+            let border = if *is_selected {
+                (theme.accent, (2.0 * dpi).max(2.0))
+            } else if hovered {
+                (accent_border, 1.0)
+            } else {
+                (pop_border, 1.0)
+            };
+            let card_r = (ctrl_r + 2.0 * dpi).min(10.0 * dpi);
+            draw_rounded_rect(pm, r, card_r, Some(bg), Some(border));
+
+            let pad = scale_px(6, dpi);
+            let thumb_h = (r.h - scale_px(44, dpi)).max(24);
+            let thumb_r = Rect::new(r.x + pad, r.y + pad, (r.w - 2 * pad).max(1), thumb_h);
+            let inner_r = (card_r - 2.0 * dpi).max(3.0 * dpi);
+            // Cache-only preview lookup: NEVER blocks UI thread on disk reads or decoding.
+            let cached_pm = preview_path.as_deref().and_then(|p| {
+                preview_cache
+                    .iter()
+                    .rev()
+                    .find(|((kp, _, _, _, _), _)| kp == p)
+                    .map(|(_, pm)| pm)
+            });
+            if let Some(src_pm) = cached_pm {
+                draw_rounded_pixmap(pm, src_pm, thumb_r, inner_r);
+                if *is_sleeping {
+                    let veil = Color::rgba(pop_bg.r, pop_bg.g, pop_bg.b, 0x70);
+                    draw_rounded_rect(pm, thumb_r, inner_r, Some(veil), None);
+                }
+                draw_rounded_rect(pm, thumb_r, inner_r, None, Some((pop_border, 1.0)));
+            } else {
+                draw_rounded_rect(pm, thumb_r, inner_r, Some(pop_bg), Some((pop_border, 1.0)));
+                let ico_sz = scale_px(20, dpi).max(12) as u32;
+                let ico_id = if *muted {
+                    IconId::Mute
+                } else if *playing_audio {
+                    IconId::Audio
+                } else if *is_sleeping {
+                    IconId::Sleep
+                } else {
+                    IconId::Globe
+                };
+                let ix = thumb_r.x + (thumb_r.w - ico_sz as i32) / 2;
+                let iy = thumb_r.y + (thumb_r.h - ico_sz as i32) / 2;
+                let tint = if *playing_audio && !*muted {
+                    theme.accent
+                } else {
+                    theme.muted_fg
+                };
+                renderer.draw_icon(pm, ico_id, ico_sz, tint, ix, iy, thumb_r, 0.9);
+            }
+
+            // Optional compact audio/sleep badge in top-right corner of preview area.
+            if *playing_audio || *muted || *is_sleeping {
+                let badge_sz = scale_px(16, dpi).max(12);
+                let bx = thumb_r.right() - badge_sz - scale_px(3, dpi);
+                let by = thumb_r.y + scale_px(3, dpi);
+                let br = Rect::new(bx, by, badge_sz, badge_sz);
+                draw_rounded_rect(
+                    pm,
+                    br,
+                    badge_sz as f32 * 0.5,
+                    Some(pop_bg),
+                    Some((pop_border, 1.0)),
+                );
+                let bi_sz = scale_px(10, dpi).max(8) as u32;
+                let (bi_id, bi_tint) = if *muted {
+                    (IconId::Mute, danger_red)
+                } else if *playing_audio {
+                    (IconId::Audio, theme.accent)
+                } else {
+                    (IconId::Sleep, theme.muted_fg)
+                };
+                renderer.draw_icon(
+                    pm,
+                    bi_id,
+                    bi_sz,
+                    bi_tint,
+                    bx + (badge_sz - bi_sz as i32) / 2,
+                    by + (badge_sz - bi_sz as i32) / 2,
+                    thumb_r,
+                    1.0,
+                );
+            }
+
+            let title_y = thumb_r.bottom() + scale_px(4, dpi);
+            let title_r = Rect::new(r.x + pad, title_y, (r.w - 2 * pad).max(1), scale_px(16, dpi));
+            let title_txt = if title.trim().is_empty() {
+                "Yeni Sekme"
+            } else {
+                title.as_str()
+            };
+            renderer.draw_text_line(
+                pm,
+                title_txt,
+                title_r,
+                10.5 * dpi,
+                theme.fg,
+                false,
+                true,
+                TextAlign::Left,
+                intersect_rect(title_r, eff_clip),
+            );
+            let dom_r = Rect::new(
+                r.x + pad,
+                title_r.bottom(),
+                (r.w - 2 * pad).max(1),
+                scale_px(14, dpi),
+            );
+            let dom_txt = if domain.is_empty() {
+                "anvil://home"
+            } else {
+                domain.as_str()
+            };
+            renderer.draw_text_line(
+                pm,
+                dom_txt,
+                dom_r,
+                9.0 * dpi,
+                theme.muted_fg,
+                true,
+                false,
+                TextAlign::Left,
+                intersect_rect(dom_r, eff_clip),
+            );
+        }
+        RegionKind::TabGroupColorSwatch { color, selected: is_sel } => {
+            let (dot_col, _, _, _) = crate::ui::renderer::tab_group_palette(*color, theme);
+            let rad = r.h as f32 * 0.5;
+            if *is_sel || hovered {
+                let ring = Rect::new(r.x - 1, r.y - 1, r.w + 2, r.h + 2);
+                draw_rounded_rect(
+                    pm,
+                    ring,
+                    ring.h as f32 * 0.5,
+                    None,
+                    Some((if *is_sel { theme.fg } else { accent_border }, (1.6 * dpi).max(1.5))),
+                );
+            }
+            let inset = scale_px(2, dpi);
+            let dot_r = Rect::new(
+                r.x + inset,
+                r.y + inset,
+                (r.w - 2 * inset).max(4),
+                (r.h - 2 * inset).max(4),
+            );
+            draw_rounded_rect(pm, dot_r, (rad - inset as f32).max(2.0), Some(dot_col), None);
         }
         RegionKind::DownloadProgressBar { percent, paused } => {
             let track_r = (r.h as f32 * 0.5).max(1.5);

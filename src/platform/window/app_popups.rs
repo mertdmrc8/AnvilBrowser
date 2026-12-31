@@ -30,9 +30,10 @@ use crate::ui::layout::{
 };
 use crate::ui::popups::{
     permission_label_tr, AutocompleteEntry, BookmarkPopoverModel, CommandEntry,
-    DownloadFlyoutItem, DownloadsPopoverModel, HoverPreviewData, LibraryTab, PasswordSummary,
-    PermissionPopoverModel, PopoverData, PopupAction, PopupKind, RamTabEntry, SavePasswordModel,
-    SettingsCategory, UrlBarContextModel,
+    DownloadFlyoutItem, DownloadsPopoverModel, HoverPreviewData, LibraryTab, MediaHubEntry,
+    PasswordSummary, PermissionPopoverModel, PopoverData, PopupAction, PopupKind, RamTabEntry,
+    SavePasswordModel, SettingsCategory, TabSearchClosedEntry, TabSearchOpenEntry,
+    TabSwitcherEntry, UrlBarContextModel,
 };
 use crate::ui::BookmarkBarSlot;
 use crate::updater::{self, UpdateEvent};
@@ -357,6 +358,22 @@ impl BrowserApp {
         } else {
             Vec::new()
         };
+        let (tab_search_open, tab_search_closed) =
+            if matches!(self.last_popover_kind, Some(PopupKind::TabSearch { .. })) {
+                self.build_tab_search_entries(&self.tab_search_query)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        let media_hub_items = self.build_media_hub_entries();
+        let target_tab_group_id = target_tab
+            .and_then(|tid| self.session.tab(tid))
+            .and_then(|t| t.group_id);
+        let active_workspace_groups: Vec<(u64, String, crate::session::TabGroupColor)> = self
+            .session
+            .active_workspace_groups()
+            .iter()
+            .map(|g| (g.id, g.name.clone(), g.color))
+            .collect();
 
         let workspaces = self
             .session
@@ -465,6 +482,11 @@ impl BrowserApp {
             target_is_focused,
             command_palette_items,
             command_palette_query: self.command_palette_query.clone(),
+            tab_search_open,
+            tab_search_closed,
+            media_hub_items,
+            target_tab_group_id,
+            active_workspace_groups,
             active_workspace_id: self.session.active_workspace_id(),
             workspaces,
             bookmarks,
@@ -612,6 +634,9 @@ impl BrowserApp {
         };
         let builtins: Vec<(IconId, &str, &str, Option<&str>, PopupAction)> = vec![
             (IconId::Plus, "Yeni Sekme Aç", "anvil://home", Some("Ctrl+T"), PopupAction::Navigate(self.settings.resolved_new_tab_url())),
+            (IconId::Split, "Sekmelerde Ara", "Tüm çalışma alanlarındaki açık ve kapatılan sekmeler", Some("Ctrl+Shift+A"), PopupAction::OpenTabSearch),
+            (IconId::Reader, "Okuyucu Modu", "Makaleyi tema uyumlu dikkat dağıtmayan görünümde oku", Some("Alt+R"), PopupAction::ToggleReaderMode),
+            (IconId::Close, "Yinelenen Sekmeleri Kapat", "Aynı URL'ye sahip fazla sekmeleri temizle", None, PopupAction::CloseDuplicateTabs),
             (IconId::Settings, "Ayarlar (Tam Sayfa)", "anvil://settings", Some("Ctrl+,"), PopupAction::Navigate(SETTINGS_PAGE_URL.to_string())),
             (IconId::Key, "Şifre Kasası", "anvil://passwords", None, PopupAction::Navigate(PASSWORDS_PAGE_URL.to_string())),
             (IconId::Download, "Chrome'dan Hepsini Aktar (Ayarlar, Yer İmleri, Şifreler)", "Tek tıkla Chrome profili içe aktarma", None, PopupAction::ImportChromeAll),
@@ -713,6 +738,248 @@ impl BrowserApp {
         self.command_palette_query.clear();
         let screen_rect = self.command_palette_anchor_screen_rect();
         let kind = PopupKind::CommandPalette;
+        self.last_popover_kind = Some(kind.clone());
+        let data = self.build_popover_data(None, Vec::new(), false, false);
+        self.deferred_ops.push(DeferredWinOp::ShowPopover {
+            kind,
+            screen_rect,
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(super) fn build_tab_search_entries(
+        &self,
+        query: &str,
+    ) -> (Vec<TabSearchOpenEntry>, Vec<TabSearchClosedEntry>) {
+        let q = fold_tr_unicode(query.trim());
+        let matches_q = |title: &str, url: &str, ws_name: &str| {
+            q.is_empty()
+                || fold_tr_unicode(title).contains(&q)
+                || fold_tr_unicode(url).contains(&q)
+                || fold_tr_unicode(ws_name).contains(&q)
+        };
+        let focused_id = self.session.focused_tab_id();
+        let mut open = Vec::new();
+        for ws in self.session.workspaces() {
+            for tab in &ws.tabs {
+                if matches_q(&tab.title, &tab.url, &ws.name) {
+                    open.push(TabSearchOpenEntry {
+                        tab_id: tab.id,
+                        workspace_id: ws.id,
+                        workspace_name: ws.name.clone(),
+                        title: tab.title.clone(),
+                        domain: extract_domain(&tab.url).unwrap_or_default(),
+                        url: tab.url.clone(),
+                        is_active: tab.id == focused_id,
+                        is_sleeping: tab.lifecycle == TabLifecycleState::Sleeping,
+                        playing_audio: tab.playing_audio,
+                        muted: tab.muted,
+                    });
+                }
+            }
+        }
+        let mut closed = Vec::new();
+        for (idx, rec) in self.session.closed_tabs().iter().enumerate().rev() {
+            if matches_q(&rec.title, &rec.url, "") {
+                closed.push(TabSearchClosedEntry {
+                    closed_index: idx,
+                    title: rec.title.clone(),
+                    domain: extract_domain(&rec.url).unwrap_or_default(),
+                    url: rec.url.clone(),
+                });
+            }
+        }
+        (open, closed)
+    }
+
+    pub(super) fn build_media_hub_entries(&self) -> Vec<MediaHubEntry> {
+        let mut out = Vec::new();
+        for ws in self.session.workspaces() {
+            for tab in &ws.tabs {
+                if tab.playing_audio || tab.muted {
+                    out.push(MediaHubEntry {
+                        tab_id: tab.id,
+                        workspace_id: ws.id,
+                        workspace_name: ws.name.clone(),
+                        title: tab.title.clone(),
+                        domain: extract_domain(&tab.url).unwrap_or_default(),
+                        playing_audio: tab.playing_audio,
+                        muted: tab.muted,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn open_tab_search(&mut self) {
+        if matches!(self.last_popover_kind, Some(PopupKind::TabSearch { .. }))
+            && self.popup_open_flag.get()
+        {
+            self.last_popover_kind = None;
+            self.deferred_ops.push(DeferredWinOp::HidePopover);
+            return;
+        }
+        self.tab_search_query.clear();
+        let screen_rect = self.command_palette_anchor_screen_rect();
+        let kind = PopupKind::TabSearch {
+            query: String::new(),
+        };
+        self.last_popover_kind = Some(kind.clone());
+        let data = self.build_popover_data(None, Vec::new(), false, false);
+        self.deferred_ops.push(DeferredWinOp::ShowPopover {
+            kind,
+            screen_rect,
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(super) fn tab_switcher_anchor_screen_rect(&self, kind: &PopupKind) -> Rect {
+        let dummy = PopoverData::default();
+        let (pw, ph) = crate::ui::popups::popover_preferred_size(kind, &dummy, self.dpi_scale);
+        let client_x = ((self.client_w - pw) / 2).max(12);
+        let client_y = ((self.client_h - ph) / 2).max(24);
+        client_rect_to_screen(self.hwnd, Rect::new(client_x, client_y - 5, pw.max(1), 1))
+    }
+
+    pub(super) fn step_mru_tab_switcher(&mut self, delta: isize) {
+        if self.popup_open_flag.get() {
+            if let Some(PopupKind::TabSwitcher { items, selected }) = self.last_popover_kind.clone()
+            {
+                if !items.is_empty() {
+                    let len = items.len() as isize;
+                    let next_sel = (selected as isize + delta).rem_euclid(len) as usize;
+                    let next_kind = PopupKind::TabSwitcher {
+                        items,
+                        selected: next_sel,
+                    };
+                    self.last_popover_kind = Some(next_kind.clone());
+                    let data = self.build_popover_data(None, Vec::new(), false, false);
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(next_kind),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                    return;
+                }
+            }
+        }
+        let mru_ids = self.session.mru_tab_ids(false);
+        if mru_ids.len() < 2 {
+            self.cycle_tab(delta);
+            return;
+        }
+        let items: Vec<TabSwitcherEntry> = mru_ids
+            .into_iter()
+            .filter_map(|tid| {
+                let tab = self.session.tab(tid)?;
+                let preview_path = if self.is_private {
+                    None
+                } else {
+                    tab.preview_path.as_ref().map(PathBuf::from)
+                };
+                Some(TabSwitcherEntry {
+                    tab_id: tab.id,
+                    title: tab.title.clone(),
+                    domain: extract_domain(&tab.url).unwrap_or_default(),
+                    is_sleeping: tab.lifecycle == TabLifecycleState::Sleeping,
+                    playing_audio: tab.playing_audio,
+                    muted: tab.muted,
+                    preview_path,
+                })
+            })
+            .collect();
+        if items.len() < 2 {
+            self.cycle_tab(delta);
+            return;
+        }
+        let selected = if delta >= 0 {
+            1 % items.len()
+        } else {
+            items.len() - 1
+        };
+        let kind = PopupKind::TabSwitcher { items, selected };
+        let screen_rect = self.tab_switcher_anchor_screen_rect(&kind);
+        self.last_popover_kind = Some(kind.clone());
+        let data = self.build_popover_data(None, Vec::new(), false, false);
+        self.deferred_ops.push(DeferredWinOp::ShowPopover {
+            kind,
+            screen_rect,
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(super) fn commit_tab_switcher(&mut self, override_tab_id: Option<TabId>) -> bool {
+        let target = if let Some(PopupKind::TabSwitcher { items, selected }) =
+            self.last_popover_kind.take()
+        {
+            override_tab_id.or_else(|| {
+                items
+                    .get(selected)
+                    .or_else(|| items.first())
+                    .map(|e| e.tab_id)
+            })
+        } else {
+            return false;
+        };
+        self.deferred_ops.push(DeferredWinOp::HidePopover);
+        if let Some(tid) = target {
+            self.activate_tab_by_id(tid);
+        }
+        true
+    }
+
+    pub(super) fn cancel_tab_switcher_if_open(&mut self) -> bool {
+        if matches!(self.last_popover_kind, Some(PopupKind::TabSwitcher { .. })) {
+            self.last_popover_kind = None;
+            self.deferred_ops.push(DeferredWinOp::HidePopover);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn on_media_hub_clicked(&mut self, anchor: Rect) {
+        self.pending_hover = None;
+        self.deferred_ops
+            .push(DeferredWinOp::CancelHoverTimerAndHide);
+        let screen_rect = client_rect_to_screen(self.hwnd, anchor);
+        let kind = PopupKind::MediaHubPopover;
+        self.last_popover_kind = Some(kind.clone());
+        let data = self.build_popover_data(None, Vec::new(), false, false);
+        self.deferred_ops.push(DeferredWinOp::TogglePopover {
+            kind,
+            screen_rect,
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(crate) fn on_tab_group_context_menu(&mut self, group_id: u64, anchor: Rect) {
+        let Some(grp_name) = self
+            .session
+            .group_by_id(group_id)
+            .map(|g| g.name.clone())
+        else {
+            return;
+        };
+        self.pending_hover = None;
+        self.deferred_ops
+            .push(DeferredWinOp::CancelHoverTimerAndHide);
+        let screen_rect = client_rect_to_screen(self.hwnd, anchor);
+        let kind = PopupKind::TabGroupContextMenu {
+            group_id,
+            renaming: false,
+            name_draft: grp_name,
+        };
         self.last_popover_kind = Some(kind.clone());
         let data = self.build_popover_data(None, Vec::new(), false, false);
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
@@ -1369,9 +1636,13 @@ impl BrowserApp {
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::ToggleMuteTab(tab_id) => {
+                let keep_media_hub =
+                    matches!(self.last_popover_kind, Some(PopupKind::MediaHubPopover));
                 self.toggle_mute_tab(tab_id);
-                self.last_popover_kind = None;
-                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                if !keep_media_hub {
+                    self.last_popover_kind = None;
+                    self.deferred_ops.push(DeferredWinOp::HidePopover);
+                }
             }
             PopupAction::ReloadTab(tab_id) => {
                 self.reload_tab_by_id(tab_id, false);
@@ -1412,6 +1683,237 @@ impl BrowserApp {
             }
             PopupAction::OpenCommandPalette => {
                 self.open_command_palette();
+            }
+            PopupAction::OpenTabSearch => {
+                self.open_tab_search();
+            }
+            PopupAction::TabSearchQuery(query) => {
+                self.tab_search_query = query.clone();
+                let kind = PopupKind::TabSearch { query };
+                self.last_popover_kind = Some(kind.clone());
+                let data = self.build_popover_data(None, Vec::new(), false, false);
+                self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                    only_kind: Some(kind),
+                    data,
+                    theme_id: self.settings.theme,
+                    dpi_scale: self.dpi_scale,
+                });
+            }
+            PopupAction::CloseTabFromSearch(tab_id) => {
+                self.close_tab_by_id_ex(tab_id, false, false);
+                let kind = PopupKind::TabSearch {
+                    query: self.tab_search_query.clone(),
+                };
+                self.last_popover_kind = Some(kind.clone());
+                let data = self.build_popover_data(None, Vec::new(), false, false);
+                self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                    only_kind: Some(kind),
+                    data,
+                    theme_id: self.settings.theme,
+                    dpi_scale: self.dpi_scale,
+                });
+            }
+            PopupAction::ReopenClosedTabAt(index) => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.reopen_closed_tab_at(index);
+            }
+            PopupAction::ToggleReaderMode => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.toggle_reader_mode();
+            }
+            PopupAction::FocusMediaTab(ws_id, tab_id) => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                if self.session.active_workspace_id() != ws_id {
+                    self.switch_workspace_by_id(ws_id);
+                }
+                self.activate_tab_by_id(tab_id);
+            }
+            PopupAction::ToggleMediaPlayback(tab_id) => {
+                self.webview.toggle_media_playback(tab_id);
+            }
+            PopupAction::RequestMediaPip(tab_id) => {
+                self.webview.request_picture_in_picture(tab_id);
+                self.show_toast("Resim İçinde Resim (PiP) istendi");
+            }
+            PopupAction::FillUrlEdit(text) => {
+                self.deferred_ops
+                    .push(DeferredWinOp::SetUrlEditTextAndFocusEnd(text));
+            }
+            PopupAction::AddTabToNewGroup(tab_id) => {
+                let next_idx = self.session.active_workspace_groups().len() + 1;
+                let color_all = crate::session::TabGroupColor::all();
+                let color = color_all[(next_idx - 1) % color_all.len()];
+                let name = format!("Grup {next_idx}");
+                if self.session.create_tab_group(tab_id, name, color).is_some() {
+                    self.session_dirty = true;
+                    self.sync_layout_and_views();
+                    self.sync_active_tab_indicator_target(false);
+                    self.invalidate();
+                }
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            PopupAction::SetTabGroup(tab_id, group_id) => {
+                if self.session.set_tab_group(tab_id, group_id) {
+                    self.session_dirty = true;
+                    self.sync_layout_and_views();
+                    self.sync_active_tab_indicator_target(false);
+                    self.invalidate();
+                }
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            PopupAction::BeginRenameTabGroup(group_id) => {
+                if let Some(name) = self.session.group_by_id(group_id).map(|g| g.name.clone()) {
+                    let kind = PopupKind::TabGroupContextMenu {
+                        group_id,
+                        renaming: true,
+                        name_draft: name,
+                    };
+                    self.last_popover_kind = Some(kind.clone());
+                    let data = self.build_popover_data(None, Vec::new(), false, false);
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(kind),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+            }
+            PopupAction::TabGroupRenameInput(draft) => {
+                if let Some(PopupKind::TabGroupContextMenu {
+                    group_id,
+                    renaming: true,
+                    ..
+                }) = self.last_popover_kind
+                {
+                    let kind = PopupKind::TabGroupContextMenu {
+                        group_id,
+                        renaming: true,
+                        name_draft: draft,
+                    };
+                    self.last_popover_kind = Some(kind.clone());
+                    let data = self.build_popover_data(None, Vec::new(), false, false);
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(kind),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+            }
+            PopupAction::RenameTabGroup(group_id, name) => {
+                if self.session.rename_tab_group(group_id, name) {
+                    self.session_dirty = true;
+                    self.sync_layout_and_views();
+                    self.invalidate();
+                }
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            PopupAction::CycleTabGroupColor(group_id) => {
+                if let Some(next_col) = self.session.group_by_id(group_id).map(|g| g.color.next()) {
+                    if self.session.recolor_tab_group(group_id, next_col) {
+                        self.session_dirty = true;
+                        self.invalidate();
+                        let name = self
+                            .session
+                            .group_by_id(group_id)
+                            .map(|g| g.name.clone())
+                            .unwrap_or_default();
+                        let kind = PopupKind::TabGroupContextMenu {
+                            group_id,
+                            renaming: false,
+                            name_draft: name,
+                        };
+                        self.last_popover_kind = Some(kind.clone());
+                        let data = self.build_popover_data(None, Vec::new(), false, false);
+                        self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                            only_kind: Some(kind),
+                            data,
+                            theme_id: self.settings.theme,
+                            dpi_scale: self.dpi_scale,
+                        });
+                    }
+                }
+            }
+            PopupAction::SetTabGroupColor(group_id, color) => {
+                if self.session.recolor_tab_group(group_id, color) {
+                    self.session_dirty = true;
+                    self.invalidate();
+                    let name = self
+                        .session
+                        .group_by_id(group_id)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_default();
+                    let kind = PopupKind::TabGroupContextMenu {
+                        group_id,
+                        renaming: false,
+                        name_draft: name,
+                    };
+                    self.last_popover_kind = Some(kind.clone());
+                    let data = self.build_popover_data(None, Vec::new(), false, false);
+                    self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                        only_kind: Some(kind),
+                        data,
+                        theme_id: self.settings.theme,
+                        dpi_scale: self.dpi_scale,
+                    });
+                }
+            }
+            PopupAction::SleepTabGroup(group_id) => {
+                let tab_ids = self.session.tabs_in_group(group_id);
+                let visible = self.session.visible_tab_ids();
+                let mut slept = 0usize;
+                for tid in tab_ids {
+                    if !visible.contains(&tid) && self.sleep.sleep_tab_now(&self.session, tid) {
+                        let preview = self.preview_path_for(tid);
+                        self.webview.prepare_and_sleep_tab(tid, preview, true);
+                        slept += 1;
+                    }
+                }
+                if slept > 0 {
+                    self.request_ram_sample();
+                    self.show_toast(format!("{slept} sekme uyutuldu"));
+                }
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.invalidate();
+            }
+            PopupAction::UngroupTabGroup(group_id) => {
+                if self.session.ungroup_tab_group(group_id) > 0 {
+                    self.session_dirty = true;
+                    self.sync_layout_and_views();
+                    self.sync_active_tab_indicator_target(false);
+                    self.invalidate();
+                }
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            PopupAction::CloseTabGroup(group_id) => {
+                let tab_ids = self.session.tabs_in_group(group_id);
+                for tid in tab_ids {
+                    self.close_tab_by_id_ex(tid, false, false);
+                }
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+            }
+            PopupAction::CloseDuplicateTabs => {
+                let dups = self.session.find_duplicate_tab_ids();
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                if dups.is_empty() {
+                    self.show_toast("Yinelenen sekme bulunamadı");
+                } else {
+                    let count = dups.len();
+                    for tid in dups {
+                        self.close_tab_by_id_ex(tid, false, false);
+                    }
+                    self.show_toast(format!("{count} yinelenen sekme kapatıldı"));
+                }
             }
             PopupAction::OpenShortcuts => {
                 self.last_popover_kind = None;
@@ -1977,6 +2479,8 @@ impl BrowserApp {
                 }));
             }
             PopupAction::SetTabBarPosition(pos) => {
+                self.cancel_sidebar_hover_timers();
+                self.sidebar_hover_open = false;
                 self.settings.tab_bar_position = pos;
                 self.tab_scroll_offset = 0;
                 self.motion.tab_scroll.snap(0.0);
@@ -1998,6 +2502,8 @@ impl BrowserApp {
                 }));
             }
             PopupAction::SetSidebarExpanded(expanded) => {
+                self.cancel_sidebar_hover_timers();
+                self.sidebar_hover_open = false;
                 self.settings.sidebar_expanded = expanded;
                 self.save_settings_if_normal();
                 let target = if expanded { 1.0 } else { 0.0 };
@@ -2620,8 +3126,14 @@ impl BrowserApp {
                 }
             }
             PopupAction::CopyText(text) => {
+                let from_auto = matches!(self.last_popover_kind, Some(PopupKind::Autocomplete));
                 let _ = copy_text_to_clipboard_plain(self.hwnd, &text);
-                self.show_toast("Adres panoya kopyalandı.");
+                if from_auto {
+                    self.show_toast("Sonuç kopyalandı");
+                    self.cancel_url_edit(true);
+                } else {
+                    self.show_toast("Adres panoya kopyalandı.");
+                }
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
@@ -2993,6 +3505,10 @@ impl BrowserApp {
         let corner_r = self.viewport_corner_radius_px();
         self.webview.set_viewport_corner_radius(corner_r);
         self.save_settings_if_normal();
+        let reader_ids: Vec<TabId> = self.reader_mode_tabs.iter().copied().collect();
+        for tid in reader_ids {
+            let _ = self.apply_reader_mode_to_tab(tid);
+        }
         self.refresh_open_internal_tabs(None);
         self.sync_status_pill();
         self.invalidate();
@@ -3089,6 +3605,15 @@ impl BrowserApp {
                     "Site bilgisi ve izinler".to_string(),
                 ))
             }
+            HitTarget::UrlReader if !self.layout.url_reader_btn.is_empty() => {
+                let focused = self.session.focused_tab_id();
+                let lbl = if self.reader_mode_tabs.contains(&focused) {
+                    "Okuyucu Modundan Çık (Alt+R)"
+                } else {
+                    "Okuyucu Modu (Alt+R)"
+                };
+                Some((self.layout.url_reader_btn, lbl.to_string()))
+            }
             HitTarget::UrlBookmark if !self.layout.url_bookmark_btn.is_empty() => {
                 let lbl = if self.cached_focused_bookmarked {
                     "Yer imini düzenle (Ctrl+D)"
@@ -3132,6 +3657,29 @@ impl BrowserApp {
                 };
                 Some((self.layout.downloads_btn, lbl))
             }
+            HitTarget::MediaHub if !self.layout.media_hub_btn.is_empty() => {
+                Some((self.layout.media_hub_btn, "Medya Merkezi".to_string()))
+            }
+            HitTarget::TabGroupHeader(gid) => self
+                .session
+                .group_by_id(gid)
+                .zip(
+                    self.layout
+                        .tab_group_rects
+                        .iter()
+                        .find(|&&(id, _)| id == gid)
+                        .map(|&(_, r)| r),
+                )
+                .map(|(grp, r)| {
+                    let count = self.session.tabs_in_group(gid).len();
+                    (
+                        r,
+                        format!(
+                            "Sekme Grubu: {} ({count} sekme) · Tıkla: Daralt/Aç · Sağ Tık: Düzenle",
+                            grp.name
+                        ),
+                    )
+                }),
             HitTarget::GameMode if !self.layout.game_mode_btn.is_empty() => {
                 let lbl = if self.settings.game_flow_mode {
                     "Oyun / Akış Modu Açık (Ctrl+Alt+G)"
@@ -3996,8 +4544,11 @@ impl BrowserApp {
         if !self.url_edit_active {
             return;
         }
+        self.suggest_gen = self.suggest_gen.wrapping_add(1);
         if text.trim().is_empty() {
             self.pending_autocomplete_query = None;
+            self.last_autocomplete_query.clear();
+            self.last_autocomplete_base_items.clear();
             self.deferred_ops.push(DeferredWinOp::CancelAutocompleteTimer);
             if matches!(self.last_popover_kind, Some(PopupKind::Autocomplete)) {
                 self.last_popover_kind = None;
@@ -4019,6 +4570,8 @@ impl BrowserApp {
         }
         let trimmed = text.trim();
         if trimmed.is_empty() {
+            self.last_autocomplete_query.clear();
+            self.last_autocomplete_base_items.clear();
             if matches!(self.last_popover_kind, Some(PopupKind::Autocomplete)) {
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
@@ -4029,10 +4582,51 @@ impl BrowserApp {
         let mut items: Vec<AutocompleteEntry> = Vec::new();
         let mut seen_urls = std::collections::HashSet::new();
 
+        // 0a. Omnibox instant calculator / unit converter (zero-network).
+        if let Some((result, expr)) = crate::url_input::evaluate_omnibox_calc(trimmed) {
+            items.push(AutocompleteEntry {
+                kind_label: "Hesapla".to_string(),
+                title: format!("= {result}"),
+                url: expr,
+                tab_id: None,
+                custom_action: Some(PopupAction::CopyText(result)),
+            });
+        }
+
+        // 0b. `!` Search bang hints.
+        if trimmed.starts_with('!') {
+            let has_query_after = trimmed
+                .split_once(char::is_whitespace)
+                .is_some_and(|(_, rest)| !rest.trim().is_empty());
+            for (bang, engine_name, desc) in crate::url_input::matching_search_bangs(trimmed) {
+                if items.len() >= 6 {
+                    break;
+                }
+                let action = if has_query_after {
+                    let resolved = resolve_omnibox_with_custom(
+                        trimmed,
+                        self.settings.search_engine,
+                        self.settings.custom_search_url.as_deref(),
+                    );
+                    PopupAction::Navigate(resolved)
+                } else {
+                    PopupAction::FillUrlEdit(format!("{bang} "))
+                };
+                items.push(AutocompleteEntry {
+                    kind_label: "Kısayol".to_string(),
+                    title: format!("{bang} — {engine_name}"),
+                    url: desc.to_string(),
+                    tab_id: None,
+                    custom_action: Some(action),
+                });
+            }
+        }
+
         // 1. Open tabs across workspaces (up to 3).
+        let mut added_tabs = 0usize;
         'tabs: for ws in self.session.workspaces() {
             for tab in &ws.tabs {
-                if items.len() >= 3 {
+                if added_tabs >= 3 || items.len() >= 6 {
                     break 'tabs;
                 }
                 if tab.url == DEFAULT_NEW_TAB_URL {
@@ -4047,7 +4641,9 @@ impl BrowserApp {
                         title: tab.title.clone(),
                         url: tab.url.clone(),
                         tab_id: Some(tab.id),
+                        custom_action: None,
                     });
+                    added_tabs += 1;
                 }
             }
         }
@@ -4070,11 +4666,69 @@ impl BrowserApp {
                                 title: row.title,
                                 url: row.url,
                                 tab_id: None,
+                                custom_action: None,
                             });
                         }
                     }
                 }
             }
+        }
+
+        self.last_autocomplete_query = trimmed.to_string();
+        self.last_autocomplete_base_items = items.clone();
+
+        // 3. Opt-in background live search suggestions (generation-stamped, 1200ms timeout).
+        if self.settings.omnibox_search_suggestions
+            && !self.is_private
+            && crate::url_input::is_plain_search_suggestion_query(trimmed)
+        {
+            self.suggest_gen = self.suggest_gen.wrapping_add(1);
+            let gen = self.suggest_gen;
+            let query_owned = trimmed.to_string();
+            let engine = self.settings.search_engine;
+            let tx = self.bg_job_tx.clone();
+            let wake = Arc::clone(&self.wake_webview_ui);
+            let _ = std::thread::Builder::new()
+                .name("anvil-omnibox-suggest".to_string())
+                .spawn(move || {
+                    let encoded: String =
+                        url::form_urlencoded::byte_serialize(query_owned.as_bytes()).collect();
+                    let endpoint = match engine {
+                        crate::config::SearchEngine::DuckDuckGo => {
+                            format!("https://duckduckgo.com/ac/?q={encoded}&type=list")
+                        }
+                        _ => {
+                            format!("https://suggestqueries.google.com/complete/search?client=firefox&q={encoded}")
+                        }
+                    };
+                    let config = ureq::Agent::config_builder()
+                        .timeout_global(Some(Duration::from_millis(1200)))
+                        .build();
+                    let agent: ureq::Agent = config.into();
+                    let suggestions = agent
+                        .get(&endpoint)
+                        .call()
+                        .ok()
+                        .and_then(|mut resp| {
+                            resp.body_mut()
+                                .with_config()
+                                .limit(32 * 1024)
+                                .read_to_string()
+                                .ok()
+                        })
+                        .map(|body| {
+                            crate::url_input::parse_opensearch_suggestions_json(&body, 4)
+                        })
+                        .unwrap_or_default();
+                    if !suggestions.is_empty() {
+                        let _ = tx.send(AsyncBgJobResult::SearchSuggestionsReady {
+                            gen,
+                            query: query_owned,
+                            suggestions,
+                        });
+                        (wake)();
+                    }
+                });
         }
 
         if items.is_empty() {
@@ -4085,6 +4739,63 @@ impl BrowserApp {
             return;
         }
 
+        let screen_rect = client_rect_to_screen(self.hwnd, self.layout.url_box);
+        let data = self.build_popover_data(None, items, false, false);
+        self.last_popover_kind = Some(PopupKind::Autocomplete);
+        self.deferred_ops.push(DeferredWinOp::ShowPopover {
+            kind: PopupKind::Autocomplete,
+            screen_rect,
+            data,
+            theme_id: self.settings.theme,
+            dpi_scale: self.dpi_scale,
+        });
+    }
+
+    pub(super) fn merge_remote_search_suggestions(
+        &mut self,
+        gen: u64,
+        query: &str,
+        suggestions: Vec<String>,
+    ) {
+        if gen != self.suggest_gen
+            || !self.url_edit_active
+            || self.is_private
+            || self.last_autocomplete_query != query
+            || suggestions.is_empty()
+        {
+            return;
+        }
+        let mut items = self.last_autocomplete_base_items.clone();
+        let mut seen: std::collections::HashSet<String> = items
+            .iter()
+            .map(|e| e.title.trim().to_ascii_lowercase())
+            .collect();
+        let mut added = 0usize;
+        for sug in suggestions {
+            if added >= 4 || items.len() >= 8 {
+                break;
+            }
+            let key = sug.trim().to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+            let target_url = resolve_omnibox_with_custom(
+                &sug,
+                self.settings.search_engine,
+                self.settings.custom_search_url.as_deref(),
+            );
+            items.push(AutocompleteEntry {
+                kind_label: "Öneri".to_string(),
+                title: sug,
+                url: format!("{} ile ara", self.settings.search_engine.name()),
+                tab_id: None,
+                custom_action: Some(PopupAction::Navigate(target_url)),
+            });
+            added += 1;
+        }
+        if added == 0 {
+            return;
+        }
         let screen_rect = client_rect_to_screen(self.hwnd, self.layout.url_box);
         let data = self.build_popover_data(None, items, false, false);
         self.last_popover_kind = Some(PopupKind::Autocomplete);

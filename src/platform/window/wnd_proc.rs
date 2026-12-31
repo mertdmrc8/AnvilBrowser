@@ -29,7 +29,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MapVirtualKeyW, SetFocus, TrackMouseEvent, MAPVK_VK_TO_CHAR, TME_LEAVE,
-    TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU, VK_SHIFT,
+    TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RCONTROL, VK_RMENU,
+    VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
@@ -42,13 +43,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, MINMAXINFO, MSG,
     NCCALCSIZE_PARAMS, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-    SW_SHOW, SW_SHOWMAXIMIZED, WINDOW_EX_STYLE, WM_ACTIVATEAPP,
+    SW_SHOW, SW_SHOWMAXIMIZED, WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP,
     WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN,
-    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows_core::{w, HSTRING, PCWSTR};
 
@@ -672,6 +673,26 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
 }
 
 pub(super) fn try_handle_shortcut(msg: &MSG, main_hwnd: HWND) -> bool {
+    if msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP {
+        let vk = msg.wParam.0 as u16;
+        if vk == VK_CONTROL.0 || vk == VK_LCONTROL.0 || vk == VK_RCONTROL.0 {
+            let committed = with_ctx(main_hwnd, |ctx| {
+                let target_tab = ctx.popup_host.current_tab_switcher_tab_id();
+                if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                    if app.commit_tab_switcher(target_tab) {
+                        return Some(app.take_deferred_ops());
+                    }
+                }
+                None
+            })
+            .flatten();
+            if let Some(ops) = committed {
+                run_deferred_ops(main_hwnd, ops);
+                return true;
+            }
+        }
+        return false;
+    }
     if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
         return false;
     }
@@ -1385,6 +1406,55 @@ pub(super) fn exec_deferred_ops(
                     None,
                 );
             },
+            DeferredWinOp::ArmSidebarHoverExpandTimer => unsafe {
+                SetTimer(
+                    Some(hwnd),
+                    TIMER_ID_SIDEBAR_HOVER_EXPAND,
+                    SIDEBAR_HOVER_EXPAND_MS,
+                    None,
+                );
+            },
+            DeferredWinOp::CancelSidebarHoverExpandTimer => unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_SIDEBAR_HOVER_EXPAND);
+            },
+            DeferredWinOp::ArmSidebarHoverCollapseTimer => unsafe {
+                SetTimer(
+                    Some(hwnd),
+                    TIMER_ID_SIDEBAR_HOVER_COLLAPSE,
+                    SIDEBAR_HOVER_COLLAPSE_MS,
+                    None,
+                );
+            },
+            DeferredWinOp::CancelSidebarHoverCollapseTimer => unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_SIDEBAR_HOVER_COLLAPSE);
+            },
+            DeferredWinOp::SetUrlEditTextAndFocusEnd(text) => {
+                let wide = HSTRING::from(text.as_str());
+                let utf16_len = text.encode_utf16().count();
+                let _ = with_ctx(hwnd, |ctx| ctx.suppress_en_change.set(true));
+                unsafe {
+                    let _ = SetWindowTextW(url_edit, &wide);
+                    let _ = SetFocus(Some(url_edit));
+                    let _ = SendMessageW(
+                        url_edit,
+                        EM_SETSEL,
+                        Some(WPARAM(utf16_len)),
+                        Some(LPARAM(utf16_len as isize)),
+                    );
+                }
+                let _ = with_ctx(hwnd, |ctx| ctx.suppress_en_change.set(false));
+                let next_ops = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        app.on_url_text_changed(&text);
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
+                    }
+                });
+                if let Some(nops) = next_ops {
+                    exec_deferred_ops(hwnd, url_edit, popup_host, nops);
+                }
+            }
             DeferredWinOp::ConfirmCloseTab(tab_id) => {
                 let (theme, dpi, anims) = dialog_context(hwnd);
                 let confirmed = show_tracked_modal_dialog(
@@ -1893,6 +1963,7 @@ unsafe extern "system" fn main_wnd_proc(
                             | HitTarget::Reload
                             | HitTarget::Home
                             | HitTarget::UrlSecurity
+                            | HitTarget::UrlReader
                             | HitTarget::UrlBookmark
                             | HitTarget::Shield
                             | HitTarget::Passwords
@@ -1905,8 +1976,10 @@ unsafe extern "system" fn main_wnd_proc(
                             | HitTarget::Tab(_)
                             | HitTarget::TabMute(_)
                             | HitTarget::TabClose(_)
+                            | HitTarget::TabGroupHeader(_)
                             | HitTarget::ZoomPill
                             | HitTarget::Downloads
+                            | HitTarget::MediaHub
                             | HitTarget::GameMode
                             | HitTarget::SplitHeaderLeft
                             | HitTarget::SplitHeaderRight
@@ -1958,7 +2031,11 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                     let keep_open = matches!(
                         app.last_popover_kind,
-                        Some(PopupKind::SettingsDrawer(_) | PopupKind::CommandPalette)
+                        Some(
+                            PopupKind::SettingsDrawer(_)
+                                | PopupKind::CommandPalette
+                                | PopupKind::TabSearch { .. }
+                        )
                     );
                     if !keep_open && app.popup_open_flag.get() {
                         app.last_popover_kind = None;
@@ -2000,7 +2077,11 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
                     let keep_open = matches!(
                         app.last_popover_kind,
-                        Some(PopupKind::SettingsDrawer(_) | PopupKind::CommandPalette)
+                        Some(
+                            PopupKind::SettingsDrawer(_)
+                                | PopupKind::CommandPalette
+                                | PopupKind::TabSearch { .. }
+                        )
                     );
                     if !keep_open && app.popup_open_flag.get() {
                         app.last_popover_kind = None;
@@ -2545,6 +2626,30 @@ unsafe extern "system" fn main_wnd_proc(
                         app.invalidate_rect(app.layout.shield_btn);
                     }
                 });
+            } else if wparam.0 == TIMER_ID_SIDEBAR_HOVER_EXPAND {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_SIDEBAR_HOVER_EXPAND);
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        app.on_sidebar_hover_expand_timer();
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
+                    }
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
+            } else if wparam.0 == TIMER_ID_SIDEBAR_HOVER_COLLAPSE {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_SIDEBAR_HOVER_COLLAPSE);
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        app.on_sidebar_hover_collapse_timer();
+                        app.take_deferred_ops()
+                    } else {
+                        Vec::new()
+                    }
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
             }
             LRESULT(0)
         }
@@ -2607,16 +2712,67 @@ unsafe extern "system" fn main_wnd_proc(
             run_deferred_ops(hwnd, ops);
             LRESULT(0)
         }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                let next_hwnd = HWND(lparam.0 as *mut _);
+                let is_popover = with_ctx(hwnd, |ctx| {
+                    let pr = ctx.popup_host.popover_hwnd_raw();
+                    pr != 0 && next_hwnd.0 as isize == pr
+                })
+                .unwrap_or(false);
+                if !is_popover {
+                    if let Some(ops) = with_ctx(hwnd, |ctx| {
+                        if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                            if app.cancel_tab_switcher_if_open() {
+                                return app.take_deferred_ops();
+                            }
+                        }
+                        Vec::new()
+                    }) {
+                        run_deferred_ops(hwnd, ops);
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_KILLFOCUS => {
+            let next_hwnd = HWND(wparam.0 as *mut _);
+            let is_owned_popup = with_ctx(hwnd, |ctx| {
+                let pr = ctx.popup_host.popover_hwnd_raw();
+                pr != 0
+                    && (next_hwnd.0 as isize == pr
+                        || IsChild(HWND(pr as *mut _), next_hwnd).as_bool())
+            })
+            .unwrap_or(false);
+            if !is_owned_popup {
+                if let Some(ops) = with_ctx(hwnd, |ctx| {
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        if app.cancel_tab_switcher_if_open() {
+                            return app.take_deferred_ops();
+                        }
+                    }
+                    Vec::new()
+                }) {
+                    run_deferred_ops(hwnd, ops);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_ACTIVATEAPP => {
             if wparam.0 == 0 {
                 let _ = KillTimer(Some(hwnd), TIMER_ID_HOVER_PREVIEW);
-                let hide_auto = with_ctx(hwnd, |ctx| {
-                    let was_auto = if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_SIDEBAR_HOVER_EXPAND);
+                let hide_pop = with_ctx(hwnd, |ctx| {
+                    let was_pop = if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.pending_hover = None;
                         app.hovered_preview_tab = None;
+                        app.sidebar_hover_pending_expand = false;
                         app.win_max_pressed = false;
                         app.confirm_clear_passwords_until = None;
-                        if matches!(app.last_popover_kind, Some(PopupKind::Autocomplete)) {
+                        if matches!(
+                            app.last_popover_kind,
+                            Some(PopupKind::Autocomplete | PopupKind::TabSwitcher { .. })
+                        ) {
                             app.last_popover_kind = None;
                             true
                         } else {
@@ -2630,10 +2786,10 @@ unsafe extern "system" fn main_wnd_proc(
                     };
                     ctx.popup_host.hide_hover_preview();
                     ctx.popup_host.hide_status_pill();
-                    was_auto
+                    was_pop
                 })
                 .unwrap_or(false);
-                if hide_auto {
+                if hide_pop {
                     let _ = with_ctx(hwnd, |ctx| {
                         ctx.popup_host.hide_popover();
                     });

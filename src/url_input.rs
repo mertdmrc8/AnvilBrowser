@@ -1317,9 +1317,120 @@ fn format_calc_number(val: f64, max_decimals: usize) -> String {
     }
 }
 
+/// Parses an OpenSearch JSON suggestion response (`[query, [s1, s2, ...]]`) returned by
+/// DuckDuckGo (`/ac/?q=...&type=list`) and Google (`/complete/search?client=firefox&q=...`).
+/// Trims entries, skips empty strings and exact query echoes, deduplicates case-insensitively,
+/// and caps to `max_items`.
+pub fn parse_opensearch_suggestions_json(body: &str, max_items: usize) -> Vec<String> {
+    if max_items == 0 || body.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let orig_query = arr
+        .first()
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let Some(suggestions) = arr.get(1).and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(max_items.min(suggestions.len()));
+    let mut seen = std::collections::HashSet::new();
+    if !orig_query.is_empty() {
+        seen.insert(orig_query);
+    }
+    for item in suggestions {
+        if out.len() >= max_items {
+            break;
+        }
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let cleaned = raw.trim();
+        if cleaned.is_empty() || cleaned.chars().any(char::is_control) {
+            continue;
+        }
+        let key = cleaned.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(cleaned.to_string());
+        }
+    }
+    out
+}
+
+/// Returns `true` when `raw` is a plain search string suitable for opt-in remote search
+/// suggestions (`>= 2` chars, not a URL/domain/internal route, not a `!` bang, not a calculator
+/// expression, and containing no credentials/tokens).
+pub fn is_plain_search_suggestion_query(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() < 2 || trimmed.len() > 200 {
+        return false;
+    }
+    if trimmed.starts_with('!') || trimmed.contains("://") || trimmed.contains('@') {
+        return false;
+    }
+    if is_internal_url(trimmed)
+        || trimmed.eq_ignore_ascii_case("about:blank")
+        || trimmed
+            .get(..12)
+            .is_some_and(|p| p.eq_ignore_ascii_case("view-source:"))
+    {
+        return false;
+    }
+    if evaluate_omnibox_calc(trimmed).is_some() {
+        return false;
+    }
+    // Skip single-token inputs that look like direct URLs / hostnames (e.g. `github.com`, `localhost:8080`).
+    if !trimmed.chars().any(char::is_whitespace) {
+        let auth_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+        let authority = &trimmed[..auth_end];
+        if resolve_authority_to_url(authority, trimmed).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_opensearch_suggestions_json_extracts_clean_unique_items() {
+        let ddg = r#"["rust",["rust lang","Rust Lang","rust book","rustup","rust playground","rust"]]"#;
+        assert_eq!(
+            parse_opensearch_suggestions_json(ddg, 4),
+            vec!["rust lang", "rust book", "rustup", "rust playground"]
+        );
+
+        let google = r#"["anvil",["  anvil browser  ","","anvil\nctrl","anvil rust"],[],{}]"#;
+        assert_eq!(
+            parse_opensearch_suggestions_json(google, 4),
+            vec!["anvil browser", "anvil rust"]
+        );
+
+        assert!(parse_opensearch_suggestions_json("not json", 4).is_empty());
+        assert!(parse_opensearch_suggestions_json(r#"{"bad":1}"#, 4).is_empty());
+        assert!(parse_opensearch_suggestions_json(ddg, 0).is_empty());
+    }
+
+    #[test]
+    fn plain_search_suggestion_query_filters_urls_bangs_and_calc() {
+        assert!(is_plain_search_suggestion_query("rust tokio"));
+        assert!(is_plain_search_suggestion_query("istanbul"));
+        assert!(!is_plain_search_suggestion_query("a"));
+        assert!(!is_plain_search_suggestion_query("!yt rust"));
+        assert!(!is_plain_search_suggestion_query("2 + 2"));
+        assert!(!is_plain_search_suggestion_query("https://example.com"));
+        assert!(!is_plain_search_suggestion_query("github.com"));
+        assert!(!is_plain_search_suggestion_query("anvil://settings"));
+        assert!(!is_plain_search_suggestion_query("user@example.com"));
+    }
 
     #[test]
     fn resolves_bare_domains_and_explicit_urls() {

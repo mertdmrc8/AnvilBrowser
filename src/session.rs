@@ -482,6 +482,10 @@ impl BrowserSession {
         !self.closed_tabs.is_empty()
     }
 
+    pub fn closed_tabs(&self) -> &[ClosedTabRecord] {
+        &self.closed_tabs
+    }
+
     pub fn reopen_closed_tab(&mut self, now_ms: u64) -> Option<TabId> {
         self.reopen_closed_tab_with_candidates(now_ms)
             .map(|(id, _)| id)
@@ -491,7 +495,22 @@ impl BrowserSession {
         &mut self,
         now_ms: u64,
     ) -> Option<(TabId, Vec<TabId>)> {
-        let record = self.closed_tabs.pop()?;
+        if self.closed_tabs.is_empty() {
+            return None;
+        }
+        let last_idx = self.closed_tabs.len() - 1;
+        self.reopen_closed_tab_at_with_candidates(last_idx, now_ms)
+    }
+
+    pub fn reopen_closed_tab_at_with_candidates(
+        &mut self,
+        index: usize,
+        now_ms: u64,
+    ) -> Option<(TabId, Vec<TabId>)> {
+        if index >= self.closed_tabs.len() {
+            return None;
+        }
+        let record = self.closed_tabs.remove(index);
         let target_ws_idx = self
             .workspaces
             .iter()
@@ -590,6 +609,12 @@ impl BrowserSession {
         let ws = self.active_workspace_mut();
         if !ws.tabs.iter().any(|t| t.id == tab_id) {
             return false;
+        }
+
+        if let Some(gid) = ws.tabs.iter().find(|t| t.id == tab_id).and_then(|t| t.group_id) {
+            if let Some(group) = ws.groups.iter_mut().find(|g| g.id == gid) {
+                group.collapsed = false;
+            }
         }
 
         if let Some(mut split) = ws.split {
@@ -714,6 +739,12 @@ impl BrowserSession {
         let ws = self.active_workspace_mut();
         if !ws.tabs.iter().any(|t| t.id == tab_id) {
             return false;
+        }
+
+        if let Some(gid) = ws.tabs.iter().find(|t| t.id == tab_id).and_then(|t| t.group_id) {
+            if let Some(group) = ws.groups.iter_mut().find(|g| g.id == gid) {
+                group.collapsed = false;
+            }
         }
 
         if let Some(mut split) = ws.split {
@@ -914,6 +945,31 @@ impl BrowserSession {
             .filter(|t| t.group_id == Some(group_id))
             .map(|t| t.id)
             .collect()
+    }
+
+    pub fn ungroup_tab_group(&mut self, group_id: u64) -> usize {
+        let mut count = 0usize;
+        for ws in &mut self.workspaces {
+            let mut touched = false;
+            for tab in &mut ws.tabs {
+                if tab.group_id == Some(group_id) {
+                    tab.group_id = None;
+                    count += 1;
+                    touched = true;
+                }
+            }
+            if touched {
+                prune_empty_groups(ws);
+            }
+        }
+        count
+    }
+
+    pub fn group_by_id(&self, group_id: u64) -> Option<&TabGroup> {
+        self.workspaces
+            .iter()
+            .flat_map(|ws| ws.groups.iter())
+            .find(|g| g.id == group_id)
     }
 
     pub fn active_workspace_groups(&self) -> &[TabGroup] {

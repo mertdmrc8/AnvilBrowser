@@ -238,55 +238,62 @@ fn shortcut_to_action_ignores_unmodified_edit_and_mismatched_modifiers() {
 fn compute_url_edit_rect_clears_lock_icon_and_private_badge() {
     let url_box = Rect::new(200, 5, 400, 26);
 
-    let normal = compute_url_edit_rect(url_box, 1.0, false, false);
+    let normal = compute_url_edit_rect(url_box, 1.0, false, false, false);
     assert_eq!(normal.x, 229);
     assert_eq!(normal.right(), 591);
     assert!(normal.y > url_box.y && normal.bottom() < url_box.bottom());
     assert_eq!(normal.h, 20);
 
-    let with_star = compute_url_edit_rect(url_box, 1.0, false, true);
+    let with_star = compute_url_edit_rect(url_box, 1.0, false, true, false);
     assert_eq!(with_star.x, normal.x);
     assert_eq!(with_star.right(), 572);
     let star_btn = crate::ui::layout::compute_url_bookmark_btn(url_box, 1.0, true);
     assert!(with_star.right() <= star_btn.x - 4);
 
-    let private = compute_url_edit_rect(url_box, 1.0, true, false);
+    let with_star_and_reader = compute_url_edit_rect(url_box, 1.0, false, true, true);
+    let reader_btn =
+        crate::ui::layout::compute_url_reader_btn(url_box, 1.0, true, star_btn, false);
+    assert!(!reader_btn.is_empty());
+    assert!(reader_btn.right() < star_btn.x);
+    assert!(with_star_and_reader.right() <= reader_btn.x - 4);
+
+    let private = compute_url_edit_rect(url_box, 1.0, true, false, false);
     assert_eq!(private.x, normal.x);
     assert_eq!(private.right(), 543);
     assert_eq!(private.w, normal.w - 48);
 
     let hidpi_box = Rect::new(300, 8, 600, 39);
-    let hidpi_priv = compute_url_edit_rect(hidpi_box, 1.5, true, false);
+    let hidpi_priv = compute_url_edit_rect(hidpi_box, 1.5, true, false, false);
     assert_eq!(hidpi_priv.x, 300 + 14 + 20 + 11);
     assert_eq!(hidpi_priv.right(), 900 - 14 - 63 - 9);
     assert!(hidpi_priv.y > hidpi_box.y && hidpi_priv.bottom() < hidpi_box.bottom());
 
-    let hidpi_star = compute_url_edit_rect(hidpi_box, 1.5, false, true);
+    let hidpi_star = compute_url_edit_rect(hidpi_box, 1.5, false, true, false);
     let hidpi_star_btn = crate::ui::layout::compute_url_bookmark_btn(hidpi_box, 1.5, true);
     assert!(hidpi_star.right() <= hidpi_star_btn.x - 6);
 
     let narrow = Rect::new(100, 5, 160, 26);
     assert_eq!(
-        compute_url_edit_rect(narrow, 1.0, true, false),
-        compute_url_edit_rect(narrow, 1.0, false, false)
+        compute_url_edit_rect(narrow, 1.0, true, false, false),
+        compute_url_edit_rect(narrow, 1.0, false, false, false)
     );
 
     let ultra_narrow = Rect::new(100, 5, 120, 26);
     assert_eq!(
-        compute_url_edit_rect(ultra_narrow, 1.0, false, true),
-        compute_url_edit_rect(ultra_narrow, 1.0, false, false)
+        compute_url_edit_rect(ultra_narrow, 1.0, false, true, false),
+        compute_url_edit_rect(ultra_narrow, 1.0, false, false, false)
     );
 
-    assert_eq!(compute_url_edit_rect(Rect::ZERO, 1.0, false, false), Rect::ZERO);
+    assert_eq!(compute_url_edit_rect(Rect::ZERO, 1.0, false, false, false), Rect::ZERO);
     assert_eq!(
-        compute_url_edit_rect(Rect::new(0, 0, 30, 26), 1.0, false, false),
+        compute_url_edit_rect(Rect::new(0, 0, 30, 26), 1.0, false, false, false),
         Rect::ZERO
     );
     assert_eq!(
-        compute_url_edit_rect(Rect::new(0, 0, 200, 1), 1.0, false, false),
+        compute_url_edit_rect(Rect::new(0, 0, 200, 1), 1.0, false, false, false),
         Rect::ZERO
     );
-    assert_eq!(compute_url_edit_rect(url_box, f32::NAN, false, false), normal);
+    assert_eq!(compute_url_edit_rect(url_box, f32::NAN, false, false, false), normal);
 }
 
 #[test]
@@ -1481,4 +1488,79 @@ fn wave2_shortcuts_cover_copy_clean_url_autofill_picker_and_shortcuts_guide() {
     assert!(SHORTCUT_REFERENCE.iter().any(|(_, _, k)| *k == "Ctrl+Shift+C"));
     assert!(SHORTCUT_REFERENCE.iter().any(|(_, _, k)| *k == "Ctrl+Shift+L"));
     assert!(SHORTCUT_REFERENCE.iter().any(|(_, _, k)| *k == "Ctrl+Shift+V"));
+}
+
+#[test]
+fn wave3_shortcuts_session_tab_groups_and_bookmark_drag_drop_targets() {
+    use crate::session::{BrowserSession, TabGroupColor};
+    use crate::storage::BrowserDb;
+    use crate::ui::{build_bookmark_bar_slots, BookmarkBarSlot};
+
+    // 1. Wave 3 shortcuts: Ctrl+Shift+A (OpenTabSearch) and Alt+R (ToggleReaderMode).
+    assert_eq!(
+        shortcut_to_action(VK_A, true, true, false),
+        Some(BrowserAction::OpenTabSearch)
+    );
+    assert_eq!(
+        shortcut_to_action(VK_R, false, false, true),
+        Some(BrowserAction::ToggleReaderMode)
+    );
+    assert!(SHORTCUT_REFERENCE.iter().any(|(_, _, k)| *k == "Ctrl+Shift+A"));
+    assert!(SHORTCUT_REFERENCE.iter().any(|(_, _, k)| *k == "Alt+R"));
+
+    // 2. Session tab groups: collapse + auto-uncollapse on activate_tab + ungroup + duplicates + reopen by index.
+    let mut session = BrowserSession::new_default(1_000);
+    let t1 = session.focused_tab_id();
+    let t2 = session.open_tab("https://example.com/page", 2_000);
+    let t3 = session.open_tab("https://example.com/page", 3_000);
+    let t4 = session.open_tab("https://rust-lang.org", 4_000);
+
+    let gid = session
+        .create_tab_group(t2, "PR #42".to_string(), TabGroupColor::Cyan)
+        .expect("group created");
+    assert!(session.set_tab_group(t3, Some(gid)));
+    assert_eq!(session.toggle_group_collapsed(gid), Some(true));
+    assert!(session.group_by_id(gid).is_some_and(|g| g.collapsed));
+
+    // Activating a tab inside a collapsed group automatically uncollapses it.
+    assert!(session.activate_tab(t2, 5_000));
+    assert!(session.group_by_id(gid).is_some_and(|g| !g.collapsed));
+
+    // Duplicate detection identifies duplicate URLs while preserving one copy.
+    let dupes = session.find_duplicate_tab_ids();
+    assert_eq!(dupes.len(), 1);
+    assert!(dupes[0] == t2 || dupes[0] == t3);
+
+    // Ungroup clears group membership and removes the group.
+    assert_eq!(session.ungroup_tab_group(gid), 2);
+    assert!(session.group_by_id(gid).is_none());
+
+    // Closing tabs populates closed_tabs and reopen_closed_tab_at_with_candidates reopens specific entry.
+    let _ = session.close_tab(t4, 6_000);
+    let _ = session.close_tab(t3, 7_000);
+    assert!(session.closed_tabs().len() >= 2);
+    let reopened = session.reopen_closed_tab_at_with_candidates(1, 8_000);
+    assert!(reopened.is_some());
+    assert_ne!(t1, t4);
+
+    // 3. UX #12 Bookmarks bar drag-into-folder & tab-to-bar drop persistence + folder slot detection.
+    let db = BrowserDb::open_in_memory().expect("in-memory db");
+    db.add_bookmark_in_group("https://docs.rs", "Docs.rs", "Genel", 1_000)
+        .expect("add root bookmark");
+    db.add_bookmark_in_group("https://github.com/rust-lang", "Rust GitHub", "Geliştirme", 2_000)
+        .expect("add folder bookmark");
+    let slots = build_bookmark_bar_slots(&db.list_bookmarks().expect("list"));
+    assert!(slots.iter().any(|s| matches!(
+        s,
+        BookmarkBarSlot::Folder { group_name, items } if group_name == "Geliştirme" && items.len() == 1
+    )));
+
+    // Dropping root bookmark onto "Geliştirme" moves it into the folder.
+    db.update_bookmark_group("https://docs.rs", "Geliştirme")
+        .expect("move bookmark into folder");
+    let slots_after = build_bookmark_bar_slots(&db.list_bookmarks().expect("list"));
+    assert!(slots_after.iter().any(|s| matches!(
+        s,
+        BookmarkBarSlot::Folder { group_name, items } if group_name == "Geliştirme" && items.len() == 2
+    )));
 }

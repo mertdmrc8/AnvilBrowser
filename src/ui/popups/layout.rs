@@ -440,7 +440,7 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
             (s(328), s(h))
         }
         PopupKind::MainMenu => {
-            let rows = if data.is_private { 10 } else { 13 };
+            let rows = if data.is_private { 11 } else { 14 };
             (s(264), s(16 + rows * 32 + 27))
         }
         PopupKind::SettingsDrawer(_) => (s(SETTINGS_W_LOGICAL), s(SETTINGS_H_LOGICAL)),
@@ -481,6 +481,16 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
             let h = (10 + 28 + 8 + 1 + 8 + body_h + 8 + 1 + 8 + 30 + 12).min(540);
             (s(340), s(h))
         }
+        PopupKind::MediaHubPopover => {
+            let count = data.media_hub_items.len().min(5) as i32;
+            let body_h = if count == 0 {
+                56
+            } else {
+                count * 82 + (count - 1).max(0) * 8
+            };
+            let h = (12 + 26 + 8 + 1 + 8 + body_h + 12).min(480);
+            (s(352), s(h))
+        }
         PopupKind::PermissionPopover(model) => {
             let priv_extra = if model.is_private { 22 } else { 0 };
             let btn_count = if model.is_private { 2 } else { 4 };
@@ -499,6 +509,38 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
             let visible = data.command_palette_items.len().clamp(1, 9) as i32;
             (s(540), s(58 + visible * 42 + 12))
         }
+        PopupKind::TabSwitcher { items, .. } => {
+            let count = items.len().clamp(1, 10);
+            let cols = count.min(5) as i32;
+            let rows = (count.div_ceil(5)).min(2) as i32;
+            let card_w = 156;
+            let card_h = 122;
+            let gap = 10;
+            let pad_l = 14;
+            let w = pad_l * 2 + cols * card_w + (cols - 1).max(0) * gap;
+            let h = pad_l + 28 + 10 + rows * card_h + (rows - 1).max(0) * gap + pad_l;
+            (s(w.max(340)), s(h))
+        }
+        PopupKind::TabSearch { .. } => {
+            let open_n = data.tab_search_open.len();
+            let closed_n = data.tab_search_closed.len();
+            let mut body_h = 0i32;
+            if open_n == 0 && closed_n == 0 {
+                body_h = 44;
+            } else {
+                if open_n > 0 {
+                    body_h += 22 + (open_n as i32) * 42;
+                }
+                if closed_n > 0 {
+                    if open_n > 0 {
+                        body_h += 10;
+                    }
+                    body_h += 22 + (closed_n as i32) * 40;
+                }
+            }
+            let h = (58 + body_h + 12).clamp(130, 490);
+            (s(520), s(h))
+        }
         PopupKind::TabContextMenu(_) => {
             let other_ws = data
                 .workspaces
@@ -510,7 +552,26 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
             } else {
                 0
             };
-            (s(252), s(16 + 9 * 30 + ws_section + 20 + 4 * 30 + 8))
+            let existing_groups = data
+                .active_workspace_groups
+                .iter()
+                .filter(|(gid, _, _)| Some(*gid) != data.target_tab_group_id)
+                .take(4)
+                .count();
+            let group_rows = 1 + usize::from(data.target_tab_group_id.is_some()) + existing_groups;
+            let group_section = 10 + group_rows as i32 * 30;
+            (
+                s(258),
+                s((16 + 9 * 30 + group_section + ws_section + 20 + 5 * 30 + 8).min(680)),
+            )
+        }
+        PopupKind::TabGroupContextMenu { renaming, .. } => {
+            if *renaming {
+                (s(264), s(126))
+            } else {
+                // Header(24) + div(9) + swatch row(32) + 4 rows(120) + div(9) + danger row(30) + pads(16)
+                (s(248), s(240))
+            }
         }
         PopupKind::NavHistoryMenu { entries, .. } => {
             let count = entries.len().clamp(1, 12) as i32;
@@ -1346,6 +1407,14 @@ pub(super) fn build_popover_regions_with_scroll(
                 "Komut Paleti",
                 "Ctrl+Shift+P",
                 PopupAction::OpenCommandPalette,
+            );
+            push_row(
+                &mut regions,
+                &mut y,
+                IconId::Split,
+                "Sekmelerde Ara",
+                "Ctrl+Shift+A",
+                PopupAction::OpenTabSearch,
             );
 
             push_divider(&mut regions, &mut y);
@@ -2798,11 +2867,15 @@ pub(super) fn build_popover_regions_with_scroll(
             let mut y = s(6);
             let row_h = s(38);
             for item in data.autocomplete_items.iter().take(MAX_AUTOCOMPLETE_ITEMS) {
-                let action = match item.tab_id {
+                let action = item.custom_action.clone().unwrap_or_else(|| match item.tab_id {
                     Some(tid) => PopupAction::SwitchToTab(tid),
                     None => PopupAction::Navigate(item.url.clone()),
-                };
-                let icon = if item.tab_id.is_some() {
+                });
+                let icon = if item.kind_label == "Hesapla" || item.kind_label == "Kısayol" {
+                    IconId::Bolt
+                } else if item.kind_label == "Öneri" {
+                    IconId::Globe
+                } else if item.tab_id.is_some() {
                     IconId::Split
                 } else if item.url.starts_with("https://") {
                     IconId::Lock
@@ -2810,7 +2883,7 @@ pub(super) fn build_popover_regions_with_scroll(
                     IconId::Globe
                 };
                 regions.push(HitRegion {
-                clip: None,
+                    clip: None,
                     rect: Rect::new(s(6), y, width - s(12), row_h),
                     action: Some(action),
                     kind: RegionKind::AutocompleteRow {
@@ -2826,6 +2899,457 @@ pub(super) fn build_popover_regions_with_scroll(
                 });
                 y += row_h;
             }
+        }
+
+        PopupKind::TabSwitcher { items, selected } => {
+            let pad_x = s(14);
+            let hdr_y = s(12);
+            let title_w = (width - 2 * pad_x) / 2;
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad_x, hdr_y, title_w, s(22)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: "Sekme Değiştir".to_string(),
+                    font_logical: 12,
+                    bold: true,
+                    mono: false,
+                    muted: false,
+                    align: TextAlign::Left,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad_x + title_w, hdr_y, width - 2 * pad_x - title_w, s(22)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: "Ctrl bırakınca geçer · Esc iptal".to_string(),
+                    font_logical: 9,
+                    bold: false,
+                    mono: false,
+                    muted: true,
+                    align: TextAlign::Right,
+                },
+            });
+
+            if !items.is_empty() {
+                let sel = (*selected).min(items.len() - 1);
+                // Show a 10-card window keeping `sel` visible even when > 10 tabs are open.
+                let window_cap = 10usize;
+                let start = if items.len() <= window_cap {
+                    0
+                } else {
+                    sel.saturating_sub(window_cap / 2)
+                        .min(items.len() - window_cap)
+                };
+                let slice = &items[start..(start + window_cap).min(items.len())];
+                let cols = slice.len().clamp(1, 5);
+                let card_w = s(156);
+                let card_h = s(122);
+                let gap = s(10);
+                let start_y = hdr_y + s(32);
+
+                for (local_i, entry) in slice.iter().enumerate() {
+                    let abs_i = start + local_i;
+                    let row = local_i / cols;
+                    let col = local_i % cols;
+                    let cx = pad_x + (col as i32) * (card_w + gap);
+                    let cy = start_y + (row as i32) * (card_h + gap);
+                    regions.push(HitRegion {
+                        clip: None,
+                        rect: Rect::new(cx, cy, card_w, card_h),
+                        action: Some(PopupAction::SwitchToTab(entry.tab_id)),
+                        kind: RegionKind::TabSwitcherCard {
+                            title: entry.title.clone(),
+                            domain: entry.domain.clone(),
+                            is_sleeping: entry.is_sleeping,
+                            playing_audio: entry.playing_audio,
+                            muted: entry.muted,
+                            preview_path: entry.preview_path.clone(),
+                            is_selected: abs_i == sel,
+                        },
+                    });
+                }
+            }
+        }
+
+        PopupKind::TabSearch { .. } => {
+            let hdr_h = s(52);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(s(10), s(10), width - s(20), s(34)),
+                action: None,
+                kind: RegionKind::InfoBox {
+                    text: String::new(),
+                    mono: false,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(s(14), s(15), s(20), s(24)),
+                action: None,
+                kind: RegionKind::IconButton { icon: IconId::Split },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(0, hdr_h, width, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            let list_clip = Rect::new(0, hdr_h + 1, width, (height - hdr_h - 1).max(1));
+            content_clip = Some(list_clip);
+
+            let mut cur_y = hdr_h + s(6);
+            let mut list_regions = Vec::new();
+            if data.tab_search_open.is_empty() && data.tab_search_closed.is_empty() {
+                list_regions.push(HitRegion {
+                    clip: Some(list_clip),
+                    rect: Rect::new(pad, cur_y + s(4), inner_w, s(32)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: "Eşleşen açık veya kapatılan sekme bulunamadı.".to_string(),
+                        font_logical: 11,
+                        bold: false,
+                        mono: false,
+                        muted: true,
+                        align: TextAlign::Center,
+                    },
+                });
+            } else {
+                if !data.tab_search_open.is_empty() {
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(pad, cur_y, inner_w, s(18)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: format!("AÇIK SEKMELER ({})", data.tab_search_open.len()),
+                            font_logical: 9,
+                            bold: true,
+                            mono: false,
+                            muted: true,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    cur_y += s(22);
+                    let row_h = s(42);
+                    let close_sz = s(24);
+                    let close_x = width - s(10) - close_sz;
+                    let row_w = (close_x - s(10)).max(80);
+                    for entry in &data.tab_search_open {
+                        let icon = if entry.muted {
+                            IconId::Mute
+                        } else if entry.playing_audio {
+                            IconId::Audio
+                        } else if entry.is_sleeping {
+                            IconId::Sleep
+                        } else {
+                            IconId::Globe
+                        };
+                        let mut status_parts = Vec::new();
+                        if entry.playing_audio && !entry.muted {
+                            status_parts.push("Ses");
+                        } else if entry.muted {
+                            status_parts.push("Sessiz");
+                        }
+                        if entry.is_sleeping {
+                            status_parts.push("Uykuda");
+                        }
+                        let sub = if status_parts.is_empty() {
+                            if entry.domain.is_empty() {
+                                entry.url.clone()
+                            } else {
+                                entry.domain.clone()
+                            }
+                        } else {
+                            format!(
+                                "{} · {}",
+                                status_parts.join(" · "),
+                                if entry.domain.is_empty() {
+                                    entry.url.as_str()
+                                } else {
+                                    entry.domain.as_str()
+                                }
+                            )
+                        };
+                        list_regions.push(HitRegion {
+                            clip: Some(list_clip),
+                            rect: Rect::new(s(6), cur_y, row_w, row_h),
+                            action: Some(PopupAction::FocusMediaTab(
+                                entry.workspace_id,
+                                entry.tab_id,
+                            )),
+                            kind: RegionKind::ListRow {
+                                icon,
+                                title: if entry.title.trim().is_empty() {
+                                    entry.url.clone()
+                                } else {
+                                    entry.title.clone()
+                                },
+                                subtitle: sub,
+                                badge: Some(entry.workspace_name.clone()),
+                            },
+                        });
+                        list_regions.push(HitRegion {
+                            clip: Some(list_clip),
+                            rect: Rect::new(
+                                close_x,
+                                cur_y + (row_h - close_sz) / 2,
+                                close_sz,
+                                close_sz,
+                            ),
+                            action: Some(PopupAction::CloseTabFromSearch(entry.tab_id)),
+                            kind: RegionKind::IconButton {
+                                icon: IconId::Close,
+                            },
+                        });
+                        cur_y += row_h;
+                    }
+                }
+
+                if !data.tab_search_closed.is_empty() {
+                    if !data.tab_search_open.is_empty() {
+                        list_regions.push(HitRegion {
+                            clip: Some(list_clip),
+                            rect: Rect::new(pad, cur_y + s(4), inner_w, 1),
+                            action: None,
+                            kind: RegionKind::Divider,
+                        });
+                        cur_y += s(10);
+                    }
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(pad, cur_y, inner_w, s(18)),
+                        action: None,
+                        kind: RegionKind::StaticLabel {
+                            text: format!(
+                                "SON KAPATILANLAR ({})",
+                                data.tab_search_closed.len()
+                            ),
+                            font_logical: 9,
+                            bold: true,
+                            mono: false,
+                            muted: true,
+                            align: TextAlign::Left,
+                        },
+                    });
+                    cur_y += s(22);
+                    let row_h = s(40);
+                    for entry in &data.tab_search_closed {
+                        list_regions.push(HitRegion {
+                            clip: Some(list_clip),
+                            rect: Rect::new(s(6), cur_y, width - s(12), row_h),
+                            action: Some(PopupAction::ReopenClosedTabAt(entry.closed_index)),
+                            kind: RegionKind::ListRow {
+                                icon: IconId::Reload,
+                                title: if entry.title.trim().is_empty() {
+                                    entry.url.clone()
+                                } else {
+                                    entry.title.clone()
+                                },
+                                subtitle: if entry.domain.is_empty() {
+                                    entry.url.clone()
+                                } else {
+                                    entry.domain.clone()
+                                },
+                                badge: Some("Geri Aç".to_string()),
+                            },
+                        });
+                        cur_y += row_h;
+                    }
+                }
+            }
+            let total_h = (cur_y + s(6)) - list_clip.y;
+            let calc_max = (total_h - list_clip.h).max(0);
+            let clamped = scroll_offset.clamp(0, calc_max);
+            for r in &mut list_regions {
+                r.rect.y -= clamped;
+            }
+            regions.extend(list_regions);
+            max_scroll = calc_max;
+        }
+
+        PopupKind::MediaHubPopover => {
+            let mut y = s(12);
+            let close_sz = s(24);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, (inner_w - close_sz - s(6)).max(40), s(24)),
+                action: None,
+                kind: RegionKind::StaticLabel {
+                    text: "Medya Merkezi".to_string(),
+                    font_logical: 13,
+                    bold: true,
+                    mono: false,
+                    muted: false,
+                    align: TextAlign::Left,
+                },
+            });
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad + inner_w - close_sz, y, close_sz, close_sz),
+                action: Some(PopupAction::Dismiss),
+                kind: RegionKind::IconButton {
+                    icon: IconId::Close,
+                },
+            });
+            y += s(30);
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y, inner_w, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            y += 1 + s(8);
+
+            let list_clip = Rect::new(0, y, width, (height - y - s(8)).max(s(40)));
+            content_clip = Some(list_clip);
+
+            let mut list_regions = Vec::new();
+            let mut cur_y = y;
+            if data.media_hub_items.is_empty() {
+                list_regions.push(HitRegion {
+                    clip: Some(list_clip),
+                    rect: Rect::new(pad, cur_y + s(8), inner_w, s(32)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: "Ses çalan veya susturulmuş sekme yok.".to_string(),
+                        font_logical: 11,
+                        bold: false,
+                        mono: false,
+                        muted: true,
+                        align: TextAlign::Center,
+                    },
+                });
+                cur_y += s(48);
+            } else {
+                let card_h = s(82);
+                let card_gap = s(8);
+                for entry in &data.media_hub_items {
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(pad, cur_y, inner_w, card_h),
+                        action: None,
+                        kind: RegionKind::CardBg,
+                    });
+                    // Top clickable row focuses the tab & switches workspace if needed.
+                    let top_h = s(40);
+                    let sub = format!(
+                        "{} · {}",
+                        entry.workspace_name,
+                        if entry.domain.is_empty() {
+                            "sekme"
+                        } else {
+                            entry.domain.as_str()
+                        }
+                    );
+                    let badge = if entry.muted {
+                        "Susturuldu"
+                    } else {
+                        "Çalıyor"
+                    };
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(pad + s(2), cur_y + s(2), inner_w - s(4), top_h),
+                        action: Some(PopupAction::FocusMediaTab(
+                            entry.workspace_id,
+                            entry.tab_id,
+                        )),
+                        kind: RegionKind::ListRow {
+                            icon: if entry.muted {
+                                IconId::Mute
+                            } else {
+                                IconId::MediaHub
+                            },
+                            title: if entry.title.trim().is_empty() {
+                                "Medya Sekmesi".to_string()
+                            } else {
+                                entry.title.clone()
+                            },
+                            subtitle: sub,
+                            badge: Some(badge.to_string()),
+                        },
+                    });
+
+                    // Bottom 1-click action strip: [Git] [Sustur/Aç] [Oynat/Duraklat] [PiP]
+                    let btn_y = cur_y + top_h + s(6);
+                    let btn_h = s(26);
+                    let btn_gap = s(6);
+                    let inner_x = pad + s(8);
+                    let inner_span = (inner_w - s(16)).max(120);
+                    let w_go = s(42);
+                    let w_pip = s(44);
+                    let rem = (inner_span - w_go - w_pip - 3 * btn_gap).max(80);
+                    let w_mute = rem / 2;
+                    let w_play = rem - w_mute;
+
+                    let mut bx = inner_x;
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(bx, btn_y, w_go, btn_h),
+                        action: Some(PopupAction::FocusMediaTab(
+                            entry.workspace_id,
+                            entry.tab_id,
+                        )),
+                        kind: RegionKind::PillButton {
+                            label: "Git".to_string(),
+                            active: false,
+                            primary: false,
+                            disabled: false,
+                        },
+                    });
+                    bx += w_go + btn_gap;
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(bx, btn_y, w_mute, btn_h),
+                        action: Some(PopupAction::ToggleMuteTab(entry.tab_id)),
+                        kind: RegionKind::PillButton {
+                            label: if entry.muted { "Sesi Aç" } else { "Sustur" }.to_string(),
+                            active: entry.muted,
+                            primary: false,
+                            disabled: false,
+                        },
+                    });
+                    bx += w_mute + btn_gap;
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(bx, btn_y, w_play, btn_h),
+                        action: Some(PopupAction::ToggleMediaPlayback(entry.tab_id)),
+                        kind: RegionKind::PillButton {
+                            label: if entry.playing_audio {
+                                "Duraklat"
+                            } else {
+                                "Oynat"
+                            }
+                            .to_string(),
+                            active: false,
+                            primary: false,
+                            disabled: false,
+                        },
+                    });
+                    bx += w_play + btn_gap;
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
+                        rect: Rect::new(bx, btn_y, w_pip, btn_h),
+                        action: Some(PopupAction::RequestMediaPip(entry.tab_id)),
+                        kind: RegionKind::PillButton {
+                            label: "PiP".to_string(),
+                            active: false,
+                            primary: true,
+                            disabled: false,
+                        },
+                    });
+
+                    cur_y += card_h + card_gap;
+                }
+            }
+            let total_h = (cur_y + s(4)) - list_clip.y;
+            let calc_max = (total_h - list_clip.h).max(0);
+            let clamped = scroll_offset.clamp(0, calc_max);
+            for r in &mut list_regions {
+                r.rect.y -= clamped;
+            }
+            regions.extend(list_regions);
+            max_scroll = calc_max;
         }
 
         PopupKind::CommandPalette => {
@@ -3033,6 +3557,52 @@ pub(super) fn build_popover_regions_with_scroll(
                 false,
             );
 
+            // Tab Group actions.
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y + s(4), inner_w, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            y += s(10);
+            push_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Folder,
+                "Yeni Gruba Ekle",
+                "",
+                (!data.target_tab_pinned).then_some(PopupAction::AddTabToNewGroup(tid)),
+                false,
+            );
+            if data.target_tab_group_id.is_some() {
+                push_ctx(
+                    &mut regions,
+                    &mut y,
+                    IconId::Close,
+                    "Gruptan Çıkar",
+                    "",
+                    Some(PopupAction::SetTabGroup(tid, None)),
+                    false,
+                );
+            }
+            for (gid, gname, _) in data
+                .active_workspace_groups
+                .iter()
+                .filter(|(gid, _, _)| Some(*gid) != data.target_tab_group_id)
+                .take(4)
+            {
+                let lbl = format!("Gruba Ekle: {gname}");
+                push_ctx(
+                    &mut regions,
+                    &mut y,
+                    IconId::Folder,
+                    &lbl,
+                    "",
+                    (!data.target_tab_pinned).then_some(PopupAction::SetTabGroup(tid, Some(*gid))),
+                    false,
+                );
+            }
+
             let others: Vec<&(WorkspaceId, String, String)> = data
                 .workspaces
                 .iter()
@@ -3115,6 +3685,15 @@ pub(super) fn build_popover_regions_with_scroll(
                 "Ctrl+Shift+T",
                 data.can_reopen_closed
                     .then_some(PopupAction::ReopenClosedTab),
+                false,
+            );
+            push_ctx(
+                &mut regions,
+                &mut y,
+                IconId::Close,
+                "Yinelenen Sekmeleri Kapat",
+                "",
+                Some(PopupAction::CloseDuplicateTabs),
                 false,
             );
 
@@ -3378,6 +3957,198 @@ pub(super) fn build_popover_regions_with_scroll(
                     "Çalışma Alanını Sil",
                     (data.workspaces.len() > 1)
                         .then_some(PopupAction::DeleteWorkspaceFromMenu(ws_id)),
+                    true,
+                );
+            }
+        }
+
+        PopupKind::TabGroupContextMenu {
+            group_id,
+            renaming,
+            name_draft,
+        } => {
+            let gid = *group_id;
+            let (grp_name, grp_color) = data
+                .active_workspace_groups
+                .iter()
+                .find(|(id, _, _)| *id == gid)
+                .map(|(_, name, color)| (name.as_str(), *color))
+                .unwrap_or(("Sekme Grubu", crate::session::TabGroupColor::Blue));
+            if *renaming {
+                let mut y = s(12);
+                let close_sz = s(22);
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, (inner_w - close_sz - s(6)).max(40), s(24)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: "Sekme Grubunu Adlandır".to_string(),
+                        font_logical: 12,
+                        bold: true,
+                        mono: false,
+                        muted: false,
+                        align: TextAlign::Left,
+                    },
+                });
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad + inner_w - close_sz, y + s(1), close_sz, close_sz),
+                    action: Some(PopupAction::Dismiss),
+                    kind: RegionKind::IconButton {
+                        icon: IconId::Close,
+                    },
+                });
+                y += s(30);
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, inner_w, s(30)),
+                    action: None,
+                    kind: RegionKind::InfoBox {
+                        text: String::new(),
+                        mono: false,
+                    },
+                });
+                y += s(40);
+                let gap = s(8);
+                let half_w = (inner_w - gap) / 2;
+                let can_save = !name_draft.trim().is_empty();
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, half_w, s(30)),
+                    action: Some(PopupAction::Dismiss),
+                    kind: RegionKind::PillButton {
+                        label: "Vazgeç".to_string(),
+                        active: false,
+                        primary: false,
+                        disabled: false,
+                    },
+                });
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad + half_w + gap, y, inner_w - half_w - gap, s(30)),
+                    action: can_save
+                        .then(|| PopupAction::RenameTabGroup(gid, name_draft.clone())),
+                    kind: RegionKind::PillButton {
+                        label: "Kaydet".to_string(),
+                        active: false,
+                        primary: can_save,
+                        disabled: !can_save,
+                    },
+                });
+            } else {
+                let mut y = s(8);
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y, inner_w, s(22)),
+                    action: None,
+                    kind: RegionKind::StaticLabel {
+                        text: grp_name.to_string(),
+                        font_logical: 11,
+                        bold: true,
+                        mono: false,
+                        muted: true,
+                        align: TextAlign::Left,
+                    },
+                });
+                y += s(24);
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y + s(3), inner_w, 1),
+                    action: None,
+                    kind: RegionKind::Divider,
+                });
+                y += s(9);
+
+                // 6-color quick picker swatch row.
+                let colors = crate::session::TabGroupColor::all();
+                let sw_sz = s(22);
+                let sw_gap = ((inner_w - (colors.len() as i32) * sw_sz)
+                    / (colors.len().saturating_sub(1).max(1) as i32))
+                    .clamp(s(4), s(16));
+                let total_sw_w = (colors.len() as i32) * sw_sz
+                    + ((colors.len().saturating_sub(1)) as i32) * sw_gap;
+                let mut sx = pad + ((inner_w - total_sw_w) / 2).max(0);
+                for &col in colors {
+                    regions.push(HitRegion {
+                        clip: None,
+                        rect: Rect::new(sx, y + s(4), sw_sz, sw_sz),
+                        action: Some(PopupAction::SetTabGroupColor(gid, col)),
+                        kind: RegionKind::TabGroupColorSwatch {
+                            color: col,
+                            selected: col == grp_color,
+                        },
+                    });
+                    sx += sw_sz + sw_gap;
+                }
+                y += s(32);
+
+                let row_h = s(30);
+                let push_grp_row = |regions: &mut Vec<HitRegion>,
+                                    y: &mut i32,
+                                    icon: IconId,
+                                    label: &str,
+                                    action: PopupAction,
+                                    danger: bool| {
+                    regions.push(HitRegion {
+                        clip: None,
+                        rect: Rect::new(s(6), *y, width - s(12), row_h),
+                        action: Some(action),
+                        kind: RegionKind::MenuRow {
+                            icon,
+                            label: label.to_string(),
+                            shortcut: String::new(),
+                            disabled: false,
+                            danger,
+                        },
+                    });
+                    *y += row_h;
+                };
+                push_grp_row(
+                    &mut regions,
+                    &mut y,
+                    IconId::Settings,
+                    "Yeniden Adlandır...",
+                    PopupAction::BeginRenameTabGroup(gid),
+                    false,
+                );
+                let color_lbl = format!("Renk Değiştir ({})", grp_color.label_tr());
+                push_grp_row(
+                    &mut regions,
+                    &mut y,
+                    IconId::Bolt,
+                    &color_lbl,
+                    PopupAction::CycleTabGroupColor(gid),
+                    false,
+                );
+                push_grp_row(
+                    &mut regions,
+                    &mut y,
+                    IconId::Sleep,
+                    "Gruptakileri Uyut",
+                    PopupAction::SleepTabGroup(gid),
+                    false,
+                );
+                push_grp_row(
+                    &mut regions,
+                    &mut y,
+                    IconId::Split,
+                    "Grubu Dağıt",
+                    PopupAction::UngroupTabGroup(gid),
+                    false,
+                );
+                regions.push(HitRegion {
+                    clip: None,
+                    rect: Rect::new(pad, y + s(4), inner_w, 1),
+                    action: None,
+                    kind: RegionKind::Divider,
+                });
+                y += s(9);
+                push_grp_row(
+                    &mut regions,
+                    &mut y,
+                    IconId::Close,
+                    "Grubu Kapat",
+                    PopupAction::CloseTabGroup(gid),
                     true,
                 );
             }

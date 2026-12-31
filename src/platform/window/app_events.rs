@@ -206,6 +206,11 @@ impl BrowserApp {
                     if let Some(ref u) = changed_url {
                         if u.as_str() != old_url.as_str() {
                             self.session_dirty = true;
+                            let old_base = old_url.split('#').next().unwrap_or(&old_url);
+                            let new_base = u.split('#').next().unwrap_or(u);
+                            if old_base != new_base {
+                                self.reader_mode_tabs.remove(&tab_id);
+                            }
                         }
                         let _ = self.apply_site_zoom_if_host_changed(tab_id, &old_url, u);
                     }
@@ -228,6 +233,9 @@ impl BrowserApp {
                     needs_paint = true;
                 }
                 WebViewEvent::LoadingChanged(tab_id, loading) => {
+                    if loading {
+                        self.reader_mode_tabs.remove(&tab_id);
+                    }
                     if let Some(tab) = self.session.tab_mut(tab_id) {
                         tab.is_loading = loading;
                         if loading {
@@ -449,6 +457,17 @@ impl BrowserApp {
                     });
                     if changed {
                         self.sync_layout_and_views();
+                        if matches!(self.last_popover_kind, Some(PopupKind::MediaHubPopover))
+                            && self.popup_open_flag.get()
+                        {
+                            let data = self.build_popover_data(None, Vec::new(), false, false);
+                            self.deferred_ops.push(DeferredWinOp::RefreshPopover {
+                                only_kind: Some(PopupKind::MediaHubPopover),
+                                data,
+                                theme_id: self.settings.theme,
+                                dpi_scale: self.dpi_scale,
+                            });
+                        }
                         needs_paint = true;
                     }
                 }
@@ -796,6 +815,7 @@ impl BrowserApp {
         }
         if !slept_tabs.is_empty() {
             for &tid in &slept_tabs {
+                self.reader_mode_tabs.remove(&tid);
                 self.history_desynced_tabs.remove(&tid);
                 self.pending_history_jump.remove(&tid);
             }
@@ -1694,6 +1714,13 @@ impl BrowserApp {
                         }
                     }
                 }
+                AsyncBgJobResult::SearchSuggestionsReady {
+                    gen,
+                    query,
+                    suggestions,
+                } => {
+                    self.merge_remote_search_suggestions(gen, &query, suggestions);
+                }
             }
         }
 
@@ -2109,32 +2136,57 @@ impl BrowserApp {
                 dirty_bar = true;
             }
             if bdrag.active {
-                let item_chips: Vec<(usize, Rect)> = self
-                    .layout
-                    .bookmark_bar_items
-                    .iter()
-                    .copied()
-                    .filter(|&(idx, _)| {
-                        matches!(self.bookmark_bar_entries.get(idx), Some(BookmarkBarSlot::Item(_)))
-                    })
-                    .collect();
-                if !item_chips.is_empty() {
-                    let gap_half = scale_px(2, self.dpi_scale);
-                    let last = item_chips[item_chips.len() - 1];
-                    let mut next_target = last.0 + 1;
-                    let mut next_ins_x = last.1.right() + gap_half;
-                    for &(idx, rect) in &item_chips {
-                        let mid = rect.x + rect.w / 2;
-                        if x < mid {
-                            next_target = idx;
-                            next_ins_x = (rect.x - gap_half).max(self.layout.bookmarks_bar.x + 2);
-                            break;
-                        }
-                    }
-                    if next_target != bdrag.target_slot_idx || bdrag.insert_x != Some(next_ins_x) {
-                        bdrag.target_slot_idx = next_target;
-                        bdrag.insert_x = Some(next_ins_x);
+                let hovered_folder = self.layout.bookmark_bar_items.iter().find_map(|&(idx, rect)| {
+                    (rect.contains(x, y)
+                        && matches!(
+                            self.bookmark_bar_entries.get(idx),
+                            Some(BookmarkBarSlot::Folder { .. })
+                        ))
+                    .then_some(idx)
+                });
+                if hovered_folder.is_some() {
+                    if bdrag.hover_folder_idx != hovered_folder || bdrag.insert_x.is_some() {
+                        bdrag.hover_folder_idx = hovered_folder;
+                        bdrag.insert_x = None;
                         dirty_bar = true;
+                    }
+                } else {
+                    if bdrag.hover_folder_idx.take().is_some() {
+                        dirty_bar = true;
+                    }
+                    let item_chips: Vec<(usize, Rect)> = self
+                        .layout
+                        .bookmark_bar_items
+                        .iter()
+                        .copied()
+                        .filter(|&(idx, _)| {
+                            matches!(
+                                self.bookmark_bar_entries.get(idx),
+                                Some(BookmarkBarSlot::Item(_))
+                            )
+                        })
+                        .collect();
+                    if !item_chips.is_empty() {
+                        let gap_half = scale_px(2, self.dpi_scale);
+                        let last = item_chips[item_chips.len() - 1];
+                        let mut next_target = last.0 + 1;
+                        let mut next_ins_x = last.1.right() + gap_half;
+                        for &(idx, rect) in &item_chips {
+                            let mid = rect.x + rect.w / 2;
+                            if x < mid {
+                                next_target = idx;
+                                next_ins_x =
+                                    (rect.x - gap_half).max(self.layout.bookmarks_bar.x + 2);
+                                break;
+                            }
+                        }
+                        if next_target != bdrag.target_slot_idx
+                            || bdrag.insert_x != Some(next_ins_x)
+                        {
+                            bdrag.target_slot_idx = next_target;
+                            bdrag.insert_x = Some(next_ins_x);
+                            dirty_bar = true;
+                        }
                     }
                 }
             }
@@ -2155,6 +2207,46 @@ impl BrowserApp {
                 needs_paint = true;
             }
             if drag.active {
+                let drag_tab_bookmarkable = !self.is_private
+                    && self
+                        .session
+                        .tab(drag.tab_id)
+                        .is_some_and(|t| Self::is_bookmarkable_url(&t.url));
+                let over_bm_bar = drag_tab_bookmarkable
+                    && !self.layout.bookmarks_bar.is_empty()
+                    && self.layout.bookmarks_bar.contains(x, y);
+                if over_bm_bar {
+                    let hovered_bm_folder =
+                        self.layout.bookmark_bar_items.iter().find_map(|&(idx, rect)| {
+                            (rect.contains(x, y)
+                                && matches!(
+                                    self.bookmark_bar_entries.get(idx),
+                                    Some(BookmarkBarSlot::Folder { .. })
+                                ))
+                            .then_some(idx)
+                        });
+                    if !drag.hover_bookmarks_bar
+                        || drag.hover_bookmark_folder != hovered_bm_folder
+                        || drag.hover_workspace.is_some()
+                        || drag.insert_before_idx.is_some()
+                    {
+                        drag.hover_bookmarks_bar = true;
+                        drag.hover_bookmark_folder = hovered_bm_folder;
+                        drag.hover_workspace = None;
+                        drag.insert_before_idx = None;
+                        needs_paint = true;
+                    }
+                    self.tab_drag = Some(drag);
+                    if needs_paint {
+                        self.invalidate();
+                    }
+                    return;
+                }
+                if drag.hover_bookmarks_bar || drag.hover_bookmark_folder.is_some() {
+                    drag.hover_bookmarks_bar = false;
+                    drag.hover_bookmark_folder = None;
+                    needs_paint = true;
+                }
                 let active_ws_id = self.session.active_workspace_id();
                 let next_hover_ws = match hit_test(&self.layout, x, y) {
                     HitTarget::Workspace(ws_id) if ws_id != active_ws_id => Some(ws_id),
@@ -2290,6 +2382,40 @@ impl BrowserApp {
             return;
         }
 
+        // Vertical Sidebar Hover-to-Expand (UX #7).
+        if self.settings.tab_bar_position == crate::config::TabBarPosition::Left
+            && !self.settings.sidebar_expanded
+            && self.settings.sidebar_hover_expand
+            && !self.is_fullscreen()
+        {
+            if !self.layout.left_rail.is_empty() && self.layout.left_rail.contains(x, y) {
+                if self.sidebar_hover_pending_collapse {
+                    self.sidebar_hover_pending_collapse = false;
+                    self.deferred_ops
+                        .push(DeferredWinOp::CancelSidebarHoverCollapseTimer);
+                }
+                if !self.sidebar_hover_open && !self.sidebar_hover_pending_expand {
+                    self.sidebar_hover_pending_expand = true;
+                    self.deferred_ops
+                        .push(DeferredWinOp::ArmSidebarHoverExpandTimer);
+                }
+            } else {
+                if self.sidebar_hover_pending_expand {
+                    self.sidebar_hover_pending_expand = false;
+                    self.deferred_ops
+                        .push(DeferredWinOp::CancelSidebarHoverExpandTimer);
+                }
+                if self.sidebar_hover_open
+                    && !self.sidebar_hover_pending_collapse
+                    && !self.has_sidebar_anchored_context_menu()
+                {
+                    self.sidebar_hover_pending_collapse = true;
+                    self.deferred_ops
+                        .push(DeferredWinOp::ArmSidebarHoverCollapseTimer);
+                }
+            }
+        }
+
         let target = hit_test(&self.layout, x, y);
         if target != self.hovered_target {
             let prev_target = self.hovered_target;
@@ -2330,17 +2456,20 @@ impl BrowserApp {
             | HitTarget::Reload
             | HitTarget::Home
             | HitTarget::UrlSecurity
+            | HitTarget::UrlReader
             | HitTarget::UrlBookmark
             | HitTarget::Shield
             | HitTarget::ZoomPill
             | HitTarget::Passwords
             | HitTarget::Downloads
+            | HitTarget::MediaHub
             | HitTarget::GameMode
             | HitTarget::SplitToggle
             | HitTarget::RamPill
             | HitTarget::Menu
             | HitTarget::NewTab
             | HitTarget::TabMute(_)
+            | HitTarget::TabGroupHeader(_)
             | HitTarget::SplitSwap
             | HitTarget::SplitCloseLeft
             | HitTarget::SplitCloseRight
@@ -2364,6 +2493,20 @@ impl BrowserApp {
 
     pub(super) fn on_mouse_leave(&mut self) {
         self.tracking_mouse_leave = false;
+        if self.sidebar_hover_pending_expand {
+            self.sidebar_hover_pending_expand = false;
+            self.deferred_ops
+                .push(DeferredWinOp::CancelSidebarHoverExpandTimer);
+        }
+        if self.sidebar_hover_open
+            && !self.sidebar_hover_pending_collapse
+            && self.tab_drag.is_none()
+            && !self.has_sidebar_anchored_context_menu()
+        {
+            self.sidebar_hover_pending_collapse = true;
+            self.deferred_ops
+                .push(DeferredWinOp::ArmSidebarHoverCollapseTimer);
+        }
         let prev_target = self.hovered_target;
         if prev_target != HitTarget::None {
             self.hovered_target = HitTarget::None;
@@ -2432,12 +2575,14 @@ impl BrowserApp {
                 }
             }
             HitTarget::UrlSecurity => self.on_url_security_clicked(self.layout.url_security_btn),
+            HitTarget::UrlReader => self.toggle_reader_mode(),
             HitTarget::UrlBookmark => self.on_bookmark_star_clicked(self.layout.url_bookmark_btn),
             HitTarget::UrlBox => self.focus_url_bar(),
             HitTarget::Shield => self.on_shield_clicked(self.layout.shield_btn),
             HitTarget::ZoomPill => self.on_zoom_pill_clicked(self.layout.zoom_btn),
             HitTarget::Passwords => self.on_passwords_clicked(self.layout.passwords_btn),
             HitTarget::Downloads => self.on_downloads_clicked(self.layout.downloads_btn),
+            HitTarget::MediaHub => self.on_media_hub_clicked(self.layout.media_hub_btn),
             HitTarget::GameMode => self.toggle_game_flow_mode(),
             HitTarget::SplitToggle => self.toggle_split_view(),
             HitTarget::RamPill => self.on_ram_pill_clicked(self.layout.ram_btn),
@@ -2465,6 +2610,8 @@ impl BrowserApp {
                     active: false,
                     hover_workspace: None,
                     insert_before_idx: None,
+                    hover_bookmarks_bar: false,
+                    hover_bookmark_folder: None,
                 });
                 unsafe {
                     SetCapture(self.hwnd);
@@ -2472,6 +2619,14 @@ impl BrowserApp {
             }
             HitTarget::TabMute(tab_id) => self.toggle_mute_tab(tab_id),
             HitTarget::TabClose(tab_id) => self.close_tab_by_id_ex(tab_id, false, false),
+            HitTarget::TabGroupHeader(group_id) => {
+                if self.session.toggle_group_collapsed(group_id).is_some() {
+                    self.session_dirty = true;
+                    self.sync_layout_and_views();
+                    self.sync_active_tab_indicator_target(false);
+                    self.invalidate();
+                }
+            }
             HitTarget::NewTab => {
                 let url = self.settings.resolved_new_tab_url();
                 let focus = url == HOME_PAGE_URL || url == "about:blank";
@@ -2577,6 +2732,7 @@ impl BrowserApp {
                             active: false,
                             target_slot_idx: idx,
                             insert_x: None,
+                            hover_folder_idx: None,
                         });
                         unsafe {
                             SetCapture(self.hwnd);
@@ -2646,7 +2802,45 @@ impl BrowserApp {
         }
         if let Some(drag) = tdrag_opt {
             if !canceled && drag.active {
-                if let Some(target_ws) = drag.hover_workspace {
+                if drag.hover_bookmarks_bar && !self.is_private {
+                    let target_group = drag
+                        .hover_bookmark_folder
+                        .and_then(|idx| match self.bookmark_bar_entries.get(idx) {
+                            Some(BookmarkBarSlot::Folder { group_name, .. }) => {
+                                Some(group_name.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| crate::storage::DEFAULT_BOOKMARK_GROUP.to_string());
+                    if let Some((tab_url, tab_title)) = self
+                        .session
+                        .tab(drag.tab_id)
+                        .filter(|t| Self::is_bookmarkable_url(&t.url))
+                        .map(|t| (t.url.clone(), t.title.clone()))
+                    {
+                        if let Some(ref db) = self.db {
+                            let now_ms = now_epoch_ms() as i64;
+                            let _ = db.add_bookmark_in_group(
+                                &tab_url,
+                                &tab_title,
+                                &target_group,
+                                now_ms,
+                            );
+                        }
+                        self.reload_bookmark_bar_entries();
+                        self.refresh_bookmark_star_state();
+                        self.refresh_open_home_tabs();
+                        self.sync_layout_and_views();
+                        let display_title = if tab_title.trim().is_empty() {
+                            tab_url.as_str()
+                        } else {
+                            tab_title.trim()
+                        };
+                        self.show_toast(format!(
+                            "'{display_title}' -> '{target_group}' yer imlerine eklendi"
+                        ));
+                    }
+                } else if let Some(target_ws) = drag.hover_workspace {
                     let ws_name = self
                         .session
                         .workspaces()
@@ -2689,7 +2883,36 @@ impl BrowserApp {
                     self.invalidate_rect(self.layout.bookmarks_bar);
                 }
             } else if bdrag.active {
-                if let Some(ordered_urls) = compute_bookmark_reorder_urls(
+                if let Some(folder_idx) = bdrag.hover_folder_idx {
+                    if !self.is_private {
+                        let dragged_bm = match self.bookmark_bar_entries.get(bdrag.slot_idx) {
+                            Some(BookmarkBarSlot::Item(bm)) => Some(bm.clone()),
+                            _ => None,
+                        };
+                        let target_folder = match self.bookmark_bar_entries.get(folder_idx) {
+                            Some(BookmarkBarSlot::Folder { group_name, .. }) => {
+                                Some(group_name.clone())
+                            }
+                            _ => None,
+                        };
+                        if let (Some(bm), Some(folder_name)) = (dragged_bm, target_folder) {
+                            if let Some(ref db) = self.db {
+                                let _ = db.update_bookmark_group(&bm.url, &folder_name);
+                            }
+                            self.reload_bookmark_bar_entries();
+                            self.refresh_open_home_tabs();
+                            self.sync_layout_and_views();
+                            let title = if bm.title.trim().is_empty() {
+                                bm.url.as_str()
+                            } else {
+                                bm.title.trim()
+                            };
+                            self.show_toast(format!(
+                                "'{title}' -> '{folder_name}' klasörüne taşındı"
+                            ));
+                        }
+                    }
+                } else if let Some(ordered_urls) = compute_bookmark_reorder_urls(
                     &self.bookmark_bar_entries,
                     bdrag.slot_idx,
                     bdrag.target_slot_idx,
@@ -2760,6 +2983,16 @@ impl BrowserApp {
         match hit_test(&self.layout, x, y) {
             HitTarget::Tab(tab_id) | HitTarget::TabClose(tab_id) | HitTarget::TabMute(tab_id) => {
                 self.on_tab_context_menu(tab_id, x, y);
+            }
+            HitTarget::TabGroupHeader(group_id) => {
+                let anchor = self
+                    .layout
+                    .tab_group_rects
+                    .iter()
+                    .find(|&&(id, _)| id == group_id)
+                    .map(|&(_, r)| r)
+                    .unwrap_or_else(|| Rect::new(x, y, 1, 1));
+                self.on_tab_group_context_menu(group_id, anchor);
             }
             HitTarget::Back | HitTarget::Forward => {
                 let forward = hit_test(&self.layout, x, y) == HitTarget::Forward;

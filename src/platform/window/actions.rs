@@ -24,6 +24,8 @@ pub enum BrowserAction {
     OpenPasswordAutofill,
     OpenShortcuts,
     OpenCommandPalette,
+    OpenTabSearch,
+    ToggleReaderMode,
     OpenHistory,
     OpenDownloads,
     OpenSettingsPage,
@@ -66,6 +68,7 @@ pub(super) const VK_DELETE: u16 = 0x2E;
 pub(super) const VK_0: u16 = 0x30;
 pub(super) const VK_1: u16 = 0x31;
 pub(super) const VK_9: u16 = 0x39;
+pub(super) const VK_A: u16 = 0x41;
 pub(super) const VK_B: u16 = 0x42;
 pub(super) const VK_C: u16 = 0x43;
 pub(super) const VK_D: u16 = 0x44;
@@ -110,6 +113,7 @@ pub const SHORTCUT_REFERENCE: &[(&str, &str, &str)] = &[
     ("Sekmeler", "1–8. sekmeye atla (9: son sekme)", "Ctrl+1..9"),
     ("Sekmeler", "Sekmeyi sabitle / sabitlemeyi kaldır", "Alt+P"),
     ("Sekmeler", "Sekme sesini kapat / aç", "Alt+M"),
+    ("Sekmeler", "Açık sekmelerde ara (tüm alanlar)", "Ctrl+Shift+A"),
     // Gezinme
     ("Gezinme", "Adres çubuğuna odaklan", "Ctrl+L / Alt+D / F6"),
     ("Gezinme", "Temiz bağlantıyı kopyala (izleme parametreleri olmadan)", "Ctrl+Shift+C"),
@@ -129,6 +133,7 @@ pub const SHORTCUT_REFERENCE: &[(&str, &str, &str)] = &[
     ("Görünüm & Bölünmüş", "Uzaklaştır", "Ctrl+-"),
     ("Görünüm & Bölünmüş", "Yakınlaştırmayı sıfırla", "Ctrl+0"),
     ("Görünüm & Bölünmüş", "Oyun / Akış odak modu", "Ctrl+Alt+G"),
+    ("Görünüm & Bölünmüş", "Okuyucu modunu aç / kapat", "Alt+R"),
     // Çalışma Alanları
     ("Çalışma Alanları", "Çalışma alanına geç (1–9)", "Ctrl+Alt+1..9"),
     ("Çalışma Alanları", "Önceki çalışma alanı", "Ctrl+Alt+Sol"),
@@ -264,6 +269,7 @@ pub fn shortcut_to_action_with_char(
 
     if ctrl && shift && !alt {
         return match vk {
+            VK_A => Some(BrowserAction::OpenTabSearch),
             VK_T => Some(BrowserAction::ReopenClosedTab),
             VK_TAB => Some(BrowserAction::PrevTab),
             VK_B => Some(BrowserAction::ToggleBookmarksBar),
@@ -308,6 +314,7 @@ pub fn shortcut_to_action_with_char(
             VK_S => Some(BrowserAction::ToggleSidebar),
             VK_P => Some(BrowserAction::TogglePinTab),
             VK_M => Some(BrowserAction::ToggleMuteTab),
+            VK_R => Some(BrowserAction::ToggleReaderMode),
             _ => None,
         };
     }
@@ -352,14 +359,16 @@ pub fn expand_ctrl_enter_url(raw: &str) -> String {
 }
 
 /// Computes the native child `EDIT` rectangle inset cleanly inside `url_box` so text
-/// never overlaps the left lock/globe icon, bookmark star button, or the right `"Gizli"` badge.
+/// never overlaps the left lock/globe icon, reader button, bookmark star button, or the right `"Gizli"` badge.
 ///
-/// Mirrors `draw_url_box` geometry in `crate::ui::renderer` and `compute_url_bookmark_btn`.
+/// Mirrors `draw_url_box` geometry in `crate::ui::renderer`, `compute_url_bookmark_btn`,
+/// and `compute_url_reader_btn`.
 pub fn compute_url_edit_rect(
     url_box: Rect,
     dpi_scale: f32,
     is_private: bool,
     show_bookmark_star: bool,
+    show_reader_btn: bool,
 ) -> Rect {
     if url_box.is_empty() {
         return Rect::ZERO;
@@ -380,6 +389,16 @@ pub fn compute_url_edit_rect(
     let star_rect = crate::ui::layout::compute_url_bookmark_btn(url_box, dpi, show_bookmark_star);
     if !star_rect.is_empty() {
         right_limit = right_limit.min(star_rect.x - scale_px(4, dpi));
+    }
+    let reader_rect = crate::ui::layout::compute_url_reader_btn(
+        url_box,
+        dpi,
+        show_reader_btn,
+        star_rect,
+        is_private,
+    );
+    if !reader_rect.is_empty() {
+        right_limit = right_limit.min(reader_rect.x - scale_px(4, dpi));
     }
     let text_w = right_limit - text_x;
     let v_inset = scale_px(3, dpi);

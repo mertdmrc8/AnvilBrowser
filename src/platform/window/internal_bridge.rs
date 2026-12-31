@@ -1127,7 +1127,22 @@ impl BrowserApp {
                     }
                     "auto_check_updates" => self.settings.auto_check_updates = value,
                     "ctrl_tab_mru" => self.settings.ctrl_tab_mru = value,
-                    "sidebar_hover_expand" => self.settings.sidebar_hover_expand = value,
+                    "sidebar_hover_expand" => {
+                        self.settings.sidebar_hover_expand = value;
+                        if !value {
+                            self.cancel_sidebar_hover_timers();
+                            if self.sidebar_hover_open {
+                                self.sidebar_hover_open = false;
+                                if !self.settings.sidebar_expanded {
+                                    self.motion.sidebar_progress.set_target(
+                                        0.0,
+                                        crate::ui::anim::ChromeMotionState::SIDEBAR_DURATION_SECS,
+                                    );
+                                    self.ensure_anim_timer();
+                                }
+                            }
+                        }
+                    }
                     "omnibox_search_suggestions" => {
                         self.settings.omnibox_search_suggestions = value;
                     }

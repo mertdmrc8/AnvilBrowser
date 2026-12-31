@@ -83,6 +83,11 @@ fn sample_popover_data() -> PopoverData {
             },
         ],
         command_palette_query: String::new(),
+        tab_search_open: Vec::new(),
+        tab_search_closed: Vec::new(),
+        media_hub_items: Vec::new(),
+        target_tab_group_id: None,
+        active_workspace_groups: Vec::new(),
         active_workspace_id: 1,
         workspaces: vec![
             (1, "Genel".to_string(), "GN".to_string()),
@@ -119,12 +124,14 @@ fn sample_popover_data() -> PopoverData {
                 title: "Example Tab".to_string(),
                 url: "https://example.com/".to_string(),
                 tab_id: Some(2),
+                custom_action: None,
             },
             AutocompleteEntry {
                 kind_label: "Yer İmi".to_string(),
                 title: "Rust".to_string(),
                 url: "https://rust-lang.org/".to_string(),
                 tab_id: None,
+                custom_action: None,
             },
         ],
         matching_passwords: vec![PasswordSummary {
@@ -1627,4 +1634,218 @@ fn wave2_missing_sha256_save_password_url_context_and_shortcuts_menu_actions() {
     // 4. UX #10: MainMenu includes OpenShortcuts.
     let main_actions = collect_actions_for(&PopupKind::MainMenu, &data, 1.0);
     assert!(main_actions.contains(&PopupAction::OpenShortcuts));
+}
+
+#[test]
+fn wave3_tab_switcher_tab_search_media_hub_tab_group_and_omnibox_popovers() {
+    use super::host_procs::sync_popover_edit_input;
+
+    let mut data = sample_popover_data();
+    data.active_workspace_groups = vec![
+        (
+            42,
+            "PR #42".to_string(),
+            crate::session::TabGroupColor::Emerald,
+        ),
+        (
+            43,
+            "Araştırma".to_string(),
+            crate::session::TabGroupColor::Violet,
+        ),
+    ];
+    data.target_tab_group_id = Some(42);
+
+    // 1. UX #3a: Visual MRU TabSwitcher with 14 tabs keeps selected card visible & renders across all 8 themes.
+    let switcher_items: Vec<TabSwitcherEntry> = (1..=14u64)
+        .map(|i| TabSwitcherEntry {
+            tab_id: i,
+            title: format!("Sekme {i}"),
+            domain: format!("site{i}.example.com"),
+            is_sleeping: i % 4 == 0,
+            playing_audio: i == 2,
+            muted: i == 3,
+            preview_path: None,
+        })
+        .collect();
+    let switcher_kind = PopupKind::TabSwitcher {
+        items: switcher_items,
+        selected: 11,
+    };
+    let switcher_actions = collect_actions_for(&switcher_kind, &data, 1.0);
+    assert!(
+        switcher_actions.contains(&PopupAction::SwitchToTab(12)),
+        "sliding window must include selected tab_id=12"
+    );
+    let (sw, sh) = popover_preferred_size(&switcher_kind, &data, 1.0);
+    for theme in all_themes() {
+        let buf = render_popover_bgra(&switcher_kind, &data, theme, 1.0, sw as u32, sh as u32, None);
+        assert_eq!(buf.len(), (sw * sh * 4) as usize);
+    }
+
+    // 2. UX #3b: Cross-Workspace TabSearch has NO 8-item cap, supports scroll, inline close & closed tabs.
+    data.tab_search_open = (1..=15u64)
+        .map(|i| TabSearchOpenEntry {
+            tab_id: i,
+            workspace_id: if i <= 8 { 1 } else { 2 },
+            workspace_name: if i <= 8 { "Genel".to_string() } else { "İş".to_string() },
+            title: format!("Açık Sekme {i}"),
+            domain: format!("app{i}.example.com"),
+            url: format!("https://app{i}.example.com"),
+            is_active: i == 1,
+            is_sleeping: i == 5,
+            playing_audio: i == 9,
+            muted: false,
+        })
+        .collect();
+    data.tab_search_closed = vec![
+        TabSearchClosedEntry {
+            closed_index: 0,
+            title: "Kapatılan Sayfa A".to_string(),
+            domain: "a.example.com".to_string(),
+            url: "https://a.example.com".to_string(),
+        },
+        TabSearchClosedEntry {
+            closed_index: 1,
+            title: "Kapatılan Sayfa B".to_string(),
+            domain: "b.example.com".to_string(),
+            url: "https://b.example.com".to_string(),
+        },
+    ];
+    let mut search_kind = PopupKind::TabSearch {
+        query: String::new(),
+    };
+    let (tsw, tsh) = popover_preferred_size(&search_kind, &data, 1.0);
+    let (ts_regions, ts_max_scroll, _) =
+        build_popover_regions_with_scroll(&search_kind, &data, tsw, tsh, 1.0, 0);
+    assert!(ts_max_scroll > 0, "15 open + 2 closed tabs should scroll");
+    let ts_actions: Vec<PopupAction> = ts_regions.into_iter().filter_map(|r| r.action).collect();
+    for id in 1..=15u64 {
+        let ws_id = if id <= 8 { 1 } else { 2 };
+        assert!(ts_actions.contains(&PopupAction::FocusMediaTab(ws_id, id)));
+        assert!(ts_actions.contains(&PopupAction::CloseTabFromSearch(id)));
+    }
+    assert!(ts_actions.contains(&PopupAction::ReopenClosedTabAt(0)));
+    assert!(ts_actions.contains(&PopupAction::ReopenClosedTabAt(1)));
+    assert_eq!(
+        sync_popover_edit_input(&mut search_kind, "İş".to_string()),
+        Some(PopupAction::TabSearchQuery("İş".to_string()))
+    );
+    assert_eq!(
+        search_kind,
+        PopupKind::TabSearch {
+            query: "İş".to_string()
+        }
+    );
+
+    // 3. UX #6: Global MediaHubPopover emits Focus, Mute, Play/Pause, PiP across all 8 themes.
+    data.media_hub_items = vec![
+        MediaHubEntry {
+            tab_id: 21,
+            workspace_id: 1,
+            workspace_name: "Genel".to_string(),
+            title: "Lo-fi Stream".to_string(),
+            domain: "youtube.com".to_string(),
+            playing_audio: true,
+            muted: false,
+        },
+        MediaHubEntry {
+            tab_id: 22,
+            workspace_id: 2,
+            workspace_name: "İş".to_string(),
+            title: "Team Standup".to_string(),
+            domain: "meet.google.com".to_string(),
+            playing_audio: false,
+            muted: true,
+        },
+    ];
+    let media_actions = collect_actions_for(&PopupKind::MediaHubPopover, &data, 1.0);
+    assert!(media_actions.contains(&PopupAction::FocusMediaTab(1, 21)));
+    assert!(media_actions.contains(&PopupAction::ToggleMuteTab(21)));
+    assert!(media_actions.contains(&PopupAction::ToggleMediaPlayback(21)));
+    assert!(media_actions.contains(&PopupAction::RequestMediaPip(21)));
+    assert!(media_actions.contains(&PopupAction::FocusMediaTab(2, 22)));
+    let (mw, mh) = popover_preferred_size(&PopupKind::MediaHubPopover, &data, 1.0);
+    for theme in all_themes() {
+        let buf = render_popover_bgra(
+            &PopupKind::MediaHubPopover,
+            &data,
+            theme,
+            1.0,
+            mw as u32,
+            mh as u32,
+            None,
+        );
+        assert_eq!(buf.len(), (mw * mh * 4) as usize);
+    }
+
+    // 4. UX #9: TabGroupContextMenu (normal + rename EDIT) and TabContextMenu group + duplicates.
+    let group_ctx = PopupKind::TabGroupContextMenu {
+        group_id: 42,
+        renaming: false,
+        name_draft: "PR #42".to_string(),
+    };
+    let group_actions = collect_actions_for(&group_ctx, &data, 1.0);
+    for &color in crate::session::TabGroupColor::all() {
+        assert!(group_actions.contains(&PopupAction::SetTabGroupColor(42, color)));
+    }
+    assert!(group_actions.contains(&PopupAction::BeginRenameTabGroup(42)));
+    assert!(group_actions.contains(&PopupAction::CycleTabGroupColor(42)));
+    assert!(group_actions.contains(&PopupAction::SleepTabGroup(42)));
+    assert!(group_actions.contains(&PopupAction::UngroupTabGroup(42)));
+    assert!(group_actions.contains(&PopupAction::CloseTabGroup(42)));
+
+    let mut group_rename = PopupKind::TabGroupContextMenu {
+        group_id: 42,
+        renaming: true,
+        name_draft: "PR #42".to_string(),
+    };
+    assert_eq!(
+        sync_popover_edit_input(&mut group_rename, "Release v0.10".to_string()),
+        Some(PopupAction::TabGroupRenameInput("Release v0.10".to_string()))
+    );
+    let rename_actions = collect_actions_for(&group_rename, &data, 1.0);
+    assert!(rename_actions.contains(&PopupAction::RenameTabGroup(
+        42,
+        "Release v0.10".to_string()
+    )));
+
+    let tab_actions = collect_actions_for(&PopupKind::TabContextMenu(7), &data, 1.0);
+    assert!(tab_actions.contains(&PopupAction::AddTabToNewGroup(7)));
+    assert!(tab_actions.contains(&PopupAction::SetTabGroup(7, None)));
+    assert!(tab_actions.contains(&PopupAction::SetTabGroup(7, Some(43))));
+    assert!(tab_actions.contains(&PopupAction::CloseDuplicateTabs));
+
+    let main_actions = collect_actions_for(&PopupKind::MainMenu, &data, 1.0);
+    assert!(main_actions.contains(&PopupAction::OpenTabSearch));
+
+    // 5. UX #8: Autocomplete custom actions for Calculator, Bang shortcut, and Search suggestion.
+    data.autocomplete_items = vec![
+        AutocompleteEntry {
+            kind_label: "Hesapla".to_string(),
+            title: "= 42".to_string(),
+            url: "6 * 7".to_string(),
+            tab_id: None,
+            custom_action: Some(PopupAction::CopyText("42".to_string())),
+        },
+        AutocompleteEntry {
+            kind_label: "Kısayol".to_string(),
+            title: "!gh — GitHub".to_string(),
+            url: "GitHub araması".to_string(),
+            tab_id: None,
+            custom_action: Some(PopupAction::FillUrlEdit("!gh ".to_string())),
+        },
+        AutocompleteEntry {
+            kind_label: "Öneri".to_string(),
+            title: "rust programming language".to_string(),
+            url: "https://duckduckgo.com/?q=rust+programming+language".to_string(),
+            tab_id: None,
+            custom_action: None,
+        },
+    ];
+    let ac_actions = collect_actions_for(&PopupKind::Autocomplete, &data, 1.0);
+    assert!(ac_actions.contains(&PopupAction::CopyText("42".to_string())));
+    assert!(ac_actions.contains(&PopupAction::FillUrlEdit("!gh ".to_string())));
+    assert!(ac_actions.contains(&PopupAction::Navigate(
+        "https://duckduckgo.com/?q=rust+programming+language".to_string()
+    )));
 }

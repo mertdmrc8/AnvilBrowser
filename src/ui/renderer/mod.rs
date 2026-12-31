@@ -3,6 +3,7 @@ mod tabs;
 mod text;
 
 pub use self::glass::decode_favicon_pixmap;
+pub use self::tabs::tab_group_palette;
 pub(crate) use self::glass::{
     build_rounded_rect_path, copy_rgba_to_bgra, draw_rounded_rect, fill_rect, intersect_rect,
     to_skia_color,
@@ -18,7 +19,7 @@ use std::sync::OnceLock;
 
 
 use crate::session::{
-    NavHistory, SplitPane, TabId, TabLifecycleState, TabState, Workspace, WorkspaceId,
+    NavHistory, SplitPane, TabGroup, TabId, TabLifecycleState, TabState, Workspace, WorkspaceId,
 };
 use crate::theme::{Color, ThemeTokens};
 use crate::url_input::extract_domain;
@@ -60,22 +61,29 @@ pub struct ChromeRenderState<'a> {
     pub layout: &'a ChromeLayout,
     pub dpi_scale: f32,
     pub tabs: &'a [TabState],
+    pub tab_groups: &'a [TabGroup],
     pub workspaces: &'a [Workspace],
     pub active_workspace_id: WorkspaceId,
+    pub audio_workspace_ids: &'a [WorkspaceId],
     pub active_tab_id: TabId,
     pub dragging_tab_id: Option<TabId>,
     pub drag_insert_slot: Option<usize>,
     pub drag_hover_workspace: Option<WorkspaceId>,
+    pub tab_drag_hover_bookmarks_bar: bool,
+    pub tab_drag_hover_bookmark_folder: Option<usize>,
     pub tab_favicons: &'a HashMap<TabId, tiny_skia::Pixmap>,
     pub bookmark_bar_entries: &'a [BookmarkBarSlot],
     pub bookmark_drag_source_idx: Option<usize>,
     pub bookmark_drag_insert_x: Option<i32>,
+    pub bookmark_drag_hover_folder: Option<usize>,
     pub domain_favicons: &'a HashMap<String, Option<tiny_skia::Pixmap>>,
     pub split_focused_pane: Option<SplitPane>,
     pub url_display: &'a str,
     pub url_edit_active: bool,
     pub is_https: bool,
     pub is_bookmarked: bool,
+    pub is_reader_mode: bool,
+    pub media_hub_playing_count: usize,
     pub shield_count: u32,
     pub password_match_count: usize,
     pub adblock_paused_on_site: bool,
@@ -1142,6 +1150,11 @@ fn draw_top_bar(
         draw_downloads_button(pm, state, pal, dpi, icons, text);
     }
 
+    // Global Media Hub button (visible whenever >= 1 tab across any workspace plays audio or is muted).
+    if !layout.media_hub_btn.is_empty() {
+        draw_media_hub_button(pm, state, pal, dpi, icons, text);
+    }
+
     // Game / Flow focus mode bolt button.
     if !layout.game_mode_btn.is_empty() {
         draw_icon_button(
@@ -1226,6 +1239,29 @@ fn draw_top_bar(
             let ix = ws_rect.x + (ws_rect.w - ws_icon_sz as i32) / 2;
             let iy = ws_rect.y + (ws_rect.h - ws_icon_sz as i32) / 2;
             draw_icon(pm, icons, ws_icon, ws_icon_sz, icon_tint, ix, iy, ws_rect, 1.0);
+            if state.audio_workspace_ids.contains(&ws_id) {
+                let dot_sz = scale_px(6, dpi).max(5);
+                let ring = scale_px(1, dpi).max(1);
+                let outer = dot_sz + ring * 2;
+                let dx = (ws_rect.right() - dot_sz - scale_px(1, dpi)).max(ws_rect.x);
+                let dy = ws_rect.y + scale_px(1, dpi);
+                draw_rounded_rect_clipped(
+                    pm,
+                    Rect::new(dx - ring, dy - ring, outer, outer),
+                    outer as f32 * 0.5,
+                    Some(pal.surface_eff),
+                    None,
+                    top,
+                );
+                draw_rounded_rect_clipped(
+                    pm,
+                    Rect::new(dx, dy, dot_sz, dot_sz),
+                    dot_sz as f32 * 0.5,
+                    Some(theme.accent),
+                    None,
+                    top,
+                );
+            }
         }
     }
 
@@ -1405,6 +1441,22 @@ fn draw_bookmarks_bar(
     // Subtle bottom hairline divider separating bookmarks bar from the webview gutter.
     fill_rect(pm, Rect::new(bar.x, bar.bottom() - 1, bar.w, 1), pal.border_eff);
 
+    if state.tab_drag_hover_bookmarks_bar && state.tab_drag_hover_bookmark_folder.is_none() {
+        let drop_rect = Rect::new(
+            bar.x + scale_px(2, dpi),
+            bar.y + scale_px(2, dpi),
+            (bar.w - scale_px(4, dpi)).max(1),
+            (bar.h - scale_px(4, dpi)).max(1),
+        );
+        draw_rounded_rect(
+            pm,
+            drop_rect,
+            chip_r,
+            Some(scale_alpha(theme.accent, 0.14)),
+            Some((theme.accent, (1.5 * dpi).max(1.5))),
+        );
+    }
+
     if state.bookmark_bar_entries.is_empty() {
         let pad_x = scale_px(10, dpi);
         let hint_rect = Rect::new(bar.x + pad_x, bar.y, (bar.w - 2 * pad_x).max(0), bar.h - 1);
@@ -1443,8 +1495,32 @@ fn draw_bookmarks_bar(
         }
         let icon_sz = base_icon_sz.min(chip_rect.h.max(1)) as u32;
         let is_dragged = state.bookmark_drag_source_idx == Some(idx);
+        let is_folder_drop_target = state.bookmark_drag_hover_folder == Some(idx)
+            || state.tab_drag_hover_bookmark_folder == Some(idx);
         let hovered = state.hovered_target == HitTarget::BookmarkBarItem(idx);
-        if is_dragged {
+        if is_folder_drop_target {
+            let halo = Rect::new(
+                chip_rect.x - 1,
+                chip_rect.y - 1,
+                chip_rect.w + 2,
+                chip_rect.h + 2,
+            );
+            draw_rounded_rect_clipped(
+                pm,
+                halo,
+                chip_r + 1.0,
+                None,
+                Some((scale_alpha(theme.accent, 0.36), (2.2 * dpi).max(2.0))),
+                bar,
+            );
+            draw_rounded_rect(
+                pm,
+                chip_rect,
+                chip_r,
+                Some(pal.accent_soft_eff),
+                Some((theme.accent, (1.6 * dpi).max(1.5))),
+            );
+        } else if is_dragged {
             let (ft, fb) = pill_sheen(pal.accent_soft_eff, pal, 0.08);
             if pal.is_glass {
                 draw_glass_pill(
@@ -1620,15 +1696,17 @@ fn draw_bookmarks_bar(
         }
     }
 
-    if let Some(ins_x) = state.bookmark_drag_insert_x {
-        let bar_w = scale_px(2, dpi).max(2);
-        let pad_y = scale_px(3, dpi);
-        let ins_h = (bar.h - 2 * pad_y - 1).max(4);
-        let min_x = bar.x + scale_px(2, dpi);
-        let max_x = (bar.right() - scale_px(2, dpi) - bar_w).max(min_x);
-        let clamped_x = (ins_x - bar_w / 2).clamp(min_x, max_x);
-        let ins_rect = Rect::new(clamped_x, bar.y + pad_y, bar_w, ins_h);
-        draw_rounded_rect(pm, ins_rect, bar_w as f32 * 0.5, Some(theme.accent), None);
+    if state.bookmark_drag_hover_folder.is_none() {
+        if let Some(ins_x) = state.bookmark_drag_insert_x {
+            let bar_w = scale_px(2, dpi).max(2);
+            let pad_y = scale_px(3, dpi);
+            let ins_h = (bar.h - 2 * pad_y - 1).max(4);
+            let min_x = bar.x + scale_px(2, dpi);
+            let max_x = (bar.right() - scale_px(2, dpi) - bar_w).max(min_x);
+            let clamped_x = (ins_x - bar_w / 2).clamp(min_x, max_x);
+            let ins_rect = Rect::new(clamped_x, bar.y + pad_y, bar_w, ins_h);
+            draw_rounded_rect(pm, ins_rect, bar_w as f32 * 0.5, Some(theme.accent), None);
+        }
     }
 
     if !layout.bookmarks_bar_overflow.is_empty() {
@@ -1792,6 +1870,79 @@ fn draw_downloads_button(
             rect,
         );
     } else if state.downloads_completed_dot {
+        let dot_sz = scale_px(6, dpi).max(5);
+        let inset = scale_px(3, dpi);
+        let dx = (rect.right() - inset - dot_sz).max(rect.x);
+        let dy = rect.y + inset;
+        let dot_r = Rect::new(dx, dy, dot_sz, dot_sz);
+        draw_rounded_rect(
+            pm,
+            dot_r,
+            dot_sz as f32 * 0.5,
+            Some(theme.accent),
+            Some((pal.surface_eff, 1.0)),
+        );
+    }
+}
+
+fn draw_media_hub_button(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    state: &ChromeRenderState<'_>,
+    pal: &ChromePalette,
+    dpi: f32,
+    icons: &mut IconCache,
+    text: &mut TextPainter,
+) {
+    let rect = state.layout.media_hub_btn;
+    let theme = state.theme;
+    let playing = state.media_hub_playing_count > 0;
+    let hovered = state.hovered_target == HitTarget::MediaHub;
+    let icon_sz = scale_px(14, dpi).max(1) as u32;
+    draw_icon_button(
+        pm,
+        rect,
+        IconId::MediaHub,
+        icon_sz,
+        hovered,
+        playing,
+        state.motion.hover_alpha.clamp(0.0, 1.0),
+        theme,
+        pal,
+        theme.ctrl_radius * dpi,
+        state.layout.top_bar,
+        icons,
+    );
+    if state.media_hub_playing_count > 1 {
+        let label = if state.media_hub_playing_count > 9 {
+            "9+".to_string()
+        } else {
+            state.media_hub_playing_count.to_string()
+        };
+        let badge_h = scale_px(11, dpi).max(9);
+        let badge_w = if label.len() > 1 {
+            scale_px(14, dpi).max(badge_h)
+        } else {
+            badge_h
+        };
+        let badge = Rect::new(
+            (rect.right() - badge_w).max(rect.x),
+            rect.y,
+            badge_w.min(rect.w),
+            badge_h.min(rect.h),
+        );
+        draw_rounded_rect(pm, badge, badge.h as f32 * 0.5, Some(theme.accent), None);
+        text.draw_line(
+            pm,
+            &label,
+            badge,
+            7.5 * dpi,
+            pal.accent_fg,
+            true,
+            true,
+            TextAlign::Center,
+            rect,
+        );
+    } else if playing {
         let dot_sz = scale_px(6, dpi).max(5);
         let inset = scale_px(3, dpi);
         let dx = (rect.right() - inset - dot_sz).max(rect.x);
@@ -2095,6 +2246,51 @@ fn draw_url_box(
             1.0,
         );
         right_limit = right_limit.min(star_rect.x - scale_px(4, dpi));
+    }
+
+    let reader_rect = state.layout.url_reader_btn;
+    if !reader_rect.is_empty() {
+        let reader_hovered = state.hovered_target == HitTarget::UrlReader;
+        let reader_radius = (theme.ctrl_radius * dpi).min(reader_rect.h as f32 * 0.5);
+        if state.is_reader_mode {
+            draw_rounded_rect(
+                pm,
+                reader_rect,
+                reader_radius,
+                Some(pal.accent_soft_eff),
+                Some((pal.accent_border_eff, 1.0)),
+            );
+        } else if reader_hovered {
+            draw_rounded_rect(
+                pm,
+                reader_rect,
+                reader_radius,
+                Some(scale_alpha(pal.hover_eff, hover_a)),
+                None,
+            );
+        }
+        let reader_tint = if state.is_reader_mode {
+            theme.accent
+        } else if reader_hovered {
+            mix_color(theme.muted_fg, theme.fg, hover_a)
+        } else {
+            theme.muted_fg
+        };
+        let reader_icon_sz = scale_px(13, dpi).max(1) as u32;
+        let rx = reader_rect.x + (reader_rect.w - reader_icon_sz as i32) / 2;
+        let ry = reader_rect.y + (reader_rect.h - reader_icon_sz as i32) / 2;
+        draw_icon(
+            pm,
+            icons,
+            IconId::Reader,
+            reader_icon_sz,
+            reader_tint,
+            rx,
+            ry,
+            rect,
+            1.0,
+        );
+        right_limit = right_limit.min(reader_rect.x - scale_px(4, dpi));
     }
 
     // When `url_edit_active == true`, native Win32 EDIT overlays inside `url_box`;

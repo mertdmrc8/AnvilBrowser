@@ -1,8 +1,8 @@
 
 
 use crate::config::HOME_PAGE_URL;
-use crate::session::TabLifecycleState;
-use crate::theme::Color;
+use crate::session::{TabGroupColor, TabLifecycleState};
+use crate::theme::{Color, ThemeId, ThemeTokens};
 use crate::ui::icons::{IconCache, IconId};
 use crate::ui::layout::{
     scale_px, ChromeLayout, HitTarget, Rect, MUTE_BTN_SIZE_LOGICAL, NEW_TAB_HEIGHT_LOGICAL,
@@ -11,6 +11,109 @@ use crate::ui::layout::{
 
 
 use super::*;
+
+/// Maps a [`TabGroupColor`] to WCAG AA (`>= 4.5:1` label contrast) `(dot_accent, pill_bg, pill_border, label_fg)`
+/// harmonized for both dark and light themes (including `D1c` Swiss Warm Newsprint ink outline).
+pub fn tab_group_palette(
+    color: TabGroupColor,
+    theme: &ThemeTokens,
+) -> (Color, Color, Color, Color) {
+    let fallback = if theme.is_dark {
+        Color::hex(0x000000)
+    } else {
+        Color::hex(0xFFFFFF)
+    };
+    let base_bg = theme.bg.opaque_over(fallback);
+    if theme.is_dark {
+        let (dot, raw_bg, raw_border, fg) = match color {
+            TabGroupColor::Blue => (
+                Color::hex(0x60A5FA),
+                Color::rgba(0x3B, 0x82, 0xF6, 0x33),
+                Color::rgba(0x60, 0xA5, 0xFA, 0xA0),
+                Color::hex(0xEFF6FF),
+            ),
+            TabGroupColor::Emerald => (
+                Color::hex(0x34D399),
+                Color::rgba(0x10, 0xB9, 0x81, 0x30),
+                Color::rgba(0x34, 0xD3, 0x99, 0xA0),
+                Color::hex(0xECFDF5),
+            ),
+            TabGroupColor::Amber => (
+                Color::hex(0xFBBF24),
+                Color::rgba(0xF5, 0x9E, 0x0B, 0x30),
+                Color::rgba(0xFB, 0xBF, 0x24, 0xA0),
+                Color::hex(0xFFFBEB),
+            ),
+            TabGroupColor::Rose => (
+                Color::hex(0xFB7185),
+                Color::rgba(0xF4, 0x3F, 0x5E, 0x30),
+                Color::rgba(0xFB, 0x71, 0x85, 0xA0),
+                Color::hex(0xFFF1F2),
+            ),
+            TabGroupColor::Violet => (
+                Color::hex(0xA78BFA),
+                Color::rgba(0x8B, 0x5C, 0xF6, 0x33),
+                Color::rgba(0xA7, 0x8B, 0xFA, 0xA0),
+                Color::hex(0xF5F3FF),
+            ),
+            TabGroupColor::Cyan => (
+                Color::hex(0x22D3EE),
+                Color::rgba(0x06, 0xB6, 0xD4, 0x30),
+                Color::rgba(0x22, 0xD3, 0xEE, 0xA0),
+                Color::hex(0xECFEFF),
+            ),
+        };
+        let bg = raw_bg.opaque_over(base_bg);
+        let border = raw_border.opaque_over(bg);
+        (dot, bg, border, fg)
+    } else {
+        let (dot, raw_bg, raw_border, fg) = match color {
+            TabGroupColor::Blue => (
+                Color::hex(0x1D4ED8),
+                Color::rgba(0x25, 0x63, 0xEB, 0x1A),
+                Color::rgba(0x1D, 0x4E, 0xD8, 0x99),
+                Color::hex(0x1E3A8A),
+            ),
+            TabGroupColor::Emerald => (
+                Color::hex(0x047857),
+                Color::rgba(0x05, 0x96, 0x69, 0x1A),
+                Color::rgba(0x04, 0x78, 0x57, 0x99),
+                Color::hex(0x064E3B),
+            ),
+            TabGroupColor::Amber => (
+                Color::hex(0xB45309),
+                Color::rgba(0xD9, 0x77, 0x06, 0x1C),
+                Color::rgba(0xB4, 0x53, 0x09, 0x99),
+                Color::hex(0x78350F),
+            ),
+            TabGroupColor::Rose => (
+                Color::hex(0xBE123C),
+                Color::rgba(0xE1, 0x1D, 0x48, 0x1A),
+                Color::rgba(0xBE, 0x12, 0x3C, 0x99),
+                Color::hex(0x881337),
+            ),
+            TabGroupColor::Violet => (
+                Color::hex(0x6D28D9),
+                Color::rgba(0x7C, 0x3A, 0xED, 0x1A),
+                Color::rgba(0x6D, 0x28, 0xD9, 0x99),
+                Color::hex(0x4C1D95),
+            ),
+            TabGroupColor::Cyan => (
+                Color::hex(0x0E7490),
+                Color::rgba(0x08, 0x91, 0xB2, 0x1A),
+                Color::rgba(0x0E, 0x74, 0x90, 0x99),
+                Color::hex(0x164E63),
+            ),
+        };
+        let bg = raw_bg.opaque_over(base_bg);
+        let border = if theme.id == ThemeId::SwissNewsprint {
+            theme.fg
+        } else {
+            raw_border.opaque_over(bg)
+        };
+        (dot, bg, border, fg)
+    }
+}
 
 pub(super) fn is_split_active(layout: &ChromeLayout) -> bool {
     layout.secondary_webview.is_some_and(|r| !r.is_empty())
@@ -146,6 +249,101 @@ pub(super) fn draw_top_tab_strip(
         }
 
         let mut primary_indicator_meta: Option<(i32, i32)> = None;
+
+        // Render colored Tab Group header pills in Top Tab Strip.
+        for &(group_id, raw_gr) in &layout.tab_group_rects {
+            let gr = intersect_rect(raw_gr, clip);
+            if gr.is_empty() {
+                continue;
+            }
+            let Some(group) = state.tab_groups.iter().find(|g| g.id == group_id) else {
+                continue;
+            };
+            let (dot_col, pill_bg, pill_border, label_fg) = tab_group_palette(group.color, theme);
+            let hovered = state.hovered_target == HitTarget::TabGroupHeader(group_id);
+            let bg = if hovered {
+                mix_color(pill_bg, pal.hover_eff, 0.35 * hover_a)
+            } else {
+                pill_bg
+            };
+            let stroke_w = if theme.id == ThemeId::SwissNewsprint {
+                (1.3 * dpi).max(1.2)
+            } else {
+                1.0
+            };
+            let pill_r = if pal.is_swiss && theme.id != ThemeId::SwissNewsprint {
+                2.0 * dpi
+            } else {
+                (theme.ctrl_radius * dpi).min(gr.h as f32 * 0.45)
+            };
+            draw_rounded_rect_clipped(pm, gr, pill_r, Some(bg), Some((pill_border, stroke_w)), clip);
+            let dot_sz = scale_px(7, dpi).max(5);
+            let dx = gr.x + scale_px(6, dpi);
+            let dy = gr.y + (gr.h - dot_sz) / 2;
+            draw_rounded_rect_clipped(
+                pm,
+                Rect::new(dx, dy, dot_sz, dot_sz),
+                dot_sz as f32 * 0.5,
+                Some(dot_col),
+                None,
+                clip,
+            );
+            let member_count = state
+                .tabs
+                .iter()
+                .filter(|t| t.group_id == Some(group_id) && !t.pinned)
+                .count();
+            let lbl = if group.collapsed {
+                format!("{} ({})", group.name, member_count)
+            } else {
+                group.name.clone()
+            };
+            let chev_sz = scale_px(9, dpi).max(8) as u32;
+            let chev_x = (gr.right() - scale_px(4, dpi) - chev_sz as i32).max(dx + dot_sz);
+            let tx = dx + dot_sz + scale_px(4, dpi);
+            let tw = (chev_x - scale_px(2, dpi) - tx).max(0);
+            if tw > 0 {
+                text.draw_line(
+                    pm,
+                    &lbl,
+                    Rect::new(tx, gr.y, tw, gr.h),
+                    10.2 * dpi,
+                    label_fg,
+                    false,
+                    true,
+                    TextAlign::Left,
+                    clip,
+                );
+            }
+            if chev_x + chev_sz as i32 <= gr.right() {
+                let cy = gr.y + (gr.h - chev_sz as i32) / 2;
+                if group.collapsed {
+                    text.draw_line(
+                        pm,
+                        "›",
+                        Rect::new(chev_x, gr.y, chev_sz as i32, gr.h),
+                        10.5 * dpi,
+                        label_fg,
+                        false,
+                        true,
+                        TextAlign::Center,
+                        clip,
+                    );
+                } else {
+                    draw_icon(
+                        pm,
+                        icons,
+                        IconId::ChevronDown,
+                        chev_sz,
+                        label_fg,
+                        chev_x,
+                        cy,
+                        clip,
+                        0.85,
+                    );
+                }
+            }
+        }
 
         for &(tab_id, raw_tab_rect, raw_close_rect) in &layout.tab_rects {
             let tab_rect = intersect_rect(raw_tab_rect, clip);
@@ -339,6 +537,24 @@ pub(super) fn draw_top_tab_strip(
                     Some((theme.accent, (1.5 * dpi).max(1.5))),
                     clip,
                 );
+            }
+
+            // Colored bottom accent line for tabs belonging to a TabGroup in Top Tabs.
+            if let Some(grp_col) = tab
+                .and_then(|t| t.group_id)
+                .and_then(|gid| state.tab_groups.iter().find(|g| g.id == gid))
+                .map(|g| tab_group_palette(g.color, theme).0)
+            {
+                let g_h = scale_px(2, dpi).max(2);
+                let g_inset = scale_px(6, dpi).min(unclipped_tab.w / 4);
+                let g_w = (unclipped_tab.w - 2 * g_inset).max(2);
+                let g_bar = Rect::new(
+                    unclipped_tab.x + g_inset,
+                    unclipped_tab.bottom() - g_h,
+                    g_w,
+                    g_h,
+                );
+                draw_rounded_rect_clipped(pm, g_bar, g_h as f32 * 0.5, Some(grp_col), None, clip);
             }
 
             let is_home_tab = tab.is_some_and(|t| t.url.eq_ignore_ascii_case(HOME_PAGE_URL));
@@ -872,6 +1088,128 @@ pub(super) fn draw_left_rail(
         let full_collapsed_mute_sz = scale_px(13, dpi).max(10);
         let mut has_primary_visible = false;
 
+        // Render colored Tab Group headers in Left Rail.
+        for &(group_id, raw_gr) in &layout.tab_group_rects {
+            let gr = intersect_rect(raw_gr, clip);
+            if gr.is_empty() {
+                continue;
+            }
+            let Some(group) = state.tab_groups.iter().find(|g| g.id == group_id) else {
+                continue;
+            };
+            let (dot_col, pill_bg, pill_border, label_fg) = tab_group_palette(group.color, theme);
+            let hovered = state.hovered_target == HitTarget::TabGroupHeader(group_id);
+            let bg = if hovered {
+                mix_color(pill_bg, pal.hover_eff, 0.35 * hover_a)
+            } else {
+                pill_bg
+            };
+            let stroke_w = if theme.id == ThemeId::SwissNewsprint {
+                (1.3 * dpi).max(1.2)
+            } else {
+                1.0
+            };
+            let pill_r = if pal.is_swiss && theme.id != ThemeId::SwissNewsprint {
+                2.0 * dpi
+            } else {
+                (theme.ctrl_radius * dpi).min(gr.h as f32 * 0.45)
+            };
+            draw_rounded_rect_clipped(pm, gr, pill_r, Some(bg), Some((pill_border, stroke_w)), clip);
+            let member_count = state
+                .tabs
+                .iter()
+                .filter(|t| t.group_id == Some(group_id) && !t.pinned)
+                .count();
+            if state.sidebar_expanded && gr.w >= scale_px(76, dpi) {
+                let dot_sz = scale_px(7, dpi).max(5);
+                let dx = gr.x + scale_px(7, dpi);
+                let dy = gr.y + (gr.h - dot_sz) / 2;
+                draw_rounded_rect_clipped(
+                    pm,
+                    Rect::new(dx, dy, dot_sz, dot_sz),
+                    dot_sz as f32 * 0.5,
+                    Some(dot_col),
+                    None,
+                    clip,
+                );
+                let chev_sz = scale_px(10, dpi).max(8) as u32;
+                let chev_x = (gr.right() - scale_px(5, dpi) - chev_sz as i32).max(dx + dot_sz);
+                let tx = dx + dot_sz + scale_px(5, dpi);
+                let tw = (chev_x - scale_px(3, dpi) - tx).max(0);
+                if tw > 0 && label_a > 0.01 {
+                    let lbl = if group.collapsed {
+                        format!("{} ({})", group.name, member_count)
+                    } else {
+                        group.name.clone()
+                    };
+                    text.draw_line(
+                        pm,
+                        &lbl,
+                        Rect::new(tx, gr.y, tw, gr.h),
+                        10.2 * dpi,
+                        scale_alpha(label_fg, label_a),
+                        false,
+                        true,
+                        TextAlign::Left,
+                        clip,
+                    );
+                }
+                if chev_x + chev_sz as i32 <= gr.right() && label_a > 0.01 {
+                    let cy = gr.y + (gr.h - chev_sz as i32) / 2;
+                    if group.collapsed {
+                        text.draw_line(
+                            pm,
+                            "›",
+                            Rect::new(chev_x, gr.y, chev_sz as i32, gr.h),
+                            11.0 * dpi,
+                            scale_alpha(label_fg, label_a),
+                            false,
+                            true,
+                            TextAlign::Center,
+                            clip,
+                        );
+                    } else {
+                        draw_icon(
+                            pm,
+                            icons,
+                            IconId::ChevronDown,
+                            chev_sz,
+                            label_fg,
+                            chev_x,
+                            cy,
+                            clip,
+                            0.85 * label_a,
+                        );
+                    }
+                }
+            } else if group.collapsed {
+                let cnt = member_count.min(99).to_string();
+                text.draw_line(
+                    pm,
+                    &cnt,
+                    gr,
+                    9.5 * dpi,
+                    label_fg,
+                    true,
+                    true,
+                    TextAlign::Center,
+                    clip,
+                );
+            } else {
+                let dot_sz = scale_px(8, dpi).max(6);
+                let dx = gr.x + (gr.w - dot_sz) / 2;
+                let dy = gr.y + (gr.h - dot_sz) / 2;
+                draw_rounded_rect_clipped(
+                    pm,
+                    Rect::new(dx, dy, dot_sz, dot_sz),
+                    dot_sz as f32 * 0.5,
+                    Some(dot_col),
+                    None,
+                    clip,
+                );
+            }
+        }
+
         for &(tab_id, raw_tab_rect, raw_close_rect) in &layout.tab_rects {
             let tab_rect = intersect_rect(raw_tab_rect, clip);
             if tab_rect.is_empty() {
@@ -1052,6 +1390,24 @@ pub(super) fn draw_left_rail(
                     Some((theme.accent, (1.5 * dpi).max(1.5))),
                     clip,
                 );
+            }
+
+            // Colored vertical group rail bar for grouped tabs in Left Rail.
+            if let Some(grp_col) = tab
+                .and_then(|t| t.group_id)
+                .and_then(|gid| state.tab_groups.iter().find(|g| g.id == gid))
+                .map(|g| tab_group_palette(g.color, theme).0)
+            {
+                let g_w = scale_px(3, dpi).max(2);
+                let g_inset = scale_px(4, dpi);
+                let g_h = (unclipped_tab.h - 2 * g_inset).max(4);
+                let g_x = if is_active {
+                    unclipped_tab.right() - g_w
+                } else {
+                    unclipped_tab.x
+                };
+                let g_bar = Rect::new(g_x, unclipped_tab.y + g_inset, g_w, g_h);
+                draw_rounded_rect_clipped(pm, g_bar, g_w as f32 * 0.5, Some(grp_col), None, clip);
             }
 
             let is_home_tab = tab.is_some_and(|t| t.url.eq_ignore_ascii_case(HOME_PAGE_URL));
@@ -1737,6 +2093,32 @@ pub(super) fn draw_left_rail(
             let ix = ws_rect.x + (ws_rect.w - ws_icon_sz as i32) / 2;
             let iy = ws_rect.y + (ws_rect.h - ws_icon_sz as i32) / 2;
             draw_icon(pm, icons, ws_icon, ws_icon_sz, icon_tint, ix, iy, ws_rect, 1.0);
+        }
+
+        // Cross-workspace audio indicator dot on top-right corner of workspace pill.
+        if state.audio_workspace_ids.contains(&ws_id) {
+            let dot_sz = scale_px(6, dpi).max(5);
+            let ring = scale_px(1, dpi).max(1);
+            let outer = dot_sz + ring * 2;
+            let dx = (ws_rect.right() - dot_sz - scale_px(1, dpi)).max(ws_rect.x);
+            let dy = ws_rect.y + scale_px(1, dpi);
+            let cutout_bg = if pal.is_swiss { pal.base_bg } else { pal.surface_eff };
+            draw_rounded_rect_clipped(
+                pm,
+                Rect::new(dx - ring, dy - ring, outer, outer),
+                outer as f32 * 0.5,
+                Some(cutout_bg),
+                None,
+                rail,
+            );
+            draw_rounded_rect_clipped(
+                pm,
+                Rect::new(dx, dy, dot_sz, dot_sz),
+                dot_sz as f32 * 0.5,
+                Some(theme.accent),
+                None,
+                rail,
+            );
         }
     }
 
