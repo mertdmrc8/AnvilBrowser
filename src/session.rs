@@ -660,6 +660,7 @@ impl BrowserSession {
     }
 
     /// Toggles `pinned` on `tab_id` and stably groups pinned tabs at the front of the workspace.
+    /// Pinning a grouped tab clears its `group_id` and prunes any empty group left behind.
     /// Returns `false` if `tab_id` does not exist.
     pub fn toggle_pin(&mut self, tab_id: TabId) -> bool {
         let Some((ws_idx, tab_idx)) = self.find_tab_location(tab_id) else {
@@ -667,6 +668,10 @@ impl BrowserSession {
         };
         let ws = &mut self.workspaces[ws_idx];
         ws.tabs[tab_idx].pinned = !ws.tabs[tab_idx].pinned;
+        if ws.tabs[tab_idx].pinned {
+            ws.tabs[tab_idx].group_id = None;
+            prune_empty_groups(ws);
+        }
         ws.tabs.sort_by_key(|t| !t.pinned);
         true
     }
@@ -903,7 +908,49 @@ impl BrowserSession {
         if group_id.is_some_and(|gid| !ws.groups.iter().any(|g| g.id == gid)) {
             return false;
         }
+        if ws.tabs[tab_idx].pinned && group_id.is_some() {
+            return false;
+        }
+        let prev_group = ws.tabs[tab_idx].group_id;
         ws.tabs[tab_idx].group_id = group_id;
+
+        if !ws.tabs[tab_idx].pinned {
+            let pinned_count = ws.tabs.iter().filter(|t| t.pinned).count();
+            if let Some(target_gid) = group_id {
+                if let Some(last_member_idx) = ws
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|&(i, t)| i != tab_idx && !t.pinned && t.group_id == Some(target_gid))
+                    .map(|(i, _)| i)
+                {
+                    let tab = ws.tabs.remove(tab_idx);
+                    let insert_idx = if tab_idx < last_member_idx {
+                        last_member_idx
+                    } else {
+                        last_member_idx + 1
+                    }
+                    .clamp(pinned_count, ws.tabs.len());
+                    ws.tabs.insert(insert_idx, tab);
+                }
+            } else if let Some(old_gid) = prev_group {
+                if let Some(last_remaining_idx) = ws
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|&(i, t)| i != tab_idx && !t.pinned && t.group_id == Some(old_gid))
+                    .map(|(i, _)| i)
+                {
+                    if tab_idx < last_remaining_idx {
+                        let tab = ws.tabs.remove(tab_idx);
+                        let insert_idx = last_remaining_idx.clamp(pinned_count, ws.tabs.len());
+                        ws.tabs.insert(insert_idx, tab);
+                    }
+                }
+            }
+        }
         prune_empty_groups(ws);
         true
     }
@@ -1017,6 +1064,7 @@ impl BrowserSession {
                     || tab.pinned
                     || tab.form_dirty
                     || tab.playing_audio
+                    || tab.active_download
                 {
                     continue;
                 }
@@ -3112,5 +3160,55 @@ mod tests {
         assert!(raw_str.contains("\"clean_shutdown\": true"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_prunes_ghost_group_set_tab_group_keeps_contiguous_and_download_exempt_from_duplicates() {
+        // 1. Pinning the sole member of a tab group clears group_id and prunes the empty group.
+        let mut s = BrowserSession::new_default(100);
+        let t1 = s.focused_tab_id();
+        let t2 = s.open_tab("https://a.example/", 200);
+        let t3 = s.open_tab("https://b.example/", 300);
+        let t4 = s.open_tab("https://c.example/", 400);
+
+        let solo_gid = s
+            .create_tab_group(t2, "Solo".to_string(), TabGroupColor::Rose)
+            .expect("solo group");
+        assert_eq!(s.active_workspace_groups().len(), 1);
+        assert!(s.toggle_pin(t2));
+        assert!(s.tab(t2).unwrap().pinned);
+        assert_eq!(s.tab(t2).unwrap().group_id, None);
+        assert!(
+            s.group_by_id(solo_gid).is_none(),
+            "empty ghost group must be pruned when sole member is pinned"
+        );
+        // Pinned tab cannot be added to a group.
+        let g2 = s
+            .create_tab_group(t1, "Work".to_string(), TabGroupColor::Blue)
+            .expect("work group");
+        assert!(!s.set_tab_group(t2, Some(g2)));
+
+        // 2. Adding a non-adjacent tab (t4) to group containing t1 moves t4 right next to t1!
+        assert!(s.set_tab_group(t4, Some(g2)));
+        let tab_ids: Vec<TabId> = s.active_workspace().tabs.iter().map(|t| t.id).collect();
+        let pos_t1 = tab_ids.iter().position(|&id| id == t1).unwrap();
+        let pos_t4 = tab_ids.iter().position(|&id| id == t4).unwrap();
+        assert_eq!(
+            pos_t1.abs_diff(pos_t4),
+            1,
+            "group members {t1} and {t4} must stay contiguous in ws.tabs: {tab_ids:?}"
+        );
+        assert!(s.tab(t3).is_some());
+
+        // 3. find_duplicate_tab_ids excludes tabs with active_download == true.
+        let mut s_dl = BrowserSession::new_default(100);
+        let d1 = s_dl.open_tab("https://dl.example/file", 200);
+        let d2 = s_dl.open_tab("https://dl.example/file", 300);
+        let d3 = s_dl.open_tab("https://dl.example/file", 400);
+        s_dl.tab_mut(d2).unwrap().active_download = true;
+        assert!(s_dl.activate_tab(d3, 500));
+        let dupes = s_dl.find_duplicate_tab_ids();
+        assert_eq!(dupes, vec![d1]);
+        assert!(!dupes.contains(&d2));
     }
 }

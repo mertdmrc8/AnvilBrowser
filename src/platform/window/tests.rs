@@ -1608,3 +1608,124 @@ fn wave3b_should_detach_tab_drag_and_session_total_tab_count() {
     session.open_tab("https://example.com".to_string(), 1001);
     assert_eq!(session.total_tab_count(), initial + 1);
 }
+
+#[test]
+fn turkish_and_oem2_shortcuts_trigger_open_shortcuts() {
+    // Turkish Q: Ctrl+Shift+7 resolves via ToUnicodeEx(shift=true) to '/'.
+    assert_eq!(
+        shortcut_to_action_with_char(0x37, true, true, false, false, Some('/')),
+        Some(BrowserAction::OpenShortcuts)
+    );
+    // Turkish Q: Ctrl+Shift+* resolves to '?'.
+    assert_eq!(
+        shortcut_to_action_with_char(0xDF, true, true, false, false, Some('?')),
+        Some(BrowserAction::OpenShortcuts)
+    );
+    // Layout-independent fallback: Ctrl+VK_OEM_2 (0xBF) without mapped_char.
+    assert_eq!(
+        shortcut_to_action_with_char(VK_OEM_2, true, false, false, false, None),
+        Some(BrowserAction::OpenShortcuts)
+    );
+    // AltGr still suppresses shortcuts even when mapped_char is '/'.
+    assert_eq!(
+        shortcut_to_action_with_char(0x37, true, true, true, true, Some('/')),
+        None
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn preserved_password_meta_search_suggestions_and_secondary_exit_guards() {
+    use crate::config::SearchEngine;
+    use crate::passwords::SavedPasswordRecord;
+    use crate::storage::BrowserDb;
+    use super::app_popups::{resolve_preserved_password_meta, resolve_search_suggestion_endpoint};
+    use super::wnd_proc::should_clear_history_on_exit;
+
+    // 1. Preserve custom site_name & note on password update; fall back to host when site_name blank.
+    let existing = SavedPasswordRecord {
+        id: 7,
+        site_name: "GitHub Work".to_string(),
+        url: "https://github.com/login".to_string(),
+        host: "github.com".to_string(),
+        username: "dev@company.com".to_string(),
+        password_blob: Vec::new(),
+        note: "2FA backup on YubiKey".to_string(),
+        updated_at: 1000,
+    };
+    let (site, note) = resolve_preserved_password_meta(Some(&existing), "github.com");
+    assert_eq!(site, "GitHub Work");
+    assert_eq!(note, "2FA backup on YubiKey");
+
+    let blank_site = SavedPasswordRecord {
+        site_name: "   ".to_string(),
+        note: "keep me".to_string(),
+        ..existing
+    };
+    let (site2, note2) = resolve_preserved_password_meta(Some(&blank_site), "github.com");
+    assert_eq!(site2, "github.com");
+    assert_eq!(note2, "keep me");
+
+    let (site3, note3) = resolve_preserved_password_meta(None, "example.com");
+    assert_eq!(site3, "example.com");
+    assert!(note3.is_empty());
+
+    // Roundtrip against BrowserDb::get_password_by_id + update_password_by_id.
+    let db = BrowserDb::open_in_memory().expect("in-memory db");
+    let row_id = db
+        .upsert_single_password(
+            "My Bank",
+            "https://bank.example/login",
+            "alice",
+            "old-secret-123",
+            "PIN hint: none",
+            1_000,
+        )
+        .expect("insert password");
+    let fetched = db.get_password_by_id(row_id).expect("fetch by id");
+    let (kept_site, kept_note) =
+        resolve_preserved_password_meta(fetched.as_ref(), "bank.example");
+    db.update_password_by_id(
+        row_id,
+        &kept_site,
+        "https://bank.example/signin",
+        "alice",
+        Some("new-secret-456"),
+        &kept_note,
+        2_000,
+    )
+    .expect("update password");
+    let after = db
+        .get_password_by_id(row_id)
+        .expect("refetch")
+        .expect("row exists");
+    assert_eq!(after.site_name, "My Bank");
+    assert_eq!(after.note, "PIN hint: none");
+
+    // 2. Search suggestion endpoint respects engine and never leaks custom/Brave queries to Google.
+    assert!(resolve_search_suggestion_endpoint(SearchEngine::Google, None, "rust lang")
+        .is_some_and(|u| u.starts_with("https://suggestqueries.google.com/complete/search")));
+    assert!(resolve_search_suggestion_endpoint(SearchEngine::DuckDuckGo, None, "rust lang")
+        .is_some_and(|u| u.starts_with("https://duckduckgo.com/ac/")));
+    assert!(resolve_search_suggestion_endpoint(SearchEngine::Bing, None, "rust lang")
+        .is_some_and(|u| u.starts_with("https://api.bing.com/osjson.aspx?query=")));
+    assert_eq!(
+        resolve_search_suggestion_endpoint(SearchEngine::Brave, None, "rust lang"),
+        None
+    );
+    assert_eq!(
+        resolve_search_suggestion_endpoint(
+            SearchEngine::Google,
+            Some("https://kagi.com/search?q={query}"),
+            "secret query"
+        ),
+        None
+    );
+
+    // 3. Secondary & private windows must never trigger clear_history_on_exit wipe.
+    assert!(should_clear_history_on_exit(false, false, true));
+    assert!(!should_clear_history_on_exit(false, false, false));
+    assert!(!should_clear_history_on_exit(false, true, true));
+    assert!(!should_clear_history_on_exit(true, false, true));
+    assert!(!should_clear_history_on_exit(true, true, true));
+}

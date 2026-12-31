@@ -56,8 +56,8 @@ pub(super) const STATUS_PILL_ALPHA: u8 = 242;
 
 use super::host_procs::{
     color_to_colorref, find_edit_subclass_proc, find_wnd_proc, hover_wnd_proc,
-    move_state_selection, palette_edit_subclass_proc, popover_wnd_proc, read_hwnd_text,
-    status_wnd_proc,
+    interactive_region_indices, move_state_selection, palette_edit_subclass_proc,
+    popover_wnd_proc, read_hwnd_text, status_wnd_proc,
 };
 
 pub(super) const FIND_EDIT_CTRL_ID: usize = 2001;
@@ -1103,7 +1103,7 @@ impl PopupHost {
         let (regions, max_scroll, _) =
             build_popover_regions_with_scroll(&kind, &data, w as i32, h as i32, dpi_scale, 0);
         let init_sel = if is_palette {
-            regions.iter().position(|r| r.action.is_some())
+            interactive_region_indices(&kind, &regions).into_iter().next()
         } else if matches!(kind, PopupKind::TabSwitcher { .. }) {
             regions.iter().position(|r| {
                 matches!(
@@ -1293,6 +1293,8 @@ impl PopupHost {
                             let _ = SendMessageW(pe, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
                         }
                     }
+                } else {
+                    let _ = SetFocus(Some(self.popover_hwnd));
                 }
             }
         }
@@ -1395,10 +1397,10 @@ impl PopupHost {
                     .data
                     .as_ref()
                     .is_none_or(|d| d.command_palette_query != data.command_palette_query),
-                PopupKind::TabSearch { .. } => st
-                    .data
-                    .as_ref()
-                    .is_none_or(|d| d.tab_search_open != data.tab_search_open),
+                PopupKind::TabSearch { .. } => st.data.as_ref().is_none_or(|d| {
+                    d.tab_search_open != data.tab_search_open
+                        || d.tab_search_closed != data.tab_search_closed
+                }),
                 _ => false,
             };
             let req_scroll = if query_changed { 0 } else { st.scroll_offset };
@@ -1422,7 +1424,7 @@ impl PopupHost {
                     )
                 });
             } else if query_changed {
-                st.selected_idx = regions.iter().position(|r| r.action.is_some());
+                st.selected_idx = interactive_region_indices(kind, &regions).into_iter().next();
                 st.hovered_idx = None;
                 st.wheel_accum = 0;
             } else if st
@@ -1438,7 +1440,7 @@ impl PopupHost {
                         .apply(st.palette_edit_hwnd, theme, dpi_scale);
                 }
                 if is_palette && st.selected_idx.is_none() {
-                    st.selected_idx = regions.iter().position(|r| r.action.is_some());
+                    st.selected_idx = interactive_region_indices(kind, &regions).into_iter().next();
                 }
                 if let PopupKind::BookmarkPopover(bm) = kind {
                     if prev_bm_creating != Some(bm.creating_folder) {
@@ -1958,6 +1960,20 @@ impl PopupHost {
         with_state::<PopoverState, _>(self.popover_hwnd, |st| {
             if let Some(PopupKind::TabSwitcher { items, selected }) = st.kind.as_ref() {
                 items.get(*selected).or_else(|| items.first()).map(|e| e.tab_id)
+            } else {
+                None
+            }
+        })
+        .flatten()
+    }
+
+    pub fn current_tab_switcher_selected(&self) -> Option<usize> {
+        if self.destroyed.get() || !self.popover_open_flag.get() {
+            return None;
+        }
+        with_state::<PopoverState, _>(self.popover_hwnd, |st| {
+            if let Some(PopupKind::TabSwitcher { selected, .. }) = st.kind.as_ref() {
+                Some(*selected)
             } else {
                 None
             }

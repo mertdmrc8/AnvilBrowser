@@ -3424,6 +3424,9 @@ pub(super) fn build_popover_regions_with_scroll(
 
         PopupKind::TabContextMenu(tab_id) => {
             let tid = *tab_id;
+            let list_clip = Rect::new(0, s(6), width, (height - s(12)).max(s(30)));
+            content_clip = Some(list_clip);
+            let mut list_regions = Vec::new();
             let mut y = s(8);
             let row_h = s(30);
             let push_ctx = |regions: &mut Vec<HitRegion>,
@@ -3435,7 +3438,7 @@ pub(super) fn build_popover_regions_with_scroll(
                             danger: bool| {
                 let disabled = action.is_none();
                 regions.push(HitRegion {
-                    clip: None,
+                    clip: Some(list_clip),
                     rect: Rect::new(s(6), *y, width - s(12), row_h),
                     action,
                     kind: RegionKind::MenuRow {
@@ -3455,7 +3458,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 "Sustur"
             };
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 if data.target_muted {
                     IconId::Audio
@@ -3468,7 +3471,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 false,
             );
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 IconId::Reload,
                 "Yenile",
@@ -3477,7 +3480,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 false,
             );
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 IconId::Globe,
                 "URL Kopyala",
@@ -3486,7 +3489,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 false,
             );
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 IconId::Shield,
                 "Temiz URL Kopyala",
@@ -3505,7 +3508,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 IconId::Plus
             };
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 bm_icon,
                 bm_label,
@@ -3515,7 +3518,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 false,
             );
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 IconId::Split,
                 "Çoğalt",
@@ -3530,7 +3533,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 "Sabitle"
             };
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 IconId::Pin,
                 pin_label,
@@ -3539,7 +3542,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 false,
             );
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 IconId::Sleep,
                 "Şimdi Uyut",
@@ -3549,7 +3552,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 false,
             );
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 IconId::Split,
                 "Yan Yana Aç",
@@ -3560,15 +3563,15 @@ pub(super) fn build_popover_regions_with_scroll(
             );
 
             // Tab Group actions.
-            regions.push(HitRegion {
-                clip: None,
+            list_regions.push(HitRegion {
+                clip: Some(list_clip),
                 rect: Rect::new(pad, y + s(4), inner_w, 1),
                 action: None,
                 kind: RegionKind::Divider,
             });
             y += s(10);
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 IconId::Folder,
                 "Yeni Gruba Ekle",
@@ -3578,7 +3581,7 @@ pub(super) fn build_popover_regions_with_scroll(
             );
             if data.target_tab_group_id.is_some() {
                 push_ctx(
-                    &mut regions,
+                    &mut list_regions,
                     &mut y,
                     IconId::Close,
                     "Gruptan Çıkar",
@@ -3595,7 +3598,7 @@ pub(super) fn build_popover_regions_with_scroll(
             {
                 let lbl = format!("Gruba Ekle: {gname}");
                 push_ctx(
-                    &mut regions,
+                    &mut list_regions,
                     &mut y,
                     IconId::Folder,
                     &lbl,
@@ -3605,15 +3608,15 @@ pub(super) fn build_popover_regions_with_scroll(
                 );
             }
 
-            regions.push(HitRegion {
-                clip: None,
+            list_regions.push(HitRegion {
+                clip: Some(list_clip),
                 rect: Rect::new(pad, y + s(4), inner_w, 1),
                 action: None,
                 kind: RegionKind::Divider,
             });
             y += s(10);
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 IconId::WinRestore,
                 "Yeni Pencereye Taşı",
@@ -3630,8 +3633,8 @@ pub(super) fn build_popover_regions_with_scroll(
                 .collect();
             if !others.is_empty() {
                 y += s(4);
-                regions.push(HitRegion {
-                    clip: None,
+                list_regions.push(HitRegion {
+                    clip: Some(list_clip),
                     rect: Rect::new(pad, y, inner_w, s(16)),
                     action: None,
                     kind: RegionKind::StaticLabel {
@@ -3645,8 +3648,8 @@ pub(super) fn build_popover_regions_with_scroll(
                 });
                 y += s(18);
                 for (ws_id, ws_name, ws_badge) in others {
-                    regions.push(HitRegion {
-                        clip: None,
+                    list_regions.push(HitRegion {
+                        clip: Some(list_clip),
                         rect: Rect::new(s(6), y, width - s(12), s(28)),
                         action: Some(PopupAction::MoveTabWorkspace(tid, *ws_id)),
                         kind: RegionKind::WorkspaceMoveRow {
@@ -3658,8 +3661,8 @@ pub(super) fn build_popover_regions_with_scroll(
                 }
             }
 
-            regions.push(HitRegion {
-                clip: None,
+            list_regions.push(HitRegion {
+                clip: Some(list_clip),
                 rect: Rect::new(pad, y + s(4), inner_w, 1),
                 action: None,
                 kind: RegionKind::Divider,
@@ -3672,7 +3675,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 "Sağdakileri Kapat"
             };
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 IconId::Close,
                 close_after_label,
@@ -3682,7 +3685,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 false,
             );
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 IconId::Close,
                 "Diğerlerini Kapat",
@@ -3692,7 +3695,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 false,
             );
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 IconId::Reload,
                 "Kapatılanı Geri Aç",
@@ -3702,7 +3705,7 @@ pub(super) fn build_popover_regions_with_scroll(
                 false,
             );
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 IconId::Close,
                 "Yinelenen Sekmeleri Kapat",
@@ -3711,8 +3714,8 @@ pub(super) fn build_popover_regions_with_scroll(
                 false,
             );
 
-            regions.push(HitRegion {
-                clip: None,
+            list_regions.push(HitRegion {
+                clip: Some(list_clip),
                 rect: Rect::new(pad, y + s(4), inner_w, 1),
                 action: None,
                 kind: RegionKind::Divider,
@@ -3720,7 +3723,7 @@ pub(super) fn build_popover_regions_with_scroll(
             y += s(10);
 
             push_ctx(
-                &mut regions,
+                &mut list_regions,
                 &mut y,
                 IconId::Close,
                 "Kapat",
@@ -3728,6 +3731,15 @@ pub(super) fn build_popover_regions_with_scroll(
                 Some(PopupAction::CloseTab(tid)),
                 true,
             );
+
+            let total_h = (y + s(6)) - list_clip.y;
+            let calc_max = (total_h - list_clip.h).max(0);
+            let clamped = scroll_offset.clamp(0, calc_max);
+            for r in &mut list_regions {
+                r.rect.y -= clamped;
+            }
+            regions.extend(list_regions);
+            max_scroll = calc_max;
         }
 
         PopupKind::NavHistoryMenu { forward, entries } => {

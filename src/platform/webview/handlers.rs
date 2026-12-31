@@ -30,8 +30,7 @@ use webview2_com::{
     WindowCloseRequestedEventHandler,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MapVirtualKeyW, MAPVK_VK_TO_CHAR, VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU,
-    VK_SHIFT,
+    GetKeyState, VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, SetWindowTextW,
@@ -45,13 +44,13 @@ use super::helpers::{
     is_allowed_home_message_source, is_certificate_error_status, is_navigate_to_string_data_url,
     is_oauth_or_popup_request_ex, is_safe_popup_or_tab_uri, is_valid_context_menu_link_uri,
     normalize_context_menu_selection, normalize_permission_origin,
-    parse_verified_password_capture_message, sanitize_download_filename,
-    unwrap_verified_home_message, update_home_flag_on_nav_starting,
+    parse_verified_password_capture_message, parse_verified_reader_closed_message,
+    sanitize_download_filename, unwrap_verified_home_message, update_home_flag_on_nav_starting,
 };
 
 const MAX_FAVICON_BYTES: usize = 1024 * 1024;
 const MAX_PW_CAPTURE_MESSAGE_BYTES: usize = 8 * 1024;
-use super::{WebViewContextMenuAction, WebViewEvent};
+use super::{SecretString, WebViewContextMenuAction, WebViewEvent};
 
 use super::host::*;
 use super::popups::*;
@@ -123,12 +122,7 @@ pub(super) fn wire_tab_handlers(
                 return Ok(());
             }
             let mapped_char = if ctrl && !alt {
-                let ch_bits = unsafe { MapVirtualKeyW(vk_raw, MAPVK_VK_TO_CHAR) };
-                if ch_bits == 0 || (ch_bits & 0x8000_0000) != 0 {
-                    None
-                } else {
-                    char::from_u32(ch_bits & 0xFFFF)
-                }
+                crate::platform::window::map_vk_to_char_with_shift(vk_raw, shift)
             } else {
                 None
             };
@@ -608,34 +602,53 @@ pub(super) fn wire_tab_handlers(
                 return Ok(());
             }
 
-            // Non-home HTTPS pages: ONLY accept nonce-verified password capture candidates
-            // outside private mode; never forward arbitrary webpage messages to WebMessage.
-            if is_private {
-                return Ok(());
-            }
+            // Non-home web pages: read structured-cloned JS object via `WebMessageAsJson`
+            // (never `TryGetWebMessageAsString`, which returns E_INVALIDARG for JS objects).
+            // Accept ONLY nonce-verified Reader Mode close notices (all windows) and
+            // nonce-verified HTTPS password captures (non-private windows only).
             let top_url = if !wv_source.is_empty() {
                 wv_source
             } else {
                 cached_src_for_msg.borrow().clone()
             };
             let mut msg_raw = PWSTR::null();
-            if unsafe { args.TryGetWebMessageAsString(&mut msg_raw) }.is_ok() {
-                let raw_json = take_pwstr(msg_raw);
-                if raw_json.is_empty() || raw_json.len() > MAX_PW_CAPTURE_MESSAGE_BYTES {
-                    return Ok(());
+            if unsafe { args.WebMessageAsJson(&mut msg_raw) }.is_ok() {
+                let mut raw_json = take_pwstr(msg_raw);
+                let mut reader_closed = false;
+                let mut parsed_capture = None;
+                if !raw_json.is_empty() && raw_json.len() <= MAX_PW_CAPTURE_MESSAGE_BYTES {
+                    if parse_verified_reader_closed_message(
+                        &raw_json,
+                        pw_nonce_for_msg.as_str(),
+                        &top_url,
+                        &arg_source,
+                    ) {
+                        reader_closed = true;
+                    } else if !is_private {
+                        parsed_capture = parse_verified_password_capture_message(
+                            &raw_json,
+                            pw_nonce_for_msg.as_str(),
+                            &top_url,
+                            &arg_source,
+                        );
+                    }
                 }
-                if let Some(cap) = parse_verified_password_capture_message(
-                    &raw_json,
-                    pw_nonce_for_msg.as_str(),
-                    &top_url,
-                    &arg_source,
-                ) {
+                // SAFETY: Overwriting bytes with ASCII 0x00 preserves UTF-8 validity before clearing.
+                unsafe {
+                    crate::passwords::zeroize_bytes(raw_json.as_bytes_mut());
+                }
+                raw_json.clear();
+
+                if reader_closed {
+                    let _ = tx.send(WebViewEvent::ReaderModeClosed(tab_id));
+                    wake();
+                } else if let Some(cap) = parsed_capture {
                     let _ = tx.send(WebViewEvent::PasswordCaptureCandidate {
                         tab_id,
                         origin: cap.origin,
                         url: cap.url,
                         username: cap.username,
-                        password: cap.password,
+                        password: SecretString::new(cap.password),
                     });
                     wake();
                 }

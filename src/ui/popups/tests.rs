@@ -1915,3 +1915,142 @@ fn wave3b_tab_context_menu_move_to_new_window_enabled_and_disabled_states() {
         "tab with active_download must not be detachable"
     );
 }
+
+#[test]
+fn tab_context_menu_scrolls_kapat_into_view_at_clamped_768p_hidpi() {
+    let mut data = sample_popover_data();
+    data.active_workspace_groups = vec![
+        (10, "İş".to_string(), crate::session::TabGroupColor::Blue),
+        (11, "Araştırma".to_string(), crate::session::TabGroupColor::Emerald),
+    ];
+    data.target_tab_group_id = Some(10);
+
+    let dpi = 1.5;
+    let (pref_w, pref_h) = popover_preferred_size(&PopupKind::TabContextMenu(7), &data, dpi);
+    // Simulate a 768p monitor at 150% DPI clamping the popover height well below preferred height.
+    let clamped_h = (pref_h / 2).max(320);
+    assert!(
+        clamped_h < pref_h,
+        "clamped height {clamped_h} must be smaller than preferred height {pref_h}"
+    );
+    let (_, max_scroll, content_clip) = build_popover_regions_with_scroll(
+        &PopupKind::TabContextMenu(7),
+        &data,
+        pref_w,
+        clamped_h,
+        dpi,
+        0,
+    );
+    assert!(
+        content_clip.is_some(),
+        "TabContextMenu must expose a scrollable content_clip"
+    );
+    assert!(
+        max_scroll > 0,
+        "clamped TabContextMenu at 150% DPI must be scrollable (max_scroll={max_scroll})"
+    );
+
+    // At scroll == max_scroll, the bottom "Kapat" action must be visible and hit-testable.
+    let (scrolled_regs, _, clip) = build_popover_regions_with_scroll(
+        &PopupKind::TabContextMenu(7),
+        &data,
+        pref_w,
+        clamped_h,
+        dpi,
+        max_scroll,
+    );
+    let clip_rect = clip.expect("content_clip");
+    let close_reg = scrolled_regs
+        .iter()
+        .find(|r| r.action == Some(PopupAction::CloseTab(7)))
+        .expect("CloseTab region present");
+    assert!(
+        close_reg.rect.y >= clip_rect.y && close_reg.rect.bottom() <= clip_rect.bottom(),
+        "Kapat {:?} must fit inside clip {:?} when scrolled to max_scroll={max_scroll}",
+        close_reg.rect,
+        clip_rect
+    );
+    let cx = close_reg.rect.x + close_reg.rect.w / 2;
+    let cy = close_reg.rect.y + close_reg.rect.h / 2;
+    assert_eq!(
+        hit_test_popover_scrolled(
+            &PopupKind::TabContextMenu(7),
+            &data,
+            pref_w,
+            clamped_h,
+            dpi,
+            max_scroll,
+            cx,
+            cy,
+        ),
+        Some(PopupAction::CloseTab(7))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn tab_search_keyboard_selection_excludes_inline_close_button() {
+    let mut data = sample_popover_data();
+    data.tab_search_open = vec![
+        TabSearchOpenEntry {
+            tab_id: 1,
+            workspace_id: 1,
+            workspace_name: "Genel".to_string(),
+            title: "First Tab".to_string(),
+            domain: "first.example".to_string(),
+            url: "https://first.example/".to_string(),
+            is_active: true,
+            is_sleeping: false,
+            playing_audio: false,
+            muted: false,
+        },
+        TabSearchOpenEntry {
+            tab_id: 2,
+            workspace_id: 1,
+            workspace_name: "Genel".to_string(),
+            title: "Second Tab".to_string(),
+            domain: "second.example".to_string(),
+            url: "https://second.example/".to_string(),
+            is_active: false,
+            is_sleeping: false,
+            playing_audio: false,
+            muted: false,
+        },
+    ];
+    data.tab_search_closed = vec![TabSearchClosedEntry {
+        closed_index: 0,
+        title: "Closed Tab".to_string(),
+        domain: "closed.example".to_string(),
+        url: "https://closed.example/".to_string(),
+    }];
+
+    let kind = PopupKind::TabSearch {
+        query: String::new(),
+    };
+    let (w, h) = popover_preferred_size(&kind, &data, 1.0);
+    let (regions, _, _) = build_popover_regions_with_scroll(&kind, &data, w, h, 1.0, 0);
+
+    // Inline close buttons MUST still exist for mouse clicks.
+    assert!(regions
+        .iter()
+        .any(|r| r.action == Some(PopupAction::CloseTabFromSearch(1))));
+    assert!(regions
+        .iter()
+        .any(|r| r.action == Some(PopupAction::CloseTabFromSearch(2))));
+
+    // Keyboard interactive cycle MUST exclude CloseTabFromSearch so Down + Enter switches to Tab 2.
+    let kb_indices = super::host_procs::interactive_region_indices(&kind, &regions);
+    let kb_actions: Vec<Option<PopupAction>> = kb_indices
+        .iter()
+        .map(|&i| regions[i].action.clone())
+        .collect();
+    assert!(
+        !kb_actions
+            .iter()
+            .any(|a| matches!(a, Some(PopupAction::CloseTabFromSearch(_)))),
+        "keyboard cycling must never land on CloseTabFromSearch: {kb_actions:?}"
+    );
+    assert_eq!(kb_actions[0], Some(PopupAction::FocusMediaTab(1, 1)));
+    assert_eq!(kb_actions[1], Some(PopupAction::FocusMediaTab(1, 2)));
+    assert_eq!(kb_actions[2], Some(PopupAction::ReopenClosedTabAt(0)));
+}

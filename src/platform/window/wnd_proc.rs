@@ -28,9 +28,8 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MapVirtualKeyW, SetFocus, TrackMouseEvent, MAPVK_VK_TO_CHAR, TME_LEAVE,
-    TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RCONTROL, VK_RMENU,
-    VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RCONTROL, VK_RMENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
@@ -304,6 +303,14 @@ pub(super) fn count_meaningful_open_tabs(session: &crate::session::BrowserSessio
         }
     }
     total
+}
+
+pub(super) fn should_clear_history_on_exit(
+    is_private: bool,
+    is_secondary_window: bool,
+    clear_history_on_exit: bool,
+) -> bool {
+    !is_private && !is_secondary_window && clear_history_on_exit
 }
 
 pub(super) fn build_close_confirm_prompt(
@@ -766,12 +773,7 @@ pub(super) fn try_handle_shortcut(msg: &MSG, main_hwnd: HWND) -> bool {
         return false;
     }
     let mapped_char = if ctrl && !alt {
-        let ch_bits = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_CHAR) };
-        if ch_bits == 0 || (ch_bits & 0x8000_0000) != 0 {
-            None
-        } else {
-            char::from_u32(ch_bits & 0xFFFF)
-        }
+        map_vk_to_char_with_shift(u32::from(vk), shift)
     } else {
         None
     };
@@ -998,7 +1000,7 @@ pub(super) fn exec_deferred_ops(
                 let synced_kind = popup_host.current_popover_kind();
                 let _ = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                        app.last_popover_kind = synced_kind;
+                        app.set_last_popover_kind(synced_kind);
                     }
                 });
             }
@@ -1009,6 +1011,7 @@ pub(super) fn exec_deferred_ops(
                 theme_id,
                 dpi_scale,
             } => {
+                let is_tab_switcher = matches!(kind, PopupKind::TabSwitcher { .. });
                 popup_host.hide_hover_preview();
                 if !matches!(kind, PopupKind::Autocomplete)
                     && !popup_host.has_open_interactive_popup()
@@ -1025,6 +1028,21 @@ pub(super) fn exec_deferred_ops(
                     theme_by_id(theme_id),
                     dpi_scale,
                 );
+                if is_tab_switcher && unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) >= 0 } {
+                    let target_tab = popup_host.current_tab_switcher_tab_id();
+                    let next_ops = with_ctx(hwnd, |ctx| {
+                        if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                            if app.commit_tab_switcher(target_tab) {
+                                return Some(app.take_deferred_ops());
+                            }
+                        }
+                        None
+                    })
+                    .flatten();
+                    if let Some(nops) = next_ops {
+                        exec_deferred_ops(hwnd, url_edit, popup_host, nops);
+                    }
+                }
             }
             DeferredWinOp::RefreshPopover {
                 only_kind,
@@ -1460,6 +1478,22 @@ pub(super) fn exec_deferred_ops(
             DeferredWinOp::CancelSidebarHoverCollapseTimer => unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_ID_SIDEBAR_HOVER_COLLAPSE);
             },
+            DeferredWinOp::ArmTabSwitcherCtrlTimer => unsafe {
+                SetTimer(
+                    Some(hwnd),
+                    TIMER_ID_TAB_SWITCHER_CTRL,
+                    TAB_SWITCHER_CTRL_POLL_MS,
+                    None,
+                );
+            },
+            DeferredWinOp::CancelTabSwitcherCtrlTimer => unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_TAB_SWITCHER_CTRL);
+            },
+            DeferredWinOp::FocusUrlEdit => unsafe {
+                if IsWindow(Some(url_edit)).as_bool() {
+                    let _ = SetFocus(Some(url_edit));
+                }
+            },
             DeferredWinOp::SetUrlEditTextAndFocusEnd(text) => {
                 let wide = HSTRING::from(text.as_str());
                 let utf16_len = text.encode_utf16().count();
@@ -1721,7 +1755,7 @@ pub(super) fn exec_deferred_ops(
                         let data = app.build_popover_data(None, Vec::new(), false, false);
                         let theme_id = app.settings.theme;
                         let dpi = app.dpi_scale;
-                        app.last_popover_kind = Some(kind.clone());
+                        app.set_last_popover_kind(Some(kind.clone()));
                         Some((kind, anchor, data, theme_id, dpi))
                     })
                     .flatten();
@@ -1783,6 +1817,9 @@ unsafe extern "system" fn main_wnd_proc(
         let _ = with_ctx(hwnd, |ctx| {
             if let Ok(mut app) = ctx.app.try_borrow_mut() {
                 app.updating_shutdown = true;
+                if wparam.0 == 1 && !app.is_private && !app.is_secondary_window {
+                    app.settings.restore_once_after_update = true;
+                }
             }
         });
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -2107,7 +2144,7 @@ unsafe extern "system" fn main_wnd_proc(
                         )
                     );
                     if !keep_open && app.popup_open_flag.get() {
-                        app.last_popover_kind = None;
+                        app.set_last_popover_kind(None);
                         app.deferred_ops.push(DeferredWinOp::HidePopover);
                     }
                     app.pending_hover = None;
@@ -2153,7 +2190,7 @@ unsafe extern "system" fn main_wnd_proc(
                         )
                     );
                     if !keep_open && app.popup_open_flag.get() {
-                        app.last_popover_kind = None;
+                        app.set_last_popover_kind(None);
                         app.deferred_ops.push(DeferredWinOp::HidePopover);
                     }
                     app.pending_hover = None;
@@ -2719,6 +2756,23 @@ unsafe extern "system" fn main_wnd_proc(
                 }) {
                     run_deferred_ops(hwnd, ops);
                 }
+            } else if wparam.0 == TIMER_ID_TAB_SWITCHER_CTRL
+                && GetAsyncKeyState(VK_CONTROL.0 as i32) >= 0
+            {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_TAB_SWITCHER_CTRL);
+                let committed = with_ctx(hwnd, |ctx| {
+                    let target_tab = ctx.popup_host.current_tab_switcher_tab_id();
+                    if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                        if app.commit_tab_switcher(target_tab) {
+                            return Some(app.take_deferred_ops());
+                        }
+                    }
+                    None
+                })
+                .flatten();
+                if let Some(ops) = committed {
+                    run_deferred_ops(hwnd, ops);
+                }
             }
             LRESULT(0)
         }
@@ -2833,6 +2887,7 @@ unsafe extern "system" fn main_wnd_proc(
             if wparam.0 == 0 {
                 let _ = KillTimer(Some(hwnd), TIMER_ID_HOVER_PREVIEW);
                 let _ = KillTimer(Some(hwnd), TIMER_ID_SIDEBAR_HOVER_EXPAND);
+                let _ = KillTimer(Some(hwnd), TIMER_ID_TAB_SWITCHER_CTRL);
                 let hide_pop = with_ctx(hwnd, |ctx| {
                     let was_pop = if let Ok(mut app) = ctx.app.try_borrow_mut() {
                         app.pending_hover = None;
@@ -2844,11 +2899,11 @@ unsafe extern "system" fn main_wnd_proc(
                             app.last_popover_kind,
                             Some(PopupKind::Autocomplete | PopupKind::TabSwitcher { .. })
                         ) {
-                            app.last_popover_kind = None;
+                            app.set_last_popover_kind(None);
                             true
                         } else {
                             if !app.popup_open_flag.get() {
-                                app.last_popover_kind = None;
+                                app.set_last_popover_kind(None);
                             }
                             false
                         }
@@ -2936,7 +2991,11 @@ unsafe extern "system" fn main_wnd_proc(
                 let _ = with_ctx(hwnd, |ctx| ctx.shutting_down.set(true));
                 let clear_done_flag = with_ctx(hwnd, |ctx| {
                     if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                        if !app.is_private && app.settings.clear_history_on_exit {
+                        if should_clear_history_on_exit(
+                            app.is_private,
+                            app.is_secondary_window,
+                            app.settings.clear_history_on_exit,
+                        ) {
                             if let Some(ref db) = app.db {
                                 let _ = db.clear_history();
                             }
@@ -3067,7 +3126,11 @@ unsafe extern "system" fn main_wnd_proc(
             let _ = with_ctx(hwnd, |ctx| ctx.shutting_down.set(true));
             let clear_done_flag = with_ctx(hwnd, |ctx| {
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
-                    if !app.is_private && app.settings.clear_history_on_exit {
+                    if should_clear_history_on_exit(
+                        app.is_private,
+                        app.is_secondary_window,
+                        app.settings.clear_history_on_exit,
+                    ) {
                         if let Some(ref db) = app.db {
                             let _ = db.clear_history();
                         }

@@ -430,6 +430,7 @@ pub enum PopupAction {
     TabSearchQuery(String),
     CloseTabFromSearch(TabId),
     ReopenClosedTabAt(usize),
+    TabSwitcherSelect(usize),
     ToggleReaderMode,
     FocusMediaTab(WorkspaceId, TabId),
     ToggleMediaPlayback(TabId),

@@ -660,7 +660,7 @@ impl BrowserApp {
                             preview_h,
                             preview_rgba: preview_pixels.into(),
                         });
-                        self.last_popover_kind = Some(kind.clone());
+                        self.set_last_popover_kind(Some(kind.clone()));
                         let data = self.build_popover_data(None, Vec::new(), false, false);
                         let (pref_w, pref_h) = popover_preferred_size(&kind, &data, self.dpi_scale);
                         let vp = self.focused_webview_rect();
@@ -805,7 +805,20 @@ impl BrowserApp {
                     username,
                     password,
                 } => {
-                    pw_capture_candidates.push((tab_id, origin, url, username, password));
+                    pw_capture_candidates.push((
+                        tab_id,
+                        origin,
+                        url,
+                        username,
+                        password.into_string(),
+                    ));
+                }
+                WebViewEvent::ReaderModeClosed(tab_id) => {
+                    if self.reader_mode_tabs.remove(&tab_id)
+                        && tab_id == self.session.focused_tab_id()
+                    {
+                        self.invalidate_rect(self.layout.url_box);
+                    }
                 }
             }
         }
@@ -1260,6 +1273,7 @@ impl BrowserApp {
                         if let Some(restored) = self.recoverable_session.take() {
                             self.webview.close_all();
                             self.loaded_home_tabs.clear();
+                            self.reader_mode_tabs.clear();
                             self.tab_favicons.clear();
                             self.crashed_tab_info.clear();
                             self.tab_status_text.clear();
@@ -1363,6 +1377,7 @@ impl BrowserApp {
             }
         }
         self.loaded_home_tabs.clear();
+        self.reader_mode_tabs.clear();
         self.tab_loading_progress.clear();
         self.pending_nav_dir.clear();
         self.history_desynced_tabs.clear();
@@ -1903,6 +1918,8 @@ impl BrowserApp {
                                 self.settings.password_autosave_enabled,
                                 self.settings.general_autofill_enabled,
                             );
+                            self.sync_webview_password_capture_script();
+                            self.sync_webview_search_engine_label();
                             for (origin, perm, allow) in &imported_settings.site_permissions {
                                 self.webview.set_site_permission(origin, perm, Some(*allow));
                                 self.webview
@@ -2412,6 +2429,46 @@ impl BrowserApp {
                                 };
                                 next_insert_slot = Some(clamped_slot);
                             }
+                        } else if let Some((group_id, group_r)) = self
+                            .layout
+                            .tab_group_rects
+                            .iter()
+                            .find(|(_, r)| {
+                                !r.is_empty()
+                                    && if is_top {
+                                        x >= r.x && x < r.right()
+                                    } else {
+                                        y >= r.y && y < r.bottom()
+                                    }
+                            })
+                            .copied()
+                        {
+                            let tabs = &self.session.active_workspace().tabs;
+                            let pinned_count = tabs.iter().filter(|t| t.pinned).count();
+                            let drag_pinned = tabs
+                                .iter()
+                                .find(|t| t.id == drag.tab_id)
+                                .is_some_and(|t| t.pinned);
+                            let first_member = tabs
+                                .iter()
+                                .position(|t| t.group_id == Some(group_id) && !t.pinned);
+                            let last_member = tabs
+                                .iter()
+                                .rposition(|t| t.group_id == Some(group_id) && !t.pinned);
+                            if let (Some(first_idx), Some(last_idx)) = (first_member, last_member) {
+                                let after_half = if is_top {
+                                    x >= group_r.x + group_r.w / 2
+                                } else {
+                                    y >= group_r.y + group_r.h / 2
+                                };
+                                let raw_slot = if after_half { last_idx + 1 } else { first_idx };
+                                let clamped_slot = if drag_pinned {
+                                    raw_slot.min(pinned_count)
+                                } else {
+                                    raw_slot.clamp(pinned_count, tabs.len())
+                                };
+                                next_insert_slot = Some(clamped_slot);
+                            }
                         } else if !self.layout.tab_list_clip.is_empty()
                             && self.layout.tab_list_clip.contains(x, y)
                         {
@@ -2585,7 +2642,7 @@ impl BrowserApp {
 
     pub(super) fn on_left_button_down(&mut self, x: i32, y: i32) {
         if !self.popup_open_flag.get() {
-            self.last_popover_kind = None;
+            self.set_last_popover_kind(None);
             self.confirm_clear_passwords_until = None;
         }
         let target = hit_test(&self.layout, x, y);
@@ -2947,6 +3004,7 @@ impl BrowserApp {
             if drag.active {
                 self.invalidate();
             }
+            self.maybe_arm_sidebar_hover_collapse_from_cursor();
         }
         if let Some(bdrag) = bdrag_opt {
             if canceled {
@@ -3189,6 +3247,9 @@ impl BrowserApp {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_TOAST_HIDE);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_URL_AUTOCOMPLETE);
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_SHIELD_THROTTLE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_SIDEBAR_HOVER_EXPAND);
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_SIDEBAR_HOVER_COLLAPSE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_TAB_SWITCHER_CTRL);
         }
         if let Some(ref db) = self.db {
             db.checkpoint_and_optimize();

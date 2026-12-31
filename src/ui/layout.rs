@@ -1020,27 +1020,71 @@ pub fn compute_active_tab_scroll_target(
     current_scroll: i32,
     dpi_scale: f32,
 ) -> i32 {
+    compute_active_tab_scroll_target_with_groups(
+        layout,
+        tab_ids,
+        pinned_tab_ids,
+        &[],
+        &[],
+        target_tab_id,
+        current_scroll,
+        dpi_scale,
+    )
+}
+
+/// Group-aware variant of [`compute_active_tab_scroll_target`] that computes positions using
+/// `build_tab_strip_sequence`, accurately accounting for group headers and hidden collapsed tabs.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_active_tab_scroll_target_with_groups(
+    layout: &ChromeLayout,
+    tab_ids: &[TabId],
+    pinned_tab_ids: &[TabId],
+    tab_groups: &[LayoutTabGroup],
+    tab_group_memberships: &[(TabId, u64)],
+    target_tab_id: TabId,
+    current_scroll: i32,
+    dpi_scale: f32,
+) -> i32 {
     if layout.max_tab_scroll <= 0 || layout.tab_list_clip.is_empty() {
         return current_scroll.clamp(0, layout.max_tab_scroll);
     }
     let clip = layout.tab_list_clip;
+    let seq = build_tab_strip_sequence(
+        tab_ids,
+        pinned_tab_ids,
+        tab_groups,
+        tab_group_memberships,
+    );
     let (tab_start, tab_end, clip_span) = if layout.is_top_tabs {
         let gap = scale_px(TOP_TAB_GAP_LOGICAL, dpi_scale).max(0) as i64;
         let pinned_w = scale_px(TOP_TAB_PINNED_WIDTH_LOGICAL, dpi_scale).max(1) as i64;
         let min_tab_w = scale_px(TOP_TAB_MIN_WIDTH_LOGICAL, dpi_scale).max(1) as i64;
         let max_tab_w = scale_px(TOP_TAB_MAX_WIDTH_LOGICAL, dpi_scale).max(min_tab_w as i32) as i64;
-        let n = tab_ids.len() as i64;
-        let pinned_count = tab_ids
-            .iter()
-            .filter(|id| pinned_tab_ids.contains(id))
-            .count() as i64;
-        let normal_count = n - pinned_count;
-        let total_gaps = (n.saturating_sub(1)) * gap;
-        let pinned_total = pinned_count * pinned_w;
+        let mut fixed_w_total = 0i64;
+        let mut normal_count = 0i64;
+        for &item in &seq {
+            match item {
+                TabStripItem::GroupHeader(gid) => {
+                    let chip_log = tab_groups
+                        .iter()
+                        .find(|g| g.id == gid)
+                        .map_or(56, top_tab_group_chip_logical_width);
+                    fixed_w_total += scale_px(chip_log, dpi_scale).max(1) as i64;
+                }
+                TabStripItem::Tab(tid) => {
+                    if pinned_tab_ids.contains(&tid) {
+                        fixed_w_total += pinned_w;
+                    } else {
+                        normal_count += 1;
+                    }
+                }
+            }
+        }
+        let total_gaps = (seq.len().saturating_sub(1) as i64) * gap;
         let normal_w = if normal_count == 0 {
             min_tab_w
         } else {
-            let rem = (clip.w as i64 - total_gaps - pinned_total).max(0);
+            let rem = (clip.w as i64 - total_gaps - fixed_w_total).max(0);
             let fit = rem / normal_count;
             if fit >= min_tab_w {
                 fit.min(max_tab_w)
@@ -1050,31 +1094,67 @@ pub fn compute_active_tab_scroll_target(
         };
         let mut cur = 0i64;
         let mut found = None;
-        for &tid in tab_ids {
-            let w = if pinned_tab_ids.contains(&tid) {
-                pinned_w
-            } else {
-                normal_w
-            };
-            if tid == target_tab_id {
-                found = Some((cur, cur + w));
-                break;
+        for &item in &seq {
+            match item {
+                TabStripItem::GroupHeader(gid) => {
+                    let chip_log = tab_groups
+                        .iter()
+                        .find(|g| g.id == gid)
+                        .map_or(56, top_tab_group_chip_logical_width);
+                    let w = scale_px(chip_log, dpi_scale).max(1) as i64;
+                    cur += w + gap;
+                }
+                TabStripItem::Tab(tid) => {
+                    let w = if pinned_tab_ids.contains(&tid) {
+                        pinned_w
+                    } else {
+                        normal_w
+                    };
+                    if tid == target_tab_id {
+                        found = Some((cur, cur + w));
+                        break;
+                    }
+                    cur += w + gap;
+                }
             }
-            cur += w + gap;
         }
         let Some((s, e)) = found else {
             return current_scroll.clamp(0, layout.max_tab_scroll);
         };
         (s, e, clip.w as i64)
     } else {
-        let Some(idx) = tab_ids.iter().position(|&id| id == target_tab_id) else {
-            return current_scroll.clamp(0, layout.max_tab_scroll);
-        };
+        let rail_wide_enough = layout.left_rail.w >= scale_px(130, dpi_scale);
+        let group_hdr_h = scale_px(
+            if rail_wide_enough {
+                GROUP_HEADER_HEIGHT_LOGICAL
+            } else {
+                GROUP_HEADER_NARROW_HEIGHT_LOGICAL
+            },
+            dpi_scale,
+        )
+        .max(1) as i64;
         let row_h = scale_px(TAB_ROW_HEIGHT_LOGICAL, dpi_scale).max(1) as i64;
         let row_gap = scale_px(TAB_ROW_GAP_LOGICAL, dpi_scale).max(0) as i64;
-        let stride = row_h + row_gap;
-        let s = (idx as i64) * stride;
-        (s, s + row_h, clip.h as i64)
+        let mut cur = 0i64;
+        let mut found = None;
+        for &item in &seq {
+            match item {
+                TabStripItem::GroupHeader(_) => {
+                    cur += group_hdr_h + row_gap;
+                }
+                TabStripItem::Tab(tid) => {
+                    if tid == target_tab_id {
+                        found = Some((cur, cur + row_h));
+                        break;
+                    }
+                    cur += row_h + row_gap;
+                }
+            }
+        }
+        let Some((s, e)) = found else {
+            return current_scroll.clamp(0, layout.max_tab_scroll);
+        };
+        (s, e, clip.h as i64)
     };
 
     let cur_scroll = current_scroll.clamp(0, layout.max_tab_scroll) as i64;
@@ -4395,6 +4475,116 @@ mod tests {
         assert!(
             compute_url_reader_btn(Rect::new(0, 0, 140, 26), 1.0, true, Rect::ZERO, false)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn active_tab_scroll_target_accounts_for_group_headers_and_collapsed_tabs() {
+        let tabs: Vec<TabId> = (1..=16).collect();
+        let workspaces = [1u64];
+        let collapsed_groups = vec![LayoutTabGroup {
+            id: 1,
+            name: "Hidden".to_string(),
+            collapsed: true,
+            tab_count: 6,
+        }];
+        let expanded_groups = vec![LayoutTabGroup {
+            id: 1,
+            name: "Expanded".to_string(),
+            collapsed: false,
+            tab_count: 6,
+        }];
+        let memberships: Vec<(TabId, u64)> = (1..=6).map(|id| (id, 1)).collect();
+
+        // Compact 1280x420 window guarantees Left Rail overflows and scrolls.
+        let collapsed_layout = compute_layout_with_options(
+            1280,
+            420,
+            1.0,
+            true,
+            false,
+            None,
+            &tabs,
+            0,
+            &workspaces,
+            LayoutOptions {
+                tab_bar_position: TabBarPosition::Left,
+                tab_groups: collapsed_groups.clone(),
+                tab_group_memberships: memberships.clone(),
+                ..LayoutOptions::default()
+            },
+        );
+        assert!(collapsed_layout.max_tab_scroll > 0);
+        // Tab 7 is the first ungrouped tab after a collapsed 6-tab group -> sits right after
+        // the single group header near y=0, so starting from scroll=max_tab_scroll must pull back near 0!
+        let with_collapsed = compute_active_tab_scroll_target_with_groups(
+            &collapsed_layout,
+            &tabs,
+            &[],
+            &collapsed_groups,
+            &memberships,
+            7,
+            collapsed_layout.max_tab_scroll,
+            1.0,
+        );
+        assert!(
+            with_collapsed < 60,
+            "expected scroll near top when preceding group is collapsed, got {with_collapsed}"
+        );
+
+        let expanded_layout = compute_layout_with_options(
+            1280,
+            420,
+            1.0,
+            true,
+            false,
+            None,
+            &tabs,
+            0,
+            &workspaces,
+            LayoutOptions {
+                tab_bar_position: TabBarPosition::Left,
+                tab_groups: expanded_groups.clone(),
+                tab_group_memberships: memberships.clone(),
+                ..LayoutOptions::default()
+            },
+        );
+        let plain_layout = compute_layout_with_options(
+            1280,
+            420,
+            1.0,
+            true,
+            false,
+            None,
+            &tabs,
+            0,
+            &workspaces,
+            LayoutOptions {
+                tab_bar_position: TabBarPosition::Left,
+                ..LayoutOptions::default()
+            },
+        );
+        let expanded_scroll = compute_active_tab_scroll_target_with_groups(
+            &expanded_layout,
+            &tabs,
+            &[],
+            &expanded_groups,
+            &memberships,
+            16,
+            0,
+            1.0,
+        );
+        let plain_scroll = compute_active_tab_scroll_target(
+            &plain_layout,
+            &tabs,
+            &[],
+            16,
+            0,
+            1.0,
+        );
+        assert!(
+            expanded_scroll > plain_scroll,
+            "expanded group header should increase scroll offset ({expanded_scroll} vs {plain_scroll})"
         );
     }
 }

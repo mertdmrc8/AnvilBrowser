@@ -101,6 +101,7 @@ pub(super) const VK_F12: u16 = 0x7B;
 pub(super) const VK_OEM_PLUS: u16 = 0xBB;
 pub(super) const VK_OEM_COMMA: u16 = 0xBC;
 pub(super) const VK_OEM_MINUS: u16 = 0xBD;
+pub(super) const VK_OEM_2: u16 = 0xBF;
 
 /// Single source-of-truth keyboard shortcut reference rendered in `anvil://settings#kisayollar`.
 /// Each tuple is `(category_tr, action_tr, keys_tr)`.
@@ -277,7 +278,7 @@ pub fn shortcut_to_action_with_char(
             VK_H => Some(BrowserAction::OpenHistory),
             VK_J => Some(BrowserAction::OpenDownloads),
             VK_OEM_COMMA => Some(BrowserAction::OpenSettingsPage),
-            VK_DIVIDE => Some(BrowserAction::OpenShortcuts),
+            VK_DIVIDE | VK_OEM_2 => Some(BrowserAction::OpenShortcuts),
             VK_P => Some(BrowserAction::PrintPage),
             VK_S => Some(BrowserAction::SavePage),
             VK_U => Some(BrowserAction::ViewSource),

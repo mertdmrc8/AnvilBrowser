@@ -47,8 +47,8 @@ use crate::theme::{theme_by_id, Color, ThemeId, ThemeTokens};
 use crate::ui::anim::ChromeMotionState;
 use crate::ui::layout::{
     bookmark_chip_logical_width, bookmark_folder_chip_logical_width,
-    compute_active_tab_scroll_target, compute_layout_with_options, scale_px, ChromeLayout,
-    HitTarget, LayoutOptions, LayoutTabGroup, Rect,
+    compute_active_tab_scroll_target_with_groups, compute_layout_with_options, scale_px,
+    ChromeLayout, HitTarget, LayoutOptions, LayoutTabGroup, Rect,
 };
 use crate::ui::{build_bookmark_bar_slots, BookmarkBarSlot};
 use crate::ui::popups::{
@@ -78,10 +78,12 @@ pub(super) const TIMER_ID_URL_AUTOCOMPLETE: usize = 6;
 pub(super) const TIMER_ID_SHIELD_THROTTLE: usize = 7;
 pub(super) const TIMER_ID_SIDEBAR_HOVER_EXPAND: usize = 8;
 pub(super) const TIMER_ID_SIDEBAR_HOVER_COLLAPSE: usize = 9;
+pub(super) const TIMER_ID_TAB_SWITCHER_CTRL: usize = 10;
 pub(super) const MAINTENANCE_INTERVAL_MS: u32 = 2000;
 pub(super) const HOVER_PREVIEW_DELAY_MS: u32 = 80;
 pub(super) const SIDEBAR_HOVER_EXPAND_MS: u32 = 120;
 pub(super) const SIDEBAR_HOVER_COLLAPSE_MS: u32 = 220;
+pub(super) const TAB_SWITCHER_CTRL_POLL_MS: u32 = 40;
 pub(super) const ANIM_FRAME_MS: u32 = 16;
 pub(super) const CLIPBOARD_CLEAR_MS: u32 = 30_000;
 pub(super) const TOAST_HIDE_MS: u32 = 4_000;
@@ -520,6 +522,9 @@ pub(super) enum DeferredWinOp {
     CancelSidebarHoverExpandTimer,
     ArmSidebarHoverCollapseTimer,
     CancelSidebarHoverCollapseTimer,
+    ArmTabSwitcherCtrlTimer,
+    CancelTabSwitcherCtrlTimer,
+    FocusUrlEdit,
     SetUrlEditTextAndFocusEnd(String),
     ConfirmCloseTab(TabId),
     ConfirmDetachDirtyTab {
@@ -1256,6 +1261,49 @@ impl BrowserApp {
         self.invalidate_rect(self.layout.url_box);
     }
 
+    pub(super) fn set_last_popover_kind(&mut self, kind: Option<PopupKind>) {
+        if matches!(
+            self.last_popover_kind,
+            Some(PopupKind::SavePasswordPopover(_))
+        ) && !matches!(kind, Some(PopupKind::SavePasswordPopover(_)))
+        {
+            self.pending_password_save = None;
+        }
+        if matches!(self.last_popover_kind, Some(PopupKind::TabSwitcher { .. }))
+            && !matches!(kind, Some(PopupKind::TabSwitcher { .. }))
+        {
+            self.deferred_ops
+                .push(DeferredWinOp::CancelTabSwitcherCtrlTimer);
+        }
+        self.last_popover_kind = kind;
+    }
+
+    pub(super) fn maybe_arm_sidebar_hover_collapse_from_cursor(&mut self) {
+        if !self.sidebar_hover_open
+            || self.settings.sidebar_expanded
+            || self.settings.tab_bar_position != TabBarPosition::Left
+            || !self.settings.sidebar_hover_expand
+            || self.tab_drag.is_some()
+            || self.has_sidebar_anchored_context_menu()
+        {
+            return;
+        }
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        let outside = if unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok()
+                && windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt).as_bool()
+        } {
+            self.layout.left_rail.is_empty() || !self.layout.left_rail.contains(pt.x, pt.y)
+        } else {
+            true
+        };
+        if outside && !self.sidebar_hover_pending_collapse {
+            self.sidebar_hover_pending_collapse = true;
+            self.deferred_ops
+                .push(DeferredWinOp::ArmSidebarHoverCollapseTimer);
+        }
+    }
+
     pub(super) fn has_sidebar_anchored_context_menu(&self) -> bool {
         self.popup_open_flag.get()
             && matches!(
@@ -1355,10 +1403,34 @@ impl BrowserApp {
             .filter(|t| t.pinned)
             .map(|t| t.id)
             .collect();
-        let next = compute_active_tab_scroll_target(
+        let tab_groups: Vec<LayoutTabGroup> = ws
+            .groups
+            .iter()
+            .map(|g| {
+                let tab_count = ws
+                    .tabs
+                    .iter()
+                    .filter(|t| t.group_id == Some(g.id) && !t.pinned)
+                    .count();
+                LayoutTabGroup {
+                    id: g.id,
+                    name: g.name.clone(),
+                    collapsed: g.collapsed,
+                    tab_count,
+                }
+            })
+            .collect();
+        let tab_group_memberships: Vec<(TabId, u64)> = ws
+            .tabs
+            .iter()
+            .filter_map(|t| (!t.pinned).then_some(t.group_id).flatten().map(|gid| (t.id, gid)))
+            .collect();
+        let next = compute_active_tab_scroll_target_with_groups(
             &self.layout,
             &tab_ids,
             &pinned_ids,
+            &tab_groups,
+            &tab_group_memberships,
             focused_id,
             self.tab_scroll_offset,
             self.dpi_scale,
@@ -2352,7 +2424,19 @@ impl BrowserApp {
             return;
         }
         let first_tab = self.session.focused_tab_id();
+        let reset_initial_history = (self.is_secondary_window || self.is_private)
+            && self
+                .session
+                .tab(first_tab)
+                .is_some_and(|t| t.history.entries.len() <= 1);
         self.navigate_tab(first_tab, &urls[0]);
+        if reset_initial_history {
+            if let Some(tab) = self.session.tab_mut(first_tab) {
+                let final_url = tab.url.clone();
+                tab.history = crate::session::NavHistory::new(final_url);
+            }
+            self.invalidate_rect(self.layout.top_bar);
+        }
         for url in &urls[1..] {
             self.open_new_tab(url.clone());
         }
@@ -3262,7 +3346,7 @@ impl BrowserApp {
             .set_target(0.0, ChromeMotionState::URL_FOCUS_DURATION_SECS);
         self.ensure_anim_timer();
         if matches!(self.last_popover_kind, Some(PopupKind::Autocomplete)) {
-            self.last_popover_kind = None;
+            self.set_last_popover_kind(None);
             self.deferred_ops.push(DeferredWinOp::HidePopover);
         }
         self.sync_url_display();
@@ -3346,15 +3430,12 @@ impl BrowserApp {
                     | PopupKind::PermissionPopover(_)
             )
         ) {
-            if matches!(self.last_popover_kind, Some(PopupKind::SavePasswordPopover(_))) {
-                self.pending_password_save = None;
-            }
             if let Some(active) = self.active_permission_request.take() {
                 let _ = self
                     .webview
                     .resolve_permission(active.request_id, PermissionDecision::Dismiss);
             }
-            self.last_popover_kind = None;
+            self.set_last_popover_kind(None);
             self.deferred_ops.push(DeferredWinOp::HidePopover);
             if !self.url_edit_active {
                 self.show_next_permission_popover();
@@ -4655,16 +4736,14 @@ impl BrowserApp {
                 if self.url_edit_active {
                     self.cancel_url_edit(true);
                 } else if self.popup_open_flag.get() {
-                    if matches!(self.last_popover_kind, Some(PopupKind::SavePasswordPopover(_))) {
-                        self.pending_password_save = None;
-                    }
                     if let Some(active) = self.active_permission_request.take() {
                         let _ = self
                             .webview
                             .resolve_permission(active.request_id, PermissionDecision::Dismiss);
                     }
-                    self.last_popover_kind = None;
+                    self.set_last_popover_kind(None);
                     self.deferred_ops.push(DeferredWinOp::HidePopover);
+                    self.maybe_arm_sidebar_hover_collapse_from_cursor();
                     if !self.url_edit_active {
                         self.show_next_permission_popover();
                     }

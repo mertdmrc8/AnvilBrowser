@@ -400,6 +400,40 @@ pub(crate) fn ctrl_alt_produces_char(vk: u32) -> bool {
     res != 0
 }
 
+/// Translates `vk` with optional `Shift` state on the active thread's keyboard layout
+/// without mutating dead-key state (`DO_NOT_CHANGE_KEYSTATE = 0x4`) and without setting
+/// `VK_CONTROL` / `VK_MENU`, so layout-shifted keys like Turkish Q `Ctrl+Shift+7` -> `'/'`
+/// and `Ctrl+Shift+*` -> `'?'` resolve accurately.
+pub(crate) fn map_vk_to_char_with_shift(vk: u32, shift: bool) -> Option<char> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MapVirtualKeyExW, ToUnicodeEx, MAPVK_VK_TO_VSC, VK_SHIFT,
+    };
+
+    const DO_NOT_CHANGE_KEYSTATE: u32 = 0x4;
+    let hkl = unsafe { GetKeyboardLayout(0) };
+    let scan_code = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, Some(hkl)) };
+    let mut key_state = [0u8; 256];
+    if shift {
+        key_state[VK_SHIFT.0 as usize] = 0x80;
+    }
+    let mut buf = [0u16; 8];
+    let res = unsafe {
+        ToUnicodeEx(
+            vk,
+            scan_code,
+            &key_state,
+            &mut buf,
+            DO_NOT_CHANGE_KEYSTATE,
+            Some(hkl),
+        )
+    };
+    if res == 1 {
+        char::from_u32(u32::from(buf[0]))
+    } else {
+        None
+    }
+}
+
 
 pub(super) fn read_window_text(hwnd: HWND) -> String {
     let len = unsafe { GetWindowTextLengthW(hwnd) };
@@ -1225,7 +1259,7 @@ pub(super) fn broadcast_prepare_update_close(self_hwnd: HWND) {
         if len > 0 {
             let cls = String::from_utf16_lossy(&buf[..len as usize]);
             if cls == super::MAIN_WINDOW_CLASS_NAME || cls == super::PRIVATE_WINDOW_CLASS_NAME {
-                let _ = PostMessageW(Some(hwnd), payload.msg_id, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), payload.msg_id, WPARAM(1), LPARAM(0));
             }
         }
         BOOL(1)

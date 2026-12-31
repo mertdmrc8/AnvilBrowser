@@ -1517,7 +1517,15 @@ impl WebViewManager {
         if tab.is_home_page.get() {
             return false;
         }
-        let js = HSTRING::from(build_reader_mode_js(bg, surface, fg, muted, accent, border));
+        let js = HSTRING::from(build_reader_mode_js(
+            bg,
+            surface,
+            fg,
+            muted,
+            accent,
+            border,
+            self.pw_capture_nonce.as_str(),
+        ));
         unsafe { tab.webview.ExecuteScript(&js, None) }.is_ok()
     }
 

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     HWND, LPARAM, WPARAM,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, WM_CLOSE,
 };
@@ -206,6 +207,49 @@ pub(super) fn build_palette_parity_entries(
         }
     }
     entries
+}
+
+pub(super) fn resolve_preserved_password_meta(
+    existing: Option<&passwords::SavedPasswordRecord>,
+    fallback_host: &str,
+) -> (String, String) {
+    match existing {
+        Some(row) => {
+            let site_name = if row.site_name.trim().is_empty() {
+                fallback_host.to_string()
+            } else {
+                row.site_name.clone()
+            };
+            (site_name, row.note.clone())
+        }
+        None => (fallback_host.to_string(), String::new()),
+    }
+}
+
+/// Resolves the opt-in omnibox search suggestion endpoint for the configured search engine.
+/// Returns `None` when a custom search URL is active or when the chosen engine has no
+/// privacy-compatible suggest endpoint (e.g. Brave), so queries are never leaked to Google.
+pub(super) fn resolve_search_suggestion_endpoint(
+    engine: crate::config::SearchEngine,
+    custom_search_url: Option<&str>,
+    query: &str,
+) -> Option<String> {
+    if custom_search_url.is_some() {
+        return None;
+    }
+    let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    match engine {
+        crate::config::SearchEngine::Google => Some(format!(
+            "https://suggestqueries.google.com/complete/search?client=firefox&q={encoded}"
+        )),
+        crate::config::SearchEngine::DuckDuckGo => {
+            Some(format!("https://duckduckgo.com/ac/?q={encoded}&type=list"))
+        }
+        crate::config::SearchEngine::Bing => {
+            Some(format!("https://api.bing.com/osjson.aspx?query={encoded}"))
+        }
+        crate::config::SearchEngine::Brave => None,
+    }
 }
 
 pub(super) fn finalize_downloads_popover_model(
@@ -736,14 +780,14 @@ impl BrowserApp {
         if matches!(self.last_popover_kind, Some(PopupKind::CommandPalette))
             && self.popup_open_flag.get()
         {
-            self.last_popover_kind = None;
+            self.set_last_popover_kind(None);
             self.deferred_ops.push(DeferredWinOp::HidePopover);
             return;
         }
         self.command_palette_query.clear();
         let screen_rect = self.command_palette_anchor_screen_rect();
         let kind = PopupKind::CommandPalette;
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         let data = self.build_popover_data(None, Vec::new(), false, false);
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind,
@@ -823,7 +867,7 @@ impl BrowserApp {
         if matches!(self.last_popover_kind, Some(PopupKind::TabSearch { .. }))
             && self.popup_open_flag.get()
         {
-            self.last_popover_kind = None;
+            self.set_last_popover_kind(None);
             self.deferred_ops.push(DeferredWinOp::HidePopover);
             return;
         }
@@ -832,7 +876,7 @@ impl BrowserApp {
         let kind = PopupKind::TabSearch {
             query: String::new(),
         };
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         let data = self.build_popover_data(None, Vec::new(), false, false);
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind,
@@ -852,17 +896,31 @@ impl BrowserApp {
     }
 
     pub(super) fn step_mru_tab_switcher(&mut self, delta: isize) {
+        let ctrl_held = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
         if self.popup_open_flag.get() {
             if let Some(PopupKind::TabSwitcher { items, selected }) = self.last_popover_kind.clone()
             {
                 if !items.is_empty() {
+                    let live_sel = with_ctx(self.hwnd, |ctx| {
+                        ctx.popup_host.current_tab_switcher_selected()
+                    })
+                    .flatten()
+                    .filter(|&i| i < items.len())
+                    .unwrap_or(selected);
                     let len = items.len() as isize;
-                    let next_sel = (selected as isize + delta).rem_euclid(len) as usize;
+                    let next_sel = (live_sel as isize + delta).rem_euclid(len) as usize;
+                    if !ctrl_held {
+                        let target_id = items[next_sel].tab_id;
+                        self.set_last_popover_kind(None);
+                        self.deferred_ops.push(DeferredWinOp::HidePopover);
+                        self.activate_tab_by_id(target_id);
+                        return;
+                    }
                     let next_kind = PopupKind::TabSwitcher {
                         items,
                         selected: next_sel,
                     };
-                    self.last_popover_kind = Some(next_kind.clone());
+                    self.set_last_popover_kind(Some(next_kind.clone()));
                     let data = self.build_popover_data(None, Vec::new(), false, false);
                     self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                         only_kind: Some(next_kind),
@@ -870,6 +928,7 @@ impl BrowserApp {
                         theme_id: self.settings.theme,
                         dpi_scale: self.dpi_scale,
                     });
+                    self.deferred_ops.push(DeferredWinOp::ArmTabSwitcherCtrlTimer);
                     return;
                 }
             }
@@ -908,9 +967,16 @@ impl BrowserApp {
         } else {
             items.len() - 1
         };
+        if !ctrl_held {
+            let target_id = items[selected].tab_id;
+            self.deferred_ops
+                .push(DeferredWinOp::CancelTabSwitcherCtrlTimer);
+            self.activate_tab_by_id(target_id);
+            return;
+        }
         let kind = PopupKind::TabSwitcher { items, selected };
         let screen_rect = self.tab_switcher_anchor_screen_rect(&kind);
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         let data = self.build_popover_data(None, Vec::new(), false, false);
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind,
@@ -919,6 +985,7 @@ impl BrowserApp {
             theme_id: self.settings.theme,
             dpi_scale: self.dpi_scale,
         });
+        self.deferred_ops.push(DeferredWinOp::ArmTabSwitcherCtrlTimer);
     }
 
     pub(super) fn commit_tab_switcher(&mut self, override_tab_id: Option<TabId>) -> bool {
@@ -934,6 +1001,8 @@ impl BrowserApp {
         } else {
             return false;
         };
+        self.deferred_ops
+            .push(DeferredWinOp::CancelTabSwitcherCtrlTimer);
         self.deferred_ops.push(DeferredWinOp::HidePopover);
         if let Some(tid) = target {
             self.activate_tab_by_id(tid);
@@ -943,7 +1012,7 @@ impl BrowserApp {
 
     pub(super) fn cancel_tab_switcher_if_open(&mut self) -> bool {
         if matches!(self.last_popover_kind, Some(PopupKind::TabSwitcher { .. })) {
-            self.last_popover_kind = None;
+            self.set_last_popover_kind(None);
             self.deferred_ops.push(DeferredWinOp::HidePopover);
             true
         } else {
@@ -957,7 +1026,7 @@ impl BrowserApp {
             .push(DeferredWinOp::CancelHoverTimerAndHide);
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
         let kind = PopupKind::MediaHubPopover;
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         let data = self.build_popover_data(None, Vec::new(), false, false);
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
             kind,
@@ -985,7 +1054,7 @@ impl BrowserApp {
             renaming: false,
             name_draft: grp_name,
         };
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         let data = self.build_popover_data(None, Vec::new(), false, false);
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind,
@@ -1277,7 +1346,7 @@ impl BrowserApp {
             _ => None,
         };
         if let Some(html_url) = url {
-            self.last_popover_kind = None;
+            self.set_last_popover_kind(None);
             self.deferred_ops.push(DeferredWinOp::HidePopover);
             self.open_new_tab(html_url);
         }
@@ -1317,7 +1386,7 @@ impl BrowserApp {
             );
         } else {
             let url = info.html_url;
-            self.last_popover_kind = None;
+            self.set_last_popover_kind(None);
             self.deferred_ops.push(DeferredWinOp::HidePopover);
             self.open_new_tab(url);
         }
@@ -1516,7 +1585,7 @@ impl BrowserApp {
                 } else {
                     self.show_toast("Site çerezleri temizlenemedi");
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::ToggleForceDarkDomain(host) => {
@@ -1637,7 +1706,7 @@ impl BrowserApp {
             }
             PopupAction::TogglePinTab(tab_id) => {
                 self.toggle_pin_tab(tab_id);
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::ToggleMuteTab(tab_id) => {
@@ -1645,45 +1714,45 @@ impl BrowserApp {
                     matches!(self.last_popover_kind, Some(PopupKind::MediaHubPopover));
                 self.toggle_mute_tab(tab_id);
                 if !keep_media_hub {
-                    self.last_popover_kind = None;
+                    self.set_last_popover_kind(None);
                     self.deferred_ops.push(DeferredWinOp::HidePopover);
                 }
             }
             PopupAction::ReloadTab(tab_id) => {
                 self.reload_tab_by_id(tab_id, false);
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::CopyTabUrl(tab_id) => {
                 if let Some(url) = self.session.tab(tab_id).map(|t| t.url.clone()) {
                     let _ = copy_text_to_clipboard_plain(self.hwnd, &url);
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::CopyCleanTabUrl(tab_id) => {
                 self.copy_clean_url_for_tab(tab_id);
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::BookmarkTab(tab_id) => {
                 self.toggle_bookmark_for_tab(tab_id);
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::CloseTabsToRight(tab_id) => {
                 self.close_tabs_to_right(tab_id);
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::CloseOtherTabs(tab_id) => {
                 self.close_other_tabs(tab_id);
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::ReopenClosedTab => {
                 self.reopen_closed_tab();
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::OpenCommandPalette => {
@@ -1695,7 +1764,7 @@ impl BrowserApp {
             PopupAction::TabSearchQuery(query) => {
                 self.tab_search_query = query.clone();
                 let kind = PopupKind::TabSearch { query };
-                self.last_popover_kind = Some(kind.clone());
+                self.set_last_popover_kind(Some(kind.clone()));
                 let data = self.build_popover_data(None, Vec::new(), false, false);
                 self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                     only_kind: Some(kind),
@@ -1709,7 +1778,7 @@ impl BrowserApp {
                 let kind = PopupKind::TabSearch {
                     query: self.tab_search_query.clone(),
                 };
-                self.last_popover_kind = Some(kind.clone());
+                self.set_last_popover_kind(Some(kind.clone()));
                 let data = self.build_popover_data(None, Vec::new(), false, false);
                 self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                     only_kind: Some(kind),
@@ -1719,17 +1788,28 @@ impl BrowserApp {
                 });
             }
             PopupAction::ReopenClosedTabAt(index) => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.reopen_closed_tab_at(index);
             }
+            PopupAction::TabSwitcherSelect(idx) => {
+                if let Some(PopupKind::TabSwitcher {
+                    ref items,
+                    ref mut selected,
+                }) = self.last_popover_kind
+                {
+                    if idx < items.len() {
+                        *selected = idx;
+                    }
+                }
+            }
             PopupAction::ToggleReaderMode => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.toggle_reader_mode();
             }
             PopupAction::FocusMediaTab(ws_id, tab_id) => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 if self.session.active_workspace_id() != ws_id {
                     self.switch_workspace_by_id(ws_id);
@@ -1758,7 +1838,7 @@ impl BrowserApp {
                     self.sync_active_tab_indicator_target(false);
                     self.invalidate();
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::SetTabGroup(tab_id, group_id) => {
@@ -1768,7 +1848,7 @@ impl BrowserApp {
                     self.sync_active_tab_indicator_target(false);
                     self.invalidate();
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::BeginRenameTabGroup(group_id) => {
@@ -1778,7 +1858,7 @@ impl BrowserApp {
                         renaming: true,
                         name_draft: name,
                     };
-                    self.last_popover_kind = Some(kind.clone());
+                    self.set_last_popover_kind(Some(kind.clone()));
                     let data = self.build_popover_data(None, Vec::new(), false, false);
                     self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                         only_kind: Some(kind),
@@ -1800,7 +1880,7 @@ impl BrowserApp {
                         renaming: true,
                         name_draft: draft,
                     };
-                    self.last_popover_kind = Some(kind.clone());
+                    self.set_last_popover_kind(Some(kind.clone()));
                     let data = self.build_popover_data(None, Vec::new(), false, false);
                     self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                         only_kind: Some(kind),
@@ -1816,7 +1896,7 @@ impl BrowserApp {
                     self.sync_layout_and_views();
                     self.invalidate();
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::CycleTabGroupColor(group_id) => {
@@ -1834,7 +1914,7 @@ impl BrowserApp {
                             renaming: false,
                             name_draft: name,
                         };
-                        self.last_popover_kind = Some(kind.clone());
+                        self.set_last_popover_kind(Some(kind.clone()));
                         let data = self.build_popover_data(None, Vec::new(), false, false);
                         self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                             only_kind: Some(kind),
@@ -1859,7 +1939,7 @@ impl BrowserApp {
                         renaming: false,
                         name_draft: name,
                     };
-                    self.last_popover_kind = Some(kind.clone());
+                    self.set_last_popover_kind(Some(kind.clone()));
                     let data = self.build_popover_data(None, Vec::new(), false, false);
                     self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                         only_kind: Some(kind),
@@ -1884,7 +1964,7 @@ impl BrowserApp {
                     self.request_ram_sample();
                     self.show_toast(format!("{slept} sekme uyutuldu"));
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.invalidate();
             }
@@ -1895,7 +1975,7 @@ impl BrowserApp {
                     self.sync_active_tab_indicator_target(false);
                     self.invalidate();
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::CloseTabGroup(group_id) => {
@@ -1903,12 +1983,12 @@ impl BrowserApp {
                 for tid in tab_ids {
                     self.close_tab_by_id_ex(tid, false, false);
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::CloseDuplicateTabs => {
                 let dups = self.session.find_duplicate_tab_ids();
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 if dups.is_empty() {
                     self.show_toast("Yinelenen sekme bulunamadı");
@@ -1921,7 +2001,7 @@ impl BrowserApp {
                 }
             }
             PopupAction::OpenShortcuts => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.open_shortcuts_section();
             }
@@ -1950,7 +2030,7 @@ impl BrowserApp {
                         dpi_scale: self.dpi_scale,
                     });
                 } else {
-                    self.last_popover_kind = None;
+                    self.set_last_popover_kind(None);
                     self.deferred_ops.push(DeferredWinOp::HidePopover);
                 }
                 self.invalidate();
@@ -1971,12 +2051,12 @@ impl BrowserApp {
                     self.ensure_visible_tabs_mounted();
                     self.sync_url_display();
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.invalidate();
             }
             PopupAction::MoveTabToNewWindow(tab_id) => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.detach_tab_to_new_window(tab_id, None);
             }
@@ -2001,12 +2081,12 @@ impl BrowserApp {
                     self.refresh_bookmark_star_state();
                     self.sync_status_pill();
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.invalidate();
             }
             PopupAction::SwitchWorkspace(ws_id) => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.switch_workspace_by_id(ws_id);
             }
@@ -2051,7 +2131,7 @@ impl BrowserApp {
                 } else {
                     self.show_toast("Uyutulacak pasif sekme yok.");
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.invalidate();
             }
@@ -2095,7 +2175,7 @@ impl BrowserApp {
                 };
                 let data = self.build_popover_data(None, Vec::new(), false, false);
                 let screen_rect = client_rect_to_screen(self.hwnd, anchor);
-                self.last_popover_kind = Some(kind.clone());
+                self.set_last_popover_kind(Some(kind.clone()));
                 self.deferred_ops.push(DeferredWinOp::ShowPopover {
                     kind,
                     screen_rect,
@@ -2117,7 +2197,7 @@ impl BrowserApp {
                     renaming: true,
                     name_draft: current_name,
                 };
-                self.last_popover_kind = Some(next_kind.clone());
+                self.set_last_popover_kind(Some(next_kind.clone()));
                 let data = self.build_popover_data(None, Vec::new(), false, false);
                 self.deferred_ops.push(DeferredWinOp::RefreshPopover {
                     only_kind: Some(next_kind),
@@ -2160,11 +2240,11 @@ impl BrowserApp {
                     self.refresh_open_internal_tabs(Some(SETTINGS_PAGE_URL));
                     self.show_toast(format!("Çalışma alanı '{trimmed}' olarak adlandırıldı."));
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::DeleteWorkspaceFromMenu(ws_id) => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 if self.session.workspaces().len() <= 1 {
                     return;
@@ -2188,7 +2268,7 @@ impl BrowserApp {
                 }
             }
             PopupAction::JumpTabHistory(target_idx) => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 let tab_id = self.session.focused_tab_id();
                 let old_url = self
@@ -2233,22 +2313,22 @@ impl BrowserApp {
                 }
             }
             PopupAction::ToggleSplitView => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.toggle_split_view();
             }
             PopupAction::ToggleSidebar => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.toggle_sidebar();
             }
             PopupAction::ToggleGameFlowMode => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.toggle_game_flow_mode();
             }
             PopupAction::ClearBrowsingData => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.open_clear_browsing_data_section();
             }
@@ -2278,13 +2358,13 @@ impl BrowserApp {
                     self.refresh_password_match_cache();
                     self.refresh_bookmark_star_state();
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.invalidate();
             }
             PopupAction::CloseTab(tab_id) => {
                 self.close_tab_by_id_ex(tab_id, true, false);
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::Navigate(url) => {
@@ -2298,7 +2378,7 @@ impl BrowserApp {
                         .set_target(0.0, ChromeMotionState::URL_FOCUS_DURATION_SECS);
                     self.ensure_anim_timer();
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 if let Some(route) = canonical_internal_url(&url) {
                     self.open_or_focus_internal_page(route);
@@ -2330,7 +2410,7 @@ impl BrowserApp {
                         .set_target(0.0, ChromeMotionState::URL_FOCUS_DURATION_SECS);
                     self.ensure_anim_timer();
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 let owner_ws = self
                     .session
@@ -2361,7 +2441,7 @@ impl BrowserApp {
                 };
                 let screen_rect = client_rect_to_screen(self.hwnd, anchor);
                 let data = self.build_popover_data(None, Vec::new(), true, false);
-                self.last_popover_kind = Some(kind.clone());
+                self.set_last_popover_kind(Some(kind.clone()));
                 self.deferred_ops.push(DeferredWinOp::ShowPopover {
                     kind,
                     screen_rect,
@@ -2380,7 +2460,7 @@ impl BrowserApp {
                 self.last_settings_anchor = screen_rect;
                 let kind = PopupKind::SettingsDrawer(SettingsCategory::General);
                 let data = self.build_popover_data(None, Vec::new(), false, false);
-                self.last_popover_kind = Some(kind.clone());
+                self.set_last_popover_kind(Some(kind.clone()));
                 self.deferred_ops.push(DeferredWinOp::ShowPopover {
                     kind,
                     screen_rect,
@@ -2401,7 +2481,7 @@ impl BrowserApp {
                     false,
                     cat == SettingsCategory::Passwords,
                 );
-                self.last_popover_kind = Some(kind.clone());
+                self.set_last_popover_kind(Some(kind.clone()));
                 self.deferred_ops.push(DeferredWinOp::ShowPopover {
                     kind,
                     screen_rect,
@@ -2714,7 +2794,7 @@ impl BrowserApp {
                         }
                     }
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::CopyPassword(id) => {
@@ -2733,19 +2813,22 @@ impl BrowserApp {
             }
             PopupAction::ConfirmSaveCapturedPassword => {
                 let pending = self.pending_password_save.take();
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 if !self.is_private {
                     if let (Some(cand), Some(ref db)) = (pending, &self.db) {
                         let now_ms = now_epoch_ms() as i64;
                         let res = if let Some(existing_id) = cand.existing_id {
+                            let existing = db.get_password_by_id(existing_id).ok().flatten();
+                            let (site_name, note) =
+                                resolve_preserved_password_meta(existing.as_ref(), &cand.host);
                             db.update_password_by_id(
                                 existing_id,
-                                &cand.host,
+                                &site_name,
                                 &cand.url,
                                 &cand.username,
                                 Some(&cand.password),
-                                "",
+                                &note,
                                 now_ms,
                             )
                             .map(|_| "Şifre güncellendi.")
@@ -2776,7 +2859,7 @@ impl BrowserApp {
             }
             PopupAction::NeverSavePasswordForDomain(host) => {
                 self.pending_password_save = None;
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 if !self.is_private && self.settings.add_password_never_save_domain(&host) {
                     self.save_settings_if_normal();
@@ -2784,19 +2867,19 @@ impl BrowserApp {
                 }
             }
             PopupAction::UrlBarCut => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.deferred_ops
                     .push(DeferredWinOp::UrlBarEditOp(UrlBarEditCommand::Cut));
             }
             PopupAction::UrlBarCopy => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.deferred_ops
                     .push(DeferredWinOp::UrlBarEditOp(UrlBarEditCommand::Copy));
             }
             PopupAction::UrlBarCopyClean => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 let raw = read_window_text(self.url_edit);
                 let trimmed = raw.trim();
@@ -2810,13 +2893,13 @@ impl BrowserApp {
                     .push(DeferredWinOp::UrlBarEditOp(UrlBarEditCommand::SelectAll));
             }
             PopupAction::UrlBarPaste => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.deferred_ops
                     .push(DeferredWinOp::UrlBarEditOp(UrlBarEditCommand::Paste));
             }
             PopupAction::UrlBarPasteAndGo => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 if let Some(raw) = read_clipboard_unicode_text(self.hwnd) {
                     let sanitized = super::wnd_proc::sanitize_url_bar_paste(&raw);
@@ -2826,7 +2909,7 @@ impl BrowserApp {
                 }
             }
             PopupAction::UrlBarSelectAll => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.deferred_ops
                     .push(DeferredWinOp::UrlBarEditOp(UrlBarEditCommand::SelectAll));
@@ -2925,35 +3008,35 @@ impl BrowserApp {
                 }));
             }
             PopupAction::OpenPrivateWindow => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.spawn_private_window();
             }
             PopupAction::OpenDevTools => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 let focused = self.session.focused_tab_id();
                 self.webview.open_devtools(focused);
             }
             PopupAction::TakeScreenshot => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.take_screenshot();
             }
             PopupAction::OpenScreenshot(path) => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.deferred_ops
                     .push(DeferredWinOp::OpenScreenshotFile(path));
             }
             PopupAction::RevealScreenshot(path) => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.deferred_ops
                     .push(DeferredWinOp::RevealScreenshotFile(path));
             }
             PopupAction::CopyScreenshotImage(path) => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.deferred_ops
                     .push(DeferredWinOp::CopyScreenshotImage(path));
@@ -2995,7 +3078,7 @@ impl BrowserApp {
                         }
                     }
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::BookmarkEditInput(text) => {
@@ -3109,25 +3192,25 @@ impl BrowserApp {
                         }
                     }
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::OpenBookmarkInNewTab(url) => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 if let Some(valid) = crate::home_page::validate_http_url(&url) {
                     self.open_new_tab(valid);
                 }
             }
             PopupAction::OpenBookmarkInSplit(url) => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 if let Some(valid) = crate::home_page::validate_http_url(&url) {
                     self.open_url_in_split(valid);
                 }
             }
             PopupAction::OpenBookmarksInNewTabs(urls) => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 for url in urls.into_iter().take(15) {
                     if let Some(valid) = crate::home_page::validate_http_url(&url) {
@@ -3144,7 +3227,7 @@ impl BrowserApp {
                 } else {
                     self.show_toast("Adres panoya kopyalandı.");
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::EditBookmark(bm) => {
@@ -3174,11 +3257,11 @@ impl BrowserApp {
                     self.refresh_open_home_tabs();
                     self.invalidate();
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::OpenHomeFromBookmark => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.open_or_focus_internal_page(HOME_PAGE_URL);
             }
@@ -3201,7 +3284,7 @@ impl BrowserApp {
             }
             PopupAction::OpenDownload(id) => {
                 self.open_download_entry(id);
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::DownloadPause { download_id, db_id } => {
@@ -3254,7 +3337,7 @@ impl BrowserApp {
                         warn_dangerous,
                     });
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::DownloadReveal { db_id, dest_path } => {
@@ -3276,11 +3359,11 @@ impl BrowserApp {
                         let _ = shell_reveal_in_explorer(&path);
                     }
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             PopupAction::OpenAllDownloads => {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.open_or_focus_internal_page(DOWNLOADS_PAGE_URL);
             }
@@ -3321,7 +3404,7 @@ impl BrowserApp {
                     self.last_popover_kind,
                     Some(PopupKind::PermissionPopover(ref p)) if p.request_id == request_id
                 ) {
-                    self.last_popover_kind = None;
+                    self.set_last_popover_kind(None);
                     self.deferred_ops.push(DeferredWinOp::HidePopover);
                 }
                 self.show_next_permission_popover();
@@ -3341,7 +3424,7 @@ impl BrowserApp {
                     self.last_popover_kind,
                     Some(PopupKind::PermissionPopover(ref p)) if p.request_id == request_id
                 ) {
-                    self.last_popover_kind = None;
+                    self.set_last_popover_kind(None);
                 }
                 if self.last_popover_kind.is_none()
                     && !self.popup_open_flag.get()
@@ -3352,17 +3435,13 @@ impl BrowserApp {
             }
             PopupAction::PopupHidden => {
                 if !self.popup_open_flag.get() {
-                    let was_save_pw =
-                        matches!(self.last_popover_kind, Some(PopupKind::SavePasswordPopover(_)));
                     let was_url_ctx =
                         matches!(self.last_popover_kind, Some(PopupKind::UrlBarContextMenu(_)));
-                    if was_save_pw {
-                        self.pending_password_save = None;
-                    }
-                    self.last_popover_kind = None;
+                    self.set_last_popover_kind(None);
                     if was_url_ctx && self.url_edit_active {
                         self.cancel_url_edit(false);
                     }
+                    self.maybe_arm_sidebar_hover_collapse_from_cursor();
                     if !self.url_edit_active && self.active_permission_request.is_none() {
                         self.show_next_permission_popover();
                     }
@@ -3441,18 +3520,20 @@ impl BrowserApp {
                 }));
             }
             PopupAction::Dismiss => {
-                let was_save_pw =
-                    matches!(self.last_popover_kind, Some(PopupKind::SavePasswordPopover(_)));
-                if was_save_pw {
-                    self.pending_password_save = None;
-                }
+                let was_url_ctx =
+                    matches!(self.last_popover_kind, Some(PopupKind::UrlBarContextMenu(_)));
+                self.pending_password_save = None;
                 if let Some(active) = self.active_permission_request.take() {
                     let _ = self
                         .webview
                         .resolve_permission(active.request_id, PermissionDecision::Dismiss);
                 }
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
+                if was_url_ctx && self.url_edit_active {
+                    self.deferred_ops.push(DeferredWinOp::FocusUrlEdit);
+                }
+                self.maybe_arm_sidebar_hover_collapse_from_cursor();
                 if !self.url_edit_active {
                     self.show_next_permission_popover();
                 }
@@ -3471,7 +3552,7 @@ impl BrowserApp {
                 .set_target(0.0, ChromeMotionState::URL_FOCUS_DURATION_SECS);
             self.ensure_anim_timer();
         }
-        self.last_popover_kind = None;
+        self.set_last_popover_kind(None);
         self.deferred_ops.push(DeferredWinOp::HidePopover);
         let target_url = match action {
             PopupAction::Navigate(url) => Some(
@@ -3864,7 +3945,7 @@ impl BrowserApp {
         let kind = PopupKind::BookmarkPopover(model);
         let data = self.build_popover_data(None, Vec::new(), false, false);
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
             kind,
             screen_rect,
@@ -3911,7 +3992,7 @@ impl BrowserApp {
         let kind = PopupKind::BookmarkPopover(model);
         let data = self.build_popover_data(None, Vec::new(), false, false);
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind,
             screen_rect,
@@ -3933,7 +4014,7 @@ impl BrowserApp {
         let kind = PopupKind::BookmarkFolderPopover { title, items };
         let data = self.build_popover_data(None, Vec::new(), false, false);
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
             kind,
             screen_rect,
@@ -3955,7 +4036,7 @@ impl BrowserApp {
         let anchor = client_rect_to_screen(self.hwnd, Rect::new(client_x, client_y, 1, 1));
         let kind = PopupKind::BookmarkContextMenu(bm);
         let data = self.build_popover_data(None, Vec::new(), false, false);
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind,
             screen_rect: anchor,
@@ -3971,7 +4052,7 @@ impl BrowserApp {
         }
         let data = self.build_popover_data(None, Vec::new(), false, false);
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
-        self.last_popover_kind = Some(PopupKind::SiteInfoPopover);
+        self.set_last_popover_kind(Some(PopupKind::SiteInfoPopover));
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
             kind: PopupKind::SiteInfoPopover,
             screen_rect,
@@ -3987,7 +4068,7 @@ impl BrowserApp {
         }
         let data = self.build_popover_data(None, Vec::new(), false, false);
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
-        self.last_popover_kind = Some(PopupKind::ZoomPopover);
+        self.set_last_popover_kind(Some(PopupKind::ZoomPopover));
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
             kind: PopupKind::ZoomPopover,
             screen_rect,
@@ -4092,7 +4173,7 @@ impl BrowserApp {
         let kind = PopupKind::DownloadsPopover(model);
         let data = self.build_popover_data(None, Vec::new(), false, false);
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         self.last_dl_popover_push = Some(Instant::now());
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
             kind,
@@ -4111,7 +4192,7 @@ impl BrowserApp {
         }
         let kind = PopupKind::DownloadsPopover(self.build_downloads_popover_model());
         let data = self.build_popover_data(None, Vec::new(), false, false);
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         self.deferred_ops.push(DeferredWinOp::RefreshPopover {
             only_kind: Some(kind),
             data,
@@ -4165,7 +4246,7 @@ impl BrowserApp {
         let screen_rect = client_rect_to_screen(self.hwnd, anchor_client);
         let kind = PopupKind::PermissionPopover(model);
         let data = self.build_popover_data(None, Vec::new(), false, false);
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind,
             screen_rect,
@@ -4213,7 +4294,7 @@ impl BrowserApp {
             Some(PopupKind::PermissionPopover(ref p)) if p.request_id == cleared_active.request_id
         );
         if showing_active {
-            self.last_popover_kind = None;
+            self.set_last_popover_kind(None);
             self.deferred_ops.push(DeferredWinOp::HidePopover);
         }
         if !self.pending_permission_queue.is_empty()
@@ -4230,7 +4311,7 @@ impl BrowserApp {
             self.last_popover_kind,
             Some(PopupKind::PermissionPopover(_))
         ) {
-            self.last_popover_kind = None;
+            self.set_last_popover_kind(None);
             self.deferred_ops.push(DeferredWinOp::HidePopover);
         }
     }
@@ -4249,7 +4330,7 @@ impl BrowserApp {
                 Some(PopupKind::PermissionPopover(ref p)) if p.request_id == request_id
             );
             if showing_this {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             if showing_this || self.last_popover_kind.is_none() {
@@ -4261,7 +4342,7 @@ impl BrowserApp {
     pub(crate) fn on_passwords_clicked(&mut self, anchor: Rect) {
         let data = self.build_popover_data(None, Vec::new(), false, true);
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
-        self.last_popover_kind = Some(PopupKind::PasswordsPopover);
+        self.set_last_popover_kind(Some(PopupKind::PasswordsPopover));
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
             kind: PopupKind::PasswordsPopover,
             screen_rect,
@@ -4291,7 +4372,7 @@ impl BrowserApp {
         };
         let kind = PopupKind::UrlBarContextMenu(model);
         let data = self.build_popover_data(None, Vec::new(), false, false);
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind,
             screen_rect: Rect::new(screen_x, screen_y, 1, 1),
@@ -4378,7 +4459,7 @@ impl BrowserApp {
             is_update,
         });
         let data = self.build_popover_data(None, Vec::new(), false, false);
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind,
             screen_rect,
@@ -4391,7 +4472,7 @@ impl BrowserApp {
     pub(crate) fn on_shield_clicked(&mut self, anchor: Rect) {
         let data = self.build_popover_data(None, Vec::new(), false, false);
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
-        self.last_popover_kind = Some(PopupKind::ShieldMenu);
+        self.set_last_popover_kind(Some(PopupKind::ShieldMenu));
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
             kind: PopupKind::ShieldMenu,
             screen_rect,
@@ -4405,7 +4486,7 @@ impl BrowserApp {
         self.request_ram_sample();
         let data = self.build_popover_data(None, Vec::new(), false, false);
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
-        self.last_popover_kind = Some(PopupKind::RamMenu);
+        self.set_last_popover_kind(Some(PopupKind::RamMenu));
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
             kind: PopupKind::RamMenu,
             screen_rect,
@@ -4418,7 +4499,7 @@ impl BrowserApp {
     pub(crate) fn on_menu_clicked(&mut self, anchor: Rect) {
         let data = self.build_popover_data(None, Vec::new(), false, false);
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
-        self.last_popover_kind = Some(PopupKind::MainMenu);
+        self.set_last_popover_kind(Some(PopupKind::MainMenu));
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
             kind: PopupKind::MainMenu,
             screen_rect,
@@ -4433,7 +4514,7 @@ impl BrowserApp {
         self.last_settings_anchor = screen_rect;
         let kind = PopupKind::SettingsDrawer(SettingsCategory::General);
         let data = self.build_popover_data(None, Vec::new(), false, false);
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         self.deferred_ops.push(DeferredWinOp::TogglePopover {
             kind,
             screen_rect,
@@ -4450,7 +4531,7 @@ impl BrowserApp {
         let anchor = client_rect_to_screen(self.hwnd, Rect::new(client_x, client_y, 1, 1));
         let data = self.build_popover_data(Some(tab_id), Vec::new(), false, false);
         let kind = PopupKind::TabContextMenu(tab_id);
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind,
             screen_rect: anchor,
@@ -4497,7 +4578,7 @@ impl BrowserApp {
         let screen_rect = client_rect_to_screen(self.hwnd, anchor);
         let data = self.build_popover_data(None, Vec::new(), false, false);
         let kind = PopupKind::NavHistoryMenu { forward, entries };
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind,
             screen_rect,
@@ -4527,7 +4608,7 @@ impl BrowserApp {
             renaming: false,
             name_draft: ws_name,
         };
-        self.last_popover_kind = Some(kind.clone());
+        self.set_last_popover_kind(Some(kind.clone()));
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind,
             screen_rect,
@@ -4561,7 +4642,7 @@ impl BrowserApp {
             self.last_autocomplete_base_items.clear();
             self.deferred_ops.push(DeferredWinOp::CancelAutocompleteTimer);
             if matches!(self.last_popover_kind, Some(PopupKind::Autocomplete)) {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             return;
@@ -4583,7 +4664,7 @@ impl BrowserApp {
             self.last_autocomplete_query.clear();
             self.last_autocomplete_base_items.clear();
             if matches!(self.last_popover_kind, Some(PopupKind::Autocomplete)) {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             return;
@@ -4692,58 +4773,53 @@ impl BrowserApp {
             && !self.is_private
             && crate::url_input::is_plain_search_suggestion_query(trimmed)
         {
-            self.suggest_gen = self.suggest_gen.wrapping_add(1);
-            let gen = self.suggest_gen;
-            let query_owned = trimmed.to_string();
-            let engine = self.settings.search_engine;
-            let tx = self.bg_job_tx.clone();
-            let wake = Arc::clone(&self.wake_webview_ui);
-            let _ = std::thread::Builder::new()
-                .name("anvil-omnibox-suggest".to_string())
-                .spawn(move || {
-                    let encoded: String =
-                        url::form_urlencoded::byte_serialize(query_owned.as_bytes()).collect();
-                    let endpoint = match engine {
-                        crate::config::SearchEngine::DuckDuckGo => {
-                            format!("https://duckduckgo.com/ac/?q={encoded}&type=list")
+            if let Some(endpoint) = resolve_search_suggestion_endpoint(
+                self.settings.search_engine,
+                self.settings.custom_search_url.as_deref(),
+                trimmed,
+            ) {
+                self.suggest_gen = self.suggest_gen.wrapping_add(1);
+                let gen = self.suggest_gen;
+                let query_owned = trimmed.to_string();
+                let tx = self.bg_job_tx.clone();
+                let wake = Arc::clone(&self.wake_webview_ui);
+                let _ = std::thread::Builder::new()
+                    .name("anvil-omnibox-suggest".to_string())
+                    .spawn(move || {
+                        let config = ureq::Agent::config_builder()
+                            .timeout_global(Some(Duration::from_millis(1200)))
+                            .build();
+                        let agent: ureq::Agent = config.into();
+                        let suggestions = agent
+                            .get(&endpoint)
+                            .call()
+                            .ok()
+                            .and_then(|mut resp| {
+                                resp.body_mut()
+                                    .with_config()
+                                    .limit(32 * 1024)
+                                    .read_to_string()
+                                    .ok()
+                            })
+                            .map(|body| {
+                                crate::url_input::parse_opensearch_suggestions_json(&body, 4)
+                            })
+                            .unwrap_or_default();
+                        if !suggestions.is_empty() {
+                            let _ = tx.send(AsyncBgJobResult::SearchSuggestionsReady {
+                                gen,
+                                query: query_owned,
+                                suggestions,
+                            });
+                            (wake)();
                         }
-                        _ => {
-                            format!("https://suggestqueries.google.com/complete/search?client=firefox&q={encoded}")
-                        }
-                    };
-                    let config = ureq::Agent::config_builder()
-                        .timeout_global(Some(Duration::from_millis(1200)))
-                        .build();
-                    let agent: ureq::Agent = config.into();
-                    let suggestions = agent
-                        .get(&endpoint)
-                        .call()
-                        .ok()
-                        .and_then(|mut resp| {
-                            resp.body_mut()
-                                .with_config()
-                                .limit(32 * 1024)
-                                .read_to_string()
-                                .ok()
-                        })
-                        .map(|body| {
-                            crate::url_input::parse_opensearch_suggestions_json(&body, 4)
-                        })
-                        .unwrap_or_default();
-                    if !suggestions.is_empty() {
-                        let _ = tx.send(AsyncBgJobResult::SearchSuggestionsReady {
-                            gen,
-                            query: query_owned,
-                            suggestions,
-                        });
-                        (wake)();
-                    }
-                });
+                    });
+            }
         }
 
         if items.is_empty() {
             if matches!(self.last_popover_kind, Some(PopupKind::Autocomplete)) {
-                self.last_popover_kind = None;
+                self.set_last_popover_kind(None);
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
             }
             return;
@@ -4751,7 +4827,7 @@ impl BrowserApp {
 
         let screen_rect = client_rect_to_screen(self.hwnd, self.layout.url_box);
         let data = self.build_popover_data(None, items, false, false);
-        self.last_popover_kind = Some(PopupKind::Autocomplete);
+        self.set_last_popover_kind(Some(PopupKind::Autocomplete));
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind: PopupKind::Autocomplete,
             screen_rect,
@@ -4808,7 +4884,7 @@ impl BrowserApp {
         }
         let screen_rect = client_rect_to_screen(self.hwnd, self.layout.url_box);
         let data = self.build_popover_data(None, items, false, false);
-        self.last_popover_kind = Some(PopupKind::Autocomplete);
+        self.set_last_popover_kind(Some(PopupKind::Autocomplete));
         self.deferred_ops.push(DeferredWinOp::ShowPopover {
             kind: PopupKind::Autocomplete,
             screen_rect,
@@ -4829,7 +4905,8 @@ impl BrowserApp {
         self.hovered_tooltip_target = HitTarget::None;
         self.confirm_clear_passwords_until = None;
         self.pending_autocomplete_query = None;
-        self.last_popover_kind = None;
+        self.pending_password_save = None;
+        self.set_last_popover_kind(None);
         self.deferred_ops.push(DeferredWinOp::CancelAutocompleteTimer);
         self.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
         self.deferred_ops.push(DeferredWinOp::HideAllPopups);

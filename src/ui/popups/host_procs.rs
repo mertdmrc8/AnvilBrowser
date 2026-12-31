@@ -104,6 +104,40 @@ pub(super) unsafe extern "system" fn status_wnd_proc(
     }
 }
 
+pub(super) fn interactive_region_indices(
+    kind: &PopupKind,
+    regions: &[super::HitRegion],
+) -> Vec<usize> {
+    if matches!(kind, PopupKind::PasswordsPopover) {
+        let autofill: Vec<usize> = regions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                matches!(r.action, Some(PopupAction::AutofillPassword(_))).then_some(i)
+            })
+            .collect();
+        if !autofill.is_empty() {
+            return autofill;
+        }
+    }
+    if matches!(kind, PopupKind::TabSearch { .. }) {
+        return regions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                (r.action.is_some()
+                    && !matches!(r.action, Some(PopupAction::CloseTabFromSearch(_))))
+                .then_some(i)
+            })
+            .collect();
+    }
+    regions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| r.action.as_ref().map(|_| i))
+        .collect()
+}
+
 pub(super) fn move_state_selection(st: &mut PopoverState, delta: isize) -> bool {
     let (Some(ref kind), Some(ref data)) = (&st.kind, &st.data) else {
         return false;
@@ -116,24 +150,7 @@ pub(super) fn move_state_selection(st: &mut PopoverState, delta: isize) -> bool 
         st.dpi_scale,
         st.scroll_offset,
     );
-    let mut interactive: Vec<usize> = if matches!(kind, PopupKind::PasswordsPopover) {
-        regions
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| {
-                matches!(r.action, Some(PopupAction::AutofillPassword(_))).then_some(i)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if interactive.is_empty() {
-        interactive = regions
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| r.action.as_ref().map(|_| i))
-            .collect();
-    }
+    let interactive = interactive_region_indices(kind, &regions);
     if interactive.is_empty() {
         return false;
     }
@@ -194,7 +211,7 @@ pub(super) fn trigger_selected_popover_state(st: &PopoverState, fallback_first: 
     );
     let idx = st.selected_idx.or_else(|| {
         if fallback_first {
-            regions.iter().position(|r| r.action.is_some())
+            interactive_region_indices(kind, &regions).into_iter().next()
         } else {
             None
         }
@@ -314,8 +331,10 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                     stop_reveal_timer(hwnd);
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_CTLCOLOREDIT => {
@@ -630,7 +649,8 @@ pub(super) unsafe extern "system" fn popover_wnd_proc(
                                     st.scroll_offset,
                                     &mut st.bgra,
                                 );
-                                let _ = next_sel;
+                                let _ = st.action_tx.send(PopupAction::TabSwitcherSelect(next_sel));
+                                (st.wake_ui)();
                                 return true;
                             }
                         }
