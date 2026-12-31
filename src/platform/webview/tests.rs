@@ -1371,6 +1371,80 @@ fn v0103_gpu_acceleration_env_option_candidates_and_version_normalization() {
 
 #[cfg(windows)]
 #[test]
+fn v0104_webview_manager_window_minimized_ignores_empty_bounds_and_toggles_cleanly() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::sync::{Arc, RwLock};
+
+    use crate::adblock_engine::AdblockService;
+    use crate::config::AppPaths;
+    use crate::ui::layout::Rect;
+
+    let (tx, _rx) = mpsc::channel();
+    let mut mgr = WebViewManager::new(
+        AppPaths::from_base(std::env::temp_dir().join("anvil_v0104_min_test")),
+        false,
+        Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
+        Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
+        Arc::new(AtomicBool::new(true)),
+        tx,
+        Arc::new(|| {}),
+    );
+    let initial_bounds = Rect::new(48, 44, 1200, 760);
+    mgr.create_or_wake_tab(
+        1,
+        10,
+        "https://example.com".to_string(),
+        initial_bounds,
+        0.0,
+        1.0,
+        false,
+    );
+    assert_eq!(mgr.pending_tabs.get(&10).unwrap().bounds, initial_bounds);
+
+    // Empty (0, 0) bounds from a minimized window must NEVER overwrite valid bounds.
+    mgr.set_tab_bounds(10, Rect::new(0, 0, 0, 0));
+    assert_eq!(mgr.pending_tabs.get(&10).unwrap().bounds, initial_bounds);
+    mgr.create_or_wake_tab(
+        1,
+        10,
+        "https://example.com".to_string(),
+        Rect::new(0, 0, 0, 0),
+        0.0,
+        1.0,
+        false,
+    );
+    assert_eq!(mgr.pending_tabs.get(&10).unwrap().bounds, initial_bounds);
+    assert!(mgr.is_tab_mounted(10));
+    assert!(!mgr.is_tab_mounted(999));
+
+    // Corner region state distinguishes Unknown from Unclipped so restore into r == 0 clears stale HRGN.
+    use super::host::{desired_tab_corner_rgn_state, TabCornerRgnState};
+    assert_eq!(
+        desired_tab_corner_rgn_state(1920, 1040, 0),
+        TabCornerRgnState::Unclipped
+    );
+    assert_ne!(TabCornerRgnState::Unknown, TabCornerRgnState::Unclipped);
+    assert_eq!(
+        desired_tab_corner_rgn_state(1200, 760, 12),
+        TabCornerRgnState::Rounded(1200, 760, 12)
+    );
+
+    // Minimizing and restoring flips window_minimized idempotently without dropping pending tabs.
+    assert!(!mgr.window_minimized);
+    mgr.set_window_minimized(true);
+    assert!(mgr.window_minimized);
+    mgr.set_window_minimized(true);
+    assert!(mgr.window_minimized);
+    mgr.focus_tab(10); // no-op while minimized
+    mgr.notify_parent_window_position_changed(); // no-op while minimized
+    mgr.set_window_minimized(false);
+    assert!(!mgr.window_minimized);
+    assert_eq!(mgr.pending_tabs.get(&10).unwrap().bounds, initial_bounds);
+}
+
+#[cfg(windows)]
+#[test]
 #[ignore = "requires live WebView2 Runtime outside sandbox"]
 fn live_webview2_internal_bridge_home_and_settings() {
     use std::cell::RefCell;
@@ -1831,6 +1905,27 @@ fn live_webview2_internal_bridge_home_and_settings() {
     );
     eprintln!("[DIAG WebGL2 probe] {webgl_probe}");
 
+    // --- TEST 6b: Rapid minimize/restore WebView2 compositor & JS responsiveness ---
+    for _ in 0..3 {
+        mgr.set_window_minimized(true);
+        mgr.set_tab_bounds(3, Rect::new(0, 0, 0, 0)); // must be ignored
+        pump(&mut mgr, 60);
+        mgr.set_tab_bounds(3, Rect::new(0, 0, 1024, 768));
+        mgr.set_window_minimized(false);
+        mgr.notify_parent_window_position_changed();
+        pump(&mut mgr, 80);
+    }
+    let post_restore_probe = eval_js(
+        &mut mgr,
+        3,
+        r#"(() => {
+            const c = document.createElement('canvas');
+            const gl = c.getContext('webgl2');
+            return JSON.stringify({ alive: 1 + 1 === 2, webgl2: Boolean(gl) });
+        })()"#,
+    );
+    eprintln!("[DIAG Post-restore probe] {post_restore_probe}");
+
     // --- TEST 7: Second WebViewManager sharing the same UserDataFolder with a different GPU mode ---
     // Must transparently recover from ERROR_INVALID_STATE (0x8007139F) and initialize cleanly.
     let (tx2, rx2) = mpsc::channel();
@@ -1865,6 +1960,11 @@ fn live_webview2_internal_bridge_home_and_settings() {
     assert!(
         webgl_probe.contains(r#"\"ok\":true"#) && webgl_probe.contains("WebGL 2.0"),
         "WebGL 2 context must be available in live WebView2, got: {webgl_probe}"
+    );
+    assert!(
+        post_restore_probe.contains(r#"\"alive\":true"#)
+            && post_restore_probe.contains(r#"\"webgl2\":true"#),
+        "WebView2 must remain responsive with WebGL 2 after minimize/restore cycles, got: {post_restore_probe}"
     );
     assert!(
         webgl_probe.contains("Edg/"),

@@ -107,6 +107,8 @@ pub(super) const WM_APP_RAM_UPDATE: u32 = WM_APP + 7;
 pub(super) const WM_APP_IMPORT_DONE: u32 = WM_APP + 8;
 pub(super) const WM_APP_AUTO_NAV: u32 = WM_APP + 9;
 pub(super) const WM_APP_CHROME_ALL_IMPORT_DONE: u32 = WM_APP + 10;
+pub(super) const WM_APP_DEFERRED_REPAINT: u32 = WM_APP + 11;
+pub(super) const WM_APP_SYNC_WINDOW_STATE: u32 = WM_APP + 12;
 
 pub(super) const EM_GETSEL: u32 = 0x00B0;
 pub(super) const EM_SETSEL: u32 = 0x00B1;
@@ -698,6 +700,7 @@ pub(crate) struct BrowserApp {
     pub(super) html_fullscreen: bool,
     pub(super) html_fullscreen_tab: Option<TabId>,
     pub(super) was_maximized: bool,
+    pub(super) is_minimized: bool,
     pub(super) saved_placement: Option<WINDOWPLACEMENT>,
     pub(super) saved_style: Option<isize>,
     pub(super) ram_monitor: AsyncRamMonitor,
@@ -731,6 +734,8 @@ pub(super) struct WindowContext {
     pub(super) pending_url_submit: RefCell<Option<(String, bool, bool)>>,
     pub(super) dpi_scale: Cell<f32>,
     pub(super) webview_wake_pending: Arc<AtomicBool>,
+    pub(super) repaint_deferred: Cell<bool>,
+    pub(super) window_state_sync_pending: Cell<bool>,
     pub(super) app: RefCell<BrowserApp>,
 }
 
@@ -1123,6 +1128,7 @@ impl BrowserApp {
             html_fullscreen: false,
             html_fullscreen_tab: None,
             was_maximized: false,
+            is_minimized: false,
             saved_placement: None,
             saved_style: None,
             ram_monitor,
@@ -1518,6 +1524,13 @@ impl BrowserApp {
     }
 
     pub(super) fn ensure_anim_timer(&mut self) {
+        if self.is_minimized {
+            if self.anim_timer_running {
+                self.anim_timer_running = false;
+                self.deferred_ops.push(DeferredWinOp::StopAnimTimer);
+            }
+            return;
+        }
         if !self.popup_animations_enabled() {
             let prev_scroll = self.tab_scroll_offset;
             self.motion.snap_all();
@@ -1631,6 +1644,13 @@ impl BrowserApp {
     }
 
     pub(super) fn on_anim_timer(&mut self) {
+        if self.is_minimized || unsafe { IsIconic(self.hwnd).as_bool() } {
+            if self.anim_timer_running {
+                self.anim_timer_running = false;
+                self.deferred_ops.push(DeferredWinOp::StopAnimTimer);
+            }
+            return;
+        }
         let now = Instant::now();
         let mut dl_btn_dirty = false;
         if let Some(until) = self.downloads_completed_until {
@@ -2712,6 +2732,9 @@ impl BrowserApp {
     }
 
     pub(super) fn apply_webview_bounds_for_active_workspace(&mut self) {
+        if self.is_minimized || self.client_w <= 0 || self.client_h <= 0 {
+            return;
+        }
         let corner_r = self.viewport_corner_radius_px();
         self.webview
             .set_defer_corner_rgn(self.motion.sidebar_progress.is_active());
@@ -2878,13 +2901,16 @@ impl BrowserApp {
     }
 
     pub(super) fn invalidate(&self) {
+        if self.is_minimized {
+            return;
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
     pub(super) fn invalidate_rect(&self, rect: Rect) {
-        if rect.is_empty() {
+        if self.is_minimized || rect.is_empty() {
             return;
         }
         let rc = RECT {
@@ -3345,6 +3371,9 @@ impl BrowserApp {
     }
 
     pub(super) fn apply_dwm_attributes(&mut self) {
+        if self.is_minimized || unsafe { IsIconic(self.hwnd).as_bool() } {
+            return;
+        }
         let theme = self.theme();
         let dark_mode: i32 = i32::from(theme.is_dark);
         let maximized = self.was_maximized || unsafe { IsZoomed(self.hwnd).as_bool() };
@@ -3435,8 +3464,104 @@ impl BrowserApp {
         self.sync_status_pill();
     }
 
+    pub(super) fn enter_minimized_state(&mut self) {
+        self.is_minimized = true;
+        if self.anim_timer_running {
+            self.anim_timer_running = false;
+            self.deferred_ops.push(DeferredWinOp::StopAnimTimer);
+        }
+        // Cancel any active drag without invoking synchronous ReleaseCapture() re-entrancy.
+        self.dragging_split = false;
+        self.bookmark_drag = None;
+        if let Some(mut drag) = self.tab_drag.take() {
+            if let Some(old) = drag.merge_target_hwnd.take() {
+                send_tab_drag_hover(old, false, 0, 0);
+            }
+        }
+        // Re-queue any open permission prompt so it re-appears cleanly after restore.
+        if let Some(active) = self.active_permission_request.take() {
+            self.pending_permission_queue.push_front(active);
+        }
+        if self.url_edit_active {
+            self.cancel_url_edit(false);
+        }
+        self.set_last_popover_kind(None);
+        self.pending_hover = None;
+        self.hovered_preview_tab = None;
+        self.hovered_tooltip_target = HitTarget::None;
+        self.deferred_ops.push(DeferredWinOp::HideAllPopups);
+        self.webview.set_window_minimized(true);
+    }
+
+    pub(super) fn restore_from_minimized(&mut self, w: i32, h: i32, is_max: bool) {
+        self.is_minimized = false;
+        if w > 0 && h > 0 {
+            self.client_w = w;
+            self.client_h = h;
+        }
+        self.was_maximized = is_max;
+        self.apply_dwm_attributes();
+        self.pending_hover = None;
+        self.hovered_preview_tab = None;
+        self.hovered_tooltip_target = HitTarget::None;
+        self.deferred_ops.push(DeferredWinOp::CancelHoverTimerAndHide);
+        self.sync_layout_and_views();
+        self.webview.set_window_minimized(false);
+        let needs_mount = self.session.visible_tab_ids().into_iter().any(|tid| {
+            !self.webview.is_tab_mounted(tid)
+                || self
+                    .session
+                    .tab(tid)
+                    .is_some_and(|t| t.lifecycle == TabLifecycleState::Sleeping)
+        });
+        if needs_mount {
+            self.ensure_visible_tabs_mounted();
+        }
+        if self.is_downloads_animating()
+            || self.motion.is_animating()
+            || !self.tab_loading_progress.is_empty()
+        {
+            self.ensure_anim_timer();
+        }
+        let scroll_snap = self.tab_scroll_offset as f32;
+        self.motion.tab_scroll.snap(scroll_snap);
+        self.sync_active_tab_indicator_target(false);
+        self.sync_status_pill();
+        if !self.popup_open_flag.get() && !self.url_edit_active {
+            self.show_next_permission_popover();
+        }
+        self.invalidate();
+    }
+
+    pub(super) fn reconcile_minimized_state_from_hwnd(&mut self) -> bool {
+        let iconic = unsafe { IsIconic(self.hwnd).as_bool() };
+        if iconic {
+            if !self.is_minimized {
+                self.enter_minimized_state();
+                return true;
+            }
+            return false;
+        }
+        if self.is_minimized {
+            let mut rc = RECT::default();
+            let (w, h) = if unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetClientRect(self.hwnd, &mut rc).is_ok()
+            } {
+                (rc.right - rc.left, rc.bottom - rc.top)
+            } else {
+                (self.client_w, self.client_h)
+            };
+            if w > 0 && h > 0 {
+                let is_max = unsafe { IsZoomed(self.hwnd).as_bool() };
+                self.restore_from_minimized(w, h, is_max);
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn sync_status_pill(&mut self) {
-        let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
+        let minimized = self.is_minimized || unsafe { IsIconic(self.hwnd).as_bool() };
         if minimized || self.is_fullscreen() {
             self.deferred_ops.push(DeferredWinOp::HideStatusPill);
             return;

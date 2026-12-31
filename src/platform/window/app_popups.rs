@@ -8,7 +8,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, WM_CLOSE,
+    IsIconic, PostMessageW, WM_CLOSE,
 };
 
 use crate::adblock_engine::AdblockService;
@@ -594,7 +594,7 @@ impl BrowserApp {
     }
 
     pub(super) fn show_pending_hover_preview(&mut self) {
-        if self.is_fullscreen() || self.popup_open_flag.get() {
+        if self.is_minimized || self.is_fullscreen() || self.popup_open_flag.get() {
             self.pending_hover = None;
             self.deferred_ops
                 .push(DeferredWinOp::CancelHoverTimerAndHide);
@@ -4228,7 +4228,9 @@ impl BrowserApp {
             origin,
             permission,
         };
-        if self.active_permission_request.is_some()
+        if self.is_minimized
+            || unsafe { IsIconic(self.hwnd).as_bool() }
+            || self.active_permission_request.is_some()
             || self.url_edit_active
             || self.popup_open_flag.get()
         {
@@ -4271,7 +4273,11 @@ impl BrowserApp {
     }
 
     pub(super) fn show_next_permission_popover(&mut self) {
-        if self.active_permission_request.is_some() || self.last_popover_kind.is_some() {
+        if self.is_minimized
+            || unsafe { IsIconic(self.hwnd).as_bool() }
+            || self.active_permission_request.is_some()
+            || self.last_popover_kind.is_some()
+        {
             return;
         }
         let (next_live, skipped_ids) = pop_next_live_permission(
