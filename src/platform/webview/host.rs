@@ -13,7 +13,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller2,
     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, ICoreWebView2Deferral,
     ICoreWebView2DownloadOperation, ICoreWebView2Environment, ICoreWebView2Environment10,
-    ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Profile2,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2PermissionRequestedEventArgs,
+    ICoreWebView2Profile2,
     ICoreWebView2Profile4, ICoreWebView2Settings4, ICoreWebView2WebResourceRequestedEventArgs2,
     ICoreWebView2_11, ICoreWebView2_12, ICoreWebView2_13, ICoreWebView2_14, ICoreWebView2_15,
     ICoreWebView2_16, ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_22, ICoreWebView2_25,
@@ -55,6 +56,7 @@ use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     CapturePreviewCompletedHandler,
     ClearBrowsingDataCompletedHandler,
+    CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler,
     ExecuteScriptCompletedHandler,
@@ -77,7 +79,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{w, BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 
 use crate::adblock_engine::AdblockService;
-use crate::config::{atomic_write_bytes_no_sync, is_internal_url, AppPaths, HOME_PAGE_URL};
+use crate::config::{
+    atomic_write_bytes_no_sync, is_internal_url, AppPaths, GpuAccelerationMode, HOME_PAGE_URL,
+};
 use crate::session::TabId;
 use crate::ui::layout::Rect;
 
@@ -111,6 +115,72 @@ pub(super) const MIN_ZOOM: f64 = 0.25;
 pub(super) const MAX_ZOOM: f64 = 5.0;
 pub(super) const DEFAULT_POPUP_W: i32 = 520;
 pub(super) const DEFAULT_POPUP_H: i32 = 680;
+/// `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)` — returned by WebView2 when another process
+/// already initialized the same `UserDataFolder` with different `AdditionalBrowserArguments`.
+pub(super) const HRESULT_ERROR_INVALID_STATE: i32 = 0x8007_139Fu32 as i32;
+/// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)` — returned if `TargetCompatibleBrowserVersion`
+/// exceeds the installed Evergreen runtime.
+pub(super) const HRESULT_ERROR_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
+
+/// Ordered list of `AdditionalBrowserArguments` candidates to try when initializing WebView2.
+///
+/// The first entry is the user's configured `GpuAccelerationMode`. Subsequent entries are tried
+/// ONLY if WebView2 returns `ERROR_INVALID_STATE` (`0x8007139F`) because an already-running
+/// window holds the same `UserDataFolder` with a different GPU mode (or `None` during upgrade).
+pub(crate) fn build_env_option_candidates(
+    preferred: GpuAccelerationMode,
+) -> Vec<Option<&'static str>> {
+    let mut out = Vec::with_capacity(4);
+    out.push(Some(preferred.webview_browser_args()));
+    for mode in GpuAccelerationMode::ALL {
+        let args = mode.webview_browser_args();
+        if !out.contains(&Some(args)) {
+            out.push(Some(args));
+        }
+    }
+    out.push(None);
+    out
+}
+
+/// Extracts the dotted numeric version prefix (e.g. `"145.0.3800.47"` from `"145.0.3800.47 beta"`)
+/// for `ICoreWebView2EnvironmentOptions::SetTargetCompatibleBrowserVersion`, preventing failures
+/// on machines whose installed Evergreen WebView2 Runtime is older than `webview2-com-sys`'s
+/// compile-time `CORE_WEBVIEW_TARGET_PRODUCT_VERSION`.
+pub(crate) fn normalize_target_browser_version(runtime_version: &str) -> String {
+    let first = runtime_version
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim();
+    if first.is_empty()
+        || !first
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        String::new()
+    } else {
+        first.to_string()
+    }
+}
+
+pub(crate) fn is_retryable_env_init_hr(hr_code: i32, used_custom_options: bool) -> bool {
+    hr_code == HRESULT_ERROR_INVALID_STATE
+        || (used_custom_options && hr_code == HRESULT_ERROR_FILE_NOT_FOUND)
+}
+
+fn create_env_options(
+    browser_args: &str,
+    target_version: &str,
+) -> ICoreWebView2EnvironmentOptions {
+    let opts = CoreWebView2EnvironmentOptions::default();
+    unsafe {
+        opts.set_additional_browser_arguments(browser_args.to_string());
+        if !target_version.is_empty() {
+            opts.set_target_compatible_browser_version(target_version.to_string());
+        }
+    }
+    opts.into()
+}
 
 pub(super) static POPUP_CLASS_ONCE: Once = Once::new();
 
@@ -398,7 +468,11 @@ pub(super) struct LiveTab {
 
 
 pub(super) enum InternalMsg {
-    EnvCreated(Result<ICoreWebView2Environment, String>),
+    EnvCreated {
+        gen: u64,
+        attempt_idx: usize,
+        result: Result<ICoreWebView2Environment, (Option<i32>, String)>,
+    },
     TabCreated {
         tab_id: TabId,
         gen: u64,
@@ -446,6 +520,9 @@ pub struct WebViewManager {
     pub(super) preview_pool: PreviewEncoderPool,
     pub(super) environment: Option<ICoreWebView2Environment>,
     pub(super) env_initializing: bool,
+    pub(super) env_init_gen: u64,
+    pub(super) env_target_version: String,
+    pub(super) gpu_acceleration: GpuAccelerationMode,
     pub(super) browser_pid: Option<u32>,
     pub(super) next_gen: u64,
     pub(super) next_op_id: u64,
@@ -504,6 +581,9 @@ impl WebViewManager {
             preview_pool: PreviewEncoderPool::new(),
             environment: None,
             env_initializing: false,
+            env_init_gen: 0,
+            env_target_version: String::new(),
+            gpu_acceleration: GpuAccelerationMode::Auto,
             browser_pid: None,
             next_gen: 1,
             next_op_id: 1,
@@ -560,62 +640,103 @@ impl WebViewManager {
         }
     }
 
+    pub fn set_gpu_acceleration(&mut self, mode: GpuAccelerationMode) {
+        self.gpu_acceleration = mode;
+    }
+
     pub fn init_environment(&mut self) -> Result<(), String> {
         if self.environment.is_some() || self.env_initializing {
             return Ok(());
         }
-        let _runtime_version = check_webview2_runtime_version().inspect_err(|err| {
+        let runtime_version = check_webview2_runtime_version().inspect_err(|err| {
             self.emit_event(WebViewEvent::EnvironmentFailed(err.clone()));
         })?;
-        let user_data_path = if let Some(ref priv_dir) = self.private_user_data_dir {
+        self.env_target_version = normalize_target_browser_version(&runtime_version);
+        self.env_init_gen = self.env_init_gen.wrapping_add(1).max(1);
+        let gen = self.env_init_gen;
+        self.start_env_init_attempt(gen, 0)
+    }
+
+    fn resolve_user_data_path(&self) -> Result<PathBuf, String> {
+        if let Some(ref priv_dir) = self.private_user_data_dir {
             std::fs::create_dir_all(priv_dir)
                 .map_err(|err| format!("failed to create private WebView2 folder: {err}"))?;
-            priv_dir.clone()
+            Ok(priv_dir.clone())
         } else {
             self.paths
                 .ensure_dirs()
                 .map_err(|err| format!("failed to ensure browser directories: {err}"))?;
-            self.paths.webview_profile_dir()
-        };
-
-        let user_data_dir = HSTRING::from(user_data_path.as_os_str());
-        let weak_q = Rc::downgrade(&self.internal_queue);
-        let wake_ui = Arc::clone(&self.wake_ui);
-
-        // Pass default options (`None`) so WebView2's desktop User-Agent, Sec-CH-UA headers,
-        // and automation hygiene remain completely untouched.
-        let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
-            move |hr, env| {
-                let msg = match (hr, env) {
-                    (Ok(()), Some(environment)) => InternalMsg::EnvCreated(Ok(environment)),
-                    (Err(err), _) => {
-                        InternalMsg::EnvCreated(Err(format!("WebView2 env error: {err}")))
-                    }
-                    (Ok(()), None) => InternalMsg::EnvCreated(Err(
-                        "WebView2 returned null environment".to_string(),
-                    )),
-                };
-                if let Some(dropped) = push_internal(&weak_q, &wake_ui, msg) {
-                    cleanup_dropped_msg(dropped);
-                }
-                Ok(())
-            },
-        ));
-
-        self.env_initializing = true;
-        let res = unsafe {
-            CreateCoreWebView2EnvironmentWithOptions(
-                PCWSTR::null(),
-                &user_data_dir,
-                None,
-                &handler,
-            )
-        };
-        if let Err(err) = res {
-            self.env_initializing = false;
-            return Err(format!("CreateCoreWebView2EnvironmentWithOptions failed: {err}"));
+            Ok(self.paths.webview_profile_dir())
         }
-        Ok(())
+    }
+
+    fn start_env_init_attempt(&mut self, gen: u64, start_idx: usize) -> Result<(), String> {
+        let user_data_path = self.resolve_user_data_path()?;
+        let user_data_dir = HSTRING::from(user_data_path.as_os_str());
+        let candidates = build_env_option_candidates(self.gpu_acceleration);
+
+        for (idx, candidate_args) in candidates.iter().enumerate().skip(start_idx) {
+            let weak_q = Rc::downgrade(&self.internal_queue);
+            let wake_ui = Arc::clone(&self.wake_ui);
+            let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+                move |hr, env| {
+                    let result = match (hr, env) {
+                        (Ok(()), Some(environment)) => Ok(environment),
+                        (Err(err), _) => Err((
+                            Some(err.code().0),
+                            format!("WebView2 env error: {err}"),
+                        )),
+                        (Ok(()), None) => Err((
+                            None,
+                            "WebView2 returned null environment".to_string(),
+                        )),
+                    };
+                    if let Some(dropped) = push_internal(
+                        &weak_q,
+                        &wake_ui,
+                        InternalMsg::EnvCreated {
+                            gen,
+                            attempt_idx: idx,
+                            result,
+                        },
+                    ) {
+                        cleanup_dropped_msg(dropped);
+                    }
+                    Ok(())
+                },
+            ));
+
+            let options_iface: Option<ICoreWebView2EnvironmentOptions> =
+                candidate_args.map(|args| create_env_options(args, &self.env_target_version));
+
+            self.env_initializing = true;
+            let res = unsafe {
+                CreateCoreWebView2EnvironmentWithOptions(
+                    PCWSTR::null(),
+                    &user_data_dir,
+                    options_iface.as_ref(),
+                    &handler,
+                )
+            };
+            match res {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    self.env_initializing = false;
+                    let code = err.code().0;
+                    if is_retryable_env_init_hr(code, candidate_args.is_some())
+                        && idx + 1 < candidates.len()
+                    {
+                        continue;
+                    }
+                    return Err(format!(
+                        "CreateCoreWebView2EnvironmentWithOptions failed: {err}"
+                    ));
+                }
+            }
+        }
+
+        self.env_initializing = false;
+        Err("CreateCoreWebView2EnvironmentWithOptions exhausted all candidates".to_string())
     }
 
     pub fn is_ready(&self) -> bool {
@@ -1831,10 +1952,38 @@ impl WebViewManager {
                 break;
             };
             match msg {
-                InternalMsg::EnvCreated(Ok(env)) => self.handle_env_created(env),
-                InternalMsg::EnvCreated(Err(err)) => {
-                    self.env_initializing = false;
-                    self.emit_event(WebViewEvent::EnvironmentFailed(err));
+                InternalMsg::EnvCreated {
+                    gen,
+                    attempt_idx,
+                    result,
+                } => {
+                    if gen != self.env_init_gen {
+                        continue;
+                    }
+                    match result {
+                        Ok(env) => self.handle_env_created(env),
+                        Err((hr_code, err)) => {
+                            let candidates = build_env_option_candidates(self.gpu_acceleration);
+                            let used_custom = candidates
+                                .get(attempt_idx)
+                                .copied()
+                                .flatten()
+                                .is_some();
+                            let can_retry = hr_code.is_some_and(|code| {
+                                is_retryable_env_init_hr(code, used_custom)
+                            }) && attempt_idx + 1 < candidates.len();
+                            self.env_initializing = false;
+                            if can_retry {
+                                if let Err(retry_err) =
+                                    self.start_env_init_attempt(gen, attempt_idx + 1)
+                                {
+                                    self.emit_event(WebViewEvent::EnvironmentFailed(retry_err));
+                                }
+                            } else {
+                                self.emit_event(WebViewEvent::EnvironmentFailed(err));
+                            }
+                        }
+                    }
                 }
                 InternalMsg::TabCreated {
                     tab_id,
@@ -2025,6 +2174,7 @@ impl WebViewManager {
         }
         self.environment = None;
         self.env_initializing = false;
+        self.env_init_gen = self.env_init_gen.wrapping_add(1).max(1);
         self.browser_pid = None;
         self.emit_event(WebViewEvent::BrowserProcessExited);
     }

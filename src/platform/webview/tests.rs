@@ -1210,6 +1210,75 @@ fn clamp_popup_rect_handles_small_320x240_work_area_without_panicking() {
 
 #[cfg(windows)]
 #[test]
+fn v0103_gpu_acceleration_env_option_candidates_and_version_normalization() {
+    use crate::config::{GpuAccelerationMode, Settings};
+    use super::host::{
+        build_env_option_candidates, is_retryable_env_init_hr, normalize_target_browser_version,
+        HRESULT_ERROR_FILE_NOT_FOUND, HRESULT_ERROR_INVALID_STATE,
+    };
+
+    // Every GPU mode's candidates start with itself, contain all 3 unique modes, end with None,
+    // and never disable the GPU sandbox or alter User-Agent.
+    for preferred in GpuAccelerationMode::ALL {
+        let cands = build_env_option_candidates(preferred);
+        assert_eq!(cands.len(), 4);
+        assert_eq!(cands[0], Some(preferred.webview_browser_args()));
+        assert_eq!(cands[3], None);
+        for args in cands.iter().flatten() {
+            assert!(!args.contains("disable-gpu-sandbox"));
+            assert!(!args.contains("user-agent"));
+        }
+    }
+    assert!(GpuAccelerationMode::Auto
+        .webview_browser_args()
+        .contains("--ignore-gpu-blocklist"));
+    assert!(GpuAccelerationMode::Auto
+        .webview_browser_args()
+        .contains("--enable-webgl"));
+    assert!(GpuAccelerationMode::Auto
+        .webview_browser_args()
+        .contains("--enable-unsafe-swiftshader"));
+    assert!(!GpuAccelerationMode::Hardware
+        .webview_browser_args()
+        .contains("swiftshader"));
+    assert!(GpuAccelerationMode::Software
+        .webview_browser_args()
+        .contains("--disable-gpu"));
+
+    // Runtime version normalization strips channel suffixes and rejects garbage.
+    assert_eq!(
+        normalize_target_browser_version("145.0.3800.47"),
+        "145.0.3800.47"
+    );
+    assert_eq!(
+        normalize_target_browser_version("136.0.3240.92 beta"),
+        "136.0.3240.92"
+    );
+    assert_eq!(normalize_target_browser_version(""), "");
+    assert_eq!(normalize_target_browser_version("not-a-version"), "");
+
+    // Retryability rules for ERROR_INVALID_STATE and ERROR_FILE_NOT_FOUND.
+    assert!(is_retryable_env_init_hr(HRESULT_ERROR_INVALID_STATE, true));
+    assert!(is_retryable_env_init_hr(HRESULT_ERROR_INVALID_STATE, false));
+    assert!(is_retryable_env_init_hr(HRESULT_ERROR_FILE_NOT_FOUND, true));
+    assert!(!is_retryable_env_init_hr(HRESULT_ERROR_FILE_NOT_FOUND, false));
+    assert!(!is_retryable_env_init_hr(0x8000_4005u32 as i32, true));
+
+    // Settings serde backward compatibility + roundtrip.
+    let legacy: Settings = serde_json::from_str("{}").expect("legacy empty settings");
+    assert_eq!(legacy.gpu_acceleration, GpuAccelerationMode::Auto);
+    let custom = Settings {
+        gpu_acceleration: GpuAccelerationMode::Software,
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&custom).expect("serialize settings");
+    assert!(json.contains(r#""gpu_acceleration":"software""#));
+    let roundtrip: Settings = serde_json::from_str(&json).expect("deserialize settings");
+    assert_eq!(roundtrip.gpu_acceleration, GpuAccelerationMode::Software);
+}
+
+#[cfg(windows)]
+#[test]
 #[ignore = "requires live WebView2 Runtime outside sandbox"]
 fn live_webview2_internal_bridge_home_and_settings() {
     use std::cell::RefCell;
@@ -1397,7 +1466,7 @@ fn live_webview2_internal_bridge_home_and_settings() {
 
     let (tx, rx) = mpsc::channel();
     let mut mgr = WebViewManager::new(
-        paths,
+        paths.clone(),
         false,
         Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
         Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
@@ -1650,11 +1719,69 @@ fn live_webview2_internal_bridge_home_and_settings() {
         .collect();
     eprintln!("[DIAG race spoof web_messages] {:?}", race_spoof_msgs);
 
+    // --- TEST 6: Live WebGL 2 context & Desktop UA verification ---
+    let webgl_probe = eval_js(
+        &mut mgr,
+        3,
+        r#"(() => {
+            const c = document.createElement('canvas');
+            const gl = c.getContext('webgl2');
+            if (!gl) return JSON.stringify({ ok: false, ua: navigator.userAgent });
+            const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+            return JSON.stringify({
+                ok: true,
+                version: gl.getParameter(gl.VERSION),
+                vendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR),
+                renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+                ua: navigator.userAgent
+            });
+        })()"#,
+    );
+    eprintln!("[DIAG WebGL2 probe] {webgl_probe}");
+
+    // --- TEST 7: Second WebViewManager sharing the same UserDataFolder with a different GPU mode ---
+    // Must transparently recover from ERROR_INVALID_STATE (0x8007139F) and initialize cleanly.
+    let (tx2, rx2) = mpsc::channel();
+    let mut mgr2 = WebViewManager::new(
+        paths,
+        false,
+        Arc::new(RwLock::new(Arc::new(AdblockService::from_rules_for_test(&[])))),
+        Arc::new(RwLock::new(Arc::new(BTreeSet::new()))),
+        Arc::new(AtomicBool::new(true)),
+        tx2,
+        Arc::new(|| {}),
+    );
+    mgr2.set_gpu_acceleration(crate::config::GpuAccelerationMode::Software);
+    mgr2.init_environment().expect("mgr2 init_environment");
+    let mgr2_deadline = Instant::now() + Duration::from_secs(15);
+    while !mgr2.is_ready() && Instant::now() < mgr2_deadline {
+        pump(&mut mgr, 15);
+        pump(&mut mgr2, 15);
+        while let Ok(ev) = rx2.try_recv() {
+            eprintln!("[DIAG mgr2 Event] {:?}", ev);
+        }
+    }
+    let mgr2_ready = mgr2.is_ready();
+    mgr2.close_all();
+
     mgr.close_all();
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
     let _ = std::fs::remove_dir_all(&temp_dir);
+
+    assert!(
+        webgl_probe.contains(r#"\"ok\":true"#) && webgl_probe.contains("WebGL 2.0"),
+        "WebGL 2 context must be available in live WebView2, got: {webgl_probe}"
+    );
+    assert!(
+        webgl_probe.contains("Edg/"),
+        "Desktop Edge WebView2 User-Agent must remain intact, got: {webgl_probe}"
+    );
+    assert!(
+        mgr2_ready,
+        "Second WebViewManager with mismatched GPU mode on same UserDataFolder must recover via fallback"
+    );
 
     assert!(
         home_msgs.iter().any(|m| m.contains("open_settings")),

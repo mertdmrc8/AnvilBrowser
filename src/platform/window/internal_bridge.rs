@@ -40,6 +40,7 @@ pub(crate) fn is_message_allowed_for_route(route: &str, msg: &InternalPageMessag
                 | InternalPageMessage::SetTabBarPosition { .. }
                 | InternalPageMessage::SetSidebarExpanded { .. }
                 | InternalPageMessage::SetAnimationSpeed { .. }
+                | InternalPageMessage::SetGpuAcceleration { .. }
                 | InternalPageMessage::SetDefaultZoomPercent { .. }
                 | InternalPageMessage::SetAutoSleepMinutes { .. }
                 | InternalPageMessage::SetWorkspaceGraceSeconds { .. }
@@ -1027,6 +1028,21 @@ impl BrowserApp {
             }
             InternalPageMessage::SetAnimationSpeed { speed } => {
                 self.set_animation_speed(speed);
+            }
+            InternalPageMessage::SetGpuAcceleration { mode } => {
+                if !self.is_private {
+                    self.settings.gpu_acceleration = mode;
+                    self.webview.set_gpu_acceleration(mode);
+                    self.save_settings_if_normal();
+                    self.patch_open_settings_tabs(serde_json::json!({
+                        "gpu_acceleration": mode,
+                        "status_message": "Grafik hızlandırma ayarı kaydedildi. Değişikliğin geçerli olması için tüm AnvilBrowser pencerelerini kapatıp yeniden açın.",
+                    }));
+                } else {
+                    self.patch_open_settings_tabs(serde_json::json!({
+                        "gpu_acceleration": self.settings.gpu_acceleration,
+                    }));
+                }
             }
             InternalPageMessage::SetDefaultZoomPercent { percent } => {
                 self.handle_popup_action(PopupAction::SetDefaultZoomPercent(percent));

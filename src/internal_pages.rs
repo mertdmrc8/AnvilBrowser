@@ -3,8 +3,9 @@ use std::fmt::Write as _;
 use serde::Deserialize;
 
 use crate::config::{
-    AnimationSpeed, NewTabBehavior, SearchEngine, Settings, StartupBehavior, TabBarPosition,
-    DOWNLOADS_PAGE_URL, HISTORY_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL, SETTINGS_PAGE_URL,
+    AnimationSpeed, GpuAccelerationMode, NewTabBehavior, SearchEngine, Settings, StartupBehavior,
+    TabBarPosition, DOWNLOADS_PAGE_URL, HISTORY_PAGE_URL, HOME_PAGE_URL, PASSWORDS_PAGE_URL,
+    SETTINGS_PAGE_URL,
 };
 use crate::home_page::{
     build_page_body_class, color_to_css, escape_html, render_internal_theme_signature_css,
@@ -255,6 +256,9 @@ pub enum InternalPageMessage {
     },
     SetAnimationSpeed {
         speed: AnimationSpeed,
+    },
+    SetGpuAcceleration {
+        mode: GpuAccelerationMode,
     },
     SetDefaultZoomPercent {
         percent: u16,
@@ -1080,8 +1084,29 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
     // Section 2b: Performans & Uyku
     let priv_dis = if data.is_private { " disabled" } else { "" };
     html.push_str(
-        r#"    <section class="panel" id="performans" data-search="performans uyku ram bellek otomatik sekme calisma alani gecikme asla uyutma">
+        r#"    <section class="panel" id="performans" data-search="performans uyku ram bellek otomatik sekme calisma alani gecikme asla uyutma grafik hizlandirma webgl webgl2 gpu donanim yazilim swiftshader">
       <h2>Performans &amp; Uyku</h2>
+      <div class="row">
+        <div class="row-meta"><div class="row-title">Grafik Hızlandırma (WebGL 2 / GPU)</div><div class="row-sub">WebGL 2 ve 3B içerikler için GPU modu · Değişiklik tüm pencereler yeniden başlatılınca uygulanır</div></div>
+        <div class="seg">
+"#,
+    );
+    for mode in GpuAccelerationMode::ALL {
+        let active = if s.gpu_acceleration == mode {
+            " active"
+        } else {
+            ""
+        };
+        let key = mode.as_str();
+        let label = mode.label_tr();
+        let _ = writeln!(
+            html,
+            r#"          <button type="button" class="seg-btn{active}" data-gpumode="{key}"{priv_dis}>{label}</button>"#
+        );
+    }
+    html.push_str(
+        r#"        </div>
+      </div>
       <div class="row">
         <div class="row-meta"><div class="row-title">Otomatik Sekme Uyutma</div><div class="row-sub">Arka planda bekleyen sekmeler bellekten düşürülür</div></div>
         <div class="seg">
@@ -1633,6 +1658,9 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
       if(zv)zv.textContent=z+"%";
       document.querySelectorAll("[data-zoom-preset]").forEach((b)=>b.classList.toggle("active",Number(b.getAttribute("data-zoom-preset"))===z));
     }}
+    if(typeof patch.gpu_acceleration==="string"){{
+      document.querySelectorAll("[data-gpumode]").forEach((b)=>b.classList.toggle("active",b.getAttribute("data-gpumode")===patch.gpu_acceleration));
+    }}
     if(typeof patch.auto_sleep_minutes==="number"){{
       document.querySelectorAll("[data-autosleep]").forEach((b)=>b.classList.toggle("active",Number(b.getAttribute("data-autosleep"))===patch.auto_sleep_minutes));
     }}
@@ -1771,6 +1799,7 @@ pub fn render_settings_html(data: &SettingsPageData<'_>) -> String {
   document.querySelectorAll("[data-nav]").forEach((b)=>b.addEventListener("click",()=>post({{type:"navigate",url:b.getAttribute("data-nav")}})));
   document.querySelectorAll("[data-startup]").forEach((b)=>b.addEventListener("click",()=>post({{type:"set_startup_behavior",behavior:b.getAttribute("data-startup")}})));
   document.querySelectorAll("[data-newtab]").forEach((b)=>b.addEventListener("click",()=>post({{type:"set_new_tab_behavior",behavior:b.getAttribute("data-newtab")}})));
+  document.querySelectorAll("[data-gpumode]").forEach((b)=>b.addEventListener("click",()=>{{if(!b.disabled)post({{type:"set_gpu_acceleration",mode:b.getAttribute("data-gpumode")}});}}));
   document.querySelectorAll("[data-autosleep]").forEach((b)=>b.addEventListener("click",()=>post({{type:"set_auto_sleep_minutes",minutes:Number(b.getAttribute("data-autosleep"))}})));
   document.querySelectorAll("[data-wsgrace]").forEach((b)=>b.addEventListener("click",()=>post({{type:"set_workspace_grace_seconds",seconds:Number(b.getAttribute("data-wsgrace"))}})));
   const sh=document.getElementById("saveHomepageBtn"),hi=document.getElementById("homepageInput"),hErr=document.getElementById("homepageErr");
@@ -4495,5 +4524,72 @@ mod tests {
         assert!(hist_html.contains(r#"data-del-domain="example.com""#));
         assert!(hist_html.contains("delete_history_domain"));
         assert!(!hist_html.contains("innerHTML"));
+    }
+
+    #[test]
+    fn v0103_settings_gpu_acceleration_rendering_and_message_parsing() {
+        let s = Settings {
+            gpu_acceleration: GpuAccelerationMode::Hardware,
+            ..Default::default()
+        };
+        let html = render_settings_html(&SettingsPageData {
+            theme: theme_by_id(ThemeId::SwissInk),
+            settings: &s,
+            workspaces: &[],
+            site_permissions: &[],
+            adblock_refresh_status: None,
+            adblock_refreshing: false,
+            update: UpdateBannerState::default(),
+            is_private: false,
+            chrome_all_importing: false,
+            chrome_profiles_loading: false,
+            chrome_profiles: &[],
+            is_default_browser: false,
+            status_message: None,
+        });
+        assert!(html.contains(r#"data-gpumode="auto""#));
+        assert!(html.contains(r#"class="seg-btn active" data-gpumode="hardware""#));
+        assert!(html.contains(r#"data-gpumode="software""#));
+        assert!(html.contains("set_gpu_acceleration"));
+
+        let priv_html = render_settings_html(&SettingsPageData {
+            theme: theme_by_id(ThemeId::SwissInk),
+            settings: &s,
+            workspaces: &[],
+            site_permissions: &[],
+            adblock_refresh_status: None,
+            adblock_refreshing: false,
+            update: UpdateBannerState::default(),
+            is_private: true,
+            chrome_all_importing: false,
+            chrome_profiles_loading: false,
+            chrome_profiles: &[],
+            is_default_browser: false,
+            status_message: None,
+        });
+        assert!(priv_html.contains(r#"data-gpumode="auto" disabled"#));
+
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_gpu_acceleration","mode":"auto"}"#),
+            Some(InternalPageMessage::SetGpuAcceleration {
+                mode: GpuAccelerationMode::Auto,
+            })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_gpu_acceleration","mode":"hardware"}"#),
+            Some(InternalPageMessage::SetGpuAcceleration {
+                mode: GpuAccelerationMode::Hardware,
+            })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_gpu_acceleration","mode":"software"}"#),
+            Some(InternalPageMessage::SetGpuAcceleration {
+                mode: GpuAccelerationMode::Software,
+            })
+        );
+        assert_eq!(
+            parse_internal_message(r#"{"type":"set_gpu_acceleration","mode":"bogus"}"#),
+            None
+        );
     }
 }

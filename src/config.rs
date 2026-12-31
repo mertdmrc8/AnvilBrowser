@@ -58,6 +58,57 @@ pub enum TabBarPosition {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum GpuAccelerationMode {
+    /// Hardware GPU acceleration (bypassing overly strict driver blocklists) with automatic
+    /// SwiftShader WebGL 2 fallback when hardware GPU is unavailable (e.g. VM/RDP/driver crash).
+    #[default]
+    Auto,
+    /// Strict hardware GPU acceleration without SwiftShader software fallback.
+    Hardware,
+    /// Software rendering with SwiftShader WebGL 2 (useful for unstable or freezing GPU drivers).
+    Software,
+}
+
+impl GpuAccelerationMode {
+    pub const ALL: [GpuAccelerationMode; 3] = [
+        GpuAccelerationMode::Auto,
+        GpuAccelerationMode::Hardware,
+        GpuAccelerationMode::Software,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Hardware => "hardware",
+            Self::Software => "software",
+        }
+    }
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::Auto => "Otomatik (Önerilen)",
+            Self::Hardware => "Yalnızca Donanım GPU",
+            Self::Software => "Yazılım (Uyumluluk)",
+        }
+    }
+
+    /// Chromium / WebView2 `AdditionalBrowserArguments` for this graphics mode.
+    ///
+    /// Notes:
+    /// - Preserves GPU sandboxing, desktop User-Agent, and Sec-CH-UA headers.
+    /// - `--enable-unsafe-swiftshader` only activates as a fallback when hardware WebGL is
+    ///   unavailable or fails (Chromium 137+ removed automatic SwiftShader fallback for WebGL 2).
+    pub fn webview_browser_args(self) -> &'static str {
+        match self {
+            Self::Auto => "--ignore-gpu-blocklist --enable-webgl --enable-unsafe-swiftshader",
+            Self::Hardware => "--ignore-gpu-blocklist --enable-webgl",
+            Self::Software => "--disable-gpu --enable-unsafe-swiftshader",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum AnimationSpeed {
     Off,
     Fast,
@@ -328,6 +379,8 @@ pub struct Settings {
     pub onboarding_completed: bool,
     #[serde(default)]
     pub password_never_save_domains: BTreeSet<String>,
+    #[serde(default)]
+    pub gpu_acceleration: GpuAccelerationMode,
 }
 
 impl Default for Settings {
@@ -378,6 +431,7 @@ impl Default for Settings {
             omnibox_search_suggestions: false,
             onboarding_completed: true,
             password_never_save_domains: BTreeSet::new(),
+            gpu_acceleration: GpuAccelerationMode::Auto,
         }
     }
 }
