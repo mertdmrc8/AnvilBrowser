@@ -1564,3 +1564,47 @@ fn wave3_shortcuts_session_tab_groups_and_bookmark_drag_drop_targets() {
         BookmarkBarSlot::Folder { group_name, items } if group_name == "Geliştirme" && items.len() == 2
     )));
 }
+
+#[test]
+fn wave3b_should_detach_tab_drag_and_session_total_tab_count() {
+    use crate::config::TabBarPosition;
+    use crate::session::BrowserSession;
+    use crate::ui::layout::Rect;
+
+    let rail = Rect::new(0, 42, 220, 678);
+    let top_bar = Rect::new(0, 36, 1280, 42);
+
+    // Left tab bar: inside strip and slightly outside (< 52px) stays attached.
+    assert!(!should_detach_tab_drag(100, 120, 1280, 720, TabBarPosition::Left, rail, top_bar, 1.0));
+    assert!(!should_detach_tab_drag(220 + 51, 120, 1280, 720, TabBarPosition::Left, rail, top_bar, 1.0));
+    // Pulled perpendicularly >= 52px to the right of rail triggers detach.
+    assert!(should_detach_tab_drag(220 + 52, 120, 1280, 720, TabBarPosition::Left, rail, top_bar, 1.0));
+    assert!(should_detach_tab_drag(400, 200, 1280, 720, TabBarPosition::Left, rail, top_bar, 1.0));
+
+    // Top tab bar: inside top strip / URL bar / bookmarks bar (< 52px below top_bar) stays attached.
+    assert!(!should_detach_tab_drag(300, 20, 1280, 720, TabBarPosition::Top, Rect::ZERO, top_bar, 1.0));
+    assert!(!should_detach_tab_drag(300, 78 + 51, 1280, 720, TabBarPosition::Top, Rect::ZERO, top_bar, 1.0));
+    // Pulled perpendicularly >= 52px below top_bar triggers detach.
+    assert!(should_detach_tab_drag(300, 78 + 52, 1280, 720, TabBarPosition::Top, Rect::ZERO, top_bar, 1.0));
+    assert!(should_detach_tab_drag(300, 220, 1280, 720, TabBarPosition::Top, Rect::ZERO, top_bar, 1.0));
+
+    // High-DPI (1.5x -> threshold 78px): 77px stays attached, 78px detaches.
+    assert!(!should_detach_tab_drag(220 + 77, 120, 1280, 720, TabBarPosition::Left, rail, top_bar, 1.5));
+    assert!(should_detach_tab_drag(220 + 78, 120, 1280, 720, TabBarPosition::Left, rail, top_bar, 1.5));
+    assert!(!should_detach_tab_drag(300, 78 + 77, 1280, 720, TabBarPosition::Top, Rect::ZERO, top_bar, 1.5));
+    assert!(should_detach_tab_drag(300, 78 + 78, 1280, 720, TabBarPosition::Top, Rect::ZERO, top_bar, 1.5));
+
+    // Leaving client bounds (> 8px past any edge) always triggers detach.
+    assert!(!should_detach_tab_drag(-8, 100, 1280, 720, TabBarPosition::Left, rail, top_bar, 1.0));
+    assert!(should_detach_tab_drag(-9, 100, 1280, 720, TabBarPosition::Left, rail, top_bar, 1.0));
+    assert!(should_detach_tab_drag(100, -9, 1280, 720, TabBarPosition::Top, Rect::ZERO, top_bar, 1.0));
+    assert!(should_detach_tab_drag(1289, 20, 1280, 720, TabBarPosition::Top, Rect::ZERO, top_bar, 1.0));
+    assert!(should_detach_tab_drag(100, 729, 1280, 720, TabBarPosition::Left, rail, top_bar, 1.0));
+
+    // Session total_tab_count sums across all workspaces.
+    let mut session = BrowserSession::new_default(1000);
+    let initial = session.total_tab_count();
+    assert_eq!(initial, session.workspaces().len());
+    session.open_tab("https://example.com".to_string(), 1001);
+    assert_eq!(session.total_tab_count(), initial + 1);
+}

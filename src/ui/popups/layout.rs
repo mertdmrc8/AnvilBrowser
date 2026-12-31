@@ -548,10 +548,11 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
                 .filter(|(id, _, _)| *id != data.active_workspace_id)
                 .count();
             let ws_section = if other_ws > 0 {
-                10 + 18 + other_ws as i32 * 28
+                4 + 18 + other_ws as i32 * 28
             } else {
                 0
             };
+            let detach_section = 10 + 30;
             let existing_groups = data
                 .active_workspace_groups
                 .iter()
@@ -562,7 +563,8 @@ pub fn popover_preferred_size(kind: &PopupKind, data: &PopoverData, dpi_scale: f
             let group_section = 10 + group_rows as i32 * 30;
             (
                 s(258),
-                s((16 + 9 * 30 + group_section + ws_section + 20 + 5 * 30 + 8).min(680)),
+                s((16 + 9 * 30 + group_section + detach_section + ws_section + 20 + 5 * 30 + 8)
+                    .min(720)),
             )
         }
         PopupKind::TabGroupContextMenu { renaming, .. } => {
@@ -3603,19 +3605,31 @@ pub(super) fn build_popover_regions_with_scroll(
                 );
             }
 
+            regions.push(HitRegion {
+                clip: None,
+                rect: Rect::new(pad, y + s(4), inner_w, 1),
+                action: None,
+                kind: RegionKind::Divider,
+            });
+            y += s(10);
+            push_ctx(
+                &mut regions,
+                &mut y,
+                IconId::WinRestore,
+                "Yeni Pencereye Taşı",
+                "",
+                data.can_detach_to_window
+                    .then_some(PopupAction::MoveTabToNewWindow(tid)),
+                false,
+            );
+
             let others: Vec<&(WorkspaceId, String, String)> = data
                 .workspaces
                 .iter()
                 .filter(|(id, _, _)| *id != data.active_workspace_id)
                 .collect();
             if !others.is_empty() {
-                regions.push(HitRegion {
-                    clip: None,
-                    rect: Rect::new(pad, y + s(4), inner_w, 1),
-                    action: None,
-                    kind: RegionKind::Divider,
-                });
-                y += s(10);
+                y += s(4);
                 regions.push(HitRegion {
                     clip: None,
                     rect: Rect::new(pad, y, inner_w, s(16)),

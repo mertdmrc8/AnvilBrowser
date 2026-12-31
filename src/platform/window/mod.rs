@@ -44,6 +44,7 @@ pub fn run_browser_window(is_private: bool) -> Result<(), String> {
     run_browser_window_with_args(crate::single_instance::LaunchArgs {
         is_private,
         force_new_window: false,
+        window_pos: None,
         open_urls: Vec::new(),
     })
 }

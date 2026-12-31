@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     HWND, LPARAM, POINT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
     TRACKMOUSEEVENT, VK_CONTROL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, IsZoomed, KillTimer, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
+    IsIconic, IsZoomed, KillTimer, LoadCursorW, PostMessageW, SetCursor, IDC_HAND, IDC_SIZEALL,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
 };
 
 use crate::adblock_engine::AdblockService;
@@ -45,9 +46,9 @@ use crate::ui::renderer::{
 use crate::url_input::{extract_domain, resolve_omnibox_with_custom};
 
 use super::actions::{
-    apply_history_url_change, favicon_source_matches_tab, should_intercept_webview_accelerator,
-    shortcut_to_action_with_char, split_pane_for_tab, step_history_if_about_blank_home,
-    BrowserAction,
+    apply_history_url_change, favicon_source_matches_tab, should_detach_tab_drag,
+    should_intercept_webview_accelerator, shortcut_to_action_with_char, split_pane_for_tab,
+    step_history_if_about_blank_home, BrowserAction,
 };
 
 const TIMER_ID_MAINTENANCE: usize = 1;
@@ -2229,12 +2230,19 @@ impl BrowserApp {
                         || drag.hover_bookmark_folder != hovered_bm_folder
                         || drag.hover_workspace.is_some()
                         || drag.insert_before_idx.is_some()
+                        || drag.detach_ready
                     {
                         drag.hover_bookmarks_bar = true;
                         drag.hover_bookmark_folder = hovered_bm_folder;
                         drag.hover_workspace = None;
                         drag.insert_before_idx = None;
+                        drag.detach_ready = false;
                         needs_paint = true;
+                    }
+                    if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
+                        unsafe {
+                            SetCursor(Some(cursor));
+                        }
                     }
                     self.tab_drag = Some(drag);
                     if needs_paint {
@@ -2253,14 +2261,65 @@ impl BrowserApp {
                     _ => None,
                 };
                 if next_hover_ws.is_some() {
-                    if drag.hover_workspace != next_hover_ws || drag.insert_before_idx.is_some() {
+                    if drag.hover_workspace != next_hover_ws
+                        || drag.insert_before_idx.is_some()
+                        || drag.detach_ready
+                    {
                         drag.hover_workspace = next_hover_ws;
                         drag.insert_before_idx = None;
+                        drag.detach_ready = false;
                         needs_paint = true;
+                    }
+                    if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
+                        unsafe {
+                            SetCursor(Some(cursor));
+                        }
                     }
                 } else {
                     if drag.hover_workspace.take().is_some() {
                         needs_paint = true;
+                    }
+                    let tab_has_active_dl = self
+                        .session
+                        .tab(drag.tab_id)
+                        .is_some_and(|t| t.active_download);
+                    let can_detach = self.session.total_tab_count() > 1
+                        && !tab_has_active_dl
+                        && should_detach_tab_drag(
+                            x,
+                            y,
+                            self.client_w,
+                            self.client_h,
+                            self.settings.tab_bar_position,
+                            self.layout.left_rail,
+                            self.layout.top_bar,
+                            self.dpi_scale,
+                        );
+                    if can_detach {
+                        if !drag.detach_ready || drag.insert_before_idx.is_some() {
+                            drag.detach_ready = true;
+                            drag.insert_before_idx = None;
+                            needs_paint = true;
+                        }
+                        if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_SIZEALL) } {
+                            unsafe {
+                                SetCursor(Some(cursor));
+                            }
+                        }
+                        self.tab_drag = Some(drag);
+                        if needs_paint {
+                            self.invalidate();
+                        }
+                        return;
+                    }
+                    if drag.detach_ready {
+                        drag.detach_ready = false;
+                        needs_paint = true;
+                        if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
+                            unsafe {
+                                SetCursor(Some(cursor));
+                            }
+                        }
                     }
                     // Auto-scroll overflowing tab strip when dragging near start/end edge of `tab_list_clip`.
                     if self.layout.max_tab_scroll > 0 && !self.layout.tab_list_clip.is_empty() {
@@ -2612,6 +2671,7 @@ impl BrowserApp {
                     insert_before_idx: None,
                     hover_bookmarks_bar: false,
                     hover_bookmark_folder: None,
+                    detach_ready: false,
                 });
                 unsafe {
                     SetCapture(self.hwnd);
@@ -2786,23 +2846,34 @@ impl BrowserApp {
         }
     }
 
-    pub(super) fn on_left_button_up(&mut self, canceled: bool) {
+    pub(super) fn on_left_button_up(&mut self, pt_x: i32, pt_y: i32, canceled: bool) {
         let was_dragging_split = self.dragging_split;
         let tdrag_opt = self.tab_drag.take();
         let bdrag_opt = self.bookmark_drag.take();
-        let had_capture = self.dragging_split || tdrag_opt.is_some() || bdrag_opt.is_some();
+        let had_capture = was_dragging_split || tdrag_opt.is_some() || bdrag_opt.is_some();
         self.dragging_split = false;
-        if was_dragging_split {
+        if was_dragging_split && !canceled {
             self.session_dirty = true;
         }
-        if had_capture {
+        if had_capture && unsafe { GetCapture() } == self.hwnd {
             unsafe {
                 let _ = ReleaseCapture();
             }
         }
         if let Some(drag) = tdrag_opt {
             if !canceled && drag.active {
-                if drag.hover_bookmarks_bar && !self.is_private {
+                if drag.detach_ready {
+                    let mut pt = POINT { x: pt_x, y: pt_y };
+                    let drop_pos = if unsafe { ClientToScreen(self.hwnd, &mut pt).as_bool() } {
+                        Some((
+                            pt.x.saturating_sub(scale_px(140, self.dpi_scale)),
+                            pt.y.saturating_sub(scale_px(24, self.dpi_scale)),
+                        ))
+                    } else {
+                        None
+                    };
+                    self.detach_tab_to_new_window(drag.tab_id, drop_pos);
+                } else if drag.hover_bookmarks_bar && !self.is_private {
                     let target_group = drag
                         .hover_bookmark_folder
                         .and_then(|idx| match self.bookmark_bar_entries.get(idx) {

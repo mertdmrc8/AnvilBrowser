@@ -1507,3 +1507,72 @@ fn wave3_tab_group_palette_wcag_aa_and_chrome_renders_all_wave3_elements_across_
         }
     }
 }
+
+#[test]
+fn wave3b_drag_detach_ready_banner_wcag_aa_and_visual_feedback_across_8_themes() {
+    use crate::config::TabBarPosition;
+    use crate::theme::contrast_ratio;
+    use crate::ui::layout::{compute_layout_with_options, LayoutOptions};
+
+    // 1. Floating detach pill meets WCAG AA >= 4.5:1 across all 8 curated themes,
+    //    and D1c SwissNewsprint includes comic-paper ink outline + hard offset shadow.
+    for theme in all_themes() {
+        let (pill_bg, pill_fg, pill_border, hard_shadow) = detach_banner_palette(theme);
+        let ratio = contrast_ratio(pill_fg, pill_bg);
+        assert!(
+            ratio >= 4.5,
+            "detach banner on theme {} has contrast {ratio:.2} < 4.5",
+            theme.name
+        );
+        if theme.id == ThemeId::SwissNewsprint {
+            assert_eq!(pill_border, theme.fg, "D1c detach pill must have ink outline");
+            assert_eq!(hard_shadow, Some(theme.fg), "D1c detach pill must have hard offset shadow");
+        } else {
+            assert_eq!(hard_shadow, None);
+        }
+    }
+
+    // 2. Rendering with drag_detach_ready=true visibly alters chrome (dashed tab + floating pill,
+    //    insertion bar hidden) for both Left and Top tab bars across all 8 themes.
+    let mut renderer = ChromeRenderer::new();
+    let tab_ids = [1u64, 2, 3];
+    let ws_ids = [1u64, 2, 3];
+
+    for pos in [TabBarPosition::Left, TabBarPosition::Top] {
+        let layout = compute_layout_with_options(
+            1280,
+            720,
+            1.0,
+            true,
+            false,
+            None,
+            &tab_ids,
+            0,
+            &ws_ids,
+            LayoutOptions {
+                tab_bar_position: pos,
+                ..LayoutOptions::default()
+            },
+        );
+        for theme in all_themes() {
+            let mut normal_drag = ChromeRenderState::sample(theme, &layout);
+            normal_drag.dragging_tab_id = Some(1);
+            normal_drag.drag_insert_slot = Some(2);
+            normal_drag.drag_detach_ready = false;
+            let buf_normal = renderer.render_to_bgra(1280, 720, &normal_drag).to_vec();
+
+            let mut detach_drag = ChromeRenderState::sample(theme, &layout);
+            detach_drag.dragging_tab_id = Some(1);
+            detach_drag.drag_insert_slot = Some(2); // must be suppressed when drag_detach_ready=true
+            detach_drag.drag_detach_ready = true;
+            let buf_detach = renderer.render_to_bgra(1280, 720, &detach_drag).to_vec();
+
+            assert_eq!(buf_detach.len(), 1280 * 720 * 4);
+            assert_ne!(
+                buf_normal, buf_detach,
+                "drag_detach_ready=true must visibly render detach banner & dashed tab on {:?} / {}",
+                pos, theme.name
+            );
+        }
+    }
+}

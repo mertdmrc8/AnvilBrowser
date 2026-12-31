@@ -71,6 +71,7 @@ pub struct ChromeRenderState<'a> {
     pub drag_hover_workspace: Option<WorkspaceId>,
     pub tab_drag_hover_bookmarks_bar: bool,
     pub tab_drag_hover_bookmark_folder: Option<usize>,
+    pub drag_detach_ready: bool,
     pub tab_favicons: &'a HashMap<TabId, tiny_skia::Pixmap>,
     pub bookmark_bar_entries: &'a [BookmarkBarSlot],
     pub bookmark_drag_source_idx: Option<usize>,
@@ -1409,6 +1410,140 @@ fn draw_top_bar(
             pal,
             top,
             icons,
+        );
+    }
+
+    if state.drag_detach_ready {
+        draw_detach_banner(pm, state, pal, dpi, icons, text);
+    }
+}
+
+/// Returns `(pill_bg, pill_fg, pill_border, hard_offset_shadow)` for the floating
+/// tab tear-off banner with WCAG AA `>= 4.5:1` foreground contrast across all 8 curated themes
+/// (including `D1c` Swiss Warm Newsprint comic-paper ink outline + hard offset shadow).
+pub fn detach_banner_palette(theme: &ThemeTokens) -> (Color, Color, Color, Option<Color>) {
+    let pill_bg = theme.accent;
+    let pill_fg = theme.accent_fg();
+    if theme.id == crate::theme::ThemeId::SwissNewsprint {
+        (pill_bg, pill_fg, theme.fg, Some(theme.fg))
+    } else if theme.is_swiss() {
+        let border = Color::rgba(pill_fg.r, pill_fg.g, pill_fg.b, 0x45).opaque_over(pill_bg);
+        (pill_bg, pill_fg, border, None)
+    } else {
+        let border = Color::rgba(pill_fg.r, pill_fg.g, pill_fg.b, 0x40).opaque_over(pill_bg);
+        (pill_bg, pill_fg, border, None)
+    }
+}
+
+fn draw_detach_banner(
+    pm: &mut tiny_skia::PixmapMut<'_>,
+    state: &ChromeRenderState<'_>,
+    pal: &ChromePalette,
+    dpi: f32,
+    icons: &mut IconCache,
+    text: &mut TextPainter,
+) {
+    let top = state.layout.top_bar;
+    if top.is_empty() {
+        return;
+    }
+    let theme = state.theme;
+    let (pill_bg, pill_fg, pill_border, hard_shadow) = detach_banner_palette(theme);
+    let pad_outer = scale_px(8, dpi);
+    let max_w = (top.w - 2 * pad_outer).max(1);
+    let pill_w = scale_px(254, dpi).min(max_w);
+    let max_h = (top.h - scale_px(6, dpi)).max(16).min(top.h);
+    let pill_h = scale_px(28, dpi).min(max_h);
+    let pill_x = top.x + (top.w - pill_w) / 2;
+    let pill_y = top.y + (top.h - pill_h) / 2;
+    let pill_rect = Rect::new(pill_x, pill_y, pill_w, pill_h);
+    let pill_r = if theme.id == crate::theme::ThemeId::SwissNewsprint {
+        (theme.ctrl_radius * dpi).min(4.0 * dpi)
+    } else if pal.is_swiss {
+        (theme.ctrl_radius * dpi).min(pill_h as f32 * 0.5)
+    } else {
+        pill_h as f32 * 0.5
+    };
+
+    if let Some(shadow_col) = hard_shadow {
+        let off = scale_px(2, dpi).max(2);
+        let shadow_rect = Rect::new(pill_rect.x + off, pill_rect.y + off, pill_rect.w, pill_rect.h);
+        draw_rounded_rect_clipped(pm, shadow_rect, pill_r, Some(shadow_col), None, top);
+    } else if pal.is_glass {
+        let halo = Rect::new(
+            pill_rect.x - 2,
+            pill_rect.y - 2,
+            pill_rect.w + 4,
+            pill_rect.h + 4,
+        );
+        draw_rounded_rect_clipped(
+            pm,
+            halo,
+            pill_r + 2.0,
+            Some(scale_alpha(pill_bg, 0.28)),
+            None,
+            top,
+        );
+    }
+
+    let stroke_w = if theme.id == crate::theme::ThemeId::SwissNewsprint {
+        (1.6 * dpi).max(1.5)
+    } else {
+        1.0
+    };
+    draw_rounded_rect_clipped(
+        pm,
+        pill_rect,
+        pill_r,
+        Some(pill_bg),
+        Some((pill_border, stroke_w)),
+        top,
+    );
+    if pal.is_glass {
+        draw_specular_top_edge(
+            pm,
+            pill_rect,
+            pill_r,
+            scale_alpha(pal.specular_top, 0.85),
+            top,
+        );
+    }
+
+    let icon_sz = scale_px(13, dpi).max(10) as u32;
+    let pad_x = scale_px(11, dpi);
+    let ix = pill_rect.x + pad_x;
+    let iy = pill_rect.y + (pill_rect.h - icon_sz as i32) / 2;
+    if pill_rect.w >= scale_px(80, dpi) {
+        draw_icon(
+            pm,
+            icons,
+            IconId::WinRestore,
+            icon_sz,
+            pill_fg,
+            ix,
+            iy,
+            pill_rect,
+            1.0,
+        );
+    }
+    let tx = if pill_rect.w >= scale_px(80, dpi) {
+        ix + icon_sz as i32 + scale_px(6, dpi)
+    } else {
+        pill_rect.x + scale_px(4, dpi)
+    };
+    let tw = (pill_rect.right() - pad_x - tx).max(0);
+    if tw > 0 {
+        let label_rect = Rect::new(tx, pill_rect.y, tw, pill_rect.h);
+        text.draw_line(
+            pm,
+            "Ayrı pencerede açmak için bırakın",
+            label_rect,
+            11.0 * dpi,
+            pill_fg,
+            false,
+            true,
+            TextAlign::Left,
+            pill_rect,
         );
     }
 }

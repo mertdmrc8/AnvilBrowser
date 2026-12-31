@@ -378,6 +378,10 @@ impl BrowserSession {
         visible_tab_ids_for(self.active_workspace())
     }
 
+    pub fn total_tab_count(&self) -> usize {
+        self.workspaces.iter().map(|ws| ws.tabs.len()).sum()
+    }
+
     pub fn open_tab(&mut self, url: impl Into<String>, now_ms: u64) -> TabId {
         let tab_id = self.alloc_tab_id();
         let tab = build_tab(

@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::adblock_engine::AdblockService;
+use crate::config::TabBarPosition;
 use crate::session::{NavHistory, SplitPane, SplitState, TabId};
 use crate::ui::layout::{scale_px, Rect};
 
@@ -156,6 +157,34 @@ pub const SHORTCUT_REFERENCE: &[(&str, &str, &str)] = &[
     ("Araçlar", "Sayfa kaynağını görüntüle", "Ctrl+U"),
     ("Araçlar", "Geliştirici araçları (DevTools)", "F12"),
 ];
+
+/// Returns `true` when a dragged tab cursor has moved far enough outside the tab strip
+/// or outside the browser client area to detach into a new independent window.
+#[allow(clippy::too_many_arguments)]
+pub fn should_detach_tab_drag(
+    pt_x: i32,
+    pt_y: i32,
+    client_w: i32,
+    client_h: i32,
+    tab_bar_pos: TabBarPosition,
+    rail_rect: Rect,
+    top_bar_rect: Rect,
+    dpi_scale: f32,
+) -> bool {
+    if pt_x < -8 || pt_y < -8 || pt_x > client_w + 8 || pt_y > client_h + 8 {
+        return true;
+    }
+    let dpi = if dpi_scale.is_finite() {
+        dpi_scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let thresh = (52.0 * dpi).round() as i32;
+    match tab_bar_pos {
+        TabBarPosition::Left => !rail_rect.is_empty() && pt_x >= rail_rect.right() + thresh,
+        TabBarPosition::Top => !top_bar_rect.is_empty() && pt_y >= top_bar_rect.bottom() + thresh,
+    }
+}
 
 /// Computes the initial window rectangle, clamping any persisted bounds safely into `mon_work`
 /// so unplugged secondary monitors never leave the window off-screen.

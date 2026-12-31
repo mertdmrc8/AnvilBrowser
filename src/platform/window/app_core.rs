@@ -164,6 +164,33 @@ pub(super) struct TabDragState {
     pub(super) insert_before_idx: Option<usize>,
     pub(super) hover_bookmarks_bar: bool,
     pub(super) hover_bookmark_folder: Option<usize>,
+    pub(super) detach_ready: bool,
+}
+
+/// Spawns a new independent AnvilBrowser process for a detached tab, optionally positioned
+/// at `drop_screen_pos`. Passes `--` before `url` so URLs beginning with `-` can never inject flags.
+pub(super) fn spawn_detached_tab_window(
+    url: &str,
+    is_private: bool,
+    drop_screen_pos: Option<(i32, i32)>,
+) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    if is_private {
+        cmd.arg("--private");
+    } else {
+        cmd.arg("--new-window");
+    }
+    if let Some((x, y)) = drop_screen_pos {
+        cmd.arg("--window-pos").arg(format!("{x},{y}"));
+    }
+    let trimmed = url.trim();
+    if !trimmed.is_empty() {
+        cmd.arg("--").arg(trimmed);
+    }
+    cmd.spawn().is_ok()
 }
 
 pub(super) struct BookmarkDragState {
@@ -495,6 +522,10 @@ pub(super) enum DeferredWinOp {
     CancelSidebarHoverCollapseTimer,
     SetUrlEditTextAndFocusEnd(String),
     ConfirmCloseTab(TabId),
+    ConfirmDetachDirtyTab {
+        tab_id: TabId,
+        drop_screen_pos: Option<(i32, i32)>,
+    },
     ConfirmDeleteWorkspace {
         workspace_id: WorkspaceId,
         name: String,
@@ -2771,6 +2802,7 @@ impl BrowserApp {
             drag_hover_workspace,
             tab_drag_hover_bookmarks_bar,
             tab_drag_hover_bookmark_folder,
+            drag_detach_ready,
         ) = match self.tab_drag.as_ref() {
             Some(d) if d.active => (
                 Some(d.tab_id),
@@ -2778,8 +2810,9 @@ impl BrowserApp {
                 d.hover_workspace,
                 d.hover_bookmarks_bar,
                 d.hover_bookmark_folder,
+                d.detach_ready,
             ),
-            _ => (None, None, None, false, None),
+            _ => (None, None, None, false, None, false),
         };
 
         let audio_workspace_ids: Vec<WorkspaceId> = self
@@ -2836,6 +2869,7 @@ impl BrowserApp {
             drag_hover_workspace,
             tab_drag_hover_bookmarks_bar,
             tab_drag_hover_bookmark_folder,
+            drag_detach_ready,
             tab_favicons: &self.tab_favicons,
             bookmark_bar_entries: &self.bookmark_bar_entries,
             bookmark_drag_source_idx,
@@ -4248,6 +4282,62 @@ impl BrowserApp {
                 .arg(valid)
                 .spawn();
         }
+    }
+
+    pub(super) fn detach_tab_to_new_window(
+        &mut self,
+        tab_id: TabId,
+        drop_screen_pos: Option<(i32, i32)>,
+    ) {
+        if self.session.total_tab_count() <= 1 {
+            self.show_toast("Penceredeki son sekme ayrılamaz");
+            return;
+        }
+        let Some(tab) = self.session.tab(tab_id) else {
+            return;
+        };
+        if tab.active_download {
+            self.show_toast("Aktif indirme devam ederken sekme ayrılamaz");
+            return;
+        }
+        if tab.form_dirty {
+            self.deferred_ops.push(DeferredWinOp::ConfirmDetachDirtyTab {
+                tab_id,
+                drop_screen_pos,
+            });
+            return;
+        }
+        self.finish_detach_tab_to_new_window(tab_id, drop_screen_pos);
+    }
+
+    pub(super) fn finish_detach_tab_to_new_window(
+        &mut self,
+        tab_id: TabId,
+        drop_screen_pos: Option<(i32, i32)>,
+    ) {
+        if self.session.total_tab_count() <= 1 {
+            self.show_toast("Penceredeki son sekme ayrılamaz");
+            return;
+        }
+        let Some((tab_url, active_download)) = self
+            .session
+            .tab(tab_id)
+            .map(|t| (t.url.clone(), t.active_download))
+        else {
+            return;
+        };
+        if active_download {
+            self.show_toast("Aktif indirme devam ederken sekme ayrılamaz");
+            return;
+        }
+        if !spawn_detached_tab_window(&tab_url, self.is_private, drop_screen_pos) {
+            self.show_toast("Yeni pencere açılamadı");
+            return;
+        }
+        self.close_tab_by_id_ex(tab_id, true, true);
+        self.exit_html_fullscreen_if_tab_hidden();
+        self.reset_find_match_count_if_visible();
+        self.show_toast("Sekme yeni pencereye taşındı");
     }
 
     pub(super) fn set_animation_speed(&mut self, speed: AnimationSpeed) {

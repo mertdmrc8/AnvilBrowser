@@ -13,9 +13,9 @@ use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, EndPaint, GdiFlush, GetMonitorInfoW, InvalidateRect, MonitorFromRect,
-    MonitorFromWindow, ScreenToClient, SetBkColor, SetTextColor, UpdateWindow, HDC, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, BitBlt, EndPaint, GdiFlush, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
+    MonitorFromRect, MonitorFromWindow, ScreenToClient, SetBkColor, SetTextColor, UpdateWindow,
+    HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -40,11 +40,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, CS_DBLCLKS, GWL_STYLE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, MINMAXINFO, MSG,
-    NCCALCSIZE_PARAMS, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZEWE, MINMAXINFO,
+    MSG, NCCALCSIZE_PARAMS, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
     SW_SHOW, SW_SHOWMAXIMIZED, WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA,
+    WM_CTLCOLOREDIT, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
     WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR,
@@ -422,7 +423,27 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         (Some(x), Some(y), Some(w), Some(h)) if w > 0 && h > 0 => Some((x, y, w, h)),
         _ => None,
     };
-    let mon_rc = if let Some((sx, sy, sw, sh)) = saved_geom {
+    let explicit_pos = args.window_pos;
+    let effective_geom = if let Some((px, py)) = explicit_pos {
+        let (w, h) = saved_geom
+            .map(|(_, _, sw, sh)| (sw, sh))
+            .unwrap_or((target_w, target_h));
+        Some((px, py, w, h))
+    } else {
+        saved_geom
+    };
+    let mon_rc = if let Some((px, py)) = explicit_pos {
+        let mon = unsafe { MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+            mi.rcWork
+        } else {
+            monitor_work_rect(hwnd)
+        }
+    } else if let Some((sx, sy, sw, sh)) = saved_geom {
         let saved_rc = RECT {
             left: sx,
             top: sy,
@@ -449,7 +470,7 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         mon_rc.bottom - mon_rc.top,
     );
     let restored = compute_restored_window_rect(
-        saved_geom,
+        effective_geom,
         mon_rect,
         target_w,
         target_h,
@@ -478,11 +499,21 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
     };
     if (post_scale - dpi_scale).abs() > 0.001 {
         dpi_scale = post_scale;
+        let post_target_w = scale_px(DEFAULT_WIN_WIDTH_LOGICAL, dpi_scale);
+        let post_target_h = scale_px(DEFAULT_WIN_HEIGHT_LOGICAL, dpi_scale);
+        let post_geom = if let Some((px, py)) = explicit_pos {
+            let (w, h) = saved_geom
+                .map(|(_, _, sw, sh)| (sw, sh))
+                .unwrap_or((post_target_w, post_target_h));
+            Some((px, py, w, h))
+        } else {
+            saved_geom
+        };
         let recomputed = compute_restored_window_rect(
-            saved_geom,
+            post_geom,
             mon_rect,
-            scale_px(DEFAULT_WIN_WIDTH_LOGICAL, dpi_scale),
-            scale_px(DEFAULT_WIN_HEIGHT_LOGICAL, dpi_scale),
+            post_target_w,
+            post_target_h,
             scale_px(MIN_WIN_WIDTH_LOGICAL, dpi_scale),
             scale_px(MIN_WIN_HEIGHT_LOGICAL, dpi_scale),
         );
@@ -581,12 +612,13 @@ pub fn run_browser_window_with_args(args: LaunchArgs) -> Result<(), String> {
         client_h,
     );
     let db_err_warning = app.db_open_error.take();
-    app.was_maximized = initial_settings.window_maximized;
+    let start_maximized = initial_settings.window_maximized && explicit_pos.is_none();
+    app.was_maximized = start_maximized;
     app.apply_dwm_attributes();
     let glass_active = Rc::clone(&app.glass_active_flag);
     app.init_webview_and_initial_tabs();
     app.apply_launch_urls(&args.open_urls);
-    let show_cmd = if initial_settings.window_maximized {
+    let show_cmd = if start_maximized {
         SW_SHOWMAXIMIZED
     } else {
         SW_SHOW
@@ -1487,6 +1519,41 @@ pub(super) fn exec_deferred_ops(
                     }
                 }
             }
+            DeferredWinOp::ConfirmDetachDirtyTab {
+                tab_id,
+                drop_screen_pos,
+            } => {
+                let (theme, dpi, anims) = dialog_context(hwnd);
+                let confirmed = show_tracked_modal_dialog(
+                    hwnd,
+                    &DialogSpec {
+                        title: "Kaydedilmemiş Form Verisi",
+                        message: "Kaydedilmemiş form verisi olabilir. Sekmeyi yeni pencerede açmak istiyor musunuz?",
+                        tone: DialogTone::Warning,
+                        primary_label: "Yeni Pencerede Aç",
+                        secondary_label: Some("İptal"),
+                        default_secondary: true,
+                        checkbox_label: None,
+                        animations_enabled: anims,
+                    },
+                    theme,
+                    dpi,
+                )
+                .confirmed;
+                if confirmed {
+                    let next_ops = with_ctx(hwnd, |ctx| {
+                        if let Ok(mut app) = ctx.app.try_borrow_mut() {
+                            app.finish_detach_tab_to_new_window(tab_id, drop_screen_pos);
+                            app.take_deferred_ops()
+                        } else {
+                            Vec::new()
+                        }
+                    });
+                    if let Some(nops) = next_ops {
+                        exec_deferred_ops(hwnd, url_edit, popup_host, nops);
+                    }
+                }
+            }
             DeferredWinOp::ConfirmDeleteWorkspace {
                 workspace_id,
                 name,
@@ -1951,7 +2018,9 @@ unsafe extern "system" fn main_wnd_proc(
                     let Ok(app) = ctx.app.try_borrow() else {
                         return IDC_ARROW;
                     };
-                    if app.dragging_split || app.hovered_target == HitTarget::SplitDivider {
+                    if app.tab_drag.as_ref().is_some_and(|d| d.active && d.detach_ready) {
+                        IDC_SIZEALL
+                    } else if app.dragging_split || app.hovered_target == HitTarget::SplitDivider {
                         IDC_SIZEWE
                     } else if app.hovered_target == HitTarget::UrlBox {
                         IDC_IBEAM
@@ -2697,12 +2766,14 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_LBUTTONUP | WM_CAPTURECHANGED => {
-            let canceled = msg == WM_CAPTURECHANGED;
+        WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE => {
+            let canceled = msg != WM_LBUTTONUP;
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let ops = with_ctx(hwnd, |ctx| {
                 if let Ok(mut app) = ctx.app.try_borrow_mut() {
                     app.win_max_pressed = false;
-                    app.on_left_button_up(canceled);
+                    app.on_left_button_up(x, y, canceled);
                     app.take_deferred_ops()
                 } else {
                     Vec::new()

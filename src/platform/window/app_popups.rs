@@ -352,6 +352,10 @@ impl BrowserApp {
             }
             None => (false, false, false, false, false, false, false, false, false, false),
         };
+        let can_detach_to_window = self.session.total_tab_count() > 1
+            && target_tab
+                .and_then(|tid| self.session.tab(tid))
+                .is_some_and(|t| !t.active_download);
         let can_reopen_closed = self.session.can_reopen_closed_tab();
         let command_palette_items = if matches!(self.last_popover_kind, Some(PopupKind::CommandPalette)) {
             self.build_command_palette_items(&self.command_palette_query)
@@ -476,6 +480,7 @@ impl BrowserApp {
             target_tab_can_sleep: target_can_sleep,
             target_tab_is_visible: target_is_visible,
             target_tab_can_split: target_can_split,
+            can_detach_to_window,
             target_has_right_tabs,
             target_has_other_tabs,
             can_reopen_closed,
@@ -1969,6 +1974,11 @@ impl BrowserApp {
                 self.last_popover_kind = None;
                 self.deferred_ops.push(DeferredWinOp::HidePopover);
                 self.invalidate();
+            }
+            PopupAction::MoveTabToNewWindow(tab_id) => {
+                self.last_popover_kind = None;
+                self.deferred_ops.push(DeferredWinOp::HidePopover);
+                self.detach_tab_to_new_window(tab_id, None);
             }
             PopupAction::MoveTabWorkspace(tab_id, ws_id) => {
                 let now_ms = now_epoch_ms();

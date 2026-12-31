@@ -62,6 +62,7 @@ fn sample_popover_data() -> PopoverData {
         target_tab_can_sleep: true,
         target_tab_is_visible: false,
         target_tab_can_split: true,
+        can_detach_to_window: true,
         target_has_right_tabs: true,
         target_has_other_tabs: true,
         can_reopen_closed: true,
@@ -426,6 +427,7 @@ fn popover_hit_testing_covers_all_six_settings_categories_passwords_and_menus() 
     assert!(ctx_actions.contains(&PopupAction::TogglePinTab(7)));
     assert!(ctx_actions.contains(&PopupAction::SleepTabNow(7)));
     assert!(ctx_actions.contains(&PopupAction::OpenTabInSplit(7)));
+    assert!(ctx_actions.contains(&PopupAction::MoveTabToNewWindow(7)));
     assert!(ctx_actions.contains(&PopupAction::MoveTabWorkspace(7, 2)));
     assert!(ctx_actions.contains(&PopupAction::MoveTabWorkspace(7, 3)));
     assert!(ctx_actions.contains(&PopupAction::DuplicateTab(7)));
@@ -1848,4 +1850,68 @@ fn wave3_tab_switcher_tab_search_media_hub_tab_group_and_omnibox_popovers() {
     assert!(ac_actions.contains(&PopupAction::Navigate(
         "https://duckduckgo.com/?q=rust+programming+language".to_string()
     )));
+}
+
+#[test]
+fn wave3b_tab_context_menu_move_to_new_window_enabled_and_disabled_states() {
+    use crate::session::BrowserSession;
+
+    // 1. Enabled when can_detach_to_window == true (total_tab_count > 1 && !active_download).
+    let mut data = sample_popover_data();
+    data.can_detach_to_window = true;
+    let (w, h) = popover_preferred_size(&PopupKind::TabContextMenu(7), &data, 1.0);
+    let (regs_enabled, _, _) =
+        build_popover_regions_with_scroll(&PopupKind::TabContextMenu(7), &data, w, h, 1.0, 0);
+    assert!(regs_enabled.iter().any(|r| {
+        r.action == Some(PopupAction::MoveTabToNewWindow(7))
+            && matches!(
+                &r.kind,
+                RegionKind::MenuRow { label, disabled, .. }
+                    if label == "Yeni Pencereye Taşı" && !disabled
+            )
+    }));
+
+    // 2. Disabled when can_detach_to_window == false (e.g. total_tab_count == 1 or active_download == true).
+    let mut disabled_data = data.clone();
+    disabled_data.can_detach_to_window = false;
+    let (regs_disabled, _, _) = build_popover_regions_with_scroll(
+        &PopupKind::TabContextMenu(7),
+        &disabled_data,
+        w,
+        h,
+        1.0,
+        0,
+    );
+    assert!(regs_disabled.iter().any(|r| {
+        r.action.is_none()
+            && matches!(
+                &r.kind,
+                RegionKind::MenuRow { label, disabled, .. }
+                    if label == "Yeni Pencereye Taşı" && *disabled
+            )
+    }));
+
+    // 3. Verify the exact eligibility rule against BrowserSession (single tab vs multi-tab vs active_download).
+    let mut session = BrowserSession::new_default(1000);
+    // Reduce to 1 workspace with 1 tab -> total_tab_count() == 1 -> cannot detach.
+    while session.workspaces().len() > 1 {
+        let ws_id = session.workspaces().last().unwrap().id;
+        let _ = session.delete_workspace(ws_id, 1001);
+    }
+    assert_eq!(session.total_tab_count(), 1);
+    let t1 = session.focused_tab_id();
+    let can_detach = |s: &BrowserSession, tid| {
+        s.total_tab_count() > 1 && s.tab(tid).is_some_and(|t| !t.active_download)
+    };
+    assert!(!can_detach(&session, t1), "single tab must not be detachable");
+
+    let t2 = session.open_tab("https://example.com".to_string(), 1002);
+    assert_eq!(session.total_tab_count(), 2);
+    assert!(can_detach(&session, t2), "multi-tab without download must be detachable");
+
+    session.tab_mut(t2).unwrap().active_download = true;
+    assert!(
+        !can_detach(&session, t2),
+        "tab with active_download must not be detachable"
+    );
 }

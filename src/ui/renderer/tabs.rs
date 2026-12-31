@@ -515,28 +515,53 @@ pub(super) fn draw_top_tab_strip(
                 }
             }
             if is_dragged {
-                let halo = Rect::new(
-                    unclipped_tab.x - 1,
-                    unclipped_tab.y - 1,
-                    unclipped_tab.w + 2,
-                    unclipped_tab.h + 2,
-                );
-                draw_rounded_rect_clipped(
-                    pm,
-                    halo,
-                    ctrl_r + 1.0,
-                    None,
-                    Some((scale_alpha(theme.accent, 0.34), (2.0 * dpi).max(2.0))),
-                    clip,
-                );
-                draw_rounded_rect_clipped(
-                    pm,
-                    unclipped_tab,
-                    ctrl_r,
-                    Some(scale_alpha(theme.accent, 0.14)),
-                    Some((theme.accent, (1.5 * dpi).max(1.5))),
-                    clip,
-                );
+                if state.drag_detach_ready {
+                    let halo = Rect::new(
+                        unclipped_tab.x - 1,
+                        unclipped_tab.y - 1,
+                        unclipped_tab.w + 2,
+                        unclipped_tab.h + 2,
+                    );
+                    draw_rounded_rect_clipped(
+                        pm,
+                        halo,
+                        ctrl_r + 1.0,
+                        None,
+                        Some((scale_alpha(theme.accent, 0.45), (2.2 * dpi).max(2.0))),
+                        clip,
+                    );
+                    draw_dashed_rounded_rect_clipped(
+                        pm,
+                        unclipped_tab,
+                        ctrl_r,
+                        Some(scale_alpha(theme.accent, 0.22)),
+                        (theme.accent, (1.8 * dpi).max(1.5), 4.0 * dpi, 3.0 * dpi),
+                        clip,
+                    );
+                } else {
+                    let halo = Rect::new(
+                        unclipped_tab.x - 1,
+                        unclipped_tab.y - 1,
+                        unclipped_tab.w + 2,
+                        unclipped_tab.h + 2,
+                    );
+                    draw_rounded_rect_clipped(
+                        pm,
+                        halo,
+                        ctrl_r + 1.0,
+                        None,
+                        Some((scale_alpha(theme.accent, 0.34), (2.0 * dpi).max(2.0))),
+                        clip,
+                    );
+                    draw_rounded_rect_clipped(
+                        pm,
+                        unclipped_tab,
+                        ctrl_r,
+                        Some(scale_alpha(theme.accent, 0.14)),
+                        Some((theme.accent, (1.5 * dpi).max(1.5))),
+                        clip,
+                    );
+                }
             }
 
             // Colored bottom accent line for tabs belonging to a TabGroup in Top Tabs.
@@ -888,32 +913,35 @@ pub(super) fn draw_top_tab_strip(
                 }
             }
         }
-        // Crisp 2px glowing vertical accent insertion bar during tab drag in Top Tab Strip.
-        if let Some(slot) = state.drag_insert_slot {
-            let bar_w = scale_px(2, dpi).max(2);
-            if let Some(ins_x) =
-                resolve_drag_insert_pos(&layout.tab_rects, slot, clip, bar_w, true)
-            {
-                let pad_y = scale_px(4, dpi);
-                let ins_h = (clip.h - 2 * pad_y).max(6);
-                let ins_y = clip.y + pad_y;
-                let glow_rect = Rect::new(ins_x - 1, ins_y - 1, bar_w + 2, ins_h + 2);
-                draw_rounded_rect_clipped(
-                    pm,
-                    glow_rect,
-                    (bar_w as f32 + 2.0) * 0.5,
-                    Some(scale_alpha(theme.accent, 0.32)),
-                    None,
-                    clip,
-                );
-                draw_rounded_rect_clipped(
-                    pm,
-                    Rect::new(ins_x, ins_y, bar_w, ins_h),
-                    bar_w as f32 * 0.5,
-                    Some(theme.accent),
-                    None,
-                    clip,
-                );
+        // Crisp 2px glowing vertical accent insertion bar during tab drag in Top Tab Strip
+        // (hidden when cursor is pulled out into tear-off detach mode).
+        if !state.drag_detach_ready {
+            if let Some(slot) = state.drag_insert_slot {
+                let bar_w = scale_px(2, dpi).max(2);
+                if let Some(ins_x) =
+                    resolve_drag_insert_pos(&layout.tab_rects, slot, clip, bar_w, true)
+                {
+                    let pad_y = scale_px(4, dpi);
+                    let ins_h = (clip.h - 2 * pad_y).max(6);
+                    let ins_y = clip.y + pad_y;
+                    let glow_rect = Rect::new(ins_x - 1, ins_y - 1, bar_w + 2, ins_h + 2);
+                    draw_rounded_rect_clipped(
+                        pm,
+                        glow_rect,
+                        (bar_w as f32 + 2.0) * 0.5,
+                        Some(scale_alpha(theme.accent, 0.32)),
+                        None,
+                        clip,
+                    );
+                    draw_rounded_rect_clipped(
+                        pm,
+                        Rect::new(ins_x, ins_y, bar_w, ins_h),
+                        bar_w as f32 * 0.5,
+                        Some(theme.accent),
+                        None,
+                        clip,
+                    );
+                }
             }
         }
         // Horizontal overflow fade masks + thin scroll thumb indicator for Top Tabs.
@@ -1368,28 +1396,53 @@ pub(super) fn draw_left_rail(
                 }
             }
             if is_dragged {
-                let halo = Rect::new(
-                    unclipped_tab.x - 1,
-                    unclipped_tab.y - 1,
-                    unclipped_tab.w + 2,
-                    unclipped_tab.h + 2,
-                );
-                draw_rounded_rect_clipped(
-                    pm,
-                    halo,
-                    ctrl_r + 1.0,
-                    None,
-                    Some((scale_alpha(theme.accent, 0.34), (2.0 * dpi).max(2.0))),
-                    clip,
-                );
-                draw_rounded_rect_clipped(
-                    pm,
-                    unclipped_tab,
-                    ctrl_r,
-                    Some(scale_alpha(theme.accent, 0.14)),
-                    Some((theme.accent, (1.5 * dpi).max(1.5))),
-                    clip,
-                );
+                if state.drag_detach_ready {
+                    let halo = Rect::new(
+                        unclipped_tab.x - 1,
+                        unclipped_tab.y - 1,
+                        unclipped_tab.w + 2,
+                        unclipped_tab.h + 2,
+                    );
+                    draw_rounded_rect_clipped(
+                        pm,
+                        halo,
+                        ctrl_r + 1.0,
+                        None,
+                        Some((scale_alpha(theme.accent, 0.45), (2.2 * dpi).max(2.0))),
+                        clip,
+                    );
+                    draw_dashed_rounded_rect_clipped(
+                        pm,
+                        unclipped_tab,
+                        ctrl_r,
+                        Some(scale_alpha(theme.accent, 0.22)),
+                        (theme.accent, (1.8 * dpi).max(1.5), 4.0 * dpi, 3.0 * dpi),
+                        clip,
+                    );
+                } else {
+                    let halo = Rect::new(
+                        unclipped_tab.x - 1,
+                        unclipped_tab.y - 1,
+                        unclipped_tab.w + 2,
+                        unclipped_tab.h + 2,
+                    );
+                    draw_rounded_rect_clipped(
+                        pm,
+                        halo,
+                        ctrl_r + 1.0,
+                        None,
+                        Some((scale_alpha(theme.accent, 0.34), (2.0 * dpi).max(2.0))),
+                        clip,
+                    );
+                    draw_rounded_rect_clipped(
+                        pm,
+                        unclipped_tab,
+                        ctrl_r,
+                        Some(scale_alpha(theme.accent, 0.14)),
+                        Some((theme.accent, (1.5 * dpi).max(1.5))),
+                        clip,
+                    );
+                }
             }
 
             // Colored vertical group rail bar for grouped tabs in Left Rail.
@@ -1835,32 +1888,35 @@ pub(super) fn draw_left_rail(
             }
         }
 
-        // Crisp 2px glowing horizontal accent insertion bar during tab drag in Left Rail.
-        if let Some(slot) = state.drag_insert_slot {
-            let bar_h = scale_px(2, dpi).max(2);
-            if let Some(ins_y) =
-                resolve_drag_insert_pos(&layout.tab_rects, slot, clip, bar_h, false)
-            {
-                let pad_x = scale_px(4, dpi);
-                let ins_w = (clip.w - 2 * pad_x).max(8);
-                let ins_x = clip.x + pad_x;
-                let glow_rect = Rect::new(ins_x - 1, ins_y - 1, ins_w + 2, bar_h + 2);
-                draw_rounded_rect_clipped(
-                    pm,
-                    glow_rect,
-                    (bar_h as f32 + 2.0) * 0.5,
-                    Some(scale_alpha(theme.accent, 0.32)),
-                    None,
-                    clip,
-                );
-                draw_rounded_rect_clipped(
-                    pm,
-                    Rect::new(ins_x, ins_y, ins_w, bar_h),
-                    bar_h as f32 * 0.5,
-                    Some(theme.accent),
-                    None,
-                    clip,
-                );
+        // Crisp 2px glowing horizontal accent insertion bar during tab drag in Left Rail
+        // (hidden when cursor is pulled out into tear-off detach mode).
+        if !state.drag_detach_ready {
+            if let Some(slot) = state.drag_insert_slot {
+                let bar_h = scale_px(2, dpi).max(2);
+                if let Some(ins_y) =
+                    resolve_drag_insert_pos(&layout.tab_rects, slot, clip, bar_h, false)
+                {
+                    let pad_x = scale_px(4, dpi);
+                    let ins_w = (clip.w - 2 * pad_x).max(8);
+                    let ins_x = clip.x + pad_x;
+                    let glow_rect = Rect::new(ins_x - 1, ins_y - 1, ins_w + 2, bar_h + 2);
+                    draw_rounded_rect_clipped(
+                        pm,
+                        glow_rect,
+                        (bar_h as f32 + 2.0) * 0.5,
+                        Some(scale_alpha(theme.accent, 0.32)),
+                        None,
+                        clip,
+                    );
+                    draw_rounded_rect_clipped(
+                        pm,
+                        Rect::new(ins_x, ins_y, ins_w, bar_h),
+                        bar_h as f32 * 0.5,
+                        Some(theme.accent),
+                        None,
+                        clip,
+                    );
+                }
             }
         }
 
